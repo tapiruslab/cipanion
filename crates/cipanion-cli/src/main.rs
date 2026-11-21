@@ -73,6 +73,17 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("chat") => {
+            let Some(path) = args.next() else {
+                eprintln!("Usage: cipanion chat <model.gguf> [--system \"...\"] [--max-tokens N] [--temp F] [--top-k N] [--top-p F] [--ctx N] [--kv-prec f16|q8|f32] [--threads N] [--ring-slots N]");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_chat(&path, &rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("serve") => {
             let Some(path) = args.next() else {
                 eprintln!("Usage: cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
@@ -97,6 +108,8 @@ fn main() {
             println!("                                                    Benchmark quantized CPU SIMD matvec kernels");
             println!("  cipanion run <model.gguf> --prompt \"...\" [options]");
             println!("                                                    Run end-to-end streaming LLM text generation");
+            println!("  cipanion chat <model.gguf> [--system \"...\"] [options]");
+            println!("                                                    Interactive multi-turn chat REPL with KV reuse");
             println!("  cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [options]");
             println!("                                                    Start local OpenAI-compatible HTTP/SSE server");
         }
@@ -688,8 +701,9 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     drop(stdout);
 
     eprintln!(
-        "\n[Cipanion] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}",
+        "\n[Cipanion] prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}",
         stats.prompt_tokens,
+        stats.prefix_cache_tokens,
         stats.prefill_tok_per_sec(),
         stats.generated_tokens,
         stats.decode_tok_per_sec(),
@@ -698,6 +712,216 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         stats.moe_cache_hits,
         stats.moe_cache_hits + stats.moe_cache_misses,
     );
+
+    Ok(())
+}
+
+fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut rt_cfg = RuntimeConfig::default();
+    let mut sampling = SamplingParams::default();
+    let mut max_tokens = 256usize;
+    let mut system_prompt: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--system" => {
+                if let Some(val) = flags.get(i + 1) {
+                    system_prompt = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-tokens" | "-n" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    max_tokens = val.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--temp" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.temperature = val.max(0.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-k" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    sampling.top_k = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-p" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.top_p = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--min-p" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.min_p = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--repeat-penalty" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.repeat_penalty = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--seed" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    sampling.seed = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.context_len = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-prec" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
+                    rt_cfg.kv_precision = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.num_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ring-slots" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.ring_slots = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let load_start = Instant::now();
+    let mut runtime = CipanionRuntime::open(path, rt_cfg)?;
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Cipanion Interactive Chat | {} ({}) loaded in {:.1} ms",
+        runtime.model_id(),
+        runtime.arch().architecture,
+        load_ms
+    );
+    println!(
+        "  Strategy : {} | SIMD: {} ({} threads) | KV: {:.2} MiB (ctx={}) | Commands: /clear, /stats, /exit",
+        runtime.execution_plan().strategy,
+        runtime.compute_engine().simd_isa(),
+        runtime.compute_engine().num_threads(),
+        runtime.kv_cache_bytes() as f64 / MIB,
+        runtime.max_seq_len()
+    );
+
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    if let Some(ref sys) = system_prompt {
+        messages.push(ChatMessage {
+            role: ChatRole::System,
+            content: sys.clone(),
+        });
+    }
+
+    let gen_params = GenerationParams {
+        max_tokens,
+        sampling,
+        stop_sequences: Vec::new(),
+        add_bos: None,
+    };
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("\n> ");
+        let _ = io::stdout().flush();
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            println!();
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        match input {
+            "/exit" | "/quit" => break,
+            "/clear" | "/reset" => {
+                messages.clear();
+                if let Some(ref sys) = system_prompt {
+                    messages.push(ChatMessage {
+                        role: ChatRole::System,
+                        content: sys.clone(),
+                    });
+                }
+                runtime.clear_kv_cache();
+                println!("[Cipanion] Conversation history and prefix KV-cache cleared.");
+                continue;
+            }
+            "/stats" => {
+                let ct = runtime.compute_engine().telemetry();
+                let st = runtime.stream_telemetry();
+                let secs = ct.total_matvec_duration.as_secs_f64().max(1e-9);
+                println!(
+                    "[Cipanion] KV cached={}/{} tok | matvec_calls={} ({:.2} GFLOP/s) | NVMe streamed={:.2} GiB",
+                    runtime.cached_token_count(),
+                    runtime.max_seq_len(),
+                    ct.matvec_calls,
+                    (ct.total_flops as f64 / 1e9) / secs,
+                    st.total_bytes_read as f64 / GIB
+                );
+                continue;
+            }
+            _ => {}
+        }
+
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: input.to_owned(),
+        });
+
+        let mut stdout = io::stdout().lock();
+        let stats = runtime.generate_chat(&messages, &gen_params, |tok| {
+            let _ = stdout.write_all(tok.text.as_bytes());
+            let _ = stdout.flush();
+            true
+        })?;
+        let _ = writeln!(stdout);
+        drop(stdout);
+
+        messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: stats.text.clone(),
+        });
+
+        eprintln!(
+            "  [prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms]",
+            stats.prompt_tokens,
+            stats.prefix_cache_tokens,
+            stats.prefill_tok_per_sec(),
+            stats.generated_tokens,
+            stats.decode_tok_per_sec(),
+            stats.prefill_duration.as_secs_f64() * 1000.0
+        );
+    }
 
     Ok(())
 }

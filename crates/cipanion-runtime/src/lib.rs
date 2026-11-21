@@ -535,9 +535,29 @@ mod tests {
             )
             .unwrap();
         assert!(stats.prompt_tokens >= 2);
+        assert_eq!(stats.prefix_cache_tokens, 0);
         assert!(stats.generated_tokens >= 1 && stats.generated_tokens <= 6);
         assert!(stats.nvme_bytes_read > 0);
         assert_eq!(streamed_pieces.concat(), stats.text);
+
+        // Verify automatic prefix KV-cache reuse when a follow-up prompt shares a prefix.
+        let stats2 = dense_rt
+            .generate(
+                "hello world cipanion",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    stop_sequences: Vec::new(),
+                    add_bos: Some(true),
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            stats2.prefix_cache_tokens >= 2,
+            "expected prefix KV-cache reuse >= 2 tokens, got {}",
+            stats2.prefix_cache_tokens
+        );
 
         // Test 2: MoE model with untied output.weight + Smart MoE LRU caching.
         let moe_path = temp_gguf_path("moe_untied");

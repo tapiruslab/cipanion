@@ -106,6 +106,13 @@ impl KvCache {
         self.seq_len = 0;
     }
 
+    /// Truncates the logical KV-cache sequence length to `new_len` (used for prefix KV-cache reuse).
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.seq_len {
+            self.seq_len = new_len;
+        }
+    }
+
     #[inline]
     fn head_offset(&self, layer_idx: usize, pos: usize, kv_head: usize) -> usize {
         layer_idx * self.layer_stride_bytes

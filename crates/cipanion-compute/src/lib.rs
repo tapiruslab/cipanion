@@ -295,6 +295,23 @@ mod tests {
                 (ref_dot - fused_dot).abs() < 1e-3,
                 "fused dot mismatch for {ty}: ref={ref_dot}, fused={fused_dot}"
             );
+
+            // Verify SIMD quantized kernel matches explicit scalar quantized kernel.
+            let scalar_quant_dot = match ty {
+                GgmlType::BF16 => Some(quant::dot_bf16_scalar(&raw, &x)),
+                GgmlType::Q4_0 => Some(quant::dot_q4_0_scalar(&raw, &x)),
+                GgmlType::Q4_1 => Some(quant::dot_q4_1_scalar(&raw, &x)),
+                GgmlType::Q8_0 => Some(quant::dot_q8_0_scalar(&raw, &x)),
+                GgmlType::Q4_K => Some(quant::dot_q4_k_scalar(&raw, &x)),
+                GgmlType::Q6_K => Some(quant::dot_q6_k_scalar(&raw, &x)),
+                _ => None,
+            };
+            if let Some(sq) = scalar_quant_dot {
+                assert!(
+                    (sq - fused_dot).abs() < 1e-3,
+                    "SIMD vs scalar quant dot mismatch for {ty}: scalar={sq}, simd={fused_dot}"
+                );
+            }
         }
 
         // Verify AVX2+FMA `dot_f32` matches scalar path on non-multiple-of-16 lengths too.

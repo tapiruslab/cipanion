@@ -1,8 +1,9 @@
-//! Multi-threaded CPU SIMD compute engine and telemetry.
+//! Multi-threaded CPU SIMD compute engine with a persistent zero-spawn worker thread pool.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cipanion_core::GgmlType;
@@ -58,7 +59,7 @@ impl Default for ComputeConfig {
     fn default() -> Self {
         Self {
             num_threads: 0,
-            parallel_min_ops: 65_536,
+            parallel_min_ops: 32_768,
         }
     }
 }
@@ -71,18 +72,252 @@ pub struct ComputeTelemetry {
     pub total_matvec_duration: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct MatvecJob {
+    generation: u64,
+    shutdown: bool,
+    weight_ptr: usize,
+    row_stride: usize,
+    weight_type: GgmlType,
+    x_ptr: usize,
+    n_cols: usize,
+    out_ptr: usize,
+    n_rows: usize,
+    rows_per_chunk: usize,
+    active_workers: usize,
+    remaining_bg: usize,
+}
+
+impl Default for MatvecJob {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            shutdown: false,
+            weight_ptr: 0,
+            row_stride: 0,
+            weight_type: GgmlType::F32,
+            x_ptr: 0,
+            n_cols: 0,
+            out_ptr: 0,
+            n_rows: 0,
+            rows_per_chunk: 0,
+            active_workers: 0,
+            remaining_bg: 0,
+        }
+    }
+}
+
+struct PoolShared {
+    job: Mutex<MatvecJob>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+/// Persistent worker pool that keeps `num_threads - 1` background threads parked across `matvec`
+/// calls (with the caller acting as worker `0`), eliminating per-layer OS thread spawn overhead.
+struct PersistentWorkerPool {
+    dispatch_lock: Mutex<()>,
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct FinishGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .job
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remaining_bg = guard.remaining_bg.saturating_sub(1);
+        if guard.remaining_bg == 0 {
+            self.shared.done_cv.notify_one();
+        }
+    }
+}
+
+#[inline]
+unsafe fn execute_worker_chunk(job: &MatvecJob, worker_id: usize) {
+    let start_row = worker_id * job.rows_per_chunk;
+    if start_row >= job.n_rows {
+        return;
+    }
+    let end_row = (start_row + job.rows_per_chunk).min(job.n_rows);
+    let chunk_rows = end_row - start_row;
+
+    // SAFETY: Caller holds borrows to `weight_bytes`, `x`, and `out` for the full duration of the
+    // barrier, and each `worker_id` accesses a strictly disjoint row range `start_row..end_row`.
+    unsafe {
+        let w_base = (job.weight_ptr as *const u8).add(start_row * job.row_stride);
+        let x_slice = std::slice::from_raw_parts(job.x_ptr as *const f32, job.n_cols);
+        let out_slice =
+            std::slice::from_raw_parts_mut((job.out_ptr as *mut f32).add(start_row), chunk_rows);
+
+        for (r, slot) in out_slice.iter_mut().enumerate() {
+            let row = std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+            *slot = vec_dot_row_unchecked(row, job.weight_type, x_slice);
+        }
+    }
+}
+
+impl PersistentWorkerPool {
+    fn new(total_threads: usize) -> Self {
+        let bg_count = total_threads.saturating_sub(1);
+        let shared = Arc::new(PoolShared {
+            job: Mutex::new(MatvecJob::default()),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(bg_count);
+        for idx in 0..bg_count {
+            let worker_id = idx + 1;
+            let shared_cl = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("cipanion-compute-{worker_id}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let snap = {
+                            let mut guard = shared_cl
+                                .job
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            while guard.generation == seen_gen && !guard.shutdown {
+                                guard = shared_cl
+                                    .work_cv
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                            if guard.shutdown {
+                                return;
+                            }
+                            seen_gen = guard.generation;
+                            *guard
+                        };
+
+                        if worker_id < snap.active_workers {
+                            let _finish = FinishGuard {
+                                shared: &shared_cl,
+                            };
+                            // SAFETY: Synchronized within the active job generation barrier.
+                            unsafe {
+                                execute_worker_chunk(&snap, worker_id);
+                            }
+                        }
+                    }
+                })
+                .expect("failed to spawn cipanion compute worker thread");
+            workers.push(handle);
+        }
+
+        Self {
+            dispatch_lock: Mutex::new(()),
+            shared,
+            workers,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_matvec(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        row_stride: usize,
+        x: &[f32],
+        out: &mut [f32],
+        active_workers: usize,
+    ) {
+        let _dispatch_guard = self
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let rows_per_chunk = n_rows.div_ceil(active_workers);
+        let bg_active = active_workers.saturating_sub(1);
+
+        let local_job = {
+            let mut job = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.generation = job.generation.wrapping_add(1);
+            job.weight_ptr = weight_bytes.as_ptr() as usize;
+            job.row_stride = row_stride;
+            job.weight_type = weight_type;
+            job.x_ptr = x.as_ptr() as usize;
+            job.n_cols = n_cols;
+            job.out_ptr = out.as_mut_ptr() as usize;
+            job.n_rows = n_rows;
+            job.rows_per_chunk = rows_per_chunk;
+            job.active_workers = active_workers;
+            job.remaining_bg = bg_active;
+            let snap = *job;
+            if bg_active > 0 {
+                self.shared.work_cv.notify_all();
+            }
+            snap
+        };
+
+        // Caller thread executes chunk 0 directly with zero context-switch overhead.
+        // SAFETY: `local_job` points to valid slices held alive until `remaining_bg == 0` below.
+        unsafe {
+            execute_worker_chunk(&local_job, 0);
+        }
+
+        if bg_active > 0 {
+            let mut job = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while job.remaining_bg > 0 {
+                job = self
+                    .shared
+                    .done_cv
+                    .wait(job)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+}
+
+impl Drop for PersistentWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut job = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Multi-threaded CPU SIMD compute engine executing fused quantized matrix-vector projections.
 pub struct ComputeEngine {
     num_threads: usize,
     parallel_min_ops: usize,
     simd_isa: SimdIsa,
+    pool: Option<PersistentWorkerPool>,
     matvec_calls: AtomicU64,
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
 }
 
 impl ComputeEngine {
-    /// Creates a new compute engine using `cfg`.
+    /// Creates a new compute engine using `cfg` and initializes the persistent worker thread pool.
     pub fn new(cfg: ComputeConfig) -> Self {
         let detected_threads = thread::available_parallelism()
             .map(|n| n.get())
@@ -91,12 +326,20 @@ impl ComputeEngine {
             detected_threads
         } else {
             cfg.num_threads
+        }
+        .max(1);
+
+        let pool = if num_threads > 1 {
+            Some(PersistentWorkerPool::new(num_threads))
+        } else {
+            None
         };
 
         Self {
-            num_threads: num_threads.max(1),
+            num_threads,
             parallel_min_ops: cfg.parallel_min_ops,
             simd_isa: SimdIsa::detect(),
+            pool,
             matvec_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
@@ -116,7 +359,8 @@ impl ComputeEngine {
     /// Computes `out = W * x` where `W` is stored in GGML row-major quantized format
     /// with shape `[n_cols (inner), n_rows (outer)]`.
     ///
-    /// Automatically shards rows across worker threads when `n_rows * n_cols >= parallel_min_ops`.
+    /// Automatically shards rows across the persistent worker thread pool when
+    /// `n_rows * n_cols >= parallel_min_ops`.
     pub fn matvec(
         &self,
         weight_bytes: &[u8],
@@ -156,24 +400,22 @@ impl ComputeEngine {
         let start = Instant::now();
         let ops = n_rows.saturating_mul(n_cols);
 
-        if self.num_threads > 1 && n_rows >= 8 && ops >= self.parallel_min_ops {
-            let threads = self.num_threads.min(n_rows);
-            let rows_per_chunk = n_rows.div_ceil(threads);
-            let bytes_per_chunk = rows_per_chunk * row_stride;
-
-            thread::scope(|s| {
-                for (out_chunk, w_chunk) in out
-                    .chunks_mut(rows_per_chunk)
-                    .zip(weight_bytes.chunks(bytes_per_chunk))
-                {
-                    s.spawn(move || {
-                        for (r, slot) in out_chunk.iter_mut().enumerate() {
-                            let row = &w_chunk[r * row_stride..(r + 1) * row_stride];
-                            *slot = vec_dot_row_unchecked(row, weight_type, x);
-                        }
-                    });
-                }
-            });
+        if let Some(pool) = &self.pool
+            && n_rows >= 8
+            && ops >= self.parallel_min_ops
+        {
+            let rows_per_chunk = n_rows.div_ceil(self.num_threads);
+            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.num_threads);
+            pool.execute_matvec(
+                weight_bytes,
+                weight_type,
+                n_rows,
+                n_cols,
+                row_stride,
+                x,
+                out,
+                active_workers,
+            );
         } else {
             for (r, slot) in out.iter_mut().enumerate() {
                 let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];

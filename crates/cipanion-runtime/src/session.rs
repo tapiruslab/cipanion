@@ -110,6 +110,8 @@ pub struct GeneratedToken {
 pub struct GenerationStats {
     pub text: String,
     pub prompt_tokens: usize,
+    /// Number of prompt tokens served directly from the prefix KV-cache without re-computing.
+    pub prefix_cache_tokens: usize,
     pub generated_tokens: usize,
     pub stop_reason: StopReason,
     pub prefill_duration: Duration,
@@ -123,10 +125,11 @@ pub struct GenerationStats {
 impl GenerationStats {
     pub fn prefill_tok_per_sec(&self) -> f64 {
         let secs = self.prefill_duration.as_secs_f64();
+        let evaluated = self.prompt_tokens.saturating_sub(self.prefix_cache_tokens);
         if secs <= 0.0 {
             0.0
         } else {
-            self.prompt_tokens as f64 / secs
+            evaluated.max(1) as f64 / secs
         }
     }
 
@@ -177,6 +180,7 @@ pub struct CipanionRuntime {
     moe_store: Option<MoeExpertStore>,
     engine: ComputeEngine,
     kv_cache: KvCache,
+    cached_tokens: Vec<u32>,
     scratch: TransformerScratch,
     hidden: Vec<f32>,
     logits: Vec<f32>,
@@ -319,6 +323,7 @@ impl CipanionRuntime {
             moe_store,
             engine,
             kv_cache,
+            cached_tokens: Vec::with_capacity(max_seq_len),
             scratch,
             hidden: vec![0.0; hidden_dim],
             logits: vec![0.0; vocab_size],
@@ -374,11 +379,27 @@ impl CipanionRuntime {
         self.prefetcher.telemetry()
     }
 
+    /// Number of token positions currently resident in the prefix KV-cache.
+    pub fn cached_token_count(&self) -> usize {
+        self.cached_tokens.len()
+    }
+
+    /// Clears the KV-cache and prefix token history.
+    pub fn clear_kv_cache(&mut self) {
+        self.kv_cache.clear();
+        self.cached_tokens.clear();
+    }
+
     /// Runs one forward pass for `token_id` at sequence position `pos`.
     ///
     /// When `compute_logits` is `false` (intermediate prompt prefill tokens), skips the final
     /// `output.weight` projection while still populating every layer's KV-cache.
     pub fn forward_token(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
+        if pos < self.cached_tokens.len() {
+            self.cached_tokens.truncate(pos);
+            self.kv_cache.truncate(pos);
+        }
+
         let clamped_id = if (token_id as usize) < self.globals.vocab_size {
             token_id as usize
         } else {
@@ -437,6 +458,10 @@ impl CipanionRuntime {
             )?;
         }
 
+        if pos == self.cached_tokens.len() {
+            self.cached_tokens.push(token_id);
+        }
+
         Ok(())
     }
 
@@ -476,6 +501,9 @@ impl CipanionRuntime {
     }
 
     /// Generates autoregressive tokens starting from pre-tokenized `prompt_tokens`.
+    ///
+    /// Automatically detects and reuses any common prefix already present in the KV-cache,
+    /// evaluating at least the final prompt token to produce fresh vocabulary logits.
     pub fn generate_from_tokens<F>(
         &mut self,
         prompt_tokens: &[u32],
@@ -489,8 +517,6 @@ impl CipanionRuntime {
         let io_before = self.total_nvme_bytes();
         let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
 
-        self.kv_cache.clear();
-
         // Keep the tail of the prompt if it exceeds max_seq_len.
         let prompt_slice = if prompt_tokens.len() > self.max_seq_len {
             &prompt_tokens[prompt_tokens.len() - self.max_seq_len..]
@@ -503,9 +529,20 @@ impl CipanionRuntime {
             ));
         }
 
-        // 1. Prompt prefill (skip LM head for all but the last prompt token).
+        // Prefix KV-cache matching: reuse `0..prefix_reuse` and always evaluate at least the last prompt token.
+        let common_prefix = self
+            .cached_tokens
+            .iter()
+            .zip(prompt_slice.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prefix_reuse = common_prefix.min(prompt_slice.len().saturating_sub(1));
+        self.cached_tokens.truncate(prefix_reuse);
+        self.kv_cache.truncate(prefix_reuse);
+
+        // 1. Prompt prefill for uncached suffix tokens (skip LM head for all but the last prompt token).
         let prefill_start = Instant::now();
-        for (pos, &tok) in prompt_slice.iter().enumerate() {
+        for (pos, &tok) in prompt_slice.iter().enumerate().skip(prefix_reuse) {
             let is_last = pos + 1 == prompt_slice.len();
             self.forward_token(tok, pos, is_last)?;
         }
@@ -608,6 +645,7 @@ impl CipanionRuntime {
         Ok(GenerationStats {
             text: generated_text,
             prompt_tokens: prompt_slice.len(),
+            prefix_cache_tokens: prefix_reuse,
             generated_tokens,
             stop_reason,
             prefill_duration,
