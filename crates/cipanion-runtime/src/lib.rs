@@ -15,8 +15,9 @@ pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
-    evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json, models_dir,
-    recommend_profile, scan_local_models,
+    OffloadReport, evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json,
+    models_dir, offload_local_model, recommend_profile, resolve_managed_model_files,
+    scan_local_models,
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{
@@ -1351,6 +1352,139 @@ mod tests {
         assert!(stoch_stats.speculative_rounds > 0);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn model_offload_and_ollama_delete_reclaim_disk_space_safely() {
+        // Use an isolated temporary models directory so we never touch the user's `~/.cipanion/models`.
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let test_dir = std::env::temp_dir().join(format!(
+            "cipanion_offload_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let outside_file = std::env::temp_dir().join(format!(
+            "cipanion_outside_protected_{}_{}.gguf",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::create_dir_all(&test_dir);
+        fs::write(&outside_file, b"GGUF_OUTSIDE_PROTECTED").unwrap();
+
+        // Point `CIPANION_MODELS_DIR` at our isolated directory for this test.
+        // SAFETY: single-process test verifying `models_dir()` resolution with cleanup.
+        unsafe {
+            std::env::set_var("CIPANION_MODELS_DIR", &test_dir);
+        }
+
+        // 1. Refuse offloading any file outside the managed models directory.
+        let outside_err = offload_local_model(&outside_file.to_string_lossy());
+        assert!(
+            outside_err.is_err(),
+            "must refuse deleting files outside models_dir"
+        );
+        assert!(outside_file.is_file(), "outside file must remain untouched");
+
+        // 2. Multi-shard split GGUF offload removes ALL shards + stale `.part` file.
+        let shard1 = test_dir.join("BigModel-70B-Q4_K_M-00001-of-00002.gguf");
+        let shard2 = test_dir.join("BigModel-70B-Q4_K_M-00002-of-00002.gguf");
+        let shard1_part = test_dir.join("BigModel-70B-Q4_K_M-00001-of-00002.gguf.part");
+        fs::write(&shard1, vec![1u8; 2048]).unwrap();
+        fs::write(&shard2, vec![2u8; 3072]).unwrap();
+        fs::write(&shard1_part, vec![3u8; 512]).unwrap();
+
+        let split_report = offload_local_model(&shard1.to_string_lossy()).unwrap();
+        assert_eq!(split_report.freed_bytes, 2048 + 3072 + 512);
+        assert_eq!(split_report.removed_files.len(), 3);
+        assert!(!shard1.exists() && !shard2.exists() && !shard1_part.exists());
+
+        // 3. Companion vision projector (`mmproj`) is removed when exclusive to the offloaded model.
+        let vlm_model = test_dir.join("SmolVLM-256M-Instruct-Q8_0.gguf");
+        let vlm_mmproj = test_dir.join("mmproj-SmolVLM-256M-Instruct-f16.gguf");
+        fs::write(&vlm_model, vec![4u8; 1000]).unwrap();
+        fs::write(&vlm_mmproj, vec![5u8; 600]).unwrap();
+
+        let vlm_report = offload_local_model("smolvlm-256m").unwrap();
+        assert_eq!(vlm_report.catalog_id, Some("smolvlm-256m"));
+        assert_eq!(vlm_report.freed_bytes, 1600);
+        assert!(!vlm_model.exists() && !vlm_mmproj.exists());
+
+        // 4. Live HTTP server test: offloading an ACTIVE loaded model auto-unloads first
+        //    (preventing Windows OS file-lock errors) and supports Ollama `DELETE /api/delete`.
+        let active_model = test_dir.join("Qwen3-0.6B-Q4_K_M.gguf");
+        let ollama_model = test_dir.join("SmolLM2-135M-Instruct-Q4_K_M.gguf");
+        write_synthetic_model(&active_model, false, false);
+        write_synthetic_model(&ollama_model, false, false);
+
+        let rt = CipanionRuntime::open(
+            &active_model,
+            RuntimeConfig {
+                context_len: Some(32),
+                num_threads: 1,
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_cl = Arc::clone(&shutdown);
+        let rt_slot = Arc::new(Mutex::new(Some(rt)));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(std::time::Duration::from_secs(5)),
+            api_key: None,
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                rt_slot,
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_cl,
+            );
+        });
+
+        // Offload the currently ACTIVE model via Studio endpoint `POST /api/models/offload`.
+        let offload_body = format!(r#"{{"path":{}}}"#, json_string(&active_model.to_string_lossy()));
+        let offload_req = format!(
+            "POST /api/models/offload HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            offload_body.len(),
+            offload_body
+        );
+        let offload_resp = http_exchange(addr, &offload_req);
+        assert!(offload_resp.starts_with("HTTP/1.1 200"), "got: {offload_resp}");
+        assert!(offload_resp.contains(r#""unloaded_active":true"#), "got: {offload_resp}");
+        assert!(offload_resp.contains(r#""catalog_id":"qwen3-0.6b""#), "got: {offload_resp}");
+        assert!(!active_model.exists(), "active model file should be deleted after auto-unload");
+
+        // Offload second model via Ollama-compatible `DELETE /api/delete`.
+        let del_body = r#"{"model":"smollm2-135m:latest"}"#;
+        let del_req = format!(
+            "DELETE /api/delete HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            del_body.len(),
+            del_body
+        );
+        let del_resp = http_exchange(addr, &del_req);
+        assert!(del_resp.starts_with("HTTP/1.1 200"), "got: {del_resp}");
+        assert!(del_resp.contains(r#""status":"success""#), "got: {del_resp}");
+        assert!(!ollama_model.exists(), "ollama-deleted model file should be removed");
+
+        // Cancel download endpoint responds cleanly even when idle.
+        let cancel_req = "POST /api/models/download/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let cancel_resp = http_exchange(addr, cancel_req);
+        assert!(cancel_resp.starts_with("HTTP/1.1 200"), "got: {cancel_resp}");
+        assert!(cancel_resp.contains(r#""ok":true"#), "got: {cancel_resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        unsafe {
+            std::env::remove_var("CIPANION_MODELS_DIR");
+        }
+        let _ = fs::remove_file(&outside_file);
+        let _ = fs::remove_dir_all(&test_dir);
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

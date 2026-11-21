@@ -568,9 +568,12 @@ body.is-desktop .main{height:100%;min-height:0}
     <div class="modal-body">
       <!-- Live Download Progress Bar -->
       <div class="dl-bar-wrap" id="dlWrap">
-        <div style="display:flex;justify-content:space-between;font-size:12px;font-family:var(--font-mono)">
-          <span id="dlTitle">Downloading...</span>
-          <span id="dlStats">0 / 0 MiB (0%)</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;font-family:var(--font-mono)">
+          <span id="dlTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Downloading...</span>
+          <div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
+            <span id="dlStats">0 / 0 MiB (0%)</span>
+            <button class="btn btn-sm btn-danger" id="btnCancelDownload" style="padding:2px 8px;font-size:11px" data-i18n="cancelDlBtn">✕ Cancel</button>
+          </div>
         </div>
         <div class="dl-progress"><div class="dl-fill" id="dlFill"></div></div>
       </div>
@@ -598,8 +601,11 @@ body.is-desktop .main{height:100%;min-height:0}
 
       <!-- Installed Local Models -->
       <div>
-        <div class="card-title" style="margin-bottom:8px">
-          <span data-i18n="localModelsTitle">Installed Local Models</span>
+        <div class="card-title" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <div style="display:inline-flex;align-items:center;gap:8px">
+            <span data-i18n="localModelsTitle">Installed Local Models</span>
+            <span class="badge" id="hubDiskUsage">0 B on SSD</span>
+          </div>
           <button class="btn btn-sm" id="btnRescanHub">↻ <span data-i18n="rescan">Rescan</span></button>
         </div>
         <div class="hub-grid" id="localModelsGrid"></div>
@@ -650,6 +656,7 @@ body.is-desktop .main{height:100%;min-height:0}
       curatedHubTitle: "1-Click Model Hub (Smart Hardware Fit Advisor)",
       noLocalModels: "No .gguf files found in your models folder yet. Download one below in 1 click!",
       downloadBtn: "1-Click Download", activeModelBadge: "Active",
+      offloadBtn: "Offload", cancelDlBtn: "✕ Cancel", onSsd: "on SSD", externalFile: "External",
       q1t: "Explain Simply", q1d: "How does NVMe streaming let a normal PC run huge AI models?",
       q1p: "Explain in simple terms how 3-tier VRAM, RAM, and NVMe streaming lets an everyday computer run large AI models.",
       q2t: "Write Clean Code", q2d: "Generate a fast, idiomatic Rust function with unit tests",
@@ -684,6 +691,7 @@ body.is-desktop .main{height:100%;min-height:0}
       curatedHubTitle: "Hab Model 1-Klik (Penasihat Keserasian Perkakasan Pintar)",
       noLocalModels: "Belum ada fail .gguf dalam folder model anda. Muat turun di bawah dengan 1 klik!",
       downloadBtn: "Muat Turun 1-Klik", activeModelBadge: "Aktif",
+      offloadBtn: "Offload", cancelDlBtn: "✕ Batal", onSsd: "di SSD", externalFile: "Luar",
       q1t: "Terangkan Secara Mudah", q1d: "Bagaimana PC biasa boleh jalankan model AI besar?",
       q1p: "Terangkan dengan bahasa mudah bagaimana aliran memori 3-tier (VRAM, RAM, dan NVMe) membolehkan PC biasa menjalankan model AI besar.",
       q2t: "Tulis Kod Pantas", q2d: "Jana fungsi Rust yang kemas lengkap dengan ujian unit",
@@ -998,7 +1006,7 @@ body.is-desktop .main{height:100%;min-height:0}
 
   function updateDownloadBar(dl) {
     const wrap = $("dlWrap");
-    if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "error")) {
+    if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "cancelling" && dl.status !== "error")) {
       wrap.classList.remove("active");
       return;
     }
@@ -1006,9 +1014,14 @@ body.is-desktop .main{height:100%;min-height:0}
     const pct = dl.total_bytes > 0 ? Math.min(100, Math.round(dl.downloaded_bytes / dl.total_bytes * 100)) : 0;
     $("dlTitle").textContent = dl.status === "error"
       ? `Download error: ${dl.error || dl.filename}`
-      : `Downloading ${dl.filename}...`;
+      : (dl.status === "cancelling" ? `Cancelling ${dl.filename}...` : `Downloading ${dl.filename}...`);
     $("dlStats").textContent = `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)} (${pct}%)`;
     $("dlFill").style.width = pct + "%";
+    const cancelBtn = $("btnCancelDownload");
+    if (cancelBtn) {
+      cancelBtn.style.display = dl.active ? "inline-flex" : "none";
+      cancelBtn.disabled = dl.status === "cancelling";
+    }
   }
 
   async function pollStatus() {
@@ -1169,28 +1182,45 @@ body.is-desktop .main{height:100%;min-height:0}
         ).join("");
       if (prevVal) selDraft.value = prevVal;
     }
+    const localList = hubData.local_models || [];
+    const diskEl = $("hubDiskUsage");
+    if (diskEl) {
+      const totalDisk = typeof hubData.total_disk_bytes === "number"
+        ? hubData.total_disk_bytes
+        : localList.reduce((acc, m) => acc + (m.size_bytes || 0) + (m.mmproj_size_bytes || 0), 0);
+      diskEl.textContent = `${localList.length} • ${fmtBytes(totalDisk)} ${t("onSsd")}`;
+    }
     const localEl = $("localModelsGrid");
-    if (!hubData.local_models?.length) {
+    if (!localList.length) {
       localEl.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("noLocalModels"))}</div>`;
     } else {
-      localEl.innerHTML = hubData.local_models.map(m => {
+      localEl.innerHTML = localList.map((m, idx) => {
         const isCurrent = activePath && activePath === m.path;
+        const totalSize = (m.size_bytes || 0) + (m.mmproj_size_bytes || 0);
+        const shardMeta = (m.shard_count || 1) > 1 ? ` • ${m.shard_count} shards` : "";
+        const visionSizeNote = m.mmproj_size_bytes ? ` (+mmproj)` : "";
         const warnHtml = m.fit_warning
           ? `<div class="${m.fit_level === "heavy_warning" ? "danger-box" : "warn-box"}" style="margin-top:6px">⚠ ${esc(m.fit_warning)}</div>`
           : "";
+        const offloadBtnHtml = m.managed !== false
+          ? `<button class="btn btn-sm btn-danger" data-offload-idx="${idx}" title="Remove local GGUF file(s) from SSD to free ${fmtBytes(totalSize)} (re-downloadable anytime)">🗑 ${esc(t("offloadBtn"))}</button>`
+          : `<span class="badge" title="Loaded from external folder outside ~/.cipanion/models">${esc(t("externalFile"))}</span>`;
         return `<div class="hub-card">
           <div>
             <div class="hub-card-top">
               <strong>${esc(m.name)}${m.has_vision ? ' <span class="badge green" style="margin-left:4px">👁 Vision</span>' : ""}</strong>
               <span class="badge ${isCurrent ? "green" : (m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : ""))}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
             </div>
-            <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L • ${fmtBytes(m.size_bytes)}</div>
+            <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L${shardMeta} • ${fmtBytes(totalSize)}${visionSizeNote}</div>
             ${m.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--emerald);font-weight:600;font-size:11.5px">🌐 ${esc(m.lang_badge)}</div>` : ""}
             ${warnHtml}
           </div>
           <div class="hub-actions">
             <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
-            <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
+            <div style="display:inline-flex;gap:6px;align-items:center">
+              ${offloadBtnHtml}
+              <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
+            </div>
           </div>
         </div>`;
       }).join("");
@@ -1198,6 +1228,12 @@ body.is-desktop .main{height:100%;min-height:0}
         btn.addEventListener("click", () => {
           if (btn.dataset.warn && !window.confirm(`Hardware Capability Warning:\n\n${btn.dataset.warn}\n\nProceed to load this model?`)) return;
           loadModelByPath(btn.dataset.loadPath);
+        });
+      });
+      localEl.querySelectorAll("[data-offload-idx]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const model = localList[Number(btn.dataset.offloadIdx)];
+          if (model) offloadLocalModel(model);
         });
       });
     }
@@ -1302,6 +1338,71 @@ body.is-desktop .main{height:100%;min-height:0}
       msg.style.display = "block";
       msg.style.color = "var(--rose)";
       msg.textContent = "Download error: " + e.message;
+    }
+  }
+
+  async function offloadLocalModel(m) {
+    const totalSize = (m.size_bytes || 0) + (m.mmproj_size_bytes || 0);
+    const sizeLabel = fmtBytes(totalSize);
+    const isBm = state.lang === "bm";
+    const redownloadNote = m.catalog_id
+      ? (isBm
+          ? "Model ini masih kekal dalam Hab Model 1-Klik dan boleh dimuat turun semula bila-bila masa."
+          : "You can re-download this model anytime in 1 click from the Model Hub below.")
+      : (isBm
+          ? "Fail .gguf dalam ~/.cipanion/models akan dipadam untuk kosongkan ruang SSD."
+          : "This removes the local .gguf file(s) in ~/.cipanion/models to reclaim SSD space.");
+    const memNote = isBm
+      ? "Sejarah sembang & memori TapirusDB anda TIDAK akan terjejas."
+      : "Your chat history & TapirusDB memories remain untouched.";
+    const promptText = isBm
+      ? `Offload "${m.name}" daripada SSD?\n\nRuang dibebaskan: ~${sizeLabel}\n${redownloadNote}\n${memNote}`
+      : `Offload "${m.name}" from SSD storage?\n\nSpace to reclaim: ~${sizeLabel}\n${redownloadNote}\n${memNote}`;
+    if (!window.confirm(promptText)) return;
+
+    const msg = $("hubStatusMsg");
+    msg.style.display = "block";
+    msg.style.color = "var(--amber)";
+    msg.textContent = isBm ? `Sedang offload ${m.name}...` : `Offloading ${m.name}...`;
+    try {
+      const res = await fetch("/api/models/offload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: m.path })
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      msg.style.color = "var(--emerald)";
+      const freed = fmtBytes(d.freed_bytes || totalSize);
+      const filesCount = Array.isArray(d.removed_files) ? d.removed_files.length : 1;
+      msg.textContent = isBm
+        ? `✓ ${m.name} berjaya di-offload (${freed} ruang SSD dibebaskan • ${filesCount} fail). Anda boleh muat turun semula bila-bila masa.`
+        : `✓ Offloaded ${m.name} (${freed} SSD space reclaimed • ${filesCount} file${filesCount === 1 ? "" : "s"}). Re-download anytime in 1 click.`;
+      await pollStatus();
+      await fetchHubData();
+    } catch (e) {
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Offload error: " + e.message;
+    }
+  }
+
+  async function cancelActiveDownload() {
+    const msg = $("hubStatusMsg");
+    try {
+      const res = await fetch("/api/models/download/cancel", { method: "POST" });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      if (d.download) updateDownloadBar(d.download);
+      msg.style.display = "block";
+      msg.style.color = "var(--amber)";
+      msg.textContent = state.lang === "bm"
+        ? "Muat turun dibatalkan dan fail sementara (.part) dibersihkan."
+        : "Download cancelled and temporary .part file cleaned up.";
+      setTimeout(() => { pollStatus(); fetchHubData(); }, 350);
+    } catch (e) {
+      msg.style.display = "block";
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Cancel error: " + e.message;
     }
   }
 
@@ -1732,6 +1833,7 @@ body.is-desktop .main{height:100%;min-height:0}
     });
   });
   $("btnLoadPath").addEventListener("click", () => loadModelByPath($("inCustomPath").value.trim()));
+  $("btnCancelDownload")?.addEventListener("click", cancelActiveDownload);
   $("btnUnloadModel").addEventListener("click", async () => {
     await fetch("/api/models/unload", { method: "POST" });
     await pollStatus();

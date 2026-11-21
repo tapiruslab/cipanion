@@ -561,6 +561,10 @@ impl CipanionRuntime {
         &self.model_path
     }
 
+    pub fn draft_model_path(&self) -> Option<&Path> {
+        self.draft_runtime.as_deref().map(CipanionRuntime::model_path)
+    }
+
     pub fn model_id(&self) -> &str {
         &self.model_id
     }

@@ -23,7 +23,8 @@ use cipanion_scheduler::{HardwareProfile, MemoryTier};
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
 use crate::model_hub::{
-    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, scan_local_models,
+    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, offload_local_model,
+    resolve_managed_model_files, scan_local_models,
 };
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
@@ -408,7 +409,10 @@ fn requires_api_auth(path: &str) -> bool {
                 | "/api/embeddings"
                 | "/api/models/load"
                 | "/api/models/unload"
+                | "/api/models/offload"
                 | "/api/models/download"
+                | "/api/models/download/cancel"
+                | "/api/delete"
                 | "/api/cache/clear"
         )
 }
@@ -436,7 +440,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
     if req.method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\n\
             Access-Control-Allow-Origin: *\r\n\
-            Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
+            Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n\
             Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title\r\n\
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
@@ -546,8 +550,17 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             let _ = shared.unload_runtime()?;
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"loaded":false}"#)?;
         }
+        ("POST", "/api/models/offload") => {
+            handle_model_offload(&mut stream, shared, &req.body)?;
+        }
         ("POST", "/api/models/download") => {
             handle_model_download(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/models/download/cancel") => {
+            handle_model_download_cancel(&mut stream, shared)?;
+        }
+        ("DELETE", "/api/delete") => {
+            handle_ollama_delete(&mut stream, shared, &req.body)?;
         }
         ("GET", "/api/studio/memory") => {
             handle_studio_memory_list(&mut stream, shared)?;
@@ -2594,6 +2607,218 @@ fn handle_model_download(
         }
     }
 
+    Ok(())
+}
+
+fn handle_model_download_cancel(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let cancelled = shared.downloader.cancel_download();
+    let dl_json = shared.downloader.snapshot_json();
+    let body = format!(r#"{{"ok":true,"cancelled":{cancelled},"download":{dl_json}}}"#);
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
+fn execute_model_offload(
+    shared: &Arc<ServerShared>,
+    target: &str,
+) -> std::result::Result<(crate::model_hub::OffloadReport, bool), (u16, &'static str, String)> {
+    if shared.generating.load(Ordering::Relaxed) {
+        return Err((
+            409,
+            "Conflict",
+            "cannot offload a model while token generation is in progress; stop generation first"
+                .to_owned(),
+        ));
+    }
+
+    let (primary_path, files_to_remove, _catalog_id) =
+        resolve_managed_model_files(target).map_err(|msg| {
+            let status = if msg.contains("not found") {
+                (404, "Not Found")
+            } else {
+                (400, "Bad Request")
+            };
+            (status.0, status.1, msg)
+        })?;
+
+    if files_to_remove
+        .iter()
+        .any(|f| shared.downloader.is_downloading_path(f))
+    {
+        return Err((
+            409,
+            "Conflict",
+            "model is currently being downloaded; cancel the download first".to_owned(),
+        ));
+    }
+
+    // Check if the currently loaded target or speculative draft runtime holds a handle to any
+    // of the files being offloaded; if so, unload first so OS file locks are cleanly released.
+    let active_paths: Option<(std::path::PathBuf, Option<std::path::PathBuf>)> = shared
+        .with_runtime_mut(|rt| {
+            (
+                rt.model_path().to_path_buf(),
+                rt.draft_model_path().map(Path::to_path_buf),
+            )
+        })
+        .map_err(|e| (500, "Internal Server Error", e.to_string()))?;
+
+    let mut unloaded_active = false;
+    if let Some((active_main, active_draft)) = active_paths {
+        let matches_target = |p: &Path| {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            canon == primary_path || files_to_remove.iter().any(|f| f == &canon)
+        };
+        let is_in_use = matches_target(&active_main)
+            || active_draft.as_deref().is_some_and(matches_target);
+        if is_in_use {
+            let dropped = shared
+                .unload_runtime()
+                .map_err(|e| (500, "Internal Server Error", e.to_string()))?;
+            if !dropped {
+                return Err((
+                    409,
+                    "Conflict",
+                    "cannot offload the active model while running in fixed-model server mode"
+                        .to_owned(),
+                ));
+            }
+            unloaded_active = true;
+        }
+    }
+
+    let report = offload_local_model(target)
+        .map_err(|msg| (500, "Internal Server Error", msg))?;
+    Ok((report, unloaded_active))
+}
+
+fn handle_model_offload(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let Some(target) = json
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .or_else(|| json.get("filename").and_then(JsonValue::as_str))
+        .or_else(|| json.get("model").and_then(JsonValue::as_str))
+        .or_else(|| json.get("name").and_then(JsonValue::as_str))
+        .or_else(|| json.get("id").and_then(JsonValue::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing `path`, `filename`, `model`, or `id` to offload","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    match execute_model_offload(shared, target) {
+        Ok((report, unloaded_active)) => {
+            let files_json = report
+                .removed_files
+                .iter()
+                .map(|f| json_string(f))
+                .collect::<Vec<_>>()
+                .join(",");
+            let cat_json = report
+                .catalog_id
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            let body = format!(
+                r#"{{"ok":true,"unloaded_active":{unloaded_active},"freed_bytes":{},"removed_files":[{files_json}],"catalog_id":{cat_json}}}"#,
+                report.freed_bytes,
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err((code, reason, msg)) => {
+            write_json_response(
+                stream,
+                code,
+                reason,
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"offload_error"}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Ollama-compatible `DELETE /api/delete` (`{"model": "..."}` or `{"name": "..."}`) to offload
+/// a managed local GGUF model from `~/.cipanion/models` and reclaim SSD space.
+fn handle_ollama_delete(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let Some(target) = json
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .or_else(|| json.get("name").and_then(JsonValue::as_str))
+        .or_else(|| json.get("path").and_then(JsonValue::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing string field `model` or `name`"}"#,
+        )?;
+        return Ok(());
+    };
+
+    match execute_model_offload(shared, target) {
+        Ok((report, unloaded_active)) => {
+            let body = format!(
+                r#"{{"status":"success","unloaded_active":{unloaded_active},"freed_bytes":{}}}"#,
+                report.freed_bytes
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err((code, reason, msg)) => {
+            write_json_response(
+                stream,
+                code,
+                reason,
+                &format!(r#"{{"error":{}}}"#, json_string(&msg)),
+            )?;
+        }
+    }
     Ok(())
 }
 

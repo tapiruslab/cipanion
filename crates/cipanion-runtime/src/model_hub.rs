@@ -5,10 +5,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use cipanion_core::{GgufIndex, ModelLayout, ParseOptions, is_secondary_gguf_shard};
+use cipanion_core::{
+    GgufIndex, ModelLayout, ParseOptions, discover_gguf_shards, is_secondary_gguf_shard,
+};
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
 use crate::json::json_string;
@@ -387,12 +391,26 @@ pub struct LocalModelInfo {
     pub size_bytes: u64,
     pub architecture: String,
     pub layers: usize,
+    pub shard_count: usize,
     pub is_moe: bool,
     pub has_vision: bool,
     pub mmproj_path: Option<String>,
+    pub mmproj_size_bytes: u64,
+    pub managed: bool,
+    pub catalog_id: Option<&'static str>,
     pub strategy: String,
     pub recommended_profile: &'static str,
     pub lang_badge: &'static str,
+}
+
+/// Summary returned after offloading a managed local GGUF model (and any split shards / companion
+/// `mmproj.gguf`) from disk to reclaim SSD storage.
+#[derive(Debug, Clone)]
+pub struct OffloadReport {
+    pub primary_path: PathBuf,
+    pub removed_files: Vec<String>,
+    pub freed_bytes: u64,
+    pub catalog_id: Option<&'static str>,
 }
 
 /// Returns `true` if `filename` looks like a vision projector (`mmproj`) companion file rather
@@ -521,7 +539,9 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
 /// Scans `models_dir()` and the current working directory for `.gguf` files,
 /// inspecting each file's GGUF header without loading tensor weights.
 pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
-    let mut dirs = vec![models_dir()];
+    let managed_dir = models_dir();
+    let canonical_managed = fs::canonicalize(&managed_dir).unwrap_or_else(|_| managed_dir.clone());
+    let mut dirs = vec![managed_dir];
     if let Ok(cwd) = env::current_dir()
         && !dirs.iter().any(|d| d == &cwd)
     {
@@ -559,16 +579,27 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
             if seen_paths.contains(&canonical) {
                 continue;
             }
+            let managed = canonical.starts_with(&canonical_managed);
             seen_paths.push(canonical);
 
             let single_file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let path_str = path.to_string_lossy().into_owned();
             let mmproj = find_companion_mmproj(&path);
             let has_vision = mmproj.is_some();
+            let mmproj_size_bytes = mmproj
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
             let mmproj_path = mmproj.map(|p| p.to_string_lossy().into_owned());
+            let catalog_id = CURATED_MODELS
+                .iter()
+                .find(|c| c.filename.eq_ignore_ascii_case(&filename))
+                .map(|c| c.id);
 
             if let Ok(index) = GgufIndex::from_file(&path, &ParseOptions::default()) {
                 let size_bytes = index.file_size.unwrap_or(single_file_bytes);
+                let shard_count = index.shard_count();
                 let layout = ModelLayout::from_gguf(&index);
                 if layout.arch.architecture.eq_ignore_ascii_case("clip") {
                     continue;
@@ -591,15 +622,25 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     size_bytes,
                     architecture: layout.arch.architecture,
                     layers: layout.layers.len(),
+                    shard_count,
                     is_moe,
                     has_vision,
                     mmproj_path,
+                    mmproj_size_bytes,
+                    managed,
+                    catalog_id,
                     strategy: plan.strategy.to_string(),
                     recommended_profile,
                     lang_badge,
                 });
             } else {
-                let size_bytes = single_file_bytes;
+                let shards = discover_gguf_shards(&path);
+                let shard_count = shards.len().max(1);
+                let size_bytes: u64 = shards
+                    .iter()
+                    .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+                    .sum::<u64>()
+                    .max(single_file_bytes);
                 let recommended_profile = recommend_profile(size_bytes, hw);
                 let lang_badge = infer_language_capability(&filename, "gguf", size_bytes);
                 out.push(LocalModelInfo {
@@ -609,9 +650,13 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     size_bytes,
                     architecture: "gguf".to_owned(),
                     layers: 0,
+                    shard_count,
                     is_moe: false,
                     has_vision,
                     mmproj_path,
+                    mmproj_size_bytes,
+                    managed,
+                    catalog_id,
                     strategy: "Auto-3-Tier".to_owned(),
                     recommended_profile,
                     lang_badge,
@@ -622,6 +667,196 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
 
     out.sort_by_key(|a| a.size_bytes);
     out
+}
+
+/// Resolves a model target (full path, filename, stem, `:latest` tag, or curated catalog ID)
+/// to its canonical primary file and all managed disk files that would be removed during offload
+/// (primary GGUF + any split shards + exclusive companion `mmproj.gguf` + stale `.part` files).
+///
+/// Strictly restricts resolution to regular `.gguf` files inside `models_dir()` so external
+/// user directories can never be modified or deleted via path traversal.
+pub fn resolve_managed_model_files(
+    target: &str,
+) -> std::result::Result<(PathBuf, Vec<PathBuf>, Option<&'static str>), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("missing model `path` or `name` to offload".to_owned());
+    }
+
+    let managed_dir = models_dir();
+    let canonical_root = fs::canonicalize(&managed_dir)
+        .map_err(|e| format!("failed to resolve models directory: {e}"))?;
+
+    let stripped = trimmed.strip_suffix(":latest").unwrap_or(trimmed);
+
+    // 1. Direct path match, catalog match, filename match, or stem match inside `models_dir()`.
+    let direct_path = PathBuf::from(trimmed);
+    let candidate = if direct_path.is_file() {
+        direct_path
+    } else if let Some(cat) = CURATED_MODELS
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(stripped) || c.name.eq_ignore_ascii_case(stripped))
+        && managed_dir.join(cat.filename).is_file()
+    {
+        managed_dir.join(cat.filename)
+    } else if managed_dir.join(stripped).is_file() {
+        managed_dir.join(stripped)
+    } else if managed_dir.join(format!("{stripped}.gguf")).is_file() {
+        managed_dir.join(format!("{stripped}.gguf"))
+    } else {
+        // Case-insensitive scan inside `models_dir()` by filename or stem.
+        let mut found = None;
+        if let Ok(entries) = fs::read_dir(&managed_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.to_ascii_lowercase().ends_with(".gguf") || is_mmproj_filename(fname) {
+                    continue;
+                }
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(fname);
+                if fname.eq_ignore_ascii_case(stripped) || stem.eq_ignore_ascii_case(stripped) {
+                    found = Some(p);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| format!("local model not found in models directory: {trimmed}"))?
+    };
+
+    let canonical_primary = fs::canonicalize(&candidate)
+        .map_err(|e| format!("failed to resolve model path: {e}"))?;
+    if !canonical_primary.starts_with(&canonical_root) {
+        return Err(
+            "refusing to delete file outside Cipanion models directory (~/.cipanion/models)"
+                .to_owned(),
+        );
+    }
+    if !canonical_primary.is_file() {
+        return Err("target path is not a regular file".to_owned());
+    }
+    let is_gguf = canonical_primary
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    if !is_gguf {
+        return Err("only .gguf model files can be offloaded".to_owned());
+    }
+
+    let primary_name = canonical_primary
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    let catalog_id = CURATED_MODELS
+        .iter()
+        .find(|c| c.filename.eq_ignore_ascii_case(&primary_name))
+        .map(|c| c.id);
+
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
+    let push_managed = |files: &mut Vec<PathBuf>, p: PathBuf| {
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        if canon.starts_with(&canonical_root) && canon.is_file() && !files.contains(&canon) {
+            files.push(canon);
+        }
+    };
+
+    // Include all split shards when offloading a multi-shard split GGUF.
+    let shards = discover_gguf_shards(&canonical_primary);
+    for shard in shards {
+        push_managed(&mut files_to_remove, shard);
+    }
+
+    // Include companion vision projector (`mmproj.gguf`) ONLY if no other model in `models_dir()`
+    // references the same `mmproj.gguf` file.
+    if let Some(mmproj) = find_companion_mmproj(&canonical_primary)
+        && let Ok(canon_mm) = fs::canonicalize(&mmproj)
+        && canon_mm.starts_with(&canonical_root)
+    {
+        let mut shared_by_other = false;
+        if let Ok(entries) = fs::read_dir(&managed_dir) {
+            for entry in entries.flatten() {
+                let other = entry.path();
+                if !other.is_file() {
+                    continue;
+                }
+                let Some(fname) = other.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.to_ascii_lowercase().ends_with(".gguf")
+                    || is_mmproj_filename(fname)
+                    || is_secondary_gguf_shard(&other)
+                {
+                    continue;
+                }
+                let canon_other = fs::canonicalize(&other).unwrap_or(other);
+                if files_to_remove.contains(&canon_other) {
+                    continue;
+                }
+                if let Some(other_mm) = find_companion_mmproj(&canon_other)
+                    && let Ok(canon_other_mm) = fs::canonicalize(&other_mm)
+                    && canon_other_mm == canon_mm
+                {
+                    shared_by_other = true;
+                    break;
+                }
+            }
+        }
+        if !shared_by_other {
+            push_managed(&mut files_to_remove, canon_mm);
+        }
+    }
+
+    // Include any stale `.part` file for the files being removed.
+    let mut parts = Vec::new();
+    for f in &files_to_remove {
+        if let Some(fname) = f.file_name().and_then(|s| s.to_str())
+            && let Some(parent) = f.parent()
+        {
+            let part = parent.join(format!("{fname}.part"));
+            if part.is_file() {
+                parts.push(part);
+            }
+        }
+    }
+    for part in parts {
+        push_managed(&mut files_to_remove, part);
+    }
+
+    Ok((canonical_primary, files_to_remove, catalog_id))
+}
+
+/// Removes a managed local GGUF model (including all split shards and exclusive companion
+/// `mmproj.gguf`) from `~/.cipanion/models` to reclaim SSD space. Curated catalog models remain
+/// immediately re-downloadable in 1 click from the Model Hub.
+pub fn offload_local_model(target: &str) -> std::result::Result<OffloadReport, String> {
+    let (primary_path, files, catalog_id) = resolve_managed_model_files(target)?;
+    let mut removed_files = Vec::with_capacity(files.len());
+    let mut freed_bytes = 0u64;
+
+    for file in files {
+        let len = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let name = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.gguf")
+            .to_owned();
+        fs::remove_file(&file)
+            .map_err(|e| format!("failed to remove `{name}` from disk: {e}"))?;
+        freed_bytes = freed_bytes.saturating_add(len);
+        removed_files.push(name);
+    }
+
+    Ok(OffloadReport {
+        primary_path,
+        removed_files,
+        freed_bytes,
+        catalog_id,
+    })
 }
 
 pub fn recommend_profile(model_bytes: u64, hw: &HardwareProfile) -> &'static str {
@@ -706,10 +941,12 @@ pub struct DownloadProgress {
     pub error: Option<String>,
 }
 
-/// Thread-safe background model downloader using OS `curl` with `.part` resume and atomic rename.
+/// Thread-safe background model downloader using OS `curl` with `.part` cleanup, atomic rename,
+/// and cooperative mid-transfer cancellation.
 #[derive(Clone, Default)]
 pub struct DownloadManager {
     state: Arc<Mutex<DownloadProgress>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl DownloadManager {
@@ -719,7 +956,48 @@ impl DownloadManager {
                 status: "idle".to_owned(),
                 ..DownloadProgress::default()
             })),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Requests cancellation of an in-flight download, killing `curl` and cleaning up `.part` files.
+    /// Returns `true` if an active download was signaled to cancel.
+    pub fn cancel_download(&self) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.active {
+            if !guard.part_path.is_empty() {
+                let _ = fs::remove_file(&guard.part_path);
+                guard.part_path.clear();
+            }
+            if guard.status == "error" {
+                guard.status = "idle".to_owned();
+                guard.error = None;
+            }
+            return false;
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        guard.status = "cancelling".to_owned();
+        true
+    }
+
+    /// Returns `true` if a background download is actively targeting `path`.
+    pub fn is_downloading_path(&self, path: &Path) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.active || guard.dest_path.is_empty() {
+            return false;
+        }
+        let dest = Path::new(&guard.dest_path);
+        dest == path
+            || fs::canonicalize(dest)
+                .ok()
+                .zip(fs::canonicalize(path).ok())
+                .is_some_and(|(a, b)| a == b)
     }
 
     /// Starts downloading `url` into `models_dir()/filename` if no download is currently active.
@@ -789,6 +1067,7 @@ impl DownloadManager {
             if guard.active {
                 return Err(format!("Download already in progress: {}", guard.filename));
             }
+            self.cancelled.store(false, Ordering::SeqCst);
             *guard = DownloadProgress {
                 active: true,
                 model_id: model_id.to_owned(),
@@ -804,12 +1083,25 @@ impl DownloadManager {
         }
 
         let state_cl = Arc::clone(&self.state);
+        let cancel_cl = Arc::clone(&self.cancelled);
         thread::spawn(move || {
             let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
             let total_steps = queue.len();
             let mut base_bytes = 0u64;
 
             for (idx, (step_name, step_url, step_dest, step_part)) in queue.into_iter().enumerate() {
+                if cancel_cl.load(Ordering::SeqCst) {
+                    let _ = fs::remove_file(&step_part);
+                    let mut guard = state_cl
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active = false;
+                    guard.downloaded_bytes = 0;
+                    guard.part_path.clear();
+                    guard.status = "cancelled".to_owned();
+                    guard.error = None;
+                    return;
+                }
                 {
                     let mut guard = state_cl
                         .lock()
@@ -823,13 +1115,47 @@ impl DownloadManager {
                     guard.completed_base_bytes = base_bytes;
                 }
 
-                let status = Command::new(curl_bin)
+                let mut child = match Command::new(curl_bin)
                     .args(["-fL", "--retry", "3", "-o"])
                     .arg(&step_part)
                     .arg(&step_url)
-                    .status();
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let mut guard = state_cl
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.active = false;
+                        guard.status = "error".to_owned();
+                        guard.error = Some(format!("failed to spawn curl: {e}"));
+                        return;
+                    }
+                };
 
-                match status {
+                let exit_status = loop {
+                    if cancel_cl.load(Ordering::SeqCst) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&step_part);
+                        let mut guard = state_cl
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.active = false;
+                        guard.downloaded_bytes = 0;
+                        guard.part_path.clear();
+                        guard.status = "cancelled".to_owned();
+                        guard.error = None;
+                        return;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st),
+                        Ok(None) => thread::sleep(Duration::from_millis(100)),
+                        Err(e) => break Err(e),
+                    }
+                };
+
+                match exit_status {
                     Ok(s) if s.success() => {
                         let final_len = fs::metadata(&step_part).map(|m| m.len()).unwrap_or(0);
                         if let Err(e) = fs::rename(&step_part, &step_dest) {
@@ -844,21 +1170,25 @@ impl DownloadManager {
                         base_bytes = base_bytes.saturating_add(final_len);
                     }
                     Ok(s) => {
+                        let _ = fs::remove_file(&step_part);
                         let mut guard = state_cl
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.active = false;
+                        guard.part_path.clear();
                         guard.status = "error".to_owned();
                         guard.error = Some(format!("curl exited with status {s} on {step_name}"));
                         return;
                     }
                     Err(e) => {
+                        let _ = fs::remove_file(&step_part);
                         let mut guard = state_cl
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.active = false;
+                        guard.part_path.clear();
                         guard.status = "error".to_owned();
-                        guard.error = Some(format!("failed to spawn curl: {e}"));
+                        guard.error = Some(format!("failed waiting on curl: {e}"));
                         return;
                     }
                 }
@@ -868,6 +1198,7 @@ impl DownloadManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.active = false;
+            guard.part_path.clear();
             guard.completed_base_bytes = base_bytes;
             guard.downloaded_bytes = base_bytes;
             if guard.total_bytes < base_bytes {
@@ -908,10 +1239,34 @@ impl DownloadManager {
     }
 }
 
+/// Computes total disk bytes occupied by `.gguf` and `.part` files inside `models_dir()`.
+pub fn managed_models_disk_bytes() -> u64 {
+    let dir = models_dir();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".gguf") || lower.ends_with(".gguf.part") {
+            total = total.saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
 /// Serializes the full local models list + curated catalog with live hardware fit badges.
 pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager) -> String {
     let dir = models_dir();
     let local = scan_local_models(hw);
+    let total_disk_bytes = managed_models_disk_bytes();
 
     let local_json = local
         .iter()
@@ -923,16 +1278,23 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .as_deref()
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
+            let cat_json = m
+                .catalog_id
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"is_moe":{},"has_vision":{},"mmproj_path":{mm_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
                 m.size_bytes,
                 json_string(&m.architecture),
                 m.layers,
+                m.shard_count,
                 m.is_moe,
                 m.has_vision,
+                m.mmproj_size_bytes,
+                m.managed,
                 json_string(&m.strategy),
                 json_string(m.recommended_profile),
                 json_string(m.lang_badge),
@@ -990,7 +1352,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
         .join(",");
 
     format!(
-        r#"{{"models_dir":{},"local_models":[{}],"catalog":[{}],"download":{}}}"#,
+        r#"{{"models_dir":{},"total_disk_bytes":{total_disk_bytes},"local_models":[{}],"catalog":[{}],"download":{}}}"#,
         json_string(&dir.to_string_lossy()),
         local_json,
         catalog_json,
