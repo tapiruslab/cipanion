@@ -6,6 +6,7 @@ pub mod sampler;
 pub mod server;
 pub mod session;
 pub mod tokenizer;
+pub mod webui;
 
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
@@ -15,6 +16,7 @@ pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig, StopReason,
 };
 pub use tokenizer::{ChatMessage, ChatRole, Tokenizer, TokenizerKind, Utf8StreamDecoder};
+pub use webui::INDEX_HTML;
 
 #[cfg(test)]
 mod tests {
@@ -640,6 +642,31 @@ mod tests {
             serve_on_listener(listener, rt_srv, ServerConfig::default(), shutdown_srv).unwrap();
         });
 
+        // 0. GET / (Embedded Cipanion Studio Web UI) & GET /api/status
+        let ui_resp = http_exchange(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ui_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(ui_resp.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(ui_resp.contains("Cipanion Studio"));
+
+        let status_resp = http_exchange(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+        let status_body = status_resp.split("\r\n\r\n").nth(1).unwrap();
+        let status_json = parse_json(status_body).unwrap();
+        assert_eq!(
+            status_json
+                .get("model")
+                .and_then(|m| m.get("id"))
+                .and_then(JsonValue::as_str),
+            Some("Cipanion-Tiny-Dense")
+        );
+        assert!(
+            status_json
+                .get("hardware")
+                .and_then(|h| h.get("simd_isa"))
+                .and_then(JsonValue::as_str)
+                .is_some()
+        );
+
         // 1. GET /v1/models
         let models_resp = http_exchange(addr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(models_resp.starts_with("HTTP/1.1 200 OK"));
@@ -694,7 +721,22 @@ mod tests {
         assert!(chat_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(chat_resp.contains("text/event-stream"));
         assert!(chat_resp.contains("\"chat.completion.chunk\""));
+        assert!(chat_resp.contains("\"cipanion\":{"));
         assert!(chat_resp.contains("data: [DONE]"));
+
+        // 4. POST /api/cache/clear
+        let clear_resp = http_exchange(
+            addr,
+            "POST /api/cache/clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(clear_resp.starts_with("HTTP/1.1 200 OK"));
+        let clear_body = clear_resp.split("\r\n\r\n").nth(1).unwrap();
+        let clear_json = parse_json(clear_body).unwrap();
+        assert_eq!(clear_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            clear_json.get("cached_tokens").and_then(JsonValue::as_u64),
+            Some(0)
+        );
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();

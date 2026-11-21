@@ -1,5 +1,6 @@
-//! Zero-dependency OpenAI-compatible HTTP/1.1 inference server (`GET /v1/models`,
-//! `POST /v1/completions`, `POST /v1/chat/completions`, with SSE `stream: true`).
+//! Zero-dependency OpenAI-compatible HTTP/1.1 inference server (`GET /`, `GET /api/status`,
+//! `POST /api/cache/clear`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`,
+//! with SSE `stream: true`) and embedded Cipanion Studio Web UI.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,11 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cipanion_scheduler::MemoryTier;
+
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams};
 use crate::tokenizer::{ChatMessage, ChatRole};
+use crate::webui::INDEX_HTML;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -53,14 +57,24 @@ pub fn serve_on_listener(
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
 
+    let initial_status = runtime
+        .lock()
+        .map(|rt| format_status_inner(&rt))
+        .unwrap_or_default();
+    let shared = Arc::new(ServerShared {
+        runtime,
+        generating: AtomicBool::new(false),
+        cached_status_inner: Mutex::new(initial_status),
+    });
+
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(config.read_timeout);
-                let rt_clone = Arc::clone(&runtime);
+                let shared_clone = Arc::clone(&shared);
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &rt_clone);
+                    let _ = handle_connection(stream, &shared_clone);
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -74,16 +88,27 @@ pub fn serve_on_listener(
     Ok(())
 }
 
+struct ServerShared {
+    runtime: Arc<Mutex<CipanionRuntime>>,
+    generating: AtomicBool,
+    cached_status_inner: Mutex<String>,
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 struct HttpRequest {
     method: String,
     path: String,
     body: String,
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    runtime: &Arc<Mutex<CipanionRuntime>>,
-) -> Result<()> {
+fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
         Err(RuntimeError::Http(msg)) => {
@@ -91,7 +116,10 @@ fn handle_connection(
                 &mut stream,
                 400,
                 "Bad Request",
-                &format!(r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#, json_string(&msg)),
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&msg)
+                ),
             )?;
             return Ok(());
         }
@@ -113,6 +141,9 @@ fn handle_connection(
     }
 
     match (req.method.as_str(), path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_html_response(&mut stream, 200, "OK", INDEX_HTML)?;
+        }
         ("GET", "/health") => {
             write_json_response(
                 &mut stream,
@@ -121,8 +152,44 @@ fn handle_connection(
                 r#"{"status":"ok","engine":"cipanion"}"#,
             )?;
         }
+        ("GET", "/api/status") => {
+            let is_gen = shared.generating.load(Ordering::Relaxed);
+            let inner = if let Ok(guard) = shared.runtime.try_lock() {
+                let fresh = format_status_inner(&guard);
+                if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                    *slot = fresh.clone();
+                }
+                fresh
+            } else {
+                shared
+                    .cached_status_inner
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default()
+            };
+            let body = if inner.is_empty() {
+                format!(r#"{{"generating":{is_gen}}}"#)
+            } else {
+                format!(r#"{{"generating":{is_gen},{inner}}}"#)
+            };
+            write_json_response(&mut stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/cache/clear") => {
+            let mut guard = shared
+                .runtime
+                .lock()
+                .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+            guard.clear_kv_cache();
+            let fresh = format_status_inner(&guard);
+            drop(guard);
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh;
+            }
+            write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
+        }
         ("GET", "/v1/models") => {
-            let guard = runtime
+            let guard = shared
+                .runtime
                 .lock()
                 .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
             let model_id = guard.model_id().to_owned();
@@ -137,7 +204,7 @@ fn handle_connection(
             write_json_response(&mut stream, 200, "OK", &body)?;
         }
         ("POST", "/v1/completions") => {
-            if let Err(err) = handle_completions(&mut stream, runtime, &req.body) {
+            if let Err(err) = handle_completions(&mut stream, shared, &req.body) {
                 let _ = write_json_response(
                     &mut stream,
                     500,
@@ -150,7 +217,7 @@ fn handle_connection(
             }
         }
         ("POST", "/v1/chat/completions") => {
-            if let Err(err) = handle_chat_completions(&mut stream, runtime, &req.body) {
+            if let Err(err) = handle_chat_completions(&mut stream, shared, &req.body) {
                 let _ = write_json_response(
                     &mut stream,
                     500,
@@ -177,7 +244,7 @@ fn handle_connection(
 
 fn handle_completions(
     stream: &mut TcpStream,
-    runtime: &Arc<Mutex<CipanionRuntime>>,
+    shared: &Arc<ServerShared>,
     body_str: &str,
 ) -> Result<()> {
     let json = match parse_json(body_str) {
@@ -215,9 +282,12 @@ fn handle_completions(
     let req_id = format!("cmpl-cipanion-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
 
-    let mut guard = runtime
+    let mut guard = shared
+        .runtime
         .lock()
         .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
     let model_id = guard.model_id().to_owned();
 
     if is_stream {
@@ -255,12 +325,18 @@ fn handle_completions(
         write_json_response(stream, 200, "OK", &resp_body)?;
     }
 
+    let fresh = format_status_inner(&guard);
+    drop(guard);
+    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+        *slot = fresh;
+    }
+
     Ok(())
 }
 
 fn handle_chat_completions(
     stream: &mut TcpStream,
-    runtime: &Arc<Mutex<CipanionRuntime>>,
+    shared: &Arc<ServerShared>,
     body_str: &str,
 ) -> Result<()> {
     let json = match parse_json(body_str) {
@@ -324,9 +400,12 @@ fn handle_chat_completions(
     );
     let created = unix_timestamp();
 
-    let mut guard = runtime
+    let mut guard = shared
+        .runtime
         .lock()
         .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
     let model_id = guard.model_id().to_owned();
 
     if is_stream {
@@ -348,9 +427,21 @@ fn handle_chat_completions(
             stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
         })?;
 
+        let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
+        let decode_tps = safe_f64(stats.decode_tok_per_sec());
+        let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
         let done_chunk = format!(
-            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
-            json_string(stats.stop_reason.as_openai_reason())
+            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
+            json_string(stats.stop_reason.as_openai_reason()),
+            stats.prompt_tokens,
+            stats.generated_tokens,
+            stats.prompt_tokens + stats.generated_tokens,
+            stats.prompt_tokens,
+            stats.prefix_cache_tokens,
+            stats.generated_tokens,
+            stats.nvme_bytes_read,
+            stats.moe_cache_hits,
+            stats.moe_cache_misses,
         );
         let _ = stream.write_all(done_chunk.as_bytes());
         let _ = stream.flush();
@@ -368,6 +459,12 @@ fn handle_chat_completions(
             stats.prompt_tokens + stats.generated_tokens,
         );
         write_json_response(stream, 200, "OK", &resp_body)?;
+    }
+
+    let fresh = format_status_inner(&guard);
+    drop(guard);
+    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+        *slot = fresh;
     }
 
     Ok(())
@@ -503,6 +600,128 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn format_status_inner(rt: &CipanionRuntime) -> String {
+    let plan = rt.execution_plan();
+    let hw = rt.hardware();
+    let engine = rt.compute_engine();
+    let ct = engine.telemetry();
+    let st = rt.stream_telemetry();
+
+    let mut vram_layers = 0usize;
+    let mut ram_layers = 0usize;
+    let mut nvme_layers = 0usize;
+    for lp in &plan.layers {
+        match lp.non_expert_tier {
+            MemoryTier::VramResident => vram_layers += 1,
+            MemoryTier::RamResident => ram_layers += 1,
+            MemoryTier::NvmeStream => nvme_layers += 1,
+        }
+    }
+
+    let gflops = if ct.total_matvec_duration.as_secs_f64() > 0.0 {
+        safe_f64((ct.total_flops as f64 / 1e9) / ct.total_matvec_duration.as_secs_f64())
+    } else {
+        0.0
+    };
+
+    let cuda_json = if let Some(cuda) = engine.cuda_accelerator() {
+        let (hits, misses, cache_bytes) = cuda.vram_cache_stats();
+        format!(
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{}}}"#,
+            json_string(cuda.device_name()),
+            cuda.vram_total_bytes(),
+            hits,
+            misses,
+            cache_bytes
+        )
+    } else {
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0}"#.to_owned()
+    };
+
+    let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {
+        if let Some(dev) = vk.primary_device() {
+            format!(
+                r#"{{"active":true,"device_name":{},"vendor":{},"vram_bytes":{},"compute_queue_family":{}}}"#,
+                json_string(&dev.device_name),
+                json_string(dev.vendor_name()),
+                dev.device_local_vram_bytes,
+                dev.compute_queue_family
+            )
+        } else {
+            r#"{"active":false,"device_name":"","vendor":"","vram_bytes":0,"compute_queue_family":0}"#.to_owned()
+        }
+    } else {
+        r#"{"active":false,"device_name":"","vendor":"","vram_bytes":0,"compute_queue_family":0}"#.to_owned()
+    };
+
+    let warnings_json = plan
+        .warnings
+        .iter()
+        .map(|w| json_string(w))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    format!(
+        r#""engine":"cipanion","version":{},"model":{{"id":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        json_string(env!("CARGO_PKG_VERSION")),
+        json_string(rt.model_id()),
+        json_string(&rt.arch().architecture),
+        plan.layers.len(),
+        rt.max_seq_len(),
+        rt.cached_token_count(),
+        rt.kv_cache_bytes(),
+        rt.keep_layers_warm(),
+        rt.tied_embeddings(),
+        json_string(&plan.strategy.to_string()),
+        vram_layers,
+        ram_layers,
+        nvme_layers,
+        plan.vram_used_bytes,
+        plan.ram_used_bytes,
+        plan.usable_vram_bytes,
+        plan.usable_ram_bytes,
+        plan.nvme_stream_bytes_per_token,
+        plan.vram_ring_slots,
+        plan.moe_cache_budget_bytes,
+        warnings_json,
+        hw.cpu_cores,
+        engine.num_threads(),
+        json_string(&engine.simd_isa().to_string()),
+        hw.ram_total_bytes,
+        hw.ram_available_bytes,
+        cuda_json,
+        vulkan_json,
+        ct.matvec_calls,
+        st.total_bytes_read,
+        st.layers_loaded,
+        st.warm_hits,
+    )
+}
+
+#[inline]
+fn safe_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn write_html_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    body: &str,
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status_code} {reason}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
 }
 
 fn write_json_response(

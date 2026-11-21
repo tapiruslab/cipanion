@@ -93,11 +93,22 @@ fn main() {
         }
         Some("serve") => {
             let Some(path) = args.next() else {
-                eprintln!("Usage: cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
+                eprintln!("Usage: cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--open] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
                 process::exit(2);
             };
             let rest: Vec<String> = args.collect();
-            if let Err(err) = cmd_serve(&path, &rest) {
+            if let Err(err) = cmd_serve(&path, &rest, false) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("ui") => {
+            let Some(path) = args.next() else {
+                eprintln!("Usage: cipanion ui <model.gguf> [--host 127.0.0.1] [--port 11434] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_serve(&path, &rest, true) {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
@@ -119,8 +130,10 @@ fn main() {
             println!("                                                    Run end-to-end streaming LLM text generation");
             println!("  cipanion chat <model.gguf> [--system \"...\"] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
-            println!("  cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [options]");
-            println!("                                                    Start local OpenAI-compatible HTTP/SSE server");
+            println!("  cipanion ui <model.gguf> [--host 127.0.0.1] [--port 11434] [options]");
+            println!("                                                    Launch zero-dependency Cipanion Studio Web UI in browser");
+            println!("  cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--open] [options]");
+            println!("                                                    Start local Web UI + OpenAI-compatible HTTP/SSE server");
         }
     }
 }
@@ -1508,13 +1521,19 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     Ok(())
 }
 
-fn cmd_serve(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
+fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime::Result<()> {
     let mut rt_cfg = RuntimeConfig::default();
     let mut srv_cfg = ServerConfig::default();
+    let mut open_ui = auto_open;
 
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
+            "--open" => {
+                open_ui = true;
+                i += 1;
+                continue;
+            }
             "--host" => {
                 if let Some(val) = flags.get(i + 1) {
                     srv_cfg.host = val.clone();
@@ -1563,10 +1582,18 @@ fn cmd_serve(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     }
 
     let runtime = CipanionRuntime::open(path, rt_cfg)?;
+    let browse_host = if srv_cfg.host == "0.0.0.0" || srv_cfg.host == "::" {
+        "127.0.0.1"
+    } else {
+        srv_cfg.host.as_str()
+    };
+    let ui_url = format!("http://{browse_host}:{}/", srv_cfg.port);
+
     println!(
-        "Cipanion OpenAI-compatible server listening on http://{}:{}",
+        "Cipanion Studio & OpenAI-compatible server listening on http://{}:{}",
         srv_cfg.host, srv_cfg.port
     );
+    println!("  Web UI   : {ui_url}");
     println!(
         "  Model    : {} ({}) | Strategy: {}",
         runtime.model_id(),
@@ -1580,7 +1607,32 @@ fn cmd_serve(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         runtime.kv_cache_bytes() as f64 / MIB,
         runtime.max_seq_len()
     );
-    println!("  Endpoints: GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+    println!("  Endpoints: GET / | GET /api/status | POST /api/cache/clear | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+
+    if open_ui {
+        let url_clone = ui_url.clone();
+        let _ = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            open_browser(&url_clone);
+        });
+    }
 
     serve_http(runtime, srv_cfg)
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = process::Command::new("xdg-open").arg(url).spawn();
+    }
 }

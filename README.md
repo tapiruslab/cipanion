@@ -15,8 +15,8 @@ Cipanion is structured as a 6-crate pure-Rust workspace (zero external crate dep
 | `cipanion-scheduler` | Phase 2 | Zero-config CPU/RAM/VRAM auto-profiler, 3-tier memory scheduler (`FullVram`, `HybridVramRam`, `ThreeTierStreaming`, `MoeSmartCaching`), double-buffered `VramRingBuffer`, and byte-budgeted O(1) `MoeExpertCache` (LRU + pinning). | Ready |
 | `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache / working-set eviction (`posix_fadvise` on Linux, `SetProcessWorkingSetSize` on Windows). | Ready |
 | `cipanion-compute` | Phase 4, 6–12 | Zero-dependency dynamic NVIDIA CUDA Driver API (`nvcuda.dll`/`libcuda.so.1`) + PTX 7.0 JIT GPU backend (`F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`) with Resident VRAM Weight Cache & async CUDA streams, cross-platform Vulkan Compute probe (`vulkan-1.dll`/`libvulkan.so.1`/`libMoltenVK.dylib`), hardware AVX2 `vpmaddubsw` int8 + `F16C` + `ARM64 NEON` kernels across 22 GGML types, persistent zero-spawn CPU worker pool, batched GEMM (`matmul`), QK-Norm / Post-Norm / Gemma-2 Soft-Capping / Partial RoPE, multi-precision GQA `KvCache`, MoE Top-K router, and 8-shader WGSL catalog. | Ready |
-| `cipanion-runtime` | Phase 5–12 | Pure-Rust $O(N \log N)$ priority-queue GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + zero-copy symbol arena + streaming UTF-8 decoder + chat templates), deterministic sampler + `JsonConstraint` structured JSON output (`response_format: json_object`), Layer-Major Batched Prompt Prefill (`forward_tokens_batch`), automatic Prefix KV-Cache reuse, end-to-end `CipanionRuntime` orchestrator, and multi-threaded OpenAI-compatible HTTP/SSE server. | Ready |
-| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), and OpenAI-compatible serving (`serve`). | Ready |
+| `cipanion-runtime` | Phase 5–13 | Pure-Rust $O(N \log N)$ priority-queue GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + zero-copy symbol arena + streaming UTF-8 decoder + chat templates), deterministic sampler + `JsonConstraint` structured JSON output (`response_format: json_object`), Layer-Major Batched Prompt Prefill (`forward_tokens_batch`), automatic Prefix KV-Cache reuse, end-to-end `CipanionRuntime` orchestrator, multi-threaded OpenAI-compatible HTTP/SSE server, and zero-dependency embedded **Cipanion Studio Web UI** (`GET /`, `GET /api/status`, `POST /api/cache/clear`). | Ready |
+| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), embedded browser Web UI (`ui`), and OpenAI-compatible serving (`serve --open`). | Ready |
 
 ## Quick Start
 
@@ -52,8 +52,11 @@ cargo run --release -p cipanion-cli -- run /path/to/model.gguf --prompt "Explain
 # Launch interactive multi-turn terminal chat REPL (with automatic prefix KV-cache reuse)
 cargo run --release -p cipanion-cli -- chat /path/to/model.gguf --system "You are a concise systems architect."
 
-# Start a local OpenAI-compatible API server (with SSE streaming)
-cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 127.0.0.1 --port 11434
+# Launch embedded zero-dependency Cipanion Studio Web UI directly in your browser
+cargo run --release -p cipanion-cli -- ui /path/to/model.gguf --port 11434
+
+# Start a local Web UI + OpenAI-compatible API server (with SSE streaming)
+cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 127.0.0.1 --port 11434 --open
 ```
 
 ## Author & License
