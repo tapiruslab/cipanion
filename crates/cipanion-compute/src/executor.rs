@@ -36,8 +36,11 @@ pub struct TransformerScratch {
 }
 
 impl TransformerScratch {
-    /// Pre-allocates scratch buffers sized for `arch` and `max_seq_len`.
-    pub fn for_arch(arch: &ModelArchMeta, max_seq_len: usize) -> Self {
+    /// Pre-allocates scratch buffers sized for `arch`.
+    ///
+    /// Note: Online-Softmax Tiled FlashAttention uses $O(1)$ L1 stack tiles, so `attn_scores`
+    /// no longer allocates a `max_seq_len` buffer.
+    pub fn for_arch(arch: &ModelArchMeta, _max_seq_len: usize) -> Self {
         let hidden = arch.embedding_length.unwrap_or(0) as usize;
         let ffn = arch.feed_forward_length.unwrap_or(0) as usize;
         let n_experts = arch.expert_count.unwrap_or(0) as usize;
@@ -55,7 +58,7 @@ impl TransformerScratch {
             ffn_out: vec![0.0; hidden],
             expert_out: vec![0.0; hidden],
             router_logits: vec![0.0; n_experts],
-            attn_scores: vec![0.0; max_seq_len],
+            attn_scores: Vec::new(),
             tmp_1d: vec![0.0; hidden],
         }
     }
@@ -281,17 +284,15 @@ pub fn forward_layer(
     kv_cache.append(layer_idx as usize, pos, &scratch.k, &scratch.v)?;
 
     scratch.attn_out.resize(q_dim, 0.0);
-    if scratch.attn_scores.len() < pos + 1 {
-        scratch.attn_scores.resize(pos + 1, 0.0);
-    }
-    kv_cache.compute_gqa_attention_with_softcap(
+    engine.flash_attention_gqa(
+        kv_cache,
         layer_idx as usize,
         pos,
         &scratch.q,
         n_heads,
         arch.attn_logit_softcapping,
+        None,
         &mut scratch.attn_out,
-        &mut scratch.attn_scores,
     )?;
 
     let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
@@ -756,10 +757,6 @@ pub fn forward_layer_batch(
     }
 
     scratch.attn_out.resize(batch_size * q_dim, 0.0);
-    let max_pos = start_pos + batch_size;
-    if scratch.attn_scores.len() < max_pos {
-        scratch.attn_scores.resize(max_pos, 0.0);
-    }
 
     for b in 0..batch_size {
         let pos = start_pos + b;
@@ -774,14 +771,15 @@ pub fn forward_layer_batch(
             k_b, n_kv_heads, head_dim, rope_dim, pos, freq_base, freq_scale, rope_style,
         )?;
         kv_cache.append(layer_idx as usize, pos, k_b, v_b)?;
-        kv_cache.compute_gqa_attention_with_softcap(
+        engine.flash_attention_gqa(
+            kv_cache,
             layer_idx as usize,
             pos,
             q_b,
             n_heads,
             arch.attn_logit_softcapping,
+            None,
             &mut scratch.attn_out[b * q_dim..(b + 1) * q_dim],
-            &mut scratch.attn_scores,
         )?;
     }
 

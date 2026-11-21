@@ -1,11 +1,15 @@
-//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`).
+//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`)
+//! with Online-Softmax Tiled FlashAttention (`Bc = 64`, $O(1)$ scratch memory per head).
 
 use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::float16::{f16_to_f32, f32_to_f16};
-use crate::ops::{softcap_logits_inplace, softmax_inplace};
+use crate::ops::softcap_logits_inplace;
 use crate::quant::{dot_f32, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked};
+
+/// KV block size (`Bc`) for CPU L1-resident Online-Softmax Tiled FlashAttention.
+pub const FLASH_ATTN_TILE_KV: usize = 64;
 
 /// Storage precision for cached Key and Value vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,223 @@ impl KvCache {
             + kv_head * self.head_stride_bytes
     }
 
+    /// Raw packed Key buffer for `layer_idx` covering positions `0..attend_len`.
+    #[inline]
+    pub fn layer_k_bytes(&self, layer_idx: usize, attend_len: usize) -> Option<&[u8]> {
+        if layer_idx >= self.cfg.n_layers || attend_len > self.cfg.max_seq_len {
+            return None;
+        }
+        let start = layer_idx * self.layer_stride_bytes;
+        let len = attend_len * self.pos_stride_bytes;
+        self.k_data.get(start..start + len)
+    }
+
+    /// Raw packed Value buffer for `layer_idx` covering positions `0..attend_len`.
+    #[inline]
+    pub fn layer_v_bytes(&self, layer_idx: usize, attend_len: usize) -> Option<&[u8]> {
+        if layer_idx >= self.cfg.n_layers || attend_len > self.cfg.max_seq_len {
+            return None;
+        }
+        let start = layer_idx * self.layer_stride_bytes;
+        let len = attend_len * self.pos_stride_bytes;
+        self.v_data.get(start..start + len)
+    }
+
+    /// Computes causal Grouped-Query Attention via **Online-Softmax Tiled FlashAttention**
+    /// (`Bc = 64`, zero heap allocation, $O(1)$ stack scratch independent of sequence length).
+    ///
+    /// Supports arbitrary context lengths, optional Gemma-2 logit soft-capping, optional
+    /// sliding-window masking, and multi-threaded head parallelism when `num_threads > 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_flash_attention_gqa(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        num_threads: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers {
+            return Err(ComputeError::InvalidConfig(
+                "KV-cache layer_idx out of bounds",
+            ));
+        }
+        if pos >= self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: pos,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        if n_heads == 0 || n_heads % self.cfg.n_kv_heads != 0 {
+            return Err(ComputeError::InvalidConfig(
+                "n_heads must be a positive multiple of n_kv_heads",
+            ));
+        }
+
+        let hd = self.cfg.head_dim;
+        let q_len = n_heads * hd;
+        if q.len() != q_len || out.len() != q_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::compute_flash_attention_gqa",
+                expected: q_len,
+                actual: if q.len() != q_len { q.len() } else { out.len() },
+            });
+        }
+
+        let attend_len = pos + 1;
+        let start_t = match sliding_window {
+            Some(w) if w > 0 => pos.saturating_sub(w - 1),
+            _ => 0,
+        };
+        let active_len = attend_len - start_t;
+        let kv_group_size = n_heads / self.cfg.n_kv_heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // Parallelize across query heads for long contexts where attention compute outweighs sync.
+        let use_parallel = num_threads > 1 && n_heads >= 4 && active_len * n_heads * hd >= 131_072;
+        if use_parallel {
+            let workers = num_threads.min(n_heads);
+            let heads_per_chunk = n_heads.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, out_chunk) in out.chunks_mut(heads_per_chunk * hd).enumerate() {
+                    let h_start = chunk_idx * heads_per_chunk;
+                    let h_count = out_chunk.len() / hd;
+                    scope.spawn(move || {
+                        for local_h in 0..h_count {
+                            let h = h_start + local_h;
+                            let kv_h = h / kv_group_size;
+                            let q_head = &q[h * hd..(h + 1) * hd];
+                            let out_head = &mut out_chunk[local_h * hd..(local_h + 1) * hd];
+                            self.flash_attention_head(
+                                layer_idx,
+                                start_t,
+                                attend_len,
+                                kv_h,
+                                q_head,
+                                scale,
+                                logit_softcap,
+                                out_head,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for h in 0..n_heads {
+                let kv_h = h / kv_group_size;
+                let q_head = &q[h * hd..(h + 1) * hd];
+                let out_head = &mut out[h * hd..(h + 1) * hd];
+                self.flash_attention_head(
+                    layer_idx,
+                    start_t,
+                    attend_len,
+                    kv_h,
+                    q_head,
+                    scale,
+                    logit_softcap,
+                    out_head,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_head(
+        &self,
+        layer_idx: usize,
+        start_t: usize,
+        attend_len: usize,
+        kv_h: usize,
+        q_head: &[f32],
+        scale: f32,
+        logit_softcap: Option<f32>,
+        out_head: &mut [f32],
+    ) {
+        let ty = self.cfg.precision.ggml_type();
+        let stride = self.head_stride_bytes;
+        let mut tile_scores = [0.0f32; FLASH_ATTN_TILE_KV];
+
+        out_head.fill(0.0);
+        let mut m_i = f32::NEG_INFINITY;
+        let mut l_i = 0.0f32;
+
+        let mut tile_start = start_t;
+        while tile_start < attend_len {
+            let tile_end = (tile_start + FLASH_ATTN_TILE_KV).min(attend_len);
+            let tile_len = tile_end - tile_start;
+            let scores = &mut tile_scores[..tile_len];
+
+            // 1. Compute Q * K^T tile scores into L1-resident stack array.
+            for (j, score) in scores.iter_mut().enumerate() {
+                let t = tile_start + j;
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let k_bytes = &self.k_data[off..off + stride];
+                let dot = match self.cfg.precision {
+                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
+                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
+                        vec_dot_row_unchecked(k_bytes, ty, q_head)
+                    }
+                };
+                *score = dot * scale;
+            }
+
+            if let Some(cap) = logit_softcap {
+                softcap_logits_inplace(scores, cap);
+            }
+
+            // 2. Online-softmax tile max + running accumulator rescaling.
+            let mut m_tile = f32::NEG_INFINITY;
+            for &s in scores.iter() {
+                if s > m_tile {
+                    m_tile = s;
+                }
+            }
+            let m_new = m_i.max(m_tile);
+            let alpha = if m_i.is_finite() {
+                (m_i - m_new).exp()
+            } else {
+                0.0
+            };
+
+            if alpha != 1.0 && l_i > 0.0 {
+                for o in out_head.iter_mut() {
+                    *o *= alpha;
+                }
+                l_i *= alpha;
+            }
+
+            // 3. Exponentiate tile weights and accumulate p_j * V_j directly into out_head.
+            let mut tile_sum = 0.0f32;
+            for (j, &s) in scores.iter().enumerate() {
+                let p = (s - m_new).exp();
+                tile_sum += p;
+                if p == 0.0 {
+                    continue;
+                }
+                let t = tile_start + j;
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let v_bytes = &self.v_data[off..off + stride];
+                accumulate_weighted_head(self.cfg.precision, v_bytes, p, out_head);
+            }
+
+            l_i += tile_sum;
+            m_i = m_new;
+            tile_start = tile_end;
+        }
+
+        if l_i > 0.0 {
+            let inv_l = 1.0 / l_i;
+            for o in out_head.iter_mut() {
+                *o *= inv_l;
+            }
+        }
+    }
+
     /// Writes projected Key and Value vectors (`len == n_kv_heads * head_dim`) for `(layer_idx, pos)`.
     pub fn append(
         &mut self,
@@ -198,6 +419,9 @@ impl KvCache {
     }
 
     /// Computes causal Grouped-Query Attention with optional Gemma-2 attention logit soft-capping.
+    ///
+    /// Backed by L1-tiled Online-Softmax FlashAttention (`Bc = 64`); `scores_scratch` is retained
+    /// only for API backwards compatibility and does not limit context length.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_gqa_attention_with_softcap(
         &self,
@@ -207,83 +431,9 @@ impl KvCache {
         n_heads: usize,
         logit_softcap: Option<f32>,
         out: &mut [f32],
-        scores_scratch: &mut [f32],
+        _scores_scratch: &mut [f32],
     ) -> Result<()> {
-        if layer_idx >= self.cfg.n_layers {
-            return Err(ComputeError::InvalidConfig(
-                "KV-cache layer_idx out of bounds",
-            ));
-        }
-        if pos >= self.cfg.max_seq_len {
-            return Err(ComputeError::ContextOverflow {
-                position: pos,
-                max_seq_len: self.cfg.max_seq_len,
-            });
-        }
-        if n_heads == 0 || n_heads % self.cfg.n_kv_heads != 0 {
-            return Err(ComputeError::InvalidConfig(
-                "n_heads must be a positive multiple of n_kv_heads",
-            ));
-        }
-
-        let hd = self.cfg.head_dim;
-        let q_len = n_heads * hd;
-        if q.len() != q_len || out.len() != q_len {
-            return Err(ComputeError::DimensionMismatch {
-                context: "KvCache::compute_gqa_attention",
-                expected: q_len,
-                actual: if q.len() != q_len { q.len() } else { out.len() },
-            });
-        }
-        let attend_len = pos + 1;
-        if scores_scratch.len() < attend_len {
-            return Err(ComputeError::DimensionMismatch {
-                context: "KvCache::compute_gqa_attention scores_scratch",
-                expected: attend_len,
-                actual: scores_scratch.len(),
-            });
-        }
-
-        let kv_group_size = n_heads / self.cfg.n_kv_heads;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let ty = self.cfg.precision.ggml_type();
-        let stride = self.head_stride_bytes;
-        let scores = &mut scores_scratch[..attend_len];
-
-        for h in 0..n_heads {
-            let kv_h = h / kv_group_size;
-            let q_head = &q[h * hd..(h + 1) * hd];
-
-            for (t, score) in scores.iter_mut().enumerate() {
-                let off = self.head_offset(layer_idx, t, kv_h);
-                let k_bytes = &self.k_data[off..off + stride];
-                let dot = match self.cfg.precision {
-                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
-                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
-                        vec_dot_row_unchecked(k_bytes, ty, q_head)
-                    }
-                };
-                *score = dot * scale;
-            }
-
-            if let Some(cap) = logit_softcap {
-                softcap_logits_inplace(scores, cap);
-            }
-            softmax_inplace(scores);
-
-            let out_head = &mut out[h * hd..(h + 1) * hd];
-            out_head.fill(0.0);
-            for (t, &weight) in scores.iter().enumerate() {
-                if weight == 0.0 {
-                    continue;
-                }
-                let off = self.head_offset(layer_idx, t, kv_h);
-                let v_bytes = &self.v_data[off..off + stride];
-                accumulate_weighted_head(self.cfg.precision, v_bytes, weight, out_head);
-            }
-        }
-
-        Ok(())
+        self.compute_flash_attention_gqa(layer_idx, pos, q, n_heads, logit_softcap, None, 1, out)
     }
 }
 

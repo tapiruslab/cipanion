@@ -192,10 +192,14 @@ impl MoeExpertStore {
         {
             let raw = buffer.as_mut_slice();
             for (s, view) in plan.slices.iter().zip(views.iter()) {
-                self.reader
-                    .read_exact_at(s.file_offset, &mut raw[view.buf_offset..view.buf_offset + view.byte_len])?;
+                self.reader.read_exact_at_shard(
+                    s.shard_index,
+                    s.file_offset,
+                    &mut raw[view.buf_offset..view.buf_offset + view.byte_len],
+                )?;
                 if self.evict_os_page_cache {
-                    self.reader.advise(s.file_offset, s.byte_len, IoHint::DontNeed);
+                    self.reader
+                        .advise_shard(s.shard_index, s.file_offset, s.byte_len, IoHint::DontNeed);
                 }
             }
         }

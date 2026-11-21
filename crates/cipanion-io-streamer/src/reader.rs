@@ -3,7 +3,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cipanion_core::{GgufIndex, LayerOffsetMap, LayerTensorRole, TensorInfo};
+use cipanion_core::{
+    GgufIndex, LayerOffsetMap, LayerTensorRole, TensorInfo, discover_gguf_shards,
+};
 
 use crate::aligned_buf::AlignedBuffer;
 use crate::error::{Result, StreamError};
@@ -51,6 +53,7 @@ pub enum LayerReadFilter {
 /// A coalesced contiguous file byte range mapped into a destination staging buffer offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoalescedSpan {
+    pub shard_index: u16,
     pub file_offset: u64,
     pub byte_len: usize,
     pub buf_offset: usize,
@@ -94,7 +97,7 @@ pub fn build_layer_read_plan(
     max_coalesce_gap_bytes: u64,
     filter: LayerReadFilter,
 ) -> Result<LayerReadPlan> {
-    let mut selected: Vec<(usize, LayerTensorRole, u64, u64)> = Vec::new();
+    let mut selected: Vec<(usize, LayerTensorRole, u16, u64, u64)> = Vec::new();
     for r in &layer.tensors {
         let include = match filter {
             LayerReadFilter::All => true,
@@ -103,11 +106,11 @@ pub fn build_layer_read_plan(
         };
         if include {
             let t = &index.tensors[r.tensor_index];
-            selected.push((r.tensor_index, r.role, t.abs_offset, t.byte_size));
+            selected.push((r.tensor_index, r.role, t.shard_index, t.abs_offset, t.byte_size));
         }
     }
 
-    selected.sort_by_key(|&(_, _, off, _)| off);
+    selected.sort_by_key(|&(_, _, shard, off, _)| (shard, off));
 
     if selected.is_empty() {
         return Ok(LayerReadPlan {
@@ -126,14 +129,18 @@ pub fn build_layer_read_plan(
 
     let mut i = 0usize;
     while i < selected.len() {
-        let span_start = selected[i].2;
-        let mut span_end = selected[i].2.saturating_add(selected[i].3);
+        let span_shard = selected[i].2;
+        let span_start = selected[i].3;
+        let mut span_end = selected[i].3.saturating_add(selected[i].4);
         let group_start = i;
         i += 1;
 
         while i < selected.len() {
-            let next_start = selected[i].2;
-            let next_end = next_start.saturating_add(selected[i].3);
+            if selected[i].2 != span_shard {
+                break;
+            }
+            let next_start = selected[i].3;
+            let next_end = next_start.saturating_add(selected[i].4);
             let gap = next_start.saturating_sub(span_end);
             if gap <= max_coalesce_gap_bytes {
                 span_end = span_end.max(next_end);
@@ -152,12 +159,13 @@ pub fn build_layer_read_plan(
         let span_buf_offset = buf_cursor;
 
         spans.push(CoalescedSpan {
+            shard_index: span_shard,
             file_offset: span_start,
             byte_len: span_len,
             buf_offset: span_buf_offset,
         });
 
-        for &(tensor_index, role, abs_offset, byte_size) in &selected[group_start..i] {
+        for &(tensor_index, role, _shard, abs_offset, byte_size) in &selected[group_start..i] {
             let rel_in_span = usize::try_from(abs_offset.saturating_sub(span_start))
                 .map_err(|_| StreamError::InvalidConfig("tensor offset overflow"))?;
             let len = usize::try_from(byte_size)
@@ -188,38 +196,63 @@ pub fn build_layer_read_plan(
     })
 }
 
-/// Platform-native positioned GGUF file reader with OS page-cache hinting.
-///
-/// Uses lock-free positioned reads (`FileExt::seek_read` on Windows, `FileExt::read_at` on Unix)
-/// so streaming never mutates a shared seek cursor.
-pub struct GgufFileReader {
+struct ShardHandle {
     path: PathBuf,
     file: File,
     file_size: u64,
+}
+
+/// Platform-native positioned GGUF file reader with OS page-cache hinting and multi-shard support.
+///
+/// Uses lock-free positioned reads (`FileExt::seek_read` on Windows, `FileExt::read_at` on Unix)
+/// so streaming never mutates a shared seek cursor. Automatically opens all sibling shards for
+/// split GGUF models (`*-00001-of-0000N.gguf`).
+pub struct GgufFileReader {
+    shards: Vec<ShardHandle>,
+    total_size: u64,
     max_chunk_bytes: usize,
 }
 
 impl GgufFileReader {
-    /// Opens a GGUF file with OS hints tuned for `pattern`.
+    /// Opens a GGUF file (and any sibling split shards) with OS hints tuned for `pattern`.
     pub fn open<P: AsRef<Path>>(path: P, pattern: AccessPattern) -> Result<Self> {
-        let path_buf = path.as_ref().to_path_buf();
-        let file = open_with_pattern(&path_buf, pattern)?;
-        let file_size = file.metadata()?.len();
+        let shard_paths = discover_gguf_shards(path.as_ref());
+        Self::open_shards(&shard_paths, pattern)
+    }
 
-        let reader = Self {
-            path: path_buf,
-            file,
-            file_size,
-            max_chunk_bytes: DEFAULT_MAX_READ_CHUNK_BYTES,
-        };
+    /// Opens an explicit ordered list of GGUF shard paths with OS hints tuned for `pattern`.
+    pub fn open_shards<P: AsRef<Path>>(paths: &[P], pattern: AccessPattern) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(StreamError::InvalidConfig(
+                "GgufFileReader::open_shards requires at least one shard path",
+            ));
+        }
 
         let hint = match pattern {
             AccessPattern::Sequential => IoHint::Sequential,
             AccessPattern::Random => IoHint::Random,
         };
-        reader.advise(0, file_size, hint);
 
-        Ok(reader)
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut total_size = 0u64;
+        for p in paths {
+            let path_buf = p.as_ref().to_path_buf();
+            let file = open_with_pattern(&path_buf, pattern)?;
+            let file_size = file.metadata()?.len();
+            advise_platform(&file, 0, file_size, hint);
+            total_size = total_size.saturating_add(file_size);
+            shards.push(ShardHandle {
+                path: path_buf,
+                file,
+                file_size,
+            });
+        }
+
+        Ok(Self {
+            shards,
+            total_size,
+            max_chunk_bytes: DEFAULT_MAX_READ_CHUNK_BYTES,
+        })
     }
 
     /// Sets the maximum byte length per individual OS read syscall (default: 4 MiB).
@@ -235,29 +268,49 @@ impl GgufFileReader {
 
     #[inline]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.shards[0].path
+    }
+
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
     #[inline]
     pub fn file_size(&self) -> u64 {
-        self.file_size
+        self.total_size
     }
 
-    /// Reads exactly `dst.len()` bytes starting at absolute file `offset`.
+    /// Reads exactly `dst.len()` bytes starting at absolute file `offset` from shard 0.
     ///
     /// Returns the number of underlying OS read syscalls performed.
     pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_exact_at_shard(0, offset, dst)
+    }
+
+    /// Reads exactly `dst.len()` bytes starting at absolute file `offset` from `shard_index`.
+    ///
+    /// Returns the number of underlying OS read syscalls performed.
+    pub fn read_exact_at_shard(
+        &self,
+        shard_index: u16,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize> {
         let total = dst.len();
         if total == 0 {
             return Ok(0);
         }
+        let shard = self.shards.get(shard_index as usize).ok_or(
+            StreamError::InvalidConfig("GGUF shard index out of bounds"),
+        )?;
         let end = offset.saturating_add(total as u64);
-        if end > self.file_size {
+        if end > shard.file_size {
             return Err(StreamError::TensorOutOfBounds {
                 tensor: "<range>".to_owned(),
                 offset,
                 len: total as u64,
-                file_size: self.file_size,
+                file_size: shard.file_size,
             });
         }
 
@@ -267,13 +320,13 @@ impl GgufFileReader {
             let chunk_len = (total - done).min(self.max_chunk_bytes);
             let target = &mut dst[done..done + chunk_len];
             let cur_off = offset + done as u64;
-            match read_at_platform(&self.file, target, cur_off) {
+            match read_at_platform(&shard.file, target, cur_off) {
                 Ok(0) => {
                     return Err(StreamError::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "unexpected EOF reading {} bytes at offset {}",
-                            chunk_len, cur_off
+                            "unexpected EOF reading {} bytes at offset {} (shard {})",
+                            chunk_len, cur_off, shard_index
                         ),
                     )));
                 }
@@ -288,7 +341,7 @@ impl GgufFileReader {
         Ok(syscalls)
     }
 
-    /// Reads a single tensor directly into `dst`.
+    /// Reads a single tensor directly into `dst` (automatically routing to `tensor.shard_index`).
     pub fn read_tensor(&self, tensor: &TensorInfo, dst: &mut [u8]) -> Result<ReadMetrics> {
         let len = usize::try_from(tensor.byte_size)
             .map_err(|_| StreamError::InvalidConfig("tensor byte_size exceeds usize"))?;
@@ -298,17 +351,24 @@ impl GgufFileReader {
                 capacity: dst.len(),
             });
         }
-        if tensor.abs_end_offset() > self.file_size {
+        let shard = self.shards.get(tensor.shard_index as usize).ok_or(
+            StreamError::InvalidConfig("tensor shard_index out of bounds"),
+        )?;
+        if tensor.abs_end_offset() > shard.file_size {
             return Err(StreamError::TensorOutOfBounds {
                 tensor: tensor.name.clone(),
                 offset: tensor.abs_offset,
                 len: tensor.byte_size,
-                file_size: self.file_size,
+                file_size: shard.file_size,
             });
         }
 
         let start = Instant::now();
-        let syscalls = self.read_exact_at(tensor.abs_offset, &mut dst[..len])?;
+        let syscalls = self.read_exact_at_shard(
+            tensor.shard_index,
+            tensor.abs_offset,
+            &mut dst[..len],
+        )?;
         Ok(ReadMetrics {
             bytes_read: tensor.byte_size,
             read_syscalls: syscalls,
@@ -316,7 +376,7 @@ impl GgufFileReader {
         })
     }
 
-    /// Executes a [`LayerReadPlan`], populating `buf` with all coalesced spans.
+    /// Executes a [`LayerReadPlan`], populating `buf` with all coalesced spans across shards.
     pub fn execute_read_plan(
         &self,
         plan: &LayerReadPlan,
@@ -330,7 +390,7 @@ impl GgufFileReader {
         let dest_all = buf.as_mut_slice();
         for span in &plan.spans {
             let slice = &mut dest_all[span.buf_offset..span.buf_offset + span.byte_len];
-            let calls = self.read_exact_at(span.file_offset, slice)?;
+            let calls = self.read_exact_at_shard(span.shard_index, span.file_offset, slice)?;
             bytes_read = bytes_read.saturating_add(span.byte_len as u64);
             read_syscalls += calls;
         }
@@ -342,14 +402,21 @@ impl GgufFileReader {
         })
     }
 
-    /// Sends a best-effort OS page-cache advisory hint for `[offset .. offset + len)`.
+    /// Sends a best-effort OS page-cache advisory hint for `[offset .. offset + len)` on shard 0.
     ///
     /// Never fails; on platforms without `posix_fadvise` this is a safe no-op.
     pub fn advise(&self, offset: u64, len: u64, hint: IoHint) {
+        self.advise_shard(0, offset, len, hint);
+    }
+
+    /// Sends a best-effort OS page-cache advisory hint for `[offset .. offset + len)` on `shard_index`.
+    pub fn advise_shard(&self, shard_index: u16, offset: u64, len: u64, hint: IoHint) {
         if len == 0 {
             return;
         }
-        advise_platform(&self.file, offset, len, hint);
+        if let Some(shard) = self.shards.get(shard_index as usize) {
+            advise_platform(&shard.file, offset, len, hint);
+        }
     }
 }
 

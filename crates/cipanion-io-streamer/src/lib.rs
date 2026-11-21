@@ -486,4 +486,74 @@ mod tests {
         assert_eq!(telem.warm_hits, 1);
         assert_eq!(telem.total_read_syscalls, 1);
     }
+
+    #[test]
+    fn streams_multi_shard_split_gguf_across_shard_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "cipanion_p3_split_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p1 = dir.join("Split70B-00001-of-00002.gguf");
+        let p2 = dir.join("Split70B-00002-of-00002.gguf");
+
+        let norm_bytes = GgmlType::F32.tensor_byte_size("norm", &[64]).unwrap();
+        let q_bytes = GgmlType::Q4_0.tensor_byte_size("q", &[32, 32]).unwrap();
+        let align = 64u64;
+
+        // Shard 1 holds blk.0.attn_norm.weight (0xAA) and blk.0.attn_q.weight (0xBB)
+        let mut b1 = TestGgufBuilder::new(2, 3);
+        b1.push_kv_str("general.architecture", "llama");
+        b1.push_kv_u32("general.alignment", align as u32);
+        b1.push_kv_u32("llama.block_count", 2);
+        let off_q0 = norm_bytes.next_multiple_of(align);
+        b1.push_tensor("blk.0.attn_norm.weight", &[64], GgmlType::F32, 0);
+        b1.push_tensor("blk.0.attn_q.weight", &[32, 32], GgmlType::Q4_0, off_q0);
+        b1.pad_to_alignment(align as usize);
+        let d1 = b1.buf.len();
+        b1.buf.resize(d1 + (off_q0 + q_bytes) as usize, 0);
+        b1.buf[d1..d1 + norm_bytes as usize].fill(0xAA);
+        b1.buf[d1 + off_q0 as usize..d1 + (off_q0 + q_bytes) as usize].fill(0xBB);
+
+        // Shard 2 holds blk.1.attn_norm.weight (0xCC) and blk.1.attn_q.weight (0xDD)
+        let mut b2 = TestGgufBuilder::new(2, 1);
+        b2.push_kv_u32("general.alignment", align as u32);
+        let off_q1 = norm_bytes.next_multiple_of(align);
+        b2.push_tensor("blk.1.attn_norm.weight", &[64], GgmlType::F32, 0);
+        b2.push_tensor("blk.1.attn_q.weight", &[32, 32], GgmlType::Q4_0, off_q1);
+        b2.pad_to_alignment(align as usize);
+        let d2 = b2.buf.len();
+        b2.buf.resize(d2 + (off_q1 + q_bytes) as usize, 0);
+        b2.buf[d2..d2 + norm_bytes as usize].fill(0xCC);
+        b2.buf[d2 + off_q1 as usize..d2 + (off_q1 + q_bytes) as usize].fill(0xDD);
+
+        std::fs::write(&p1, &b1.buf).unwrap();
+        std::fs::write(&p2, &b2.buf).unwrap();
+
+        let index = GgufIndex::from_file(&p1, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+        let mut prefetcher = LayerPrefetcher::open(
+            &p1,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 2,
+                io_workers: 2,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+
+        let l0 = prefetcher.take_layer(0).unwrap();
+        assert!(l0.tensor_by_role(LayerTensorRole::AttnNorm).unwrap().iter().all(|&x| x == 0xAA));
+        assert!(l0.tensor_by_role(LayerTensorRole::AttnQ).unwrap().iter().all(|&x| x == 0xBB));
+        prefetcher.release_layer(l0, false).unwrap();
+
+        let l1 = prefetcher.take_layer(1).unwrap();
+        assert!(l1.tensor_by_role(LayerTensorRole::AttnNorm).unwrap().iter().all(|&x| x == 0xCC));
+        assert!(l1.tensor_by_role(LayerTensorRole::AttnQ).unwrap().iter().all(|&x| x == 0xDD));
+        prefetcher.release_layer(l1, false).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

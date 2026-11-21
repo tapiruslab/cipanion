@@ -16,6 +16,7 @@ pub enum ExpertLayoutKind {
 pub struct ExpertTensorSlice {
     pub tensor_index: usize,
     pub role: LayerTensorRole,
+    pub shard_index: u16,
     pub file_offset: u64,
     pub byte_len: u64,
     pub kind: ExpertLayoutKind,
@@ -74,6 +75,7 @@ pub fn resolve_expert_slices(
                 slices.push(ExpertTensorSlice {
                     tensor_index: r.tensor_index,
                     role: r.role,
+                    shard_index: tensor.shard_index,
                     file_offset: tensor.abs_offset,
                     byte_len: tensor.byte_size,
                     kind: ExpertLayoutKind::Indexed,
@@ -127,6 +129,7 @@ pub fn resolve_expert_slices(
         slices.push(ExpertTensorSlice {
             tensor_index: r.tensor_index,
             role: r.role,
+            shard_index: tensor.shard_index,
             file_offset,
             byte_len: slice_bytes,
             kind: ExpertLayoutKind::Stacked3D,
@@ -145,7 +148,7 @@ pub fn resolve_expert_slices(
         });
     }
 
-    slices.sort_by_key(|s| s.file_offset);
+    slices.sort_by_key(|s| (s.shard_index, s.file_offset));
 
     Ok(ExpertReadPlan {
         layer_index: layer.layer_index,

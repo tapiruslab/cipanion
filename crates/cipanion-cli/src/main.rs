@@ -173,8 +173,11 @@ fn cmd_inspect(path: &str) -> cipanion_core::Result<()> {
     let layout = ModelLayout::from_gguf(&index);
 
     println!(
-        "GGUF v{} | alignment={} B | data_offset={} B",
-        index.header.version, index.alignment, index.tensor_data_offset
+        "GGUF v{} | shards={} | alignment={} B | data_offset={} B",
+        index.header.version,
+        index.shard_count(),
+        index.alignment,
+        index.tensor_data_offset
     );
     println!(
         "Architecture: {} | Name: {}",
@@ -1146,8 +1149,12 @@ fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
             "--profile" => {
                 if let Some(profile) = flags.get(i + 1).and_then(|s| RuntimeProfile::parse(s)) {
                     let existing_mmproj = cfg.mmproj_path.take();
+                    let existing_draft = cfg.draft_model_path.take();
+                    let existing_draft_tokens = cfg.draft_tokens;
                     cfg = RuntimeConfig::for_profile(profile);
                     cfg.mmproj_path = existing_mmproj;
+                    cfg.draft_model_path = existing_draft;
+                    cfg.draft_tokens = existing_draft_tokens;
                     i += 2;
                     continue;
                 }
@@ -1155,6 +1162,20 @@ fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
             "--mmproj" => {
                 if let Some(val) = flags.get(i + 1) {
                     cfg.mmproj_path = Some(std::path::PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--draft-model" => {
+                if let Some(val) = flags.get(i + 1) {
+                    cfg.draft_model_path = Some(std::path::PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--draft-tokens" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    cfg.draft_tokens = val.clamp(1, 16);
                     i += 2;
                     continue;
                 }
@@ -1347,8 +1368,19 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let _ = writeln!(stdout);
     drop(stdout);
 
+    let spec_note = if stats.speculative_rounds > 0 {
+        format!(
+            " | Speculative={}/{} ({:.0}% acc, {} rounds)",
+            stats.speculative_accepted,
+            stats.speculative_drafted,
+            stats.speculative_acceptance_rate() * 100.0,
+            stats.speculative_rounds,
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "\n[Cipanion] prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}",
+        "\n[Cipanion] prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}{}",
         stats.prompt_tokens,
         stats.prefix_cache_tokens,
         stats.prefill_tok_per_sec(),
@@ -1358,6 +1390,7 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         stats.nvme_bytes_read as f64 / MIB,
         stats.moe_cache_hits,
         stats.moe_cache_hits + stats.moe_cache_misses,
+        spec_note,
     );
 
     Ok(())

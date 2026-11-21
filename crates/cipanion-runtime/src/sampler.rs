@@ -112,6 +112,153 @@ impl Sampler {
         self.params
     }
 
+    /// Returns a deterministic uniform float in `[0.0, 1.0)` from the sampler's PRNG.
+    #[inline]
+    pub fn next_uniform(&mut self) -> f32 {
+        self.rng.next_f32()
+    }
+
+    /// Computes the exact filtered probability distribution over vocabulary `logits` after
+    /// repetition penalty, temperature, top-k, min-p, and top-p truncation.
+    ///
+    /// Used by lossless speculative decoding rejection sampling (`p(x) / q(x)`).
+    pub fn probabilities(&mut self, logits: &[f32], recent_tokens: &[u32]) -> Vec<f32> {
+        let vocab = logits.len();
+        let mut probs = vec![0.0f32; vocab];
+        if vocab == 0 {
+            return probs;
+        }
+
+        self.work_logits.clear();
+        self.work_logits.extend_from_slice(logits);
+        for v in &mut self.work_logits {
+            if !v.is_finite() {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+
+        if (self.params.repeat_penalty - 1.0).abs() > 1e-6 && self.params.repeat_last_n > 0 {
+            let start = recent_tokens.len().saturating_sub(self.params.repeat_last_n);
+            let penalty = self.params.repeat_penalty;
+            for &tok in &recent_tokens[start..] {
+                if let Some(logit) = self.work_logits.get_mut(tok as usize)
+                    && logit.is_finite()
+                {
+                    if *logit > 0.0 {
+                        *logit /= penalty;
+                    } else {
+                        *logit *= penalty;
+                    }
+                }
+            }
+        }
+
+        if self.params.temperature <= 0.0 || self.params.top_k == 1 {
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &v) in self.work_logits.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_id = i;
+                }
+            }
+            probs[best_id] = 1.0;
+            return probs;
+        }
+
+        let inv_temp = 1.0 / self.params.temperature.max(1e-6);
+        self.candidates.clear();
+        self.candidates.reserve(vocab);
+        for (i, &v) in self.work_logits.iter().enumerate() {
+            if v.is_finite() {
+                self.candidates.push((i as u32, v * inv_temp));
+            }
+        }
+        if self.candidates.is_empty() {
+            probs[0] = 1.0;
+            return probs;
+        }
+
+        self.candidates
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if self.params.top_k > 0 && self.params.top_k < self.candidates.len() {
+            self.candidates.truncate(self.params.top_k);
+        }
+
+        let max_logit = self.candidates[0].1;
+        let mut sum = 0.0f32;
+        for (_, score) in &mut self.candidates {
+            let p = (*score - max_logit).exp();
+            *score = p;
+            sum += p;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            probs[self.candidates[0].0 as usize] = 1.0;
+            return probs;
+        }
+        let inv_sum = 1.0 / sum;
+        for (_, p) in &mut self.candidates {
+            *p *= inv_sum;
+        }
+
+        if self.params.min_p > 0.0 && self.params.min_p < 1.0 {
+            let threshold = self.candidates[0].1 * self.params.min_p;
+            let keep = self
+                .candidates
+                .iter()
+                .position(|&(_, p)| p < threshold)
+                .unwrap_or(self.candidates.len())
+                .max(1);
+            self.candidates.truncate(keep);
+        }
+
+        if self.params.top_p > 0.0 && self.params.top_p < 1.0 {
+            let mut cumulative = 0.0f32;
+            let mut keep = 0usize;
+            for &(_, p) in &self.candidates {
+                cumulative += p;
+                keep += 1;
+                if cumulative >= self.params.top_p {
+                    break;
+                }
+            }
+            self.candidates.truncate(keep.max(1));
+        }
+
+        let final_sum: f32 = self.candidates.iter().map(|&(_, p)| p).sum();
+        if final_sum > 0.0 {
+            let inv = 1.0 / final_sum;
+            for &(id, p) in &self.candidates {
+                probs[id as usize] = p * inv;
+            }
+        } else {
+            probs[self.candidates[0].0 as usize] = 1.0;
+        }
+        probs
+    }
+
+    /// Samples a token ID from an explicit (possibly unnormalized) non-negative probability slice.
+    pub fn sample_from_probs(&mut self, probs: &[f32]) -> u32 {
+        let sum: f32 = probs.iter().copied().filter(|p| *p > 0.0 && p.is_finite()).sum();
+        if sum <= 0.0 {
+            return 0;
+        }
+        let target = self.rng.next_f32() * sum;
+        let mut acc = 0.0f32;
+        let mut last_pos = 0u32;
+        for (i, &p) in probs.iter().enumerate() {
+            if p > 0.0 && p.is_finite() {
+                acc += p;
+                last_pos = i as u32;
+                if acc >= target {
+                    return last_pos;
+                }
+            }
+        }
+        last_pos
+    }
+
     /// Samples the next token ID from raw vocabulary `logits`.
     pub fn sample(&mut self, logits: &[f32], recent_tokens: &[u32]) -> u32 {
         if logits.is_empty() {

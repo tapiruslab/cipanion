@@ -92,6 +92,12 @@ pub struct RuntimeConfig {
     /// Optional path to a companion multimodal vision projector (`mmproj-*.gguf`).
     /// When `None`, Cipanion automatically discovers a matching sibling `mmproj` file if present.
     pub mmproj_path: Option<PathBuf>,
+    /// Optional path to a lightweight resident draft `.gguf` model for lossless Speculative
+    /// Decoding (drafts `K` tokens in VRAM/RAM and verifies all `K+1` positions in a single
+    /// batched NVMe layer pass, multiplying 70B+ NVMe streaming throughput by 3x–5x).
+    pub draft_model_path: Option<PathBuf>,
+    /// Number of candidate tokens drafted per speculative verification round (default: 5, clamped 1..=16).
+    pub draft_tokens: usize,
     /// Scheduler configuration (optional VRAM/RAM overrides).
     pub scheduler: SchedulerConfig,
 }
@@ -119,6 +125,8 @@ impl RuntimeConfig {
                     moe_cache_bytes: None,
                     evict_os_page_cache: true,
                     mmproj_path: None,
+                    draft_model_path: None,
+                    draft_tokens: 5,
                     scheduler,
                 }
             }
@@ -134,6 +142,8 @@ impl RuntimeConfig {
                 moe_cache_bytes: None,
                 evict_os_page_cache: true,
                 mmproj_path: None,
+                draft_model_path: None,
+                draft_tokens: 5,
                 scheduler: SchedulerConfig::default(),
             },
             RuntimeProfile::Hpc => {
@@ -155,6 +165,8 @@ impl RuntimeConfig {
                     moe_cache_bytes: None,
                     evict_os_page_cache: false,
                     mmproj_path: None,
+                    draft_model_path: None,
+                    draft_tokens: 5,
                     scheduler,
                 }
             }
@@ -235,9 +247,22 @@ pub struct GenerationStats {
     pub nvme_bytes_read: u64,
     pub moe_cache_hits: u64,
     pub moe_cache_misses: u64,
+    /// Number of speculative verification batches executed (0 when standard autoregressive).
+    pub speculative_rounds: usize,
+    /// Total candidate tokens proposed by the draft model.
+    pub speculative_drafted: usize,
+    /// Total candidate tokens accepted losslessly by the target model.
+    pub speculative_accepted: usize,
 }
 
 impl GenerationStats {
+    pub fn speculative_acceptance_rate(&self) -> f64 {
+        if self.speculative_drafted == 0 {
+            0.0
+        } else {
+            self.speculative_accepted as f64 / self.speculative_drafted as f64
+        }
+    }
     pub fn prefill_tok_per_sec(&self) -> f64 {
         let secs = self.prefill_duration.as_secs_f64();
         let evaluated = self.prompt_tokens.saturating_sub(self.prefix_cache_tokens);
@@ -295,6 +320,8 @@ pub struct CipanionRuntime {
     prefetcher: LayerPrefetcher,
     moe_store: Option<MoeExpertStore>,
     vision: Option<VisionProjector>,
+    draft_runtime: Option<Box<CipanionRuntime>>,
+    draft_tokens: usize,
     engine: ComputeEngine,
     kv_cache: KvCache,
     cached_tokens: Vec<u32>,
@@ -429,6 +456,19 @@ impl CipanionRuntime {
             None => None,
         };
 
+        let draft_tokens = config.draft_tokens.clamp(1, 16);
+        let draft_runtime = if let Some(draft_path) = config.draft_model_path {
+            let mut draft_cfg = RuntimeConfig::for_profile(config.profile);
+            draft_cfg.context_len = Some(max_seq_len);
+            draft_cfg.kv_precision = config.kv_precision;
+            draft_cfg.num_threads = config.num_threads;
+            draft_cfg.use_gpu = config.use_gpu;
+            draft_cfg.draft_model_path = None;
+            Some(Box::new(CipanionRuntime::open(&draft_path, draft_cfg)?))
+        } else {
+            None
+        };
+
         Ok(Self {
             profile: config.profile,
             model_path,
@@ -444,6 +484,8 @@ impl CipanionRuntime {
             prefetcher,
             moe_store,
             vision,
+            draft_runtime,
+            draft_tokens,
             engine,
             kv_cache,
             cached_tokens: Vec::with_capacity(max_seq_len),
@@ -452,6 +494,50 @@ impl CipanionRuntime {
             logits: vec![0.0; vocab_size],
             max_seq_len,
         })
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.index.shard_count()
+    }
+
+    pub fn has_draft_model(&self) -> bool {
+        self.draft_runtime.is_some()
+    }
+
+    pub fn draft_model_id(&self) -> Option<&str> {
+        self.draft_runtime.as_deref().map(CipanionRuntime::model_id)
+    }
+
+    pub fn draft_tokens(&self) -> usize {
+        self.draft_tokens
+    }
+
+    /// Attaches a lightweight resident draft GGUF model for lossless Speculative Decoding.
+    pub fn attach_draft_model<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        draft_tokens: usize,
+    ) -> Result<()> {
+        let mut draft_cfg = RuntimeConfig::for_profile(self.profile);
+        draft_cfg.context_len = Some(self.max_seq_len);
+        draft_cfg.kv_precision = self.kv_cache.config().precision;
+        draft_cfg.num_threads = self.engine.num_threads();
+        draft_cfg.use_gpu = self.engine.has_cuda_gpu();
+        draft_cfg.draft_model_path = None;
+        let draft = CipanionRuntime::open(path, draft_cfg)?;
+        if draft.globals.vocab_size != self.globals.vocab_size {
+            return Err(RuntimeError::InvalidConfig(
+                "draft model vocabulary size must match target model for lossless speculative decoding",
+            ));
+        }
+        self.draft_runtime = Some(Box::new(draft));
+        self.draft_tokens = draft_tokens.clamp(1, 16);
+        Ok(())
+    }
+
+    /// Detaches any active speculative decoding draft model.
+    pub fn detach_draft_model(&mut self) {
+        self.draft_runtime = None;
     }
 
     pub fn has_vision(&self) -> bool {
@@ -524,10 +610,13 @@ impl CipanionRuntime {
         self.cached_tokens.len()
     }
 
-    /// Clears the KV-cache and prefix token history.
+    /// Clears the KV-cache and prefix token history (including any attached speculative draft model).
     pub fn clear_kv_cache(&mut self) {
         self.kv_cache.clear();
         self.cached_tokens.clear();
+        if let Some(ref mut draft) = self.draft_runtime {
+            draft.clear_kv_cache();
+        }
     }
 
     /// Runs one forward pass for `token_id` at sequence position `pos`.
@@ -715,6 +804,89 @@ impl CipanionRuntime {
             self.cached_tokens.extend_from_slice(tokens);
         }
 
+        Ok(())
+    }
+
+    /// Executes a single-pass Layer-Major Batched forward over `tokens` (`start_pos..start_pos + B`),
+    /// streaming each NVMe layer **once**, and computes vocabulary logits for **every** token position
+    /// in the batch (`Vec<Vec<f32>>` of length `B`).
+    ///
+    /// Core primitive for lossless Speculative Decoding: verifies `K` drafted tokens + produces
+    /// 1 bonus token from a single NVMe layer pass.
+    pub fn forward_tokens_batch_all_logits(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_size = tokens.len();
+        let hidden_dim = self.globals.hidden_dim;
+        let vocab_size = self.globals.vocab_size;
+
+        let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
+        self.embed_tokens_into(tokens, &mut hidden_batch)?;
+        self.forward_embeddings_batch(&mut hidden_batch, start_pos, false)?;
+
+        if start_pos == self.cached_tokens.len() {
+            self.cached_tokens.extend_from_slice(tokens);
+        }
+
+        let arch = &self.layout.arch;
+        let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+        let mut all_logits = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            let h_slice = &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
+            let mut row_logits = vec![0.0f32; vocab_size];
+            forward_lm_head_with_softcap(
+                &self.engine,
+                h_slice,
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                vocab_size,
+                eps,
+                arch.final_logit_softcapping,
+                &mut self.scratch,
+                &mut row_logits,
+            )?;
+            all_logits.push(row_logits);
+        }
+
+        if let Some(last) = all_logits.last() {
+            self.logits.copy_from_slice(last);
+        }
+
+        Ok(all_logits)
+    }
+
+    /// Synchronizes this runtime's KV-cache with `prefix_tokens` (reusing any matching cached prefix)
+    /// and computes logits after the final token in `prefix_tokens`.
+    fn sync_prefix_and_logits(&mut self, prefix_tokens: &[u32]) -> Result<()> {
+        if prefix_tokens.is_empty() {
+            return Ok(());
+        }
+        let common = self
+            .cached_tokens
+            .iter()
+            .zip(prefix_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let reuse = common.min(prefix_tokens.len().saturating_sub(1));
+        self.cached_tokens.truncate(reuse);
+        self.kv_cache.truncate(reuse);
+
+        let uncached = &prefix_tokens[reuse..];
+        const CHUNK: usize = 64;
+        let mut offset = 0usize;
+        while offset < uncached.len() {
+            let end = (offset + CHUNK).min(uncached.len());
+            let is_last = end == uncached.len();
+            self.forward_tokens_batch(&uncached[offset..end], reuse + offset, is_last)?;
+            offset = end;
+        }
         Ok(())
     }
 
@@ -1006,7 +1178,26 @@ impl CipanionRuntime {
         }
         let prefill_duration = prefill_start.elapsed();
 
-        // 2. Autoregressive decode loop.
+        // 2. Speculative Decode (when a compatible resident draft model is attached) or standard decode.
+        let use_speculative = !params.json_mode
+            && self.draft_runtime.as_deref().is_some_and(|d| {
+                d.globals.vocab_size == self.globals.vocab_size && d.max_seq_len >= self.max_seq_len
+            });
+        if use_speculative {
+            return self.run_speculative_decode_loop(
+                prompt_slice.to_vec(),
+                prompt_slice.len(),
+                prefix_reuse,
+                prefill_duration,
+                total_start,
+                io_before,
+                moe_hits_before,
+                moe_misses_before,
+                params,
+                on_token,
+            );
+        }
+
         self.run_decode_loop(
             prompt_slice.to_vec(),
             prompt_slice.len(),
@@ -1019,6 +1210,356 @@ impl CipanionRuntime {
             params,
             on_token,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_decode_loop<F>(
+        &mut self,
+        mut all_tokens: Vec<u32>,
+        prompt_tokens: usize,
+        prefix_reuse: usize,
+        prefill_duration: Duration,
+        total_start: Instant,
+        io_before: u64,
+        moe_hits_before: u64,
+        moe_misses_before: u64,
+        params: &GenerationParams,
+        mut on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let decode_start = Instant::now();
+        let mut sampler = Sampler::new(params.sampling);
+        let mut draft_sampler = Sampler::new(params.sampling);
+        let is_greedy = params.sampling.temperature <= 0.0 || params.sampling.top_k == 1;
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut generated_text = String::new();
+        let mut generated_tokens = 0usize;
+        let mut stop_reason = StopReason::MaxTokens;
+        let mut speculative_rounds = 0usize;
+        let mut speculative_drafted = 0usize;
+        let mut speculative_accepted = 0usize;
+
+        // Temporarily take ownership of `draft_runtime` so we can mutably borrow both target & draft cleanly.
+        let mut draft = self
+            .draft_runtime
+            .take()
+            .expect("draft_runtime verified present");
+
+        // Helper closure to emit a single accepted token, handling stop tokens, stop sequences & cancellation.
+        enum EmitStatus {
+            Continue,
+            Stop(StopReason),
+        }
+
+        let mut emit_token = |tok: u32,
+                              tokenizer: &Tokenizer,
+                              decoder: &mut Utf8StreamDecoder,
+                              generated_text: &mut String,
+                              all_tokens: &mut Vec<u32>,
+                              generated_tokens: &mut usize|
+         -> EmitStatus {
+            if tokenizer.is_stop_token(tok) {
+                return EmitStatus::Stop(StopReason::EndOfSequence);
+            }
+            let raw_bytes = tokenizer.token_to_bytes(tok, true);
+            let mut delta = decoder.push_bytes(&raw_bytes);
+            let mut matched_stop = false;
+            if !params.stop_sequences.is_empty() && !delta.is_empty() {
+                let candidate = format!("{generated_text}{delta}");
+                for stop in &params.stop_sequences {
+                    if !stop.is_empty() && candidate.ends_with(stop.as_str()) {
+                        let keep_len = candidate.len().saturating_sub(stop.len());
+                        delta = if keep_len >= generated_text.len() {
+                            candidate[generated_text.len()..keep_len].to_owned()
+                        } else {
+                            String::new()
+                        };
+                        matched_stop = true;
+                        break;
+                    }
+                }
+            }
+            generated_text.push_str(&delta);
+            all_tokens.push(tok);
+            let token_index = *generated_tokens;
+            *generated_tokens += 1;
+
+            if !delta.is_empty() {
+                let event = GeneratedToken {
+                    id: tok,
+                    text: delta,
+                    index: token_index,
+                };
+                if !on_token(&event) {
+                    return EmitStatus::Stop(StopReason::Cancelled);
+                }
+            }
+            if matched_stop {
+                return EmitStatus::Stop(StopReason::StopSequence);
+            }
+            if *generated_tokens >= params.max_tokens {
+                return EmitStatus::Stop(StopReason::MaxTokens);
+            }
+            EmitStatus::Continue
+        };
+
+        let loop_res: Result<()> = (|| {
+            if generated_tokens >= params.max_tokens {
+                return Ok(());
+            }
+            if prompt_tokens >= self.max_seq_len {
+                stop_reason = StopReason::ContextLimit;
+                return Ok(());
+            }
+
+            // 1. Emit the first token directly from prefill's target logits (`self.logits`).
+            let first_tok = sampler.sample(&self.logits, &all_tokens);
+            match emit_token(
+                first_tok,
+                &self.tokenizer,
+                &mut decoder,
+                &mut generated_text,
+                &mut all_tokens,
+                &mut generated_tokens,
+            ) {
+                EmitStatus::Continue => {}
+                EmitStatus::Stop(reason) => {
+                    stop_reason = reason;
+                    return Ok(());
+                }
+            }
+
+            let mut base_pos = prompt_tokens;
+            let mut last_accepted_tok = first_tok;
+
+            // 2. Speculative Decode Rounds: Draft K tokens in VRAM -> Verify K+1 tokens in 1 NVMe pass.
+            while generated_tokens < params.max_tokens {
+                if base_pos >= self.max_seq_len {
+                    stop_reason = StopReason::ContextLimit;
+                    break;
+                }
+
+                let rem_tokens = params.max_tokens - generated_tokens;
+                let rem_ctx = self.max_seq_len.saturating_sub(base_pos + 1);
+                let rem_draft_ctx = draft.max_seq_len.saturating_sub(base_pos + 1);
+                let k = self
+                    .draft_tokens
+                    .min(rem_tokens)
+                    .min(rem_ctx)
+                    .min(rem_draft_ctx);
+
+                if k == 0 {
+                    // Single remaining slot: standard target step.
+                    self.forward_token(last_accepted_tok, base_pos, true)?;
+                    base_pos += 1;
+                    let next_tok = sampler.sample(&self.logits, &all_tokens);
+                    match emit_token(
+                        next_tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut generated_text,
+                        &mut all_tokens,
+                        &mut generated_tokens,
+                    ) {
+                        EmitStatus::Continue => last_accepted_tok = next_tok,
+                        EmitStatus::Stop(r) => {
+                            stop_reason = r;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                // 2a. Sync Draft KV-cache up through `all_tokens` (`0..=base_pos`, ending at `last_accepted_tok`).
+                draft.sync_prefix_and_logits(&all_tokens)?;
+
+                // 2b. Draft `k` candidate tokens quickly in VRAM/RAM.
+                let mut draft_ids: Vec<u32> = Vec::with_capacity(k);
+                let mut draft_probs: Vec<Vec<f32>> = if is_greedy {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(k)
+                };
+                let mut draft_history = all_tokens.clone();
+
+                for j in 0..k {
+                    let cand = if is_greedy {
+                        draft_sampler.sample(&draft.logits, &draft_history)
+                    } else {
+                        let q_dist = draft_sampler.probabilities(&draft.logits, &draft_history);
+                        let tok = draft_sampler.sample_from_probs(&q_dist);
+                        draft_probs.push(q_dist);
+                        tok
+                    };
+                    draft_ids.push(cand);
+                    draft_history.push(cand);
+
+                    if self.tokenizer.is_stop_token(cand) {
+                        break;
+                    }
+                    if j + 1 < k {
+                        draft.forward_token(cand, base_pos + 1 + j, true)?;
+                    }
+                }
+
+                let actual_k = draft_ids.len();
+                speculative_rounds += 1;
+                speculative_drafted += actual_k;
+
+                // 2c. Single-Pass Batched Target Verification: streams each NVMe layer ONCE for all `actual_k + 1` tokens!
+                let mut verify_batch = Vec::with_capacity(actual_k + 1);
+                verify_batch.push(last_accepted_tok);
+                verify_batch.extend_from_slice(&draft_ids);
+                let target_logits = self.forward_tokens_batch_all_logits(&verify_batch, base_pos)?;
+
+                // 2d. Lossless Acceptance / Rejection Sampling (mathematically identical to Target alone).
+                let mut accepted = 0usize;
+                let mut rejected_or_bonus_tok: Option<u32> = None;
+                let mut stopped = false;
+
+                for j in 0..actual_k {
+                    let cand = draft_ids[j];
+                    let accept = if is_greedy {
+                        let target_tok = sampler.sample(&target_logits[j], &all_tokens);
+                        if target_tok == cand {
+                            true
+                        } else {
+                            rejected_or_bonus_tok = Some(target_tok);
+                            false
+                        }
+                    } else {
+                        let p_dist = sampler.probabilities(&target_logits[j], &all_tokens);
+                        let q_dist = &draft_probs[j];
+                        let p_x = p_dist.get(cand as usize).copied().unwrap_or(0.0);
+                        let q_x = q_dist.get(cand as usize).copied().unwrap_or(0.0);
+                        if q_x <= 0.0 || sampler.next_uniform() * q_x <= p_x {
+                            true
+                        } else {
+                            // Sample from residual distribution norm(max(0, p - q)).
+                            let mut residual = vec![0.0f32; p_dist.len()];
+                            let mut res_sum = 0.0f32;
+                            for (r, (&pv, &qv)) in residual
+                                .iter_mut()
+                                .zip(p_dist.iter().zip(q_dist.iter()))
+                            {
+                                let d = (pv - qv).max(0.0);
+                                *r = d;
+                                res_sum += d;
+                            }
+                            let corrected = if res_sum > 1e-9 {
+                                sampler.sample_from_probs(&residual)
+                            } else {
+                                sampler.sample(&target_logits[j], &all_tokens)
+                            };
+                            rejected_or_bonus_tok = Some(corrected);
+                            false
+                        }
+                    };
+
+                    if accept {
+                        accepted += 1;
+                        speculative_accepted += 1;
+                        match emit_token(
+                            cand,
+                            &self.tokenizer,
+                            &mut decoder,
+                            &mut generated_text,
+                            &mut all_tokens,
+                            &mut generated_tokens,
+                        ) {
+                            EmitStatus::Continue => {}
+                            EmitStatus::Stop(r) => {
+                                stop_reason = r;
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                // If every drafted token was accepted (and we didn't hit stop/max_tokens), emit the BONUS token!
+                if !stopped && accepted == actual_k && rejected_or_bonus_tok.is_none() {
+                    let bonus = sampler.sample(&target_logits[actual_k], &all_tokens);
+                    rejected_or_bonus_tok = Some(bonus);
+                }
+
+                // 2e. Rewind Target & Draft KV-caches to exact verified boundary `base_pos + 1 + accepted`.
+                let valid_kv_len = base_pos + 1 + accepted;
+                self.kv_cache.truncate(valid_kv_len);
+                self.cached_tokens.truncate(valid_kv_len);
+                draft.kv_cache.truncate(valid_kv_len);
+                draft.cached_tokens.truncate(valid_kv_len);
+
+                if stopped {
+                    break;
+                }
+
+                if let Some(next_tok) = rejected_or_bonus_tok {
+                    match emit_token(
+                        next_tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut generated_text,
+                        &mut all_tokens,
+                        &mut generated_tokens,
+                    ) {
+                        EmitStatus::Continue => {
+                            base_pos = valid_kv_len;
+                            last_accepted_tok = next_tok;
+                        }
+                        EmitStatus::Stop(r) => {
+                            stop_reason = r;
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            Ok(())
+        })();
+
+        // Always restore `draft_runtime` even if an error occurred.
+        self.draft_runtime = Some(draft);
+        loop_res?;
+
+        let tail = decoder.flush();
+        if !tail.is_empty() {
+            generated_text.push_str(&tail);
+            let event = GeneratedToken {
+                id: all_tokens.last().copied().unwrap_or(0),
+                text: tail,
+                index: generated_tokens,
+            };
+            let _ = on_token(&event);
+        }
+
+        let decode_duration = decode_start.elapsed();
+        let total_duration = total_start.elapsed();
+        let io_after = self.total_nvme_bytes();
+        let (moe_hits_after, moe_misses_after) = self.moe_cache_counters();
+
+        Ok(GenerationStats {
+            text: generated_text,
+            prompt_tokens,
+            prefix_cache_tokens: prefix_reuse,
+            generated_tokens,
+            stop_reason,
+            prefill_duration,
+            decode_duration,
+            total_duration,
+            nvme_bytes_read: io_after.saturating_sub(io_before),
+            moe_cache_hits: moe_hits_after.saturating_sub(moe_hits_before),
+            moe_cache_misses: moe_misses_after.saturating_sub(moe_misses_before),
+            speculative_rounds,
+            speculative_drafted,
+            speculative_accepted,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1184,6 +1725,9 @@ impl CipanionRuntime {
             nvme_bytes_read: io_after.saturating_sub(io_before),
             moe_cache_hits: moe_hits_after.saturating_sub(moe_hits_before),
             moe_cache_misses: moe_misses_after.saturating_sub(moe_misses_before),
+            speculative_rounds: 0,
+            speculative_drafted: 0,
+            speculative_accepted: 0,
         })
     }
 

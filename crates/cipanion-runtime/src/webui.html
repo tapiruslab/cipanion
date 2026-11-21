@@ -415,6 +415,8 @@ body.is-desktop .main{height:100%;min-height:0}
         </div>
         <div class="kv-row"><span>Profile</span><span class="kv-val" id="statProfile">balanced</span></div>
         <div class="kv-row"><span>Vision</span><span class="kv-val" id="statVision">Text-only</span></div>
+        <div class="kv-row"><span>Speculative</span><span class="kv-val" id="statSpec">Off</span></div>
+        <div class="kv-row"><span>FlashAttention</span><span class="kv-val" id="statFlashAttn">Online-Softmax (0)</span></div>
         <div class="kv-row"><span data-i18n="kvUsage">Prefix KV-Cache</span><span class="kv-val" id="statKv">0 / 0</span></div>
         <div class="kv-row"><span data-i18n="kvMem">KV Memory</span><span class="kv-val" id="statKvMem">--</span></div>
         <div class="kv-row"><span data-i18n="nvmeRead">NVMe Streamed</span><span class="kv-val" id="statNvme">0.00 MiB</span></div>
@@ -575,11 +577,21 @@ body.is-desktop .main{height:100%;min-height:0}
 
       <!-- Load Custom Local File Path -->
       <div class="card">
-        <div class="card-title"><span data-i18n="customPathTitle">Load Any Local .GGUF File Path</span></div>
+        <div class="card-title"><span data-i18n="customPathTitle">Load Any Local .GGUF File Path</span><span class="badge">Single &amp; Multi-Shard Split GGUF</span></div>
         <div style="display:flex;gap:8px">
-          <input type="text" id="inCustomPath" style="flex:1;padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg-input)" placeholder="e.g. C:\models\Qwen2.5-3B-Instruct-Q4_K_M.gguf or /path/to/model.gguf">
+          <input type="text" id="inCustomPath" style="flex:1;padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg-input)" placeholder="e.g. C:\models\Llama-3.3-70B-Q4_K_M-00001-of-00002.gguf">
           <button class="btn desktop-only" id="btnBrowseGguf" title="Open native OS file picker">📂 Browse</button>
           <button class="btn btn-primary" id="btnLoadPath" data-i18n="loadBtn">Load Model</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+          <span style="font-size:11.5px;color:var(--text-muted);font-weight:600">⚡ Speculative Draft (3x–5x 70B Speedup):</span>
+          <select id="selDraftPath" style="flex:1;min-width:180px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);color:var(--text);font-size:12px">
+            <option value="">Off (Standard Autoregressive)</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)">
+            <span>K:</span>
+            <input type="number" id="inDraftK" min="1" max="16" value="5" style="width:48px;padding:5px 6px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);color:var(--text);font-size:12px">
+          </label>
         </div>
         <div id="hubStatusMsg" style="font-size:12px;color:var(--emerald);display:none"></div>
       </div>
@@ -1022,6 +1034,12 @@ body.is-desktop .main{height:100%;min-height:0}
       const visionReady = !!(loaded && d.model?.vision_ready);
       $("visionBadge").style.display = visionReady ? "inline-flex" : "none";
       $("statVision").textContent = visionReady ? (d.model.vision_projector || "SigLIP Ready") : "Text-only";
+      $("statSpec").textContent = (loaded && d.model?.speculative_active)
+        ? `⚡ ${d.model.draft_model || "Draft"} (K=${d.model.draft_tokens || 5})`
+        : "Off";
+      const faCalls = d.telemetry?.flash_attn_calls || 0;
+      const shardNote = (loaded && (d.model?.shards || 1) > 1) ? ` • ${d.model.shards} shards` : "";
+      $("statFlashAttn").textContent = `Online-Softmax (${faCalls})${shardNote}`;
       $("modeBadge").textContent = loaded ? (d.model.keep_layers_warm ? "Resident" : "Streaming") : "Standby";
       $("statProfile").textContent = d.profile || state.profile;
       updateVisionTip();
@@ -1142,6 +1160,15 @@ body.is-desktop .main{height:100%;min-height:0}
   function renderHubModal() {
     if (!hubData) return;
     const activePath = statusData?.model?.path || "";
+    const selDraft = $("selDraftPath");
+    if (selDraft) {
+      const prevVal = selDraft.value;
+      selDraft.innerHTML = `<option value="">Off (Standard Autoregressive)</option>` +
+        (hubData.local_models || []).map(m =>
+          `<option value="${esc(m.path)}">${esc(m.name)} (${fmtBytes(m.size_bytes)})</option>`
+        ).join("");
+      if (prevVal) selDraft.value = prevVal;
+    }
     const localEl = $("localModelsGrid");
     if (!hubData.local_models?.length) {
       localEl.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("noLocalModels"))}</div>`;
@@ -1231,15 +1258,26 @@ body.is-desktop .main{height:100%;min-height:0}
     msg.style.color = "var(--amber)";
     msg.textContent = `Loading ${path} (profile=${state.profile})...`;
     try {
+      const draftPath = $("selDraftPath")?.value?.trim() || "";
+      const draftK = Math.max(1, Math.min(16, Number($("inDraftK")?.value || 5)));
+      const payload = { path, profile: state.profile };
+      if (draftPath && draftPath !== path) {
+        payload.draft_path = draftPath;
+        payload.draft_tokens = draftK;
+      }
       const res = await fetch("/api/models/load", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, profile: state.profile })
+        body: JSON.stringify(payload)
       });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
       msg.style.color = "var(--emerald)";
-      msg.textContent = `Loaded ${d.model_id} (${d.strategy} • profile=${d.profile})`;
+      const extra = [
+        d.shard_count > 1 ? `${d.shard_count} shards` : "",
+        d.draft_model ? `⚡ Draft: ${d.draft_model}` : ""
+      ].filter(Boolean).join(" • ");
+      msg.textContent = `Loaded ${d.model_id} (${d.strategy} • profile=${d.profile}${extra ? " • " + extra : ""})`;
       await pollStatus();
       await fetchHubData();
       setTimeout(() => { $("hubModal").classList.remove("open"); msg.style.display = "none"; }, 650);

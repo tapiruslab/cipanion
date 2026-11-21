@@ -10,6 +10,7 @@ use cipanion_core::GgmlType;
 
 use crate::cuda::{CudaAccelerator, CudaMatmulTask};
 use crate::error::{ComputeError, Result};
+use crate::kv_cache::{KvCache, KvCachePrecision};
 use crate::quant::{
     QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
 };
@@ -78,6 +79,7 @@ impl Default for ComputeConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ComputeTelemetry {
     pub matvec_calls: u64,
+    pub flash_attn_calls: u64,
     pub total_flops: u64,
     pub total_matvec_duration: Duration,
 }
@@ -425,6 +427,7 @@ pub struct ComputeEngine {
     cuda: Option<CudaAccelerator>,
     vulkan: Option<VulkanAccelerator>,
     matvec_calls: AtomicU64,
+    flash_attn_calls: AtomicU64,
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
 }
@@ -471,6 +474,7 @@ impl ComputeEngine {
             cuda,
             vulkan,
             matvec_calls: AtomicU64::new(0),
+            flash_attn_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
         }
@@ -799,10 +803,78 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Executes Online-Softmax Tiled FlashAttention over `kv_cache` for query `q` at position `pos`.
+    ///
+    /// Dispatches to the NVIDIA CUDA PTX SRAM FlashAttention kernel (`cipanion_flash_attn_f32`)
+    /// when GPU acceleration is active on long `F32` contexts (`attend_len >= 128`, `head_dim <= 256`),
+    /// and otherwise runs multi-threaded CPU SIMD L1-tiled Online-Softmax FlashAttention (`Bc = 64`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_gqa(
+        &self,
+        kv_cache: &KvCache,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let cfg = kv_cache.config();
+        let attend_len = pos + 1;
+        let start_t = match sliding_window {
+            Some(w) if w > 0 => pos.saturating_sub(w - 1),
+            _ => 0,
+        };
+        let active_len = attend_len.saturating_sub(start_t);
+
+        if self.use_gpu
+            && logit_softcap.is_none()
+            && cfg.precision == KvCachePrecision::F32
+            && cfg.head_dim <= 256
+            && active_len >= 128
+            && let Some(cuda) = &self.cuda
+            && let (Some(k_bytes), Some(v_bytes)) = (
+                kv_cache.layer_k_bytes(layer_idx, attend_len),
+                kv_cache.layer_v_bytes(layer_idx, attend_len),
+            )
+            && cuda
+                .flash_attention_f32(
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    out,
+                )
+                .is_ok()
+        {
+            self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        kv_cache.compute_flash_attention_gqa(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            logit_softcap,
+            sliding_window,
+            self.num_threads,
+            out,
+        )?;
+        self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Snapshot of cumulative compute kernel telemetry.
     pub fn telemetry(&self) -> ComputeTelemetry {
         ComputeTelemetry {
             matvec_calls: self.matvec_calls.load(Ordering::Relaxed),
+            flash_attn_calls: self.flash_attn_calls.load(Ordering::Relaxed),
             total_flops: self.total_flops.load(Ordering::Relaxed),
             total_matvec_duration: Duration::from_nanos(
                 self.total_matvec_ns.load(Ordering::Relaxed),
@@ -813,6 +885,7 @@ impl ComputeEngine {
     /// Resets telemetry counters to zero.
     pub fn reset_telemetry(&self) {
         self.matvec_calls.store(0, Ordering::Relaxed);
+        self.flash_attn_calls.store(0, Ordering::Relaxed);
         self.total_flops.store(0, Ordering::Relaxed);
         self.total_matvec_ns.store(0, Ordering::Relaxed);
     }

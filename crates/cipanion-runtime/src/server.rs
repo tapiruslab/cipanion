@@ -2470,18 +2470,31 @@ fn handle_model_load(
     {
         cfg.mmproj_path = Some(std::path::PathBuf::from(mm.trim()));
     }
+    if let Some(draft) = json
+        .get("draft_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.draft_model_path = Some(std::path::PathBuf::from(draft.trim()));
+    }
+    if let Some(dt) = json.get("draft_tokens").and_then(JsonValue::as_u64) {
+        cfg.draft_tokens = (dt as usize).clamp(1, 16);
+    }
 
     match CipanionRuntime::open(path_str, cfg) {
         Ok(new_rt) => {
             let model_id = new_rt.model_id().to_owned();
             let strategy = new_rt.execution_plan().strategy.to_string();
             let vision_ready = new_rt.has_vision();
+            let shard_count = new_rt.shard_count();
+            let draft_id = new_rt.draft_model_id().unwrap_or("").to_owned();
             shared.install_runtime(new_rt)?;
             let resp = format!(
-                r#"{{"ok":true,"loaded":true,"model_id":{},"profile":{},"strategy":{},"vision_ready":{vision_ready}}}"#,
+                r#"{{"ok":true,"loaded":true,"model_id":{},"profile":{},"strategy":{},"vision_ready":{vision_ready},"shard_count":{shard_count},"draft_model":{}}}"#,
                 json_string(&model_id),
                 json_string(profile.as_str()),
                 json_string(&strategy),
+                json_string(&draft_id),
             );
             write_json_response(stream, 200, "OK", &resp)?;
         }
@@ -3058,9 +3071,13 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .vision_meta()
         .map(|v| format!("{} ({} • {}px)", v.name, v.kind.as_str(), v.image_size))
         .unwrap_or_default();
+    let shard_count = rt.shard_count();
+    let draft_active = rt.has_draft_model();
+    let draft_id = rt.draft_model_id().unwrap_or("");
+    let draft_tokens = rt.draft_tokens();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"vision_projector":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -3074,6 +3091,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         rt.keep_layers_warm(),
         rt.tied_embeddings(),
         json_string(&vision_proj),
+        json_string(draft_id),
         json_string(&plan.strategy.to_string()),
         vram_layers,
         ram_layers,
@@ -3094,6 +3112,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         cuda_json,
         vulkan_json,
         ct.matvec_calls,
+        ct.flash_attn_calls,
         st.total_bytes_read,
         st.layers_loaded,
         st.warm_hits,
@@ -3150,6 +3169,9 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
          # HELP cipanion_matvec_calls_total Total matrix-vector / GEMM kernel invocations.\n\
          # TYPE cipanion_matvec_calls_total counter\n\
          cipanion_matvec_calls_total {}\n\
+         # HELP cipanion_flash_attn_calls_total Total Online-Softmax FlashAttention invocations.\n\
+         # TYPE cipanion_flash_attn_calls_total counter\n\
+         cipanion_flash_attn_calls_total {}\n\
          # HELP cipanion_compute_gflops Cumulative effective compute throughput in GFLOP/s.\n\
          # TYPE cipanion_compute_gflops gauge\n\
          cipanion_compute_gflops {gflops:.2}\n\
@@ -3182,6 +3204,7 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
          cipanion_vram_cache_bytes {vram_bytes}\n",
         u8::from(generating),
         ct.matvec_calls,
+        ct.flash_attn_calls,
         rt.cached_token_count(),
         rt.max_seq_len(),
         rt.kv_cache_bytes(),

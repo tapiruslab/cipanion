@@ -7,7 +7,8 @@ pub use error::{CoreError, Result};
 pub use ggml::{GGML_MAX_DIMS, GgmlType};
 pub use gguf::{
     GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GgufHeader, GgufIndex, MetadataValue, MetadataValueType,
-    ParseOptions, TensorInfo,
+    ParseOptions, TensorInfo, discover_gguf_shards, is_secondary_gguf_shard,
+    parse_split_gguf_filename,
 };
 pub use layout::{
     LayerOffsetMap, LayerTensorRef, LayerTensorRole, ModelArchMeta, ModelLayout,
@@ -247,5 +248,64 @@ mod tests {
         assert_eq!(t.abs_offset + t.byte_size, b.buf.len() as u64);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parses_multi_shard_split_gguf_from_any_shard_and_merges_tensors() {
+        let dir = std::env::temp_dir().join(format!(
+            "cipanion_split_gguf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p1 = dir.join("Llama-70B-Q4-00001-of-00002.gguf");
+        let p2 = dir.join("Llama-70B-Q4-00002-of-00002.gguf");
+
+        let s_emb = GgmlType::F32.tensor_byte_size("token_embd.weight", &[32, 4]).unwrap();
+        let s_l0 = GgmlType::Q4_0.tensor_byte_size("blk.0.attn_q.weight", &[32, 4]).unwrap();
+        let s_l1 = GgmlType::Q4_0.tensor_byte_size("blk.1.attn_q.weight", &[32, 4]).unwrap();
+
+        // Shard 1: global metadata + token_embd + blk.0
+        let mut b1 = GgufBuilder::new(3, 2, 4);
+        b1.push_kv_str("general.architecture", "llama");
+        b1.push_kv_str("general.name", "Llama-70B-Split-Test");
+        b1.push_kv_u32("llama.block_count", 2);
+        b1.push_kv_u32("split.count", 2);
+        let off_l0 = s_emb.next_multiple_of(32);
+        b1.push_tensor("token_embd.weight", &[32, 4], GgmlType::F32, 0);
+        b1.push_tensor("blk.0.attn_q.weight", &[32, 4], GgmlType::Q4_0, off_l0);
+        b1.pad_to_alignment(32);
+        let d1_start = b1.buf.len();
+        b1.buf.resize(d1_start + (off_l0 + s_l0) as usize, 0x11);
+
+        // Shard 2: blk.1 tensor
+        let mut b2 = GgufBuilder::new(3, 1, 1);
+        b2.push_kv_u32("split.no", 1);
+        b2.push_tensor("blk.1.attn_q.weight", &[32, 4], GgmlType::Q4_0, 0);
+        b2.pad_to_alignment(32);
+        b2.buf.resize(b2.buf.len() + s_l1 as usize, 0x22);
+
+        std::fs::write(&p1, &b1.buf).unwrap();
+        std::fs::write(&p2, &b2.buf).unwrap();
+
+        assert!(!is_secondary_gguf_shard(&p1));
+        assert!(is_secondary_gguf_shard(&p2));
+
+        // Loading from shard 1 OR shard 2 must discover both shards and merge all 3 tensors!
+        for entry in [&p1, &p2] {
+            let idx = GgufIndex::from_file(entry, &ParseOptions::default()).unwrap();
+            assert!(idx.is_split());
+            assert_eq!(idx.shard_count(), 2);
+            assert_eq!(idx.tensors.len(), 3);
+            assert_eq!(idx.file_size, Some((b1.buf.len() + b2.buf.len()) as u64));
+            assert_eq!(idx.tensor("token_embd.weight").unwrap().shard_index, 0);
+            assert_eq!(idx.tensor("blk.0.attn_q.weight").unwrap().shard_index, 0);
+            assert_eq!(idx.tensor("blk.1.attn_q.weight").unwrap().shard_index, 1);
+
+            let layout = ModelLayout::from_gguf(&idx);
+            assert_eq!(layout.layers.len(), 2);
+            assert_eq!(layout.arch.model_name.as_deref(), Some("Llama-70B-Split-Test"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

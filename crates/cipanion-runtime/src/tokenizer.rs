@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cipanion_core::GgufIndex;
 
@@ -78,9 +78,14 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Lazily loads tokenizer tables from `path` using offsets indexed in `gguf`.
+    /// Lazily loads tokenizer tables from `path` (or shard 0 for multi-shard split GGUFs) using offsets indexed in `gguf`.
     pub fn from_gguf_file<P: AsRef<Path>>(path: P, gguf: &GgufIndex) -> Result<Self> {
-        let file = File::open(path)?;
+        let primary_path = gguf
+            .shard_paths
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| path.as_ref());
+        let file = File::open(primary_path)?;
         let mut reader = BufReader::new(file);
 
         let vocab = gguf

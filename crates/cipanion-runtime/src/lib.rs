@@ -1274,6 +1274,85 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[test]
+    fn speculative_decoding_is_bit_exact_and_cuts_nvme_streaming_io() {
+        let path = temp_gguf_path("speculative_nvme");
+        write_synthetic_model(&path, false, false);
+
+        // Force strict NVMe streaming mode (`ring_slots = 1`, `keep_layers_warm = false`)
+        // so every target forward pass streams layers from disk, mirroring 70B on 4GB VRAM.
+        let base_cfg = RuntimeConfig {
+            context_len: Some(64),
+            kv_precision: KvCachePrecision::F32,
+            num_threads: 1,
+            use_gpu: false,
+            ring_slots: Some(1),
+            io_workers: 1,
+            ..RuntimeConfig::default()
+        };
+        let mut baseline_rt = CipanionRuntime::open(&path, base_cfg.clone()).unwrap();
+        assert!(!baseline_rt.keep_layers_warm());
+
+        let params = GenerationParams {
+            max_tokens: 12,
+            sampling: SamplingParams::greedy(),
+            stop_sequences: Vec::new(),
+            add_bos: Some(true),
+            json_mode: false,
+        };
+        let base_stats = baseline_rt.generate("hello", &params, |_| true).unwrap();
+        assert_eq!(base_stats.speculative_rounds, 0);
+        assert!(base_stats.generated_tokens >= 6);
+
+        // Now run with Speculative Decoding (`draft_tokens = 4`) using the draft model in RAM
+        // verifying 5 positions per single batched NVMe pass!
+        let mut spec_cfg = base_cfg;
+        spec_cfg.draft_model_path = Some(path.clone());
+        spec_cfg.draft_tokens = 4;
+        let mut spec_rt = CipanionRuntime::open(&path, spec_cfg).unwrap();
+        assert!(spec_rt.has_draft_model());
+
+        let spec_stats = spec_rt.generate("hello", &params, |_| true).unwrap();
+
+        // 1. Lossless exactness: greedy output must be 100% identical to baseline!
+        assert_eq!(spec_stats.text, base_stats.text);
+        assert_eq!(spec_stats.generated_tokens, base_stats.generated_tokens);
+        // 2. Self-draft achieves 100% acceptance across speculative rounds.
+        assert!(spec_stats.speculative_rounds > 0);
+        assert_eq!(spec_stats.speculative_accepted, spec_stats.speculative_drafted);
+        assert!((spec_stats.speculative_acceptance_rate() - 1.0).abs() < 1e-6);
+        // 3. Single-pass batched NVMe verification drastically reduces disk bytes read!
+        assert!(
+            spec_stats.nvme_bytes_read < base_stats.nvme_bytes_read / 2,
+            "expected speculative NVMe bytes ({}) < half of baseline ({})",
+            spec_stats.nvme_bytes_read,
+            base_stats.nvme_bytes_read
+        );
+
+        // 4. Also verify stochastic temperature > 0 speculative rejection sampling runs cleanly.
+        let stoch_params = GenerationParams {
+            max_tokens: 8,
+            sampling: SamplingParams {
+                temperature: 0.8,
+                top_k: 4,
+                top_p: 0.95,
+                min_p: 0.0,
+                repeat_penalty: 1.05,
+                repeat_last_n: 16,
+                seed: 777,
+            },
+            stop_sequences: Vec::new(),
+            add_bos: Some(true),
+            json_mode: false,
+        };
+        spec_rt.clear_kv_cache();
+        let stoch_stats = spec_rt.generate("hello", &stoch_params, |_| true).unwrap();
+        assert!(stoch_stats.generated_tokens > 0);
+        assert!(stoch_stats.speculative_rounds > 0);
+
+        let _ = fs::remove_file(&path);
+    }
+
     fn encode_base64_for_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

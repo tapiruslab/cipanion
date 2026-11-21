@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
+use cipanion_core::{GgufIndex, ModelLayout, ParseOptions, is_secondary_gguf_shard};
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
 use crate::json::json_string;
@@ -551,8 +551,8 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("model.gguf")
                 .to_owned();
-            // Skip companion vision projector files from the standalone LLM list.
-            if is_mmproj_filename(&filename) {
+            // Skip companion vision projector files and secondary split GGUF shards (`-00002-of-...`).
+            if is_mmproj_filename(&filename) || is_secondary_gguf_shard(&path) {
                 continue;
             }
             let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -561,13 +561,14 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
             }
             seen_paths.push(canonical);
 
-            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let single_file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let path_str = path.to_string_lossy().into_owned();
             let mmproj = find_companion_mmproj(&path);
             let has_vision = mmproj.is_some();
             let mmproj_path = mmproj.map(|p| p.to_string_lossy().into_owned());
 
             if let Ok(index) = GgufIndex::from_file(&path, &ParseOptions::default()) {
+                let size_bytes = index.file_size.unwrap_or(single_file_bytes);
                 let layout = ModelLayout::from_gguf(&index);
                 if layout.arch.architecture.eq_ignore_ascii_case("clip") {
                     continue;
@@ -598,6 +599,7 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     lang_badge,
                 });
             } else {
+                let size_bytes = single_file_bytes;
                 let recommended_profile = recommend_profile(size_bytes, hw);
                 let lang_badge = infer_language_capability(&filename, "gguf", size_bytes);
                 out.push(LocalModelInfo {

@@ -1147,4 +1147,110 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn flash_attention_online_softmax_matches_naive_across_multiple_kv_tiles_and_cuda() {
+        // Sequence length 192 spans 3 full Bc=64 FlashAttention tiles; GQA 4 heads / 2 kv_heads, hd=64.
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let hd = 64usize;
+        let seq_len = 192usize;
+
+        let mut kv = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim: hd,
+            max_seq_len: seq_len,
+            precision: KvCachePrecision::F32,
+        })
+        .unwrap();
+
+        let mut all_k = Vec::with_capacity(seq_len);
+        let mut all_v = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let k = deterministic_f32_matrix(1, n_kv_heads * hd, 100 + t as u32);
+            let v = deterministic_f32_matrix(1, n_kv_heads * hd, 500 + t as u32);
+            kv.append(0, t, &k, &v).unwrap();
+            all_k.push(k);
+            all_v.push(v);
+        }
+        let q = deterministic_f32_matrix(1, n_heads * hd, 999);
+
+        // Compute exact naive full-sequence reference.
+        let pos = seq_len - 1;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut expected = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let kv_h = h / (n_heads / n_kv_heads);
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut scores = vec![0.0f32; seq_len];
+            for t in 0..seq_len {
+                let kh = &all_k[t][kv_h * hd..(kv_h + 1) * hd];
+                scores[t] = dot_f32(qh, kh) * scale;
+            }
+            softmax_inplace(&mut scores);
+            let out_h = &mut expected[h * hd..(h + 1) * hd];
+            for t in 0..seq_len {
+                let vh = &all_v[t][kv_h * hd..(kv_h + 1) * hd];
+                for d in 0..hd {
+                    out_h[d] += scores[t] * vh[d];
+                }
+            }
+        }
+
+        // 1. Verify CPU Multi-Threaded Online-Softmax Tiled FlashAttention (`Bc = 64`).
+        let mut out_cpu = vec![0.0f32; n_heads * hd];
+        kv.compute_flash_attention_gqa(0, pos, &q, n_heads, None, None, 2, &mut out_cpu)
+            .unwrap();
+        for (a, b) in expected.iter().zip(out_cpu.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "CPU FlashAttention mismatch: expected={a}, got={b}"
+            );
+        }
+
+        // 2. Verify Sliding Window Attention (w = 32) matches naive last-32-token reference.
+        let mut out_win = vec![0.0f32; n_heads * hd];
+        kv.compute_flash_attention_gqa(0, pos, &q, n_heads, None, Some(32), 1, &mut out_win)
+            .unwrap();
+        let mut expected_win = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let kv_h = h / (n_heads / n_kv_heads);
+            let qh = &q[h * hd..(h + 1) * hd];
+            let start_t = seq_len - 32;
+            let mut scores = vec![0.0f32; 32];
+            for j in 0..32 {
+                let kh = &all_k[start_t + j][kv_h * hd..(kv_h + 1) * hd];
+                scores[j] = dot_f32(qh, kh) * scale;
+            }
+            softmax_inplace(&mut scores);
+            let out_h = &mut expected_win[h * hd..(h + 1) * hd];
+            for j in 0..32 {
+                let vh = &all_v[start_t + j][kv_h * hd..(kv_h + 1) * hd];
+                for d in 0..hd {
+                    out_h[d] += scores[j] * vh[d];
+                }
+            }
+        }
+        for (a, b) in expected_win.iter().zip(out_win.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "Sliding-window FlashAttention mismatch: expected={a}, got={b}"
+            );
+        }
+
+        // 3. Verify ComputeEngine dispatch (includes live CUDA PTX `cipanion_flash_attn_f32` when GPU present!).
+        let engine = ComputeEngine::new(ComputeConfig::default());
+        let mut out_engine = vec![0.0f32; n_heads * hd];
+        engine
+            .flash_attention_gqa(&kv, 0, pos, &q, n_heads, None, None, &mut out_engine)
+            .unwrap();
+        assert_eq!(engine.telemetry().flash_attn_calls, 1);
+        for (a, b) in expected.iter().zip(out_engine.iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "Engine/CUDA FlashAttention mismatch: expected={a}, got={b}"
+            );
+        }
+    }
 }

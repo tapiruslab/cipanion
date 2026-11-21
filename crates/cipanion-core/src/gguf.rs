@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, Result};
 use crate::ggml::{GGML_MAX_DIMS, GgmlType};
@@ -193,16 +193,18 @@ impl MetadataValue {
     }
 }
 
-/// Zero-weight descriptor for a tensor stored inside a GGUF file.
+/// Zero-weight descriptor for a tensor stored inside a GGUF file (or multi-shard split GGUF).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorInfo {
     pub name: String,
     pub n_dims: u8,
     pub dims: [u64; GGML_MAX_DIMS],
     pub dtype: GgmlType,
-    /// Offset relative to `GgufIndex::tensor_data_offset`.
+    /// Zero-based shard index for multi-shard split GGUF files (`0` for single-file GGUFs).
+    pub shard_index: u16,
+    /// Offset relative to that shard's `tensor_data_offset`.
     pub rel_offset: u64,
-    /// Absolute byte offset from the start of the GGUF file on disk.
+    /// Absolute byte offset from the start of shard `shard_index` on disk.
     pub abs_offset: u64,
     /// Exact serialized size in bytes of this tensor on disk.
     pub byte_size: u64,
@@ -223,28 +225,164 @@ impl TensorInfo {
 }
 
 /// In-memory index of GGUF metadata and tensor byte offsets (zero weight bytes loaded).
+///
+/// Automatically supports both single-file `.gguf` and HuggingFace / llama.cpp multi-shard
+/// split GGUF files (`*-00001-of-0000N.gguf` .. `*-0000N-of-0000N.gguf`).
 #[derive(Debug, Clone)]
 pub struct GgufIndex {
     pub header: GgufHeader,
     pub alignment: u64,
-    /// Absolute file offset where the tensor data blob begins.
+    /// Absolute file offset where the tensor data blob begins in shard 0.
     pub tensor_data_offset: u64,
-    /// Total file size in bytes if known from the underlying file/stream.
+    /// Total file size in bytes across all shards if known from the underlying file/stream.
     pub file_size: Option<u64>,
+    /// Ordered shard paths on disk (length 1 for single-file GGUF, `N` for multi-shard split GGUF).
+    pub shard_paths: Vec<PathBuf>,
     pub metadata: BTreeMap<String, MetadataValue>,
     pub tensors: Vec<TensorInfo>,
     tensor_by_name: HashMap<String, usize>,
 }
 
+/// Parses a split GGUF filename matching `<prefix>-<idx>-of-<count>.gguf` (case-insensitive `.gguf`).
+///
+/// Returns `(prefix, 1_based_shard_no, total_shards, zero_pad_width)` when matched.
+pub fn parse_split_gguf_filename(path: &Path) -> Option<(String, u16, u16, usize)> {
+    let fname = path.file_name()?.to_str()?;
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let stem = &fname[..fname.len() - 5];
+    let (before_of, count_str) = stem.rsplit_once("-of-")?;
+    if count_str.is_empty() || !count_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if prefix.is_empty() || idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let shard_no = idx_str.parse::<u16>().ok()?;
+    let shard_count = count_str.parse::<u16>().ok()?;
+    if shard_count < 2 || shard_no == 0 || shard_no > shard_count {
+        return None;
+    }
+    let width = idx_str.len().max(count_str.len());
+    Some((prefix.to_owned(), shard_no, shard_count, width))
+}
+
+/// Returns `true` if `path` is a non-primary shard (`shard_no >= 2`) of a split GGUF model.
+pub fn is_secondary_gguf_shard(path: &Path) -> bool {
+    parse_split_gguf_filename(path).is_some_and(|(_, no, count, _)| count >= 2 && no > 1)
+}
+
+/// Discovers all ordered shard file paths (`1..=N`) for a split GGUF file, or returns `vec![path]`
+/// for a standard single-file GGUF.
+pub fn discover_gguf_shards(path: &Path) -> Vec<PathBuf> {
+    let Some((prefix, _no, count, width)) = parse_split_gguf_filename(path) else {
+        return vec![path.to_path_buf()];
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("gguf");
+    let mut shards = Vec::with_capacity(count as usize);
+    for idx in 1..=count {
+        let name = format!(
+            "{prefix}-{idx:0width$}-of-{count:0width$}.{ext}",
+            width = width
+        );
+        shards.push(parent.join(name));
+    }
+    shards
+}
+
 impl GgufIndex {
-    /// Parses only the header, metadata table, and tensor offset table from a GGUF file on disk.
+    /// Parses only the header, metadata table, and tensor offset table from a GGUF file (or any
+    /// shard of a multi-shard split GGUF) on disk.
     ///
     /// Tensor weights are never read or mapped into RAM.
     pub fn from_file<P: AsRef<Path>>(path: P, options: &ParseOptions) -> Result<Self> {
-        let file = File::open(path)?;
-        let file_size = file.metadata()?.len();
-        let mut reader = BufReader::with_capacity(HEADER_BUF_CAPACITY, file);
-        Self::from_reader(&mut reader, Some(file_size), options)
+        let shard_paths = discover_gguf_shards(path.as_ref());
+        let primary_path = &shard_paths[0];
+
+        let primary_file = File::open(primary_path)?;
+        let mut total_file_size = primary_file.metadata()?.len();
+        let mut reader = BufReader::with_capacity(HEADER_BUF_CAPACITY, primary_file);
+        let mut index = Self::from_reader(&mut reader, Some(total_file_size), options)?;
+
+        // Check if metadata declares a split count even when filename wasn't suffixed.
+        let meta_split_count = index.get_u32("split.count").unwrap_or(1) as usize;
+        if meta_split_count > 1 && shard_paths.len() < meta_split_count {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "GGUF metadata declares split.count={meta_split_count}, but only {} shard(s) were discovered from '{}'",
+                    shard_paths.len(),
+                    primary_path.display()
+                ),
+            )));
+        }
+
+        if shard_paths.len() > 1 {
+            for (shard_idx, shard_path) in shard_paths.iter().enumerate().skip(1) {
+                let shard_file = File::open(shard_path).map_err(|e| {
+                    CoreError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "failed to open GGUF shard {}/{} '{}': {e}",
+                            shard_idx + 1,
+                            shard_paths.len(),
+                            shard_path.display()
+                        ),
+                    ))
+                })?;
+                let shard_size = shard_file.metadata()?.len();
+                total_file_size = total_file_size.saturating_add(shard_size);
+
+                let mut shard_reader = BufReader::with_capacity(HEADER_BUF_CAPACITY, shard_file);
+                let shard_index =
+                    Self::from_reader(&mut shard_reader, Some(shard_size), options)?;
+
+                // Merge any metadata keys missing from shard 0 (shard 0 takes precedence).
+                for (k, v) in shard_index.metadata {
+                    index.metadata.entry(k).or_insert(v);
+                }
+
+                let shard_u16 = u16::try_from(shard_idx)
+                    .map_err(|_| CoreError::IntegerOverflow("GGUF shard index exceeds u16"))?;
+                for mut tensor in shard_index.tensors {
+                    tensor.shard_index = shard_u16;
+                    let new_idx = index.tensors.len();
+                    if index
+                        .tensor_by_name
+                        .insert(tensor.name.clone(), new_idx)
+                        .is_some()
+                    {
+                        return Err(CoreError::DuplicateTensorName(tensor.name));
+                    }
+                    index.tensors.push(tensor);
+                }
+            }
+
+            index.file_size = Some(total_file_size);
+            index.header.tensor_count = index.tensors.len() as u64;
+        }
+
+        index.shard_paths = shard_paths;
+        Ok(index)
+    }
+
+    /// Number of GGUF file shards backing this model (`1` for standard single-file GGUF).
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shard_paths.len().max(1)
+    }
+
+    /// Returns `true` if this model spans multiple split GGUF shards (`*-00001-of-0000N.gguf`).
+    #[inline]
+    pub fn is_split(&self) -> bool {
+        self.shard_paths.len() > 1
     }
 
     /// Parses a GGUF index from any `Read + Seek` stream.
@@ -311,6 +449,7 @@ impl GgufIndex {
                 n_dims,
                 dims,
                 dtype,
+                shard_index: 0,
                 rel_offset,
                 abs_offset: 0, // Resolved once `tensor_data_offset` is known.
                 byte_size,
@@ -348,6 +487,7 @@ impl GgufIndex {
             alignment,
             tensor_data_offset,
             file_size,
+            shard_paths: Vec::new(),
             metadata,
             tensors,
             tensor_by_name,
