@@ -527,7 +527,7 @@ button{cursor:pointer;border:none;background:none}
       profile: "balanced",
       activeId: id,
       chats: [{ id, title: "New Chat", messages: [] }],
-      params: { temperature: 0.7, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, max_tokens: 512, json_mode: false, system: "" }
+      params: { temperature: 0.3, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, max_tokens: 512, json_mode: false, system: "" }
     };
   }
   function saveState() {
@@ -1220,7 +1220,7 @@ button{cursor:pointer;border:none;background:none}
     btn.addEventListener("click", () => {
       const k = btn.dataset.preset;
       if (k === "precise") { state.params.temperature = 0.1; state.params.top_p = 0.85; state.params.json_mode = false; }
-      else if (k === "balanced") { state.params.temperature = 0.7; state.params.top_p = 0.9; state.params.json_mode = false; }
+      else if (k === "balanced") { state.params.temperature = 0.3; state.params.top_p = 0.9; state.params.json_mode = false; }
       else if (k === "creative") { state.params.temperature = 1.1; state.params.top_p = 0.95; state.params.json_mode = false; }
       else if (k === "json") { state.params.json_mode = !state.params.json_mode; if (state.params.json_mode) state.params.temperature = 0.2; }
       saveState(); syncControlsFromState();

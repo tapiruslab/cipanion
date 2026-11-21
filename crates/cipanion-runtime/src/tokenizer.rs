@@ -387,6 +387,9 @@ impl Tokenizer {
             }
             prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         } else if has_chatml {
+            if !messages.iter().any(|m| m.role == ChatRole::System) {
+                prompt.push_str("<|im_start|>system\nYou are a helpful, accurate assistant. Always reply clearly in English or Bahasa Melayu matching the user's language.<|im_end|>\n");
+            }
             for msg in messages {
                 let role = match msg.role {
                     ChatRole::System => "system",

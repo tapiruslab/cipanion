@@ -1044,8 +1044,11 @@ mod tests {
             let mut q4k_w = vec![0u8; k_rows * 144];
             for r in 0..k_rows {
                 let blk = &mut q4k_w[r * 144..(r + 1) * 144];
-                blk[0..2].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
-                blk[2..4].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                // Include subnormal IEEE-754 float16 scales (< 6.1e-5, raw u16 < 1024) as found in Qwen2.5 GGUFs.
+                let d_scale = if r % 2 == 0 { 0.05 } else { 2.5e-5 };
+                let dmin_scale = if r % 2 == 0 { 0.02 } else { 1.2e-5 };
+                blk[0..2].copy_from_slice(&f32_to_f16(d_scale).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(dmin_scale).to_le_bytes());
                 for (i, b) in blk[4..].iter_mut().enumerate() {
                     *b = ((r * 13 + i * 19 + 7) & 0xFF) as u8;
                 }

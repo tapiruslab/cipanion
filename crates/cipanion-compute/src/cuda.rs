@@ -180,10 +180,13 @@ L_q8_loop:
     and.b32 %d_sign, %d_u32, 32768;
     shl.b32 %d_sign, %d_sign, 16;
     and.b32 %d_em, %d_u32, 32767;
-    setp.eq.u32 %p_dz, %d_em, 0;
+    setp.lt.u32 %p_dz, %d_em, 1024;
     add.u32 %d_bits, %d_em, 114688;
     shl.b32 %d_bits, %d_bits, 13;
-    selp.b32 %d_bits, 0, %d_bits, %p_dz;
+    cvt.rn.f32.u32 %d, %d_em;
+    mul.f32 %d, %d, 0f33800000;
+    mov.b32 %d_lo, %d;
+    selp.b32 %d_bits, %d_lo, %d_bits, %p_dz;
     or.b32 %d_bits, %d_sign, %d_bits;
     mov.b32 %d, %d_bits;
 
@@ -296,10 +299,13 @@ L_q4_loop:
     and.b32 %d_sign, %d_u32, 32768;
     shl.b32 %d_sign, %d_sign, 16;
     and.b32 %d_em, %d_u32, 32767;
-    setp.eq.u32 %p_dz, %d_em, 0;
+    setp.lt.u32 %p_dz, %d_em, 1024;
     add.u32 %d_bits, %d_em, 114688;
     shl.b32 %d_bits, %d_bits, 13;
-    selp.b32 %d_bits, 0, %d_bits, %p_dz;
+    cvt.rn.f32.u32 %d, %d_em;
+    mul.f32 %d, %d, 0f33800000;
+    mov.b32 %d_lo, %d;
+    selp.b32 %d_bits, %d_lo, %d_bits, %p_dz;
     or.b32 %d_bits, %d_sign, %d_bits;
     mov.b32 %d, %d_bits;
 
@@ -414,10 +420,13 @@ L_q4k_blk_loop:
     and.b32 %d_sign, %d_u32, 32768;
     shl.b32 %d_sign, %d_sign, 16;
     and.b32 %d_em, %d_u32, 32767;
-    setp.eq.u32 %p_dz, %d_em, 0;
+    setp.lt.u32 %p_dz, %d_em, 1024;
     add.u32 %d_bits, %d_em, 114688;
     shl.b32 %d_bits, %d_bits, 13;
-    selp.b32 %d_bits, 0, %d_bits, %p_dz;
+    cvt.rn.f32.u32 %d, %d_em;
+    mul.f32 %d, %d, 0f33800000;
+    mov.b32 %d_lo, %d;
+    selp.b32 %d_bits, %d_lo, %d_bits, %p_dz;
     or.b32 %d_bits, %d_sign, %d_bits;
     mov.b32 %d, %d_bits;
 
@@ -429,10 +438,13 @@ L_q4k_blk_loop:
     and.b32 %d_sign, %d_u32, 32768;
     shl.b32 %d_sign, %d_sign, 16;
     and.b32 %d_em, %d_u32, 32767;
-    setp.eq.u32 %p_dmz, %d_em, 0;
+    setp.lt.u32 %p_dmz, %d_em, 1024;
     add.u32 %d_bits, %d_em, 114688;
     shl.b32 %d_bits, %d_bits, 13;
-    selp.b32 %d_bits, 0, %d_bits, %p_dmz;
+    cvt.rn.f32.u32 %dmin, %d_em;
+    mul.f32 %dmin, %dmin, 0f33800000;
+    mov.b32 %d_lo, %dmin;
+    selp.b32 %d_bits, %d_lo, %d_bits, %p_dmz;
     or.b32 %d_bits, %d_sign, %d_bits;
     mov.b32 %dmin, %d_bits;
 
@@ -648,10 +660,13 @@ L_q6k_blk_loop:
     and.b32 %d_sign, %d_u32, 32768;
     shl.b32 %d_sign, %d_sign, 16;
     and.b32 %d_em, %d_u32, 32767;
-    setp.eq.u32 %p_dz, %d_em, 0;
+    setp.lt.u32 %p_dz, %d_em, 1024;
     add.u32 %d_bits, %d_em, 114688;
     shl.b32 %d_bits, %d_bits, 13;
-    selp.b32 %d_bits, 0, %d_bits, %p_dz;
+    cvt.rn.f32.u32 %d, %d_em;
+    mul.f32 %d, %d, 0f33800000;
+    mov.b32 %d_lo, %d;
+    selp.b32 %d_bits, %d_lo, %d_bits, %p_dz;
     or.b32 %d_bits, %d_sign, %d_bits;
     mov.b32 %d, %d_bits;
 
@@ -819,7 +834,7 @@ struct CudaDriverFns {
 #[derive(Default)]
 struct DeviceWorkspace {
     stream: CUstream,
-    vram_cache: HashMap<(usize, usize), CUdeviceptr>,
+    vram_cache: HashMap<(usize, usize, u64), CUdeviceptr>,
     vram_cache_bytes: usize,
     vram_cache_budget: usize,
     vram_cache_hits: u64,
@@ -830,6 +845,25 @@ struct DeviceWorkspace {
     x_cap: usize,
     d_y: CUdeviceptr,
     y_cap: usize,
+}
+
+#[inline]
+fn weight_fingerprint(w: &[u8]) -> u64 {
+    let n = w.len();
+    if n < 8 {
+        return n as u64;
+    }
+    let read_u64 = |off: usize| -> u64 {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&w[off..off + 8]);
+        u64::from_le_bytes(buf)
+    };
+    let a = read_u64(0);
+    let b = read_u64(n / 2 - 4);
+    let c = read_u64(n - 8);
+    a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b.rotate_left(21).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ c.rotate_left(43)
 }
 
 /// Live NVIDIA CUDA Driver + PTX JIT GPU compute accelerator with Resident VRAM Weight Cache
@@ -1205,7 +1239,11 @@ impl CudaAccelerator {
             let w_bytes = weight_bytes.len();
             let x_bytes = std::mem::size_of_val(x);
             let y_bytes = std::mem::size_of_val(out);
-            let cache_key = (weight_bytes.as_ptr() as usize, w_bytes);
+            let cache_key = (
+                weight_bytes.as_ptr() as usize,
+                w_bytes,
+                weight_fingerprint(weight_bytes),
+            );
 
             let d_w = if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
                 ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
