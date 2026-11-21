@@ -1625,6 +1625,186 @@ L_fa_store:
     add.u32 %d, %d, 32;
     bra L_fa_store;
 }
+
+.visible .entry cipanion_flash_attn_f16(
+    .param .u64 param_q,
+    .param .u64 param_k,
+    .param .u64 param_v,
+    .param .u64 param_out,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_head_dim,
+    .param .u32 param_start_t,
+    .param .u32 param_attend_len,
+    .param .f32 param_scale
+)
+{
+    .shared .align 4 .f32 smem_q[256];
+    .shared .align 4 .f32 smem_o[256];
+
+    .reg .pred %p_oob, %p_d, %p_t, %p_norm, %p_lpos;
+    .reg .u32 %h, %lane, %n_heads, %n_kv_heads, %hd, %start_t, %attend_len;
+    .reg .u32 %kv_group, %kv_h, %d, %t, %pos_stride, %kv_off;
+    .reg .b16 %kh, %vh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %k_base, %v_base, %out_base;
+    .reg .u64 %sq_base, %so_base, %tmp64, %d_bytes, %d_hbytes, %h_off, %kv_bytes, %ptr;
+    .reg .f32 %scale, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %qv, %kv, %vv, %ov, %inv_l;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %k_base, [param_k];
+    ld.param.u64 %v_base, [param_v];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %hd, [param_head_dim];
+    ld.param.u32 %start_t, [param_start_t];
+    ld.param.u32 %attend_len, [param_attend_len];
+    ld.param.f32 %scale, [param_scale];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+    mul.lo.u32 %pos_stride, %n_kv_heads, %hd;
+
+    mov.u64 %sq_base, smem_q;
+    mov.u64 %so_base, smem_o;
+
+    cvt.u64.u32 %tmp64, %h;
+    cvt.u64.u32 %h_off, %hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+    add.u64 %out_base, %out_base, %h_off;
+
+    mov.u32 %d, %lane;
+L_fa16_init:
+    setp.lt.u32 %p_d, %d, %hd;
+    @!%p_d bra L_fa16_init_done;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %q_base, %d_bytes;
+    ld.global.f32 %qv, [%ptr];
+    add.u64 %ptr, %sq_base, %d_bytes;
+    st.shared.f32 [%ptr], %qv;
+    add.u64 %ptr, %so_base, %d_bytes;
+    st.shared.f32 [%ptr], 0f00000000;
+    add.u32 %d, %d, 32;
+    bra L_fa16_init;
+
+L_fa16_init_done:
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    mov.u32 %t, %start_t;
+
+L_fa16_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_fa16_finalize;
+
+    mul.lo.u32 %kv_off, %t, %pos_stride;
+    mad.lo.u32 %kv_off, %kv_h, %hd, %kv_off;
+    cvt.u64.u32 %kv_bytes, %kv_off;
+    shl.b64 %kv_bytes, %kv_bytes, 1;
+
+    mov.f32 %dot, 0f00000000;
+    mov.u32 %d, %lane;
+L_fa16_dot_loop:
+    setp.lt.u32 %p_d, %d, %hd;
+    @!%p_d bra L_fa16_dot_reduce;
+    cvt.u64.u32 %d_hbytes, %d;
+    shl.b64 %d_bytes, %d_hbytes, 2;
+    shl.b64 %d_hbytes, %d_hbytes, 1;
+    add.u64 %ptr, %sq_base, %d_bytes;
+    ld.shared.f32 %qv, [%ptr];
+    add.u64 %ptr, %k_base, %kv_bytes;
+    add.u64 %ptr, %ptr, %d_hbytes;
+    ld.global.b16 %kh, [%ptr];
+    cvt.f32.f16 %kv, %kh;
+    fma.rn.f32 %dot, %qv, %kv, %dot;
+    add.u32 %d, %d, 32;
+    bra L_fa16_dot_loop;
+
+L_fa16_dot_reduce:
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    mov.u32 %d, %lane;
+L_fa16_acc_loop:
+    setp.lt.u32 %p_d, %d, %hd;
+    @!%p_d bra L_fa16_next_t;
+    cvt.u64.u32 %d_hbytes, %d;
+    shl.b64 %d_bytes, %d_hbytes, 2;
+    shl.b64 %d_hbytes, %d_hbytes, 1;
+    add.u64 %ptr, %so_base, %d_bytes;
+    ld.shared.f32 %ov, [%ptr];
+    mul.f32 %ov, %ov, %alpha;
+    add.u64 %ptr, %v_base, %kv_bytes;
+    add.u64 %ptr, %ptr, %d_hbytes;
+    ld.global.b16 %vh, [%ptr];
+    cvt.f32.f16 %vv, %vh;
+    fma.rn.f32 %ov, %p_val, %vv, %ov;
+    add.u64 %ptr, %so_base, %d_bytes;
+    st.shared.f32 [%ptr], %ov;
+    add.u32 %d, %d, 32;
+    bra L_fa16_acc_loop;
+
+L_fa16_next_t:
+    add.u32 %t, %t, 1;
+    bra L_fa16_t_loop;
+
+L_fa16_finalize:
+    setp.gt.f32 %p_lpos, %l_i, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_i;
+
+    mov.u32 %d, %lane;
+L_fa16_store:
+    setp.lt.u32 %p_norm, %d, %hd;
+    @!%p_norm ret;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %so_base, %d_bytes;
+    ld.shared.f32 %ov, [%ptr];
+    mul.f32 %ov, %ov, %inv_l;
+    add.u64 %ptr, %out_base, %d_bytes;
+    st.global.f32 [%ptr], %ov;
+    add.u32 %d, %d, 32;
+    bra L_fa16_store;
+}
 "#,
     "\0"
 );
@@ -1718,6 +1898,7 @@ pub struct CudaAccelerator {
     fn_matvec_q5_k: CUfunction,
     fn_matvec_q6_k: CUfunction,
     fn_flash_attn_f32: CUfunction,
+    fn_flash_attn_f16: CUfunction,
     fns: CudaDriverFns,
     workspace: Mutex<DeviceWorkspace>,
 }
@@ -1917,6 +2098,7 @@ impl CudaAccelerator {
             let mut fn_matvec_q5_k: CUfunction = std::ptr::null_mut();
             let mut fn_matvec_q6_k: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_flash_attn_f16: CUfunction = std::ptr::null_mut();
 
             let rc = cu_module_get_function(
                 &mut fn_matvec_f32,
@@ -1998,6 +2180,14 @@ impl CudaAccelerator {
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuModuleGetFunction flash_attn_f32 failed: {rc}"));
             }
+            let rc = cu_module_get_function(
+                &mut fn_flash_attn_f16,
+                module,
+                b"cipanion_flash_attn_f16\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuModuleGetFunction flash_attn_f16 failed: {rc}"));
+            }
 
             let mut stream: CUstream = std::ptr::null_mut();
             let rc = cu_stream_create(&mut stream, 1); // CU_STREAM_NON_BLOCKING
@@ -2028,6 +2218,7 @@ impl CudaAccelerator {
                 fn_matvec_q5_k,
                 fn_matvec_q6_k,
                 fn_flash_attn_f32,
+                fn_flash_attn_f16,
                 fns: CudaDriverFns {
                     cu_ctx_set_current,
                     cu_mem_alloc,
@@ -2341,9 +2532,69 @@ impl CudaAccelerator {
         attend_len: usize,
         out: &mut [f32],
     ) -> Result<()> {
+        self.flash_attention_impl(
+            self.fn_flash_attn_f32,
+            4,
+            q,
+            k_layer_bytes,
+            v_layer_bytes,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            start_t,
+            attend_len,
+            out,
+        )
+    }
+
+    /// Executes FP16 Online-Softmax FlashAttention (`cipanion_flash_attn_f16`) directly on the NVIDIA GPU
+    /// using native hardware `cvt.f32.f16` + 2 KiB per-block shared SRAM (default Balanced / HPC KV precision).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_f16(
+        &self,
+        q: &[f32],
+        k_layer_bytes: &[u8],
+        v_layer_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_t: usize,
+        attend_len: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        self.flash_attention_impl(
+            self.fn_flash_attn_f16,
+            2,
+            q,
+            k_layer_bytes,
+            v_layer_bytes,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            start_t,
+            attend_len,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_impl(
+        &self,
+        func: CUfunction,
+        elem_bytes: usize,
+        q: &[f32],
+        k_layer_bytes: &[u8],
+        v_layer_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_t: usize,
+        attend_len: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
         if head_dim == 0 || head_dim > 256 || n_heads == 0 || n_kv_heads == 0 || attend_len == 0 {
             return Err(ComputeError::InvalidConfig(
-                "CudaAccelerator::flash_attention_f32 invalid dimensions",
+                "CudaAccelerator::flash_attention invalid dimensions",
             ));
         }
         let q_bytes = std::mem::size_of_val(q);
@@ -2353,14 +2604,14 @@ impl CudaAccelerator {
         let expected_kv = attend_len
             .saturating_mul(n_kv_heads)
             .saturating_mul(head_dim)
-            .saturating_mul(4);
+            .saturating_mul(elem_bytes);
         if q.len() != n_heads * head_dim
             || out.len() != n_heads * head_dim
             || k_bytes < expected_kv
             || v_bytes < expected_kv
         {
             return Err(ComputeError::InvalidConfig(
-                "CudaAccelerator::flash_attention_f32 buffer size mismatch",
+                "CudaAccelerator::flash_attention buffer size mismatch",
             ));
         }
 
@@ -2474,7 +2725,7 @@ impl CudaAccelerator {
             ];
 
             let rc = (self.fns.cu_launch_kernel)(
-                self.fn_flash_attn_f32,
+                func,
                 n_heads as u32,
                 1,
                 1,

@@ -1249,7 +1249,31 @@ mod tests {
         for (a, b) in expected.iter().zip(out_engine.iter()) {
             assert!(
                 (a - b).abs() < 1e-3,
-                "Engine/CUDA FlashAttention mismatch: expected={a}, got={b}"
+                "Engine/CUDA FlashAttention F32 mismatch: expected={a}, got={b}"
+            );
+        }
+
+        // 4. Verify F16 KV-cache (default Balanced/HPC profile) through ComputeEngine + CUDA PTX `cipanion_flash_attn_f16`!
+        let mut kv_f16 = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim: hd,
+            max_seq_len: seq_len,
+            precision: KvCachePrecision::F16,
+        })
+        .unwrap();
+        for t in 0..seq_len {
+            kv_f16.append(0, t, &all_k[t], &all_v[t]).unwrap();
+        }
+        let mut out_f16 = vec![0.0f32; n_heads * hd];
+        engine
+            .flash_attention_gqa(&kv_f16, 0, pos, &q, n_heads, None, None, &mut out_f16)
+            .unwrap();
+        assert_eq!(engine.telemetry().flash_attn_calls, 2);
+        for (a, b) in expected.iter().zip(out_f16.iter()) {
+            assert!(
+                (a - b).abs() < 5e-3,
+                "Engine/CUDA FlashAttention F16 mismatch: expected={a}, got={b}"
             );
         }
     }

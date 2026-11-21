@@ -830,7 +830,7 @@ impl ComputeEngine {
 
         if self.use_gpu
             && logit_softcap.is_none()
-            && cfg.precision == KvCachePrecision::F32
+            && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
             && cfg.head_dim <= 256
             && active_len >= 128
             && let Some(cuda) = &self.cuda
@@ -838,8 +838,9 @@ impl ComputeEngine {
                 kv_cache.layer_k_bytes(layer_idx, attend_len),
                 kv_cache.layer_v_bytes(layer_idx, attend_len),
             )
-            && cuda
-                .flash_attention_f32(
+        {
+            let gpu_res = match cfg.precision {
+                KvCachePrecision::F32 => cuda.flash_attention_f32(
                     q,
                     k_bytes,
                     v_bytes,
@@ -849,11 +850,24 @@ impl ComputeEngine {
                     start_t,
                     attend_len,
                     out,
-                )
-                .is_ok()
-        {
-            self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+                ),
+                KvCachePrecision::F16 => cuda.flash_attention_f16(
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    out,
+                ),
+                KvCachePrecision::Q8_0 => unreachable!(),
+            };
+            if gpu_res.is_ok() {
+                self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
         }
 
         kv_cache.compute_flash_attention_gqa(
