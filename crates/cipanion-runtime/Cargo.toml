@@ -1,0 +1,14 @@
+[package]
+name = "cipanion-runtime"
+description = "End-to-end GGUF tokenizer, sampler, streaming inference orchestrator, and OpenAI-compatible HTTP server for Cipanion"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cipanion-core.workspace = true
+cipanion-scheduler.workspace = true
+cipanion-io-streamer.workspace = true
+cipanion-compute.workspace = true

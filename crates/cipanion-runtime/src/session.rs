@@ -1,0 +1,694 @@
+//! End-to-end streaming inference session wiring GGUF index, 3-tier scheduler, NVMe prefetcher,
+//! MoE expert store, CPU SIMD compute engine, KV-cache, tokenizer, and sampler.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cipanion_compute::{
+    ComputeConfig, ComputeEngine, GgmlType, KvCache, KvCacheConfig, KvCachePrecision,
+    TransformerScratch, dequantize_embedding_row, forward_layer, forward_lm_head,
+};
+use cipanion_core::{GgufIndex, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo};
+use cipanion_io_streamer::{
+    AccessPattern, GgufFileReader, LayerPrefetcher, LayerReadFilter, MoeExpertStore,
+    PrefetchConfig, StreamTelemetry,
+};
+use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
+
+use crate::error::{Result, RuntimeError};
+use crate::sampler::{Sampler, SamplingParams};
+use crate::tokenizer::{ChatMessage, Tokenizer, Utf8StreamDecoder};
+
+/// Configuration for initializing a [`CipanionRuntime`] inference engine.
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    /// Active context length (KV-cache capacity). `None` chooses `min(model_ctx, 4096)`.
+    pub context_len: Option<usize>,
+    /// KV-cache storage precision (`F16` default halves memory vs `F32`; `Q8_0` quarters it).
+    pub kv_precision: KvCachePrecision,
+    /// CPU compute worker thread count (`0` = auto-detect logical cores).
+    pub num_threads: usize,
+    /// Optional override for staging ring buffer slots (`None` follows [`ExecutionPlan`]).
+    pub ring_slots: Option<usize>,
+    /// Background NVMe I/O worker threads (clamped to `1..=8`).
+    pub io_workers: usize,
+    /// Optional override for MoE LRU expert cache RAM budget in bytes.
+    pub moe_cache_bytes: Option<u64>,
+    /// Evict cold OS page cache slices after streaming layers when not keeping layers warm.
+    pub evict_os_page_cache: bool,
+    /// Scheduler configuration (optional VRAM/RAM overrides).
+    pub scheduler: SchedulerConfig,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            context_len: None,
+            kv_precision: KvCachePrecision::F16,
+            num_threads: 0,
+            ring_slots: None,
+            io_workers: 2,
+            moe_cache_bytes: None,
+            evict_os_page_cache: true,
+            scheduler: SchedulerConfig::default(),
+        }
+    }
+}
+
+/// Parameters controlling a single text generation request.
+#[derive(Debug, Clone)]
+pub struct GenerationParams {
+    pub max_tokens: usize,
+    pub sampling: SamplingParams,
+    pub stop_sequences: Vec<String>,
+    /// Override whether BOS token is prepended (`None` uses tokenizer default).
+    pub add_bos: Option<bool>,
+}
+
+impl Default for GenerationParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 128,
+            sampling: SamplingParams::default(),
+            stop_sequences: Vec::new(),
+            add_bos: None,
+        }
+    }
+}
+
+/// Reason why autoregressive generation terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    EndOfSequence,
+    MaxTokens,
+    StopSequence,
+    ContextLimit,
+    Cancelled,
+}
+
+impl StopReason {
+    /// OpenAI API `finish_reason` string.
+    pub fn as_openai_reason(self) -> &'static str {
+        match self {
+            Self::EndOfSequence | Self::StopSequence | Self::Cancelled => "stop",
+            Self::MaxTokens | Self::ContextLimit => "length",
+        }
+    }
+}
+
+/// Incremental token event delivered to streaming callbacks.
+#[derive(Debug, Clone)]
+pub struct GeneratedToken {
+    pub id: u32,
+    pub text: String,
+    pub index: usize,
+}
+
+/// End-to-end performance and I/O telemetry for one generation call.
+#[derive(Debug, Clone)]
+pub struct GenerationStats {
+    pub text: String,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub stop_reason: StopReason,
+    pub prefill_duration: Duration,
+    pub decode_duration: Duration,
+    pub total_duration: Duration,
+    pub nvme_bytes_read: u64,
+    pub moe_cache_hits: u64,
+    pub moe_cache_misses: u64,
+}
+
+impl GenerationStats {
+    pub fn prefill_tok_per_sec(&self) -> f64 {
+        let secs = self.prefill_duration.as_secs_f64();
+        if secs <= 0.0 {
+            0.0
+        } else {
+            self.prompt_tokens as f64 / secs
+        }
+    }
+
+    pub fn decode_tok_per_sec(&self) -> f64 {
+        let secs = self.decode_duration.as_secs_f64();
+        if secs <= 0.0 {
+            0.0
+        } else {
+            self.generated_tokens as f64 / secs
+        }
+    }
+}
+
+struct GlobalWeights {
+    token_embd_bytes: Vec<u8>,
+    token_embd_type: GgmlType,
+    output_norm_bytes: Vec<u8>,
+    output_norm_type: GgmlType,
+    /// `None` indicates weight tying (`output.weight` shares `token_embd.weight`).
+    output_bytes: Option<Vec<u8>>,
+    output_type: GgmlType,
+    vocab_size: usize,
+    hidden_dim: usize,
+    tied_embeddings: bool,
+}
+
+impl GlobalWeights {
+    fn lm_head_bytes(&self) -> &[u8] {
+        self.output_bytes
+            .as_deref()
+            .unwrap_or(self.token_embd_bytes.as_slice())
+    }
+}
+
+/// Complete end-to-end Cipanion inference runtime for dense and MoE GGUF models.
+pub struct CipanionRuntime {
+    model_path: PathBuf,
+    model_id: String,
+    index: Arc<GgufIndex>,
+    layout: Arc<ModelLayout>,
+    hardware: HardwareProfile,
+    plan: ExecutionPlan,
+    tokenizer: Tokenizer,
+    globals: GlobalWeights,
+    layer_ids: Vec<u32>,
+    keep_layers_warm: bool,
+    prefetcher: LayerPrefetcher,
+    moe_store: Option<MoeExpertStore>,
+    engine: ComputeEngine,
+    kv_cache: KvCache,
+    scratch: TransformerScratch,
+    hidden: Vec<f32>,
+    logits: Vec<f32>,
+    max_seq_len: usize,
+}
+
+impl CipanionRuntime {
+    /// Opens a GGUF model, auto-profiles host hardware, plans 3-tier memory placement,
+    /// loads tokenizer & global tensors, and initializes async NVMe/MoE streamers.
+    pub fn open<P: AsRef<Path>>(path: P, config: RuntimeConfig) -> Result<Self> {
+        let model_path = path.as_ref().to_path_buf();
+        let index = Arc::new(GgufIndex::from_file(&model_path, &ParseOptions::default())?);
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        if layout.layers.is_empty() {
+            return Err(RuntimeError::InvalidConfig(
+                "GGUF file contains no Transformer blocks (`blk.{i}.*`)",
+            ));
+        }
+
+        let arch = &layout.arch;
+        let hidden_dim = arch
+            .embedding_length
+            .ok_or(RuntimeError::InvalidConfig(
+                "GGUF missing `{arch}.embedding_length`",
+            ))? as usize;
+        let n_heads = arch
+            .head_count
+            .ok_or(RuntimeError::InvalidConfig(
+                "GGUF missing `{arch}.attention.head_count`",
+            ))? as usize;
+        let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
+        if n_heads == 0 || hidden_dim % n_heads != 0 {
+            return Err(RuntimeError::InvalidConfig(
+                "embedding_length must be divisible by head_count",
+            ));
+        }
+        let head_dim = hidden_dim / n_heads;
+
+        let model_ctx = arch.context_length.unwrap_or(4096) as usize;
+        let max_seq_len = config
+            .context_len
+            .unwrap_or_else(|| model_ctx.min(4096))
+            .clamp(1, model_ctx.max(1));
+
+        let mut sched_cfg = config.scheduler.clone();
+        sched_cfg.kv_cache_context_len = Some(max_seq_len as u32);
+        let hardware = HardwareProfile::detect();
+        let plan = plan_execution(&layout, &hardware, &sched_cfg);
+
+        // Load global tensors (`token_embd.weight`, `output_norm.weight`, optional `output.weight`).
+        let reader = GgufFileReader::open(&model_path, AccessPattern::Sequential)?;
+        let globals = load_global_weights(&reader, &index, hidden_dim)?;
+
+        // Load tokenizer from GGUF metadata (or fallback if absent in minimal/synthetic models).
+        let tokenizer = match Tokenizer::from_gguf_file(&model_path, &index) {
+            Ok(tok) => tok,
+            Err(_) => Tokenizer::fallback(globals.vocab_size)?,
+        };
+
+        let layer_ids: Vec<u32> = layout.layers.iter().map(|l| l.layer_index).collect();
+        let has_moe_layers = layout.layers.iter().any(|l| l.has_moe_experts());
+
+        let effective_ring_slots = match config.ring_slots {
+            Some(s) => s.max(1),
+            None if plan.vram_ring_slots == 0 => layer_ids.len().max(1),
+            None => plan.vram_ring_slots.max(2),
+        };
+        let keep_layers_warm = effective_ring_slots >= layer_ids.len();
+
+        let prefetch_cfg = PrefetchConfig {
+            ring_slots: effective_ring_slots,
+            io_workers: config.io_workers.clamp(1, 8),
+            evict_os_page_cache: config.evict_os_page_cache && !keep_layers_warm,
+            read_filter: if has_moe_layers {
+                LayerReadFilter::NonExpertOnly
+            } else {
+                LayerReadFilter::All
+            },
+            ..PrefetchConfig::default()
+        };
+        let prefetcher = LayerPrefetcher::open(&model_path, &index, &layout, prefetch_cfg)?;
+
+        let moe_store = if has_moe_layers {
+            let default_budget = if plan.moe_cache_budget_bytes > 0 {
+                plan.moe_cache_budget_bytes
+            } else {
+                256 * 1024 * 1024
+            };
+            let budget = config.moe_cache_bytes.unwrap_or(default_budget);
+            Some(MoeExpertStore::open(
+                &model_path,
+                Arc::clone(&index),
+                Arc::clone(&layout),
+                budget,
+            )?)
+        } else {
+            None
+        };
+
+        let engine = ComputeEngine::new(ComputeConfig {
+            num_threads: config.num_threads,
+            ..ComputeConfig::default()
+        });
+
+        let kv_cache = KvCache::new(KvCacheConfig {
+            n_layers: layer_ids.len(),
+            n_kv_heads,
+            head_dim,
+            max_seq_len,
+            precision: config.kv_precision,
+        })?;
+
+        let vocab_size = globals.vocab_size;
+        let scratch = TransformerScratch::for_arch(arch, max_seq_len);
+        let model_id = arch
+            .model_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cipanion-model")
+                    .to_owned()
+            });
+
+        Ok(Self {
+            model_path,
+            model_id,
+            index,
+            layout,
+            hardware,
+            plan,
+            tokenizer,
+            globals,
+            layer_ids,
+            keep_layers_warm,
+            prefetcher,
+            moe_store,
+            engine,
+            kv_cache,
+            scratch,
+            hidden: vec![0.0; hidden_dim],
+            logits: vec![0.0; vocab_size],
+            max_seq_len,
+        })
+    }
+
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn arch(&self) -> &ModelArchMeta {
+        &self.layout.arch
+    }
+
+    pub fn hardware(&self) -> &HardwareProfile {
+        &self.hardware
+    }
+
+    pub fn execution_plan(&self) -> &ExecutionPlan {
+        &self.plan
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    pub fn compute_engine(&self) -> &ComputeEngine {
+        &self.engine
+    }
+
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.kv_cache.memory_bytes()
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn tied_embeddings(&self) -> bool {
+        self.globals.tied_embeddings
+    }
+
+    pub fn keep_layers_warm(&self) -> bool {
+        self.keep_layers_warm
+    }
+
+    pub fn stream_telemetry(&self) -> StreamTelemetry {
+        self.prefetcher.telemetry()
+    }
+
+    /// Runs one forward pass for `token_id` at sequence position `pos`.
+    ///
+    /// When `compute_logits` is `false` (intermediate prompt prefill tokens), skips the final
+    /// `output.weight` projection while still populating every layer's KV-cache.
+    pub fn forward_token(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
+        let clamped_id = if (token_id as usize) < self.globals.vocab_size {
+            token_id as usize
+        } else {
+            0
+        };
+
+        dequantize_embedding_row(
+            &self.globals.token_embd_bytes,
+            self.globals.token_embd_type,
+            self.globals.hidden_dim,
+            clamped_id,
+            &mut self.hidden,
+        )?;
+
+        if let Some(&first_layer) = self.layer_ids.first() {
+            let _ = self.prefetcher.prefetch_layer(first_layer)?;
+        }
+
+        let arch = &self.layout.arch;
+        let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+
+        for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+            let loaded = self.prefetcher.take_layer(layer_id)?;
+            if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                let _ = self.prefetcher.prefetch_layer(next_id)?;
+            }
+
+            let res = forward_layer(
+                &self.engine,
+                &self.index,
+                arch,
+                &loaded,
+                pos,
+                &mut self.hidden,
+                &mut self.kv_cache,
+                self.moe_store.as_mut(),
+                &mut self.scratch,
+            );
+            let release_res = self.prefetcher.release_layer(loaded, self.keep_layers_warm);
+            res?;
+            release_res?;
+        }
+
+        if compute_logits {
+            forward_lm_head(
+                &self.engine,
+                &self.hidden,
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                self.globals.vocab_size,
+                eps,
+                &mut self.scratch,
+                &mut self.logits,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Generates text from a raw `prompt`, invoking `on_token` for every emitted piece.
+    ///
+    /// Return `false` from `on_token` to cancel generation early (e.g., client disconnect).
+    pub fn generate<F>(
+        &mut self,
+        prompt: &str,
+        params: &GenerationParams,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let mut prompt_tokens = self.tokenizer.encode(prompt, params.add_bos);
+        if prompt_tokens.is_empty() {
+            prompt_tokens.push(self.tokenizer.bos_token_id().unwrap_or(0));
+        }
+        self.generate_from_tokens(&prompt_tokens, params, on_token)
+    }
+
+    /// Formats OpenAI-style chat messages using the model's template and runs generation.
+    pub fn generate_chat<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        params: &GenerationParams,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let prompt = self
+            .tokenizer
+            .format_chat_prompt(&self.layout.arch.architecture, messages);
+        self.generate(&prompt, params, on_token)
+    }
+
+    /// Generates autoregressive tokens starting from pre-tokenized `prompt_tokens`.
+    pub fn generate_from_tokens<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        params: &GenerationParams,
+        mut on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let total_start = Instant::now();
+        let io_before = self.total_nvme_bytes();
+        let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
+
+        self.kv_cache.clear();
+
+        // Keep the tail of the prompt if it exceeds max_seq_len.
+        let prompt_slice = if prompt_tokens.len() > self.max_seq_len {
+            &prompt_tokens[prompt_tokens.len() - self.max_seq_len..]
+        } else {
+            prompt_tokens
+        };
+        if prompt_slice.is_empty() {
+            return Err(RuntimeError::InvalidConfig(
+                "prompt token sequence cannot be empty",
+            ));
+        }
+
+        // 1. Prompt prefill (skip LM head for all but the last prompt token).
+        let prefill_start = Instant::now();
+        for (pos, &tok) in prompt_slice.iter().enumerate() {
+            let is_last = pos + 1 == prompt_slice.len();
+            self.forward_token(tok, pos, is_last)?;
+        }
+        let prefill_duration = prefill_start.elapsed();
+
+        // 2. Autoregressive decode loop.
+        let decode_start = Instant::now();
+        let mut sampler = Sampler::new(params.sampling);
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut all_tokens: Vec<u32> = prompt_slice.to_vec();
+        let mut generated_text = String::new();
+        let mut generated_tokens = 0usize;
+        let mut pos = prompt_slice.len();
+        let mut stop_reason = StopReason::MaxTokens;
+
+        while generated_tokens < params.max_tokens {
+            if pos >= self.max_seq_len {
+                stop_reason = StopReason::ContextLimit;
+                break;
+            }
+
+            let next_tok = sampler.sample(&self.logits, &all_tokens);
+            if self.tokenizer.is_stop_token(next_tok) {
+                stop_reason = StopReason::EndOfSequence;
+                break;
+            }
+
+            let raw_bytes = self.tokenizer.token_to_bytes(next_tok, true);
+            let mut delta = decoder.push_bytes(&raw_bytes);
+
+            let mut matched_stop = false;
+            if !params.stop_sequences.is_empty() && !delta.is_empty() {
+                let candidate = format!("{generated_text}{delta}");
+                for stop in &params.stop_sequences {
+                    if !stop.is_empty() && candidate.ends_with(stop.as_str()) {
+                        let keep_len = candidate.len().saturating_sub(stop.len());
+                        let trimmed_delta = if keep_len >= generated_text.len() {
+                            candidate[generated_text.len()..keep_len].to_owned()
+                        } else {
+                            String::new()
+                        };
+                        delta = trimmed_delta;
+                        matched_stop = true;
+                        break;
+                    }
+                }
+            }
+
+            generated_text.push_str(&delta);
+            all_tokens.push(next_tok);
+            let token_index = generated_tokens;
+            generated_tokens += 1;
+
+            if !delta.is_empty() {
+                let event = GeneratedToken {
+                    id: next_tok,
+                    text: delta,
+                    index: token_index,
+                };
+                if !on_token(&event) {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+            }
+
+            if matched_stop {
+                stop_reason = StopReason::StopSequence;
+                break;
+            }
+
+            if generated_tokens >= params.max_tokens {
+                stop_reason = StopReason::MaxTokens;
+                break;
+            }
+            if pos >= self.max_seq_len {
+                stop_reason = StopReason::ContextLimit;
+                break;
+            }
+
+            self.forward_token(next_tok, pos, true)?;
+            pos += 1;
+        }
+
+        let tail = decoder.flush();
+        if !tail.is_empty() {
+            generated_text.push_str(&tail);
+            let event = GeneratedToken {
+                id: all_tokens.last().copied().unwrap_or(0),
+                text: tail,
+                index: generated_tokens,
+            };
+            let _ = on_token(&event);
+        }
+
+        let decode_duration = decode_start.elapsed();
+        let total_duration = total_start.elapsed();
+        let io_after = self.total_nvme_bytes();
+        let (moe_hits_after, moe_misses_after) = self.moe_cache_counters();
+
+        Ok(GenerationStats {
+            text: generated_text,
+            prompt_tokens: prompt_slice.len(),
+            generated_tokens,
+            stop_reason,
+            prefill_duration,
+            decode_duration,
+            total_duration,
+            nvme_bytes_read: io_after.saturating_sub(io_before),
+            moe_cache_hits: moe_hits_after.saturating_sub(moe_hits_before),
+            moe_cache_misses: moe_misses_after.saturating_sub(moe_misses_before),
+        })
+    }
+
+    fn total_nvme_bytes(&self) -> u64 {
+        let layer_bytes = self.prefetcher.telemetry().total_bytes_read;
+        let moe_bytes = self
+            .moe_store
+            .as_ref()
+            .map_or(0, |s| s.io_stats().bytes_read_from_disk);
+        layer_bytes.saturating_add(moe_bytes)
+    }
+
+    fn moe_cache_counters(&self) -> (u64, u64) {
+        self.moe_store.as_ref().map_or((0, 0), |s| {
+            let stats = s.io_stats();
+            (stats.cache_hits, stats.disk_reads)
+        })
+    }
+}
+
+fn load_global_weights(
+    reader: &GgufFileReader,
+    index: &GgufIndex,
+    expected_hidden: usize,
+) -> Result<GlobalWeights> {
+    let embd_t = index
+        .tensor("token_embd.weight")
+        .ok_or(RuntimeError::MissingTensor("token_embd.weight"))?;
+    let embd_shape = embd_t.shape();
+    if embd_shape.len() < 2 {
+        return Err(RuntimeError::InvalidConfig(
+            "token_embd.weight must be a 2D tensor [hidden_dim, vocab_size]",
+        ));
+    }
+    let hidden_dim = embd_shape[0] as usize;
+    let vocab_size = embd_shape[1] as usize;
+    if hidden_dim != expected_hidden {
+        return Err(RuntimeError::InvalidConfig(
+            "token_embd.weight dimension 0 does not match embedding_length",
+        ));
+    }
+    let token_embd_bytes = read_tensor_vec(reader, embd_t)?;
+
+    let norm_t = index
+        .tensor("output_norm.weight")
+        .ok_or(RuntimeError::MissingTensor("output_norm.weight"))?;
+    let output_norm_bytes = read_tensor_vec(reader, norm_t)?;
+
+    let (output_bytes, output_type, tied_embeddings) = if let Some(out_t) =
+        index.tensor("output.weight")
+    {
+        (Some(read_tensor_vec(reader, out_t)?), out_t.dtype, false)
+    } else {
+        (None, embd_t.dtype, true)
+    };
+
+    Ok(GlobalWeights {
+        token_embd_bytes,
+        token_embd_type: embd_t.dtype,
+        output_norm_bytes,
+        output_norm_type: norm_t.dtype,
+        output_bytes,
+        output_type,
+        vocab_size,
+        hidden_dim,
+        tied_embeddings,
+    })
+}
+
+fn read_tensor_vec(reader: &GgufFileReader, tensor: &TensorInfo) -> Result<Vec<u8>> {
+    let len = usize::try_from(tensor.byte_size)
+        .map_err(|_| RuntimeError::InvalidConfig("global tensor byte_size exceeds usize"))?;
+    let mut buf = vec![0u8; len];
+    reader.read_tensor(tensor, &mut buf)?;
+    Ok(buf)
+}

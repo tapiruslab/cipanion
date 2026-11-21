@@ -1,0 +1,827 @@
+//! Pure-Rust GGUF tokenizer supporting SentencePiece (`llama`) and Byte-Level BPE (`gpt2`/`qwen`/`llama3`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use cipanion_core::GgufIndex;
+
+use crate::error::{Result, RuntimeError};
+
+/// SentencePiece word-boundary marker (`▁`, U+2581).
+const SPM_SPACE: char = '\u{2581}';
+
+/// Tokenizer algorithm encoded inside GGUF metadata (`tokenizer.ggml.model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenizerKind {
+    SentencePiece,
+    Bpe,
+}
+
+/// Chat role used when applying built-in chat templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+impl ChatRole {
+    pub fn parse(role: &str) -> Self {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "system" | "developer" => Self::System,
+            "assistant" => Self::Assistant,
+            _ => Self::User,
+        }
+    }
+}
+
+/// Single chat turn for OpenAI-compatible `/v1/chat/completions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+/// In-memory GGUF tokenizer with zero external dependencies.
+#[derive(Debug, Clone)]
+pub struct Tokenizer {
+    kind: TokenizerKind,
+    vocab: Vec<String>,
+    scores: Vec<f32>,
+    token_types: Vec<i32>,
+    token_to_id: HashMap<String, u32>,
+    bpe_ranks: HashMap<(String, String), usize>,
+    byte_tokens: [Option<u32>; 256],
+    special_tokens: Vec<(String, u32)>,
+    stop_token_ids: HashSet<u32>,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<u32>,
+    unk_token_id: Option<u32>,
+    add_bos_token: bool,
+    add_space_prefix: bool,
+    chat_template: Option<String>,
+}
+
+impl Tokenizer {
+    /// Lazily loads tokenizer tables from `path` using offsets indexed in `gguf`.
+    pub fn from_gguf_file<P: AsRef<Path>>(path: P, gguf: &GgufIndex) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+
+        let vocab = gguf
+            .read_string_array(&mut reader, "tokenizer.ggml.tokens", 16 * 1024 * 1024)?
+            .ok_or_else(|| {
+                RuntimeError::Tokenizer(
+                    "missing `tokenizer.ggml.tokens` metadata array in GGUF".to_owned(),
+                )
+            })?;
+
+        let scores = gguf
+            .read_f32_array(&mut reader, "tokenizer.ggml.scores")?
+            .unwrap_or_else(|| vec![0.0; vocab.len()]);
+        let token_types = gguf
+            .read_i32_array(&mut reader, "tokenizer.ggml.token_type")?
+            .unwrap_or_else(|| vec![1; vocab.len()]);
+        let merges = gguf
+            .read_string_array(&mut reader, "tokenizer.ggml.merges", 16 * 1024 * 1024)?
+            .unwrap_or_default();
+
+        let model_str = gguf.get_str("tokenizer.ggml.model").unwrap_or("llama");
+        let kind = match model_str {
+            "gpt2" | "bpe" => TokenizerKind::Bpe,
+            _ if !merges.is_empty() => TokenizerKind::Bpe,
+            _ => TokenizerKind::SentencePiece,
+        };
+
+        let bos_token_id = gguf.get_u32("tokenizer.ggml.bos_token_id");
+        let eos_token_id = gguf.get_u32("tokenizer.ggml.eos_token_id");
+        let eot_token_id = gguf.get_u32("tokenizer.ggml.eot_token_id");
+        let unk_token_id = gguf.get_u32("tokenizer.ggml.unknown_token_id");
+        let add_bos_token = gguf
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(kind == TokenizerKind::SentencePiece && bos_token_id.is_some());
+        let add_space_prefix = gguf
+            .get_bool("tokenizer.ggml.add_space_prefix")
+            .unwrap_or(kind == TokenizerKind::SentencePiece);
+        let chat_template = gguf.get_str("tokenizer.chat_template").map(str::to_owned);
+
+        Self::from_parts(
+            kind,
+            vocab,
+            scores,
+            token_types,
+            merges,
+            bos_token_id,
+            eos_token_id,
+            eot_token_id,
+            unk_token_id,
+            add_bos_token,
+            add_space_prefix,
+            chat_template,
+        )
+    }
+
+    /// Constructs a tokenizer directly from in-memory tables (useful for tests or synthetic models).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        kind: TokenizerKind,
+        vocab: Vec<String>,
+        mut scores: Vec<f32>,
+        mut token_types: Vec<i32>,
+        merges: Vec<String>,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+        eot_token_id: Option<u32>,
+        unk_token_id: Option<u32>,
+        add_bos_token: bool,
+        add_space_prefix: bool,
+        chat_template: Option<String>,
+    ) -> Result<Self> {
+        if vocab.is_empty() {
+            return Err(RuntimeError::Tokenizer(
+                "tokenizer vocabulary cannot be empty".to_owned(),
+            ));
+        }
+
+        scores.resize(vocab.len(), 0.0);
+        token_types.resize(vocab.len(), 1);
+
+        let mut token_to_id = HashMap::with_capacity(vocab.len());
+        let mut byte_tokens = [None; 256];
+        let mut special_tokens = Vec::new();
+        let mut stop_token_ids = HashSet::new();
+
+        for (idx, piece) in vocab.iter().enumerate() {
+            let id = idx as u32;
+            token_to_id.entry(piece.clone()).or_insert(id);
+
+            if let Some(byte_val) = parse_hex_byte_token(piece) {
+                byte_tokens[byte_val as usize] = Some(id);
+            }
+
+            let ttype = token_types[idx];
+            // GGUF token types: 3 = CONTROL, 4 = USER_DEFINED.
+            if (ttype == 3 || ttype == 4) && !piece.is_empty() {
+                special_tokens.push((piece.clone(), id));
+            }
+
+            if matches!(
+                piece.as_str(),
+                "</s>"
+                    | "<|endoftext|>"
+                    | "<|eot_id|>"
+                    | "<|im_end|>"
+                    | "<end_of_turn>"
+                    | "<|end|>"
+            ) {
+                stop_token_ids.insert(id);
+            }
+        }
+
+        // Longest special tokens first so greedy prefix scanning matches accurately.
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+        if let Some(eos) = eos_token_id {
+            stop_token_ids.insert(eos);
+        }
+        if let Some(eot) = eot_token_id {
+            stop_token_ids.insert(eot);
+        }
+
+        let mut bpe_ranks = HashMap::with_capacity(merges.len());
+        for (rank, line) in merges.into_iter().enumerate() {
+            if let Some((left, right)) = line.split_once(' ') {
+                bpe_ranks.insert((left.to_owned(), right.to_owned()), rank);
+            }
+        }
+
+        Ok(Self {
+            kind,
+            vocab,
+            scores,
+            token_types,
+            token_to_id,
+            bpe_ranks,
+            byte_tokens,
+            special_tokens,
+            stop_token_ids,
+            bos_token_id,
+            eos_token_id,
+            unk_token_id,
+            add_bos_token,
+            add_space_prefix,
+            chat_template,
+        })
+    }
+
+    /// Creates a minimal ASCII-capable fallback tokenizer when a GGUF file lacks vocab metadata.
+    pub fn fallback(vocab_size: usize) -> Result<Self> {
+        let size = vocab_size.max(4);
+        let mut vocab = Vec::with_capacity(size);
+        let mut token_types = vec![1i32; size];
+        vocab.push("<unk>".to_owned());
+        token_types[0] = 2;
+        vocab.push("<s>".to_owned());
+        token_types[1] = 3;
+        vocab.push("</s>".to_owned());
+        token_types[2] = 3;
+        for (i, ttype) in token_types.iter_mut().enumerate().skip(3) {
+            if i - 3 < 256 {
+                vocab.push(format!("<0x{:02X}>", i - 3));
+                *ttype = 6;
+            } else {
+                vocab.push(format!("tok_{i}"));
+            }
+        }
+        Self::from_parts(
+            TokenizerKind::SentencePiece,
+            vocab,
+            vec![0.0; size],
+            token_types,
+            Vec::new(),
+            Some(1),
+            Some(2),
+            None,
+            Some(0),
+            true,
+            false,
+            None,
+        )
+    }
+
+    #[inline]
+    pub fn kind(&self) -> TokenizerKind {
+        self.kind
+    }
+
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    #[inline]
+    pub fn bos_token_id(&self) -> Option<u32> {
+        self.bos_token_id
+    }
+
+    #[inline]
+    pub fn eos_token_id(&self) -> Option<u32> {
+        self.eos_token_id
+    }
+
+    #[inline]
+    pub fn is_stop_token(&self, token_id: u32) -> bool {
+        self.stop_token_ids.contains(&token_id)
+    }
+
+    #[inline]
+    pub fn is_special_token(&self, token_id: u32) -> bool {
+        self.token_types
+            .get(token_id as usize)
+            .is_some_and(|&t| t == 3 || t == 4)
+    }
+
+    #[inline]
+    pub fn piece(&self, token_id: u32) -> Option<&str> {
+        self.vocab.get(token_id as usize).map(String::as_str)
+    }
+
+    /// Encodes `text` into GGUF token IDs.
+    pub fn encode(&self, text: &str, add_bos: Option<bool>) -> Vec<u32> {
+        let mut out = Vec::new();
+        let should_add_bos = add_bos.unwrap_or(self.add_bos_token);
+        if should_add_bos
+            && let Some(bos) = self.bos_token_id
+        {
+            out.push(bos);
+        }
+        if text.is_empty() {
+            return out;
+        }
+
+        let segments = self.split_special_tokens(text);
+        let mut is_first_normal = true;
+        for seg in segments {
+            match seg {
+                TextSegment::Special(id) => {
+                    out.push(id);
+                }
+                TextSegment::Normal(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    match self.kind {
+                        TokenizerKind::SentencePiece => {
+                            self.encode_spm_segment(chunk, is_first_normal, &mut out);
+                        }
+                        TokenizerKind::Bpe => {
+                            self.encode_bpe_segment(chunk, &mut out);
+                        }
+                    }
+                    is_first_normal = false;
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Decodes a single token ID into raw UTF-8 bytes (preserving partial multi-byte sequences).
+    pub fn token_to_bytes(&self, token_id: u32, skip_special: bool) -> Vec<u8> {
+        let Some(piece) = self.vocab.get(token_id as usize) else {
+            return Vec::new();
+        };
+        if skip_special && self.is_special_token(token_id) {
+            return Vec::new();
+        }
+        if let Some(b) = parse_hex_byte_token(piece) {
+            return vec![b];
+        }
+
+        match self.kind {
+            TokenizerKind::SentencePiece => piece.replace(SPM_SPACE, " ").into_bytes(),
+            TokenizerKind::Bpe => gpt2_piece_to_bytes(piece),
+        }
+    }
+
+    /// Decodes a complete token sequence into a UTF-8 `String`.
+    pub fn decode(&self, tokens: &[u32], skip_special: bool) -> String {
+        let mut decoder = Utf8StreamDecoder::new();
+        let mut out = String::new();
+        for &tok in tokens {
+            let bytes = self.token_to_bytes(tok, skip_special);
+            out.push_str(&decoder.push_bytes(&bytes));
+        }
+        out.push_str(&decoder.flush());
+        out
+    }
+
+    /// Formats OpenAI-style chat messages into a model-appropriate prompt string.
+    pub fn format_chat_prompt(&self, arch: &str, messages: &[ChatMessage]) -> String {
+        let template_hint = self.chat_template.as_deref().unwrap_or("");
+        let has_llama3 = template_hint.contains("<|start_header_id|>")
+            || self.token_to_id.contains_key("<|start_header_id|>");
+        let has_chatml = template_hint.contains("<|im_start|>")
+            || self.token_to_id.contains_key("<|im_start|>")
+            || arch.starts_with("qwen");
+        let has_gemma = template_hint.contains("<start_of_turn>")
+            || self.token_to_id.contains_key("<start_of_turn>")
+            || arch.starts_with("gemma");
+
+        let mut prompt = String::new();
+        if has_llama3 {
+            for msg in messages {
+                let role = match msg.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                prompt.push_str("<|start_header_id|>");
+                prompt.push_str(role);
+                prompt.push_str("<|end_header_id|>\n\n");
+                prompt.push_str(&msg.content);
+                prompt.push_str("<|eot_id|>");
+            }
+            prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        } else if has_chatml {
+            for msg in messages {
+                let role = match msg.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(role);
+                prompt.push('\n');
+                prompt.push_str(&msg.content);
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str("<|im_start|>assistant\n");
+        } else if has_gemma {
+            for msg in messages {
+                let role = match msg.role {
+                    ChatRole::System | ChatRole::User => "user",
+                    ChatRole::Assistant => "model",
+                };
+                prompt.push_str("<start_of_turn>");
+                prompt.push_str(role);
+                prompt.push('\n');
+                prompt.push_str(&msg.content);
+                prompt.push_str("<end_of_turn>\n");
+            }
+            prompt.push_str("<start_of_turn>model\n");
+        } else {
+            // Classic Llama-2 / Mistral `[INST]` style fallback.
+            let mut system_buf = String::new();
+            for msg in messages {
+                match msg.role {
+                    ChatRole::System => {
+                        if !system_buf.is_empty() {
+                            system_buf.push('\n');
+                        }
+                        system_buf.push_str(&msg.content);
+                    }
+                    ChatRole::User => {
+                        prompt.push_str("[INST] ");
+                        if !system_buf.is_empty() {
+                            prompt.push_str("<<SYS>>\n");
+                            prompt.push_str(&system_buf);
+                            prompt.push_str("\n<</SYS>>\n\n");
+                            system_buf.clear();
+                        }
+                        prompt.push_str(&msg.content);
+                        prompt.push_str(" [/INST]");
+                    }
+                    ChatRole::Assistant => {
+                        prompt.push(' ');
+                        prompt.push_str(&msg.content);
+                        prompt.push_str(" </s>");
+                    }
+                }
+            }
+        }
+        prompt
+    }
+
+    fn split_special_tokens<'a>(&self, text: &'a str) -> Vec<TextSegment<'a>> {
+        if self.special_tokens.is_empty() {
+            return vec![TextSegment::Normal(text)];
+        }
+        let mut segments = Vec::new();
+        let mut cursor = 0usize;
+        let mut normal_start = 0usize;
+
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let mut matched = None;
+            for (tok, id) in &self.special_tokens {
+                if rest.starts_with(tok.as_str()) {
+                    matched = Some((tok.len(), *id));
+                    break;
+                }
+            }
+
+            if let Some((len, id)) = matched {
+                if cursor > normal_start {
+                    segments.push(TextSegment::Normal(&text[normal_start..cursor]));
+                }
+                segments.push(TextSegment::Special(id));
+                cursor += len;
+                normal_start = cursor;
+            } else {
+                let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+                cursor += ch_len;
+            }
+        }
+
+        if normal_start < text.len() {
+            segments.push(TextSegment::Normal(&text[normal_start..]));
+        }
+        segments
+    }
+
+    fn encode_spm_segment(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
+        let mut normalized = String::with_capacity(text.len() + 4);
+        if is_first && self.add_space_prefix && !text.starts_with(SPM_SPACE) {
+            normalized.push(SPM_SPACE);
+        }
+        for ch in text.chars() {
+            if ch == ' ' {
+                normalized.push(SPM_SPACE);
+            } else {
+                normalized.push(ch);
+            }
+        }
+
+        // Seed symbol list with individual UTF-8 characters.
+        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
+
+        // Iteratively merge the adjacent pair with the highest SentencePiece score in vocab.
+        let mut merged_buf = String::new();
+        while symbols.len() >= 2 {
+            let mut best_idx: Option<usize> = None;
+            let mut best_score = f32::NEG_INFINITY;
+
+            for i in 0..symbols.len() - 1 {
+                merged_buf.clear();
+                merged_buf.push_str(&symbols[i]);
+                merged_buf.push_str(&symbols[i + 1]);
+                if let Some(&id) = self.token_to_id.get(&merged_buf) {
+                    let score = self.scores[id as usize];
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = Some(i);
+                    }
+                }
+            }
+
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let right = symbols.remove(idx + 1);
+            symbols[idx].push_str(&right);
+        }
+
+        for sym in symbols {
+            if let Some(&id) = self.token_to_id.get(&sym) {
+                out.push(id);
+            } else {
+                // Byte-level fallback (`<0xXX>`) or `<unk>`.
+                for b in sym.as_bytes() {
+                    if let Some(byte_id) = self.byte_tokens[*b as usize] {
+                        out.push(byte_id);
+                    } else if let Some(unk) = self.unk_token_id {
+                        out.push(unk);
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_bpe_segment(&self, text: &str, out: &mut Vec<u32>) {
+        for chunk in pretokenize_bpe(text) {
+            let encoded_chunk = bytes_to_gpt2_string(chunk.as_bytes());
+            if let Some(&direct_id) = self.token_to_id.get(&encoded_chunk) {
+                out.push(direct_id);
+                continue;
+            }
+
+            let mut symbols: Vec<String> = encoded_chunk.chars().map(|c| c.to_string()).collect();
+            let mut merged_buf = String::new();
+
+            while symbols.len() >= 2 {
+                let mut best_idx: Option<usize> = None;
+                if !self.bpe_ranks.is_empty() {
+                    let mut best_rank = usize::MAX;
+                    for i in 0..symbols.len() - 1 {
+                        // Look up pair rank without allocating when possible.
+                        if let Some(&rank) = self
+                            .bpe_ranks
+                            .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                            && rank < best_rank
+                        {
+                            best_rank = rank;
+                            best_idx = Some(i);
+                        }
+                    }
+                } else {
+                    let mut best_score = f32::NEG_INFINITY;
+                    for i in 0..symbols.len() - 1 {
+                        merged_buf.clear();
+                        merged_buf.push_str(&symbols[i]);
+                        merged_buf.push_str(&symbols[i + 1]);
+                        if let Some(&id) = self.token_to_id.get(&merged_buf) {
+                            let score = self.scores[id as usize];
+                            if score > best_score {
+                                best_score = score;
+                                best_idx = Some(i);
+                            }
+                        }
+                    }
+                }
+
+                let Some(idx) = best_idx else {
+                    break;
+                };
+                let right = symbols.remove(idx + 1);
+                symbols[idx].push_str(&right);
+            }
+
+            for sym in symbols {
+                if let Some(&id) = self.token_to_id.get(&sym) {
+                    out.push(id);
+                } else if let Some(unk) = self.unk_token_id {
+                    out.push(unk);
+                }
+            }
+        }
+    }
+}
+
+enum TextSegment<'a> {
+    Normal(&'a str),
+    Special(u32),
+}
+
+/// Incremental UTF-8 decoder that buffers incomplete multi-byte sequences across streamed tokens.
+#[derive(Debug, Default, Clone)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Pushes decoded token bytes and returns all newly completed valid UTF-8 text.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid_str = std::str::from_utf8(&self.pending[..valid_up_to])
+                            .expect("valid_up_to prefix must be valid UTF-8");
+                        out.push_str(valid_str);
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        let drain_len = invalid_len.min(self.pending.len());
+                        self.pending.drain(..drain_len);
+                    } else {
+                        // Incomplete trailing UTF-8 sequence: wait for the next token.
+                        break;
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Flushes any remaining incomplete bytes at end-of-stream using replacement characters.
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+fn parse_hex_byte_token(piece: &str) -> Option<u8> {
+    let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// Lightweight GPT-2 / Llama-3 style pre-tokenizer grouping optional leading space with words/numbers.
+fn pretokenize_bpe(text: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let start = i;
+        let ch = text[i..].chars().next().unwrap();
+
+        if ch == '\r' || ch == '\n' {
+            i += ch.len_utf8();
+            while i < len {
+                let next = text[i..].chars().next().unwrap();
+                if next == '\r' || next == '\n' {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[start..i]);
+            continue;
+        }
+
+        // Optional single leading space attached to the following word/number/punctuation.
+        if ch == ' ' {
+            let next_pos = i + 1;
+            if next_pos < len {
+                let next = text[next_pos..].chars().next().unwrap();
+                if next != ' ' && next != '\r' && next != '\n' {
+                    i = next_pos;
+                    if next.is_alphabetic() {
+                        while i < len {
+                            let c = text[i..].chars().next().unwrap();
+                            if c.is_alphabetic() {
+                                i += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if next.is_ascii_digit() {
+                        let mut digits = 0usize;
+                        while i < len && digits < 3 {
+                            let c = text[i..].chars().next().unwrap();
+                            if c.is_ascii_digit() {
+                                i += c.len_utf8();
+                                digits += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        i += next.len_utf8();
+                    }
+                    chunks.push(&text[start..i]);
+                    continue;
+                }
+            }
+            // Consecutive spaces stay grouped.
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+            chunks.push(&text[start..i]);
+            continue;
+        }
+
+        if ch.is_alphabetic() {
+            while i < len {
+                let c = text[i..].chars().next().unwrap();
+                if c.is_alphabetic() {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else if ch.is_ascii_digit() {
+            let mut digits = 0usize;
+            while i < len && digits < 3 {
+                let c = text[i..].chars().next().unwrap();
+                if c.is_ascii_digit() {
+                    i += c.len_utf8();
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            i += ch.len_utf8();
+        }
+        chunks.push(&text[start..i]);
+    }
+
+    chunks
+}
+
+/// Standard GPT-2 byte -> Unicode code point bijection.
+#[inline]
+fn gpt2_byte_to_char(b: u8) -> char {
+    let table = gpt2_byte_table();
+    table[b as usize]
+}
+
+fn gpt2_byte_table() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut direct = [false; 256];
+    for b in 33u8..=126 {
+        table[b as usize] = b as char;
+        direct[b as usize] = true;
+    }
+    for b in 161u8..=172 {
+        table[b as usize] = b as char;
+        direct[b as usize] = true;
+    }
+    for b in 174u8..=255 {
+        table[b as usize] = b as char;
+        direct[b as usize] = true;
+    }
+    let mut extra = 256u32;
+    for b in 0u16..256 {
+        let idx = b as usize;
+        if !direct[idx] {
+            table[idx] = char::from_u32(extra).expect("valid unicode scalar");
+            extra += 1;
+        }
+    }
+    table
+}
+
+fn bytes_to_gpt2_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(gpt2_byte_to_char(b));
+    }
+    out
+}
+
+fn gpt2_piece_to_bytes(piece: &str) -> Vec<u8> {
+    let table = gpt2_byte_table();
+    let mut out = Vec::with_capacity(piece.len());
+    for ch in piece.chars() {
+        if let Some(pos) = table.iter().position(|&c| c == ch) {
+            out.push(pos as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}

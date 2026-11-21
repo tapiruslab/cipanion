@@ -9,6 +9,7 @@ dependencies = [
  "cipanion-compute",
  "cipanion-core",
  "cipanion-io-streamer",
+ "cipanion-runtime",
  "cipanion-scheduler",
 ]
 
@@ -29,6 +30,16 @@ name = "cipanion-io-streamer"
 version = "0.1.0"
 dependencies = [
  "cipanion-core",
+ "cipanion-scheduler",
+]
+
+[[package]]
+name = "cipanion-runtime"
+version = "0.1.0"
+dependencies = [
+ "cipanion-compute",
+ "cipanion-core",
+ "cipanion-io-streamer",
  "cipanion-scheduler",
 ]
 

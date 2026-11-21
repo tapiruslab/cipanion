@@ -16,3 +16,4 @@ cipanion-core.workspace = true
 cipanion-io-streamer.workspace = true
 cipanion-compute.workspace = true
 cipanion-scheduler.workspace = true
+cipanion-runtime.workspace = true

@@ -7,7 +7,7 @@ Cipanion is a modular, pure-Rust LLM runtime designed to run massive dense and M
 
 ## Architecture
 
-Cipanion is structured as a 5-crate Rust workspace:
+Cipanion is structured as a 6-crate pure-Rust workspace (zero external crate dependencies):
 
 | Crate | Phase | Responsibility | Status |
 | :--- | :---: | :--- | :---: |
@@ -15,7 +15,8 @@ Cipanion is structured as a 5-crate Rust workspace:
 | `cipanion-scheduler` | Phase 2 | Zero-config CPU/RAM/VRAM auto-profiler, 3-tier memory scheduler (`FullVram`, `HybridVramRam`, `ThreeTierStreaming`, `MoeSmartCaching`), double-buffered `VramRingBuffer`, and byte-budgeted O(1) `MoeExpertCache` (LRU + pinning). | Ready |
 | `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache hinting. | Ready |
 | `cipanion-compute` | Phase 4 | Fused GGML quantized dot-product & dequant kernels (`F32`/`F16`/`BF16`/`Q4_0`/`Q4_1`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`), multi-threaded CPU SIMD (`AVX2+FMA`/NEON/Scalar), multi-precision GQA `KvCache` (`F32`/`F16`/`Q8_0`), MoE Top-K router & Transformer block executor, and cross-platform WGSL GPU shader catalog. | Ready |
-| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O & compute benchmarking, and local inference. | Active |
+| `cipanion-runtime` | Phase 5 | Pure-Rust GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + streaming UTF-8 decoder + chat templates), deterministic sampler (Greedy/Temp/Top-K/Top-P/Min-P/Repeat Penalty), end-to-end `CipanionRuntime` orchestrator, and local OpenAI-compatible HTTP/SSE server. | Ready |
+| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O & compute benchmarking, streaming text generation (`run`), and OpenAI-compatible serving (`serve`). | Ready |
 
 ## Quick Start
 
@@ -40,6 +41,12 @@ cargo run -p cipanion-cli -- bench-io /path/to/model.gguf --passes 1 --ring-slot
 
 # Benchmark multi-threaded quantized CPU SIMD matvec kernels (Q4_0, Q8_0, Q4_K, Q6_K, F32)
 cargo run --release -p cipanion-cli -- bench-compute --rows 2048 --cols 2048 --iters 10
+
+# Run end-to-end streaming inference on a local GGUF model
+cargo run --release -p cipanion-cli -- run /path/to/model.gguf --prompt "Explain Rust ownership:" --max-tokens 128
+
+# Start a local OpenAI-compatible API server (with SSE streaming)
+cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 127.0.0.1 --port 11434
 ```
 
 ## Author & License

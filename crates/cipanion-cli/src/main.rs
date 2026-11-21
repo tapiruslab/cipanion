@@ -1,14 +1,19 @@
 use std::env;
+use std::io::{self, Write};
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, GgmlType, WGSL_KERNEL_CATALOG, f32_to_f16, quantize_f32_to_q4_0,
-    quantize_f32_to_q8_0, row_byte_size,
+    ComputeConfig, ComputeEngine, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG, f32_to_f16,
+    quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
 };
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
+use cipanion_runtime::{
+    ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, SamplingParams,
+    ServerConfig, serve_http,
+};
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -57,6 +62,28 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("run") => {
+            let Some(path) = args.next() else {
+                eprintln!("Usage: cipanion run <model.gguf> --prompt \"...\" [--system \"...\"] [--max-tokens N] [--temp F] [--top-k N] [--top-p F] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N] [--seed N]");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_run(&path, &rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("serve") => {
+            let Some(path) = args.next() else {
+                eprintln!("Usage: cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_serve(&path, &rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         _ => {
             println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
@@ -68,6 +95,10 @@ fn main() {
             println!("                                                    Benchmark async NVMe layer prefetch streaming");
             println!("  cipanion bench-compute [--rows N] [--cols N] [--iters N] [--threads N]");
             println!("                                                    Benchmark quantized CPU SIMD matvec kernels");
+            println!("  cipanion run <model.gguf> --prompt \"...\" [options]");
+            println!("                                                    Run end-to-end streaming LLM text generation");
+            println!("  cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [options]");
+            println!("                                                    Start local OpenAI-compatible HTTP/SSE server");
         }
     }
 }
@@ -473,4 +504,277 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_kv_precision(raw: &str) -> Option<KvCachePrecision> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "f32" => Some(KvCachePrecision::F32),
+        "f16" => Some(KvCachePrecision::F16),
+        "q8" | "q8_0" => Some(KvCachePrecision::Q8_0),
+        _ => None,
+    }
+}
+
+fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut rt_cfg = RuntimeConfig::default();
+    let mut sampling = SamplingParams::default();
+    let mut max_tokens = 128usize;
+    let mut prompt = String::new();
+    let mut system_prompt: Option<String> = None;
+    let mut chat_mode = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--prompt" | "-p" => {
+                if let Some(val) = flags.get(i + 1) {
+                    prompt = val.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--system" => {
+                if let Some(val) = flags.get(i + 1) {
+                    system_prompt = Some(val.clone());
+                    chat_mode = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--chat" => {
+                chat_mode = true;
+            }
+            "--max-tokens" | "-n" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    max_tokens = val.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--temp" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.temperature = val.max(0.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-k" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    sampling.top_k = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-p" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.top_p = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--min-p" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.min_p = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--repeat-penalty" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<f32>().ok()) {
+                    sampling.repeat_penalty = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--seed" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    sampling.seed = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.context_len = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-prec" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
+                    rt_cfg.kv_precision = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.num_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ring-slots" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.ring_slots = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if prompt.is_empty() {
+        eprintln!("Usage: cipanion run <model.gguf> --prompt \"Your prompt here\"");
+        process::exit(2);
+    }
+
+    let load_start = Instant::now();
+    let mut runtime = CipanionRuntime::open(path, rt_cfg)?;
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "Loaded {} ({}) in {:.1} ms | Strategy: {} | SIMD: {} ({} threads) | KV: {:.2} MiB (ctx={}) | Mode: {}",
+        runtime.model_id(),
+        runtime.arch().architecture,
+        load_ms,
+        runtime.execution_plan().strategy,
+        runtime.compute_engine().simd_isa(),
+        runtime.compute_engine().num_threads(),
+        runtime.kv_cache_bytes() as f64 / MIB,
+        runtime.max_seq_len(),
+        if runtime.keep_layers_warm() {
+            "resident-warm"
+        } else {
+            "nvme-streaming"
+        }
+    );
+
+    let gen_params = GenerationParams {
+        max_tokens,
+        sampling,
+        stop_sequences: Vec::new(),
+        add_bos: None,
+    };
+
+    let mut stdout = io::stdout().lock();
+    let stats = if chat_mode {
+        let mut msgs = Vec::new();
+        if let Some(sys) = system_prompt {
+            msgs.push(ChatMessage {
+                role: ChatRole::System,
+                content: sys,
+            });
+        }
+        msgs.push(ChatMessage {
+            role: ChatRole::User,
+            content: prompt,
+        });
+        runtime.generate_chat(&msgs, &gen_params, |tok| {
+            let _ = stdout.write_all(tok.text.as_bytes());
+            let _ = stdout.flush();
+            true
+        })?
+    } else {
+        runtime.generate(&prompt, &gen_params, |tok| {
+            let _ = stdout.write_all(tok.text.as_bytes());
+            let _ = stdout.flush();
+            true
+        })?
+    };
+    let _ = writeln!(stdout);
+    drop(stdout);
+
+    eprintln!(
+        "\n[Cipanion] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}",
+        stats.prompt_tokens,
+        stats.prefill_tok_per_sec(),
+        stats.generated_tokens,
+        stats.decode_tok_per_sec(),
+        stats.prefill_duration.as_secs_f64() * 1000.0,
+        stats.nvme_bytes_read as f64 / MIB,
+        stats.moe_cache_hits,
+        stats.moe_cache_hits + stats.moe_cache_misses,
+    );
+
+    Ok(())
+}
+
+fn cmd_serve(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut rt_cfg = RuntimeConfig::default();
+    let mut srv_cfg = ServerConfig::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--host" => {
+                if let Some(val) = flags.get(i + 1) {
+                    srv_cfg.host = val.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--port" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                    srv_cfg.port = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.context_len = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-prec" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
+                    rt_cfg.kv_precision = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.num_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ring-slots" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.ring_slots = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let runtime = CipanionRuntime::open(path, rt_cfg)?;
+    println!(
+        "Cipanion OpenAI-compatible server listening on http://{}:{}",
+        srv_cfg.host, srv_cfg.port
+    );
+    println!(
+        "  Model    : {} ({}) | Strategy: {}",
+        runtime.model_id(),
+        runtime.arch().architecture,
+        runtime.execution_plan().strategy
+    );
+    println!(
+        "  Compute  : {} ({} threads) | KV-Cache: {:.2} MiB (ctx={})",
+        runtime.compute_engine().simd_isa(),
+        runtime.compute_engine().num_threads(),
+        runtime.kv_cache_bytes() as f64 / MIB,
+        runtime.max_seq_len()
+    );
+    println!("  Endpoints: GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+
+    serve_http(runtime, srv_cfg)
 }

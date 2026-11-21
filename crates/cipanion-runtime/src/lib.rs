@@ -1,0 +1,680 @@
+//! End-to-end inference runtime, GGUF tokenizer, token sampler, and OpenAI-compatible HTTP server (`Phase 5`).
+
+pub mod error;
+pub mod json;
+pub mod sampler;
+pub mod server;
+pub mod session;
+pub mod tokenizer;
+
+pub use error::{Result, RuntimeError};
+pub use json::{JsonValue, json_string, parse_json};
+pub use sampler::{Rng, Sampler, SamplingParams};
+pub use server::{ServerConfig, serve_http, serve_on_listener};
+pub use session::{
+    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig, StopReason,
+};
+pub use tokenizer::{ChatMessage, ChatRole, Tokenizer, TokenizerKind, Utf8StreamDecoder};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use cipanion_compute::{GgmlType, KvCachePrecision, quantize_f32_to_q4_0, quantize_f32_to_q8_0};
+
+    use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_gguf_path(tag: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "cipanion_runtime_test_{}_{}_{}.gguf",
+            std::process::id(),
+            id,
+            tag
+        ))
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(buf, val);
+    }
+
+    fn write_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_kv_f32(buf: &mut Vec<u8>, key: &str, val: f32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_kv_bool(buf: &mut Vec<u8>, key: &str, val: bool) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(val));
+    }
+
+    fn write_kv_str_array(buf: &mut Vec<u8>, key: &str, items: &[&str]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for s in items {
+            write_gguf_str(buf, s);
+        }
+    }
+
+    fn write_kv_f32_array(buf: &mut Vec<u8>, key: &str, items: &[f32]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for &v in items {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_kv_i32_array(buf: &mut Vec<u8>, key: &str, items: &[i32]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for &v in items {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn q8_matrix(rows: usize, cols: usize, seed: f32) -> Vec<u8> {
+        let row_bytes = (cols / 32) * 34;
+        let mut out = vec![0u8; rows * row_bytes];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = (((r * 19 + c * 7) as f32) * 0.05 + seed).sin() * 0.25;
+            }
+            quantize_f32_to_q8_0(&row, &mut out[r * row_bytes..(r + 1) * row_bytes]).unwrap();
+        }
+        out
+    }
+
+    fn q4_matrix(rows: usize, cols: usize, seed: f32) -> Vec<u8> {
+        let row_bytes = (cols / 32) * 18;
+        let mut out = vec![0u8; rows * row_bytes];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = (((r * 13 + c * 5) as f32) * 0.04 + seed).cos() * 0.25;
+            }
+            quantize_f32_to_q4_0(&row, &mut out[r * row_bytes..(r + 1) * row_bytes]).unwrap();
+        }
+        out
+    }
+
+    /// Builds a complete synthetic quantized GGUF model (dense or MoE) with embedded tokenizer.
+    fn write_synthetic_model(path: &PathBuf, is_moe: bool, tied_embeddings: bool) {
+        let hidden = 128usize;
+        let ffn = 128usize;
+        let n_heads = 4u32;
+        let n_kv_heads = 2u32;
+        let kv_dim = (hidden / n_heads as usize) * n_kv_heads as usize;
+        let n_layers = 2usize;
+
+        let vocab = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "\u{2581}hello",
+            "\u{2581}world",
+            "\u{2581}cipanion",
+            "\u{2581}rust",
+            "\u{2581}fast",
+            "!",
+            "h",
+            "e",
+            "l",
+            "o",
+            "\u{2581}",
+        ];
+        let vocab_size = vocab.len();
+        let scores = vec![
+            0.0, 0.0, 0.0, -1.0, -1.1, -1.2, -1.3, -1.4, -1.5, -5.0, -5.1, -5.2, -5.3, -5.4,
+        ];
+        let token_types = vec![2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        tensors.push((
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            q8_matrix(vocab_size, hidden, 0.2),
+        ));
+
+        let ones = f32_bytes(&vec![1.0f32; hidden]);
+        for l in 0..n_layers {
+            let s = (l + 1) as f32 * 0.3;
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![hidden as u64, hidden as u64],
+                GgmlType::Q4_0,
+                q4_matrix(hidden, hidden, s),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::Q8_0,
+                q8_matrix(kv_dim, hidden, s + 0.1),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::Q8_0,
+                q8_matrix(kv_dim, hidden, s + 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![hidden as u64, hidden as u64],
+                GgmlType::Q4_0,
+                q4_matrix(hidden, hidden, s + 0.3),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones.clone(),
+            ));
+
+            if is_moe {
+                let n_experts = 4usize;
+                tensors.push((
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    vec![hidden as u64, n_experts as u64],
+                    GgmlType::F32,
+                    f32_bytes(&(0..n_experts * hidden).map(|i| ((i as f32) * 0.13).sin()).collect::<Vec<_>>()),
+                ));
+                let mut gate_exps = Vec::new();
+                let mut up_exps = Vec::new();
+                let mut down_exps = Vec::new();
+                for e in 0..n_experts {
+                    let es = s + (e as f32) * 0.17;
+                    gate_exps.extend_from_slice(&q4_matrix(ffn, hidden, es));
+                    up_exps.extend_from_slice(&q4_matrix(ffn, hidden, es + 0.05));
+                    down_exps.extend_from_slice(&q4_matrix(hidden, ffn, es + 0.09));
+                }
+                tensors.push((
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    vec![hidden as u64, ffn as u64, n_experts as u64],
+                    GgmlType::Q4_0,
+                    gate_exps,
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    vec![hidden as u64, ffn as u64, n_experts as u64],
+                    GgmlType::Q4_0,
+                    up_exps,
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    vec![ffn as u64, hidden as u64, n_experts as u64],
+                    GgmlType::Q4_0,
+                    down_exps,
+                ));
+            } else {
+                tensors.push((
+                    format!("blk.{l}.ffn_gate.weight"),
+                    vec![hidden as u64, ffn as u64],
+                    GgmlType::Q4_0,
+                    q4_matrix(ffn, hidden, s + 0.4),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_up.weight"),
+                    vec![hidden as u64, ffn as u64],
+                    GgmlType::Q4_0,
+                    q4_matrix(ffn, hidden, s + 0.5),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_down.weight"),
+                    vec![ffn as u64, hidden as u64],
+                    GgmlType::Q4_0,
+                    q4_matrix(hidden, ffn, s + 0.6),
+                ));
+            }
+        }
+
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones,
+        ));
+        if !tied_embeddings {
+            tensors.push((
+                "output.weight".to_owned(),
+                vec![hidden as u64, vocab_size as u64],
+                GgmlType::Q8_0,
+                q8_matrix(vocab_size, hidden, 1.5),
+            ));
+        }
+
+        let alignment = 32usize;
+        let kv_count: u64 = if is_moe { 19 } else { 17 };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+
+        write_kv_str(&mut buf, "general.architecture", "llama");
+        write_kv_str(
+            &mut buf,
+            "general.name",
+            if is_moe { "Cipanion-Tiny-MoE" } else { "Cipanion-Tiny-Dense" },
+        );
+        write_kv_u32(&mut buf, "llama.block_count", n_layers as u32);
+        write_kv_u32(&mut buf, "llama.context_length", 128);
+        write_kv_u32(&mut buf, "llama.embedding_length", hidden as u32);
+        write_kv_u32(&mut buf, "llama.attention.head_count", n_heads);
+        write_kv_u32(&mut buf, "llama.attention.head_count_kv", n_kv_heads);
+        write_kv_u32(&mut buf, "llama.feed_forward_length", ffn as u32);
+        write_kv_f32(&mut buf, "llama.rope.freq_base", 10_000.0);
+        write_kv_f32(&mut buf, "llama.attention.layer_norm_rms_epsilon", 1e-5);
+        if is_moe {
+            write_kv_u32(&mut buf, "llama.expert_count", 4);
+            write_kv_u32(&mut buf, "llama.expert_used_count", 2);
+        }
+        write_kv_str(&mut buf, "tokenizer.ggml.model", "llama");
+        write_kv_str_array(&mut buf, "tokenizer.ggml.tokens", &vocab);
+        write_kv_f32_array(&mut buf, "tokenizer.ggml.scores", &scores);
+        write_kv_i32_array(&mut buf, "tokenizer.ggml.token_type", &token_types);
+        write_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", 1);
+        write_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 2);
+        write_kv_bool(&mut buf, "tokenizer.ggml.add_bos_token", true);
+
+        let mut data_section = Vec::new();
+        let mut rel_offsets = Vec::with_capacity(tensors.len());
+        for (_, _, _, payload) in &tensors {
+            let aligned = data_section.len().next_multiple_of(alignment);
+            data_section.resize(aligned, 0);
+            rel_offsets.push(data_section.len() as u64);
+            data_section.extend_from_slice(payload);
+        }
+
+        for ((name, dims, ty, _), rel_off) in tensors.iter().zip(rel_offsets.iter()) {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(*ty as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+        }
+
+        let aligned_hdr = buf.len().next_multiple_of(alignment);
+        buf.resize(aligned_hdr, 0);
+        buf.extend_from_slice(&data_section);
+        fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn sentencepiece_and_bpe_tokenizers_roundtrip_and_stream_utf8() {
+        // 1. SentencePiece with byte fallback and special token.
+        let mut spm_vocab = vec![
+            "<unk>".to_owned(),
+            "<s>".to_owned(),
+            "</s>".to_owned(),
+            "\u{2581}hello".to_owned(),
+            "\u{2581}world".to_owned(),
+            "!".to_owned(),
+            "\u{2581}".to_owned(),
+            "h".to_owned(),
+            "e".to_owned(),
+            "l".to_owned(),
+            "o".to_owned(),
+            "he".to_owned(),
+            "ll".to_owned(),
+            "\u{2581}he".to_owned(),
+            "\u{2581}hell".to_owned(),
+            "w".to_owned(),
+            "r".to_owned(),
+            "d".to_owned(),
+            "\u{2581}w".to_owned(),
+            "\u{2581}wo".to_owned(),
+            "\u{2581}wor".to_owned(),
+            "\u{2581}worl".to_owned(),
+        ];
+        let mut spm_scores = vec![
+            0.0, 0.0, 0.0, -1.0, -1.0, -1.5, -5.0, -5.0, -5.0, -5.0, -5.0, -4.0, -4.0, -3.0, -2.0,
+            -5.0, -5.0, -5.0, -4.0, -3.5, -3.0, -2.0,
+        ];
+        let mut spm_types = vec![1; spm_vocab.len()];
+        spm_types[0] = 2;
+        spm_types[1] = 3;
+        spm_types[2] = 3;
+        for b in 0u8..=255 {
+            spm_vocab.push(format!("<0x{b:02X}>"));
+            spm_scores.push(-10.0);
+            spm_types.push(6);
+        }
+
+        let spm = Tokenizer::from_parts(
+            TokenizerKind::SentencePiece,
+            spm_vocab,
+            spm_scores,
+            spm_types,
+            Vec::new(),
+            Some(1),
+            Some(2),
+            None,
+            Some(0),
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let ids = spm.encode("hello world! 🚀", None);
+        assert_eq!(ids[0], 1); // BOS
+        let decoded = spm.decode(&ids, true);
+        assert_eq!(decoded, " hello world! 🚀");
+
+        // 2. GPT-2 / Qwen Byte-Level BPE with merges and special tokens.
+        let bpe_vocab = vec![
+            "<|im_start|>".to_owned(),
+            "<|im_end|>".to_owned(),
+            "h".to_owned(),
+            "i".to_owned(),
+            "hi".to_owned(),
+            "\u{0120}".to_owned(), // space 'Ġ'
+            "r".to_owned(),
+            "u".to_owned(),
+            "s".to_owned(),
+            "t".to_owned(),
+            "\u{0120}r".to_owned(),
+            "us".to_owned(),
+            "\u{0120}rus".to_owned(),
+            "\u{0120}rust".to_owned(),
+        ];
+        let bpe_types = vec![3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let merges = vec![
+            "h i".to_owned(),
+            "\u{0120} r".to_owned(),
+            "u s".to_owned(),
+            "\u{0120}r us".to_owned(),
+            "\u{0120}rus t".to_owned(),
+        ];
+
+        let bpe = Tokenizer::from_parts(
+            TokenizerKind::Bpe,
+            bpe_vocab,
+            vec![0.0; 14],
+            bpe_types,
+            merges,
+            None,
+            Some(1),
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let bpe_ids = bpe.encode("<|im_start|>hi rust<|im_end|>", Some(false));
+        assert_eq!(bpe_ids, vec![0, 4, 13, 1]);
+        assert_eq!(bpe.decode(&bpe_ids, true), "hi rust");
+
+        // 3. Streaming UTF-8 decoder handles 4-byte emoji split across 4 tokens.
+        let emoji_bytes = "🚀".as_bytes();
+        assert_eq!(emoji_bytes.len(), 4);
+        let mut dec = Utf8StreamDecoder::new();
+        assert_eq!(dec.push_bytes(&emoji_bytes[0..1]), "");
+        assert_eq!(dec.push_bytes(&emoji_bytes[1..2]), "");
+        assert_eq!(dec.push_bytes(&emoji_bytes[2..3]), "");
+        assert_eq!(dec.push_bytes(&emoji_bytes[3..4]), "🚀");
+    }
+
+    #[test]
+    fn sampler_respects_greedy_repeat_penalty_and_determinism() {
+        let logits = vec![0.1, 2.5, 2.4, -1.0, f32::NAN];
+
+        // Greedy picks argmax (token 1), ignoring NaN.
+        let mut greedy = Sampler::new(SamplingParams::greedy());
+        assert_eq!(greedy.sample(&logits, &[]), 1);
+
+        // Repeat penalty on token 1 drops it below token 2.
+        let mut penalized = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.5,
+            repeat_last_n: 8,
+            ..SamplingParams::greedy()
+        });
+        assert_eq!(penalized.sample(&logits, &[1]), 2);
+
+        // Same seed yields identical stochastic sequence.
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_k: 4,
+            top_p: 0.95,
+            min_p: 0.01,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 12345,
+        };
+        let mut s1 = Sampler::new(params);
+        let mut s2 = Sampler::new(params);
+        let seq1: Vec<u32> = (0..16).map(|_| s1.sample(&logits, &[])).collect();
+        let seq2: Vec<u32> = (0..16).map(|_| s2.sample(&logits, &[])).collect();
+        assert_eq!(seq1, seq2);
+    }
+
+    #[test]
+    fn end_to_end_dense_and_moe_gguf_generation_works() {
+        // Test 1: Dense model with tied embeddings + Q8_0 KV-cache + streaming ring_slots=1.
+        let dense_path = temp_gguf_path("dense_tied");
+        write_synthetic_model(&dense_path, false, true);
+
+        let mut dense_rt = CipanionRuntime::open(
+            &dense_path,
+            RuntimeConfig {
+                context_len: Some(64),
+                kv_precision: KvCachePrecision::Q8_0,
+                ring_slots: Some(1), // Force eviction/streaming across the 2 layers.
+                io_workers: 1,
+                num_threads: 2,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(dense_rt.tied_embeddings());
+        assert!(!dense_rt.keep_layers_warm());
+
+        let mut streamed_pieces = Vec::new();
+        let stats = dense_rt
+            .generate(
+                "hello world",
+                &GenerationParams {
+                    max_tokens: 6,
+                    sampling: SamplingParams::greedy(),
+                    stop_sequences: Vec::new(),
+                    add_bos: Some(true),
+                },
+                |tok| {
+                    streamed_pieces.push(tok.text.clone());
+                    true
+                },
+            )
+            .unwrap();
+        assert!(stats.prompt_tokens >= 2);
+        assert!(stats.generated_tokens >= 1 && stats.generated_tokens <= 6);
+        assert!(stats.nvme_bytes_read > 0);
+        assert_eq!(streamed_pieces.concat(), stats.text);
+
+        // Test 2: MoE model with untied output.weight + Smart MoE LRU caching.
+        let moe_path = temp_gguf_path("moe_untied");
+        write_synthetic_model(&moe_path, true, false);
+
+        let mut moe_rt = CipanionRuntime::open(
+            &moe_path,
+            RuntimeConfig {
+                context_len: Some(64),
+                kv_precision: KvCachePrecision::F16,
+                moe_cache_bytes: Some(4 * 1024 * 1024),
+                num_threads: 2,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!moe_rt.tied_embeddings());
+
+        let moe_stats = moe_rt
+            .generate(
+                "hello cipanion",
+                &GenerationParams {
+                    max_tokens: 5,
+                    sampling: SamplingParams {
+                        temperature: 0.7,
+                        seed: 99,
+                        ..SamplingParams::default()
+                    },
+                    stop_sequences: Vec::new(),
+                    add_bos: Some(true),
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(moe_stats.generated_tokens >= 1);
+        assert!(
+            moe_stats.moe_cache_hits > 0,
+            "repeated token steps should hit the MoE LRU cache"
+        );
+
+        let _ = fs::remove_file(&dense_path);
+        let _ = fs::remove_file(&moe_path);
+    }
+
+    #[test]
+    fn openai_http_server_handles_models_completions_and_sse_chat() {
+        let model_path = temp_gguf_path("http_server");
+        write_synthetic_model(&model_path, false, false);
+
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                context_len: Some(64),
+                num_threads: 2,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let rt_arc = Arc::new(Mutex::new(runtime));
+        let rt_srv = Arc::clone(&rt_arc);
+
+        let handle = thread::spawn(move || {
+            serve_on_listener(listener, rt_srv, ServerConfig::default(), shutdown_srv).unwrap();
+        });
+
+        // 1. GET /v1/models
+        let models_resp = http_exchange(addr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(models_resp.starts_with("HTTP/1.1 200 OK"));
+        let models_body = models_resp.split("\r\n\r\n").nth(1).unwrap();
+        let models_json = parse_json(models_body).unwrap();
+        assert_eq!(models_json.get("object").and_then(JsonValue::as_str), Some("list"));
+        assert_eq!(
+            models_json
+                .get("data")
+                .and_then(JsonValue::as_array)
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(JsonValue::as_str),
+            Some("Cipanion-Tiny-Dense")
+        );
+
+        // 2. POST /v1/completions (non-streaming)
+        let cmpl_payload = r#"{"prompt":"hello world","max_tokens":4,"temperature":0.0}"#;
+        let cmpl_req = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            cmpl_payload.len(),
+            cmpl_payload
+        );
+        let cmpl_resp = http_exchange(addr, &cmpl_req);
+        assert!(
+            cmpl_resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected /v1/completions response: {cmpl_resp}"
+        );
+        let cmpl_body = cmpl_resp.split("\r\n\r\n").nth(1).unwrap();
+        let cmpl_json = parse_json(cmpl_body).unwrap();
+        assert_eq!(
+            cmpl_json.get("object").and_then(JsonValue::as_str),
+            Some("text_completion")
+        );
+        assert!(
+            cmpl_json
+                .get("usage")
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                >= 1
+        );
+
+        // 3. POST /v1/chat/completions (SSE stream: true)
+        let chat_payload = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0,"stream":true}"#;
+        let chat_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            chat_payload.len(),
+            chat_payload
+        );
+        let chat_resp = http_exchange(addr, &chat_req);
+        assert!(chat_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(chat_resp.contains("text/event-stream"));
+        assert!(chat_resp.contains("\"chat.completion.chunk\""));
+        assert!(chat_resp.contains("data: [DONE]"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        let _ = fs::remove_file(&model_path);
+    }
+
+    fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(raw_request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    }
+}

@@ -5,6 +5,7 @@ members = [
     "crates/cipanion-io-streamer",
     "crates/cipanion-compute",
     "crates/cipanion-scheduler",
+    "crates/cipanion-runtime",
     "crates/cipanion-cli",
 ]
 
@@ -21,6 +22,7 @@ cipanion-core = { path = "crates/cipanion-core" }
 cipanion-io-streamer = { path = "crates/cipanion-io-streamer" }
 cipanion-compute = { path = "crates/cipanion-compute" }
 cipanion-scheduler = { path = "crates/cipanion-scheduler" }
+cipanion-runtime = { path = "crates/cipanion-runtime" }
 
 [profile.release]
 lto = "thin"

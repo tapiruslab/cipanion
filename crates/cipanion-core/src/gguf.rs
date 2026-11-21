@@ -365,6 +365,11 @@ impl GgufIndex {
     }
 
     #[inline]
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.metadata.get(key).and_then(MetadataValue::as_bool)
+    }
+
+    #[inline]
     pub fn get_u32(&self, key: &str) -> Option<u32> {
         self.metadata.get(key).and_then(MetadataValue::as_u32)
     }
@@ -431,6 +436,90 @@ impl GgufIndex {
                 let mut out = Vec::with_capacity(count);
                 for _ in 0..count {
                     out.push(read_gguf_string(reader, max_string_bytes)?);
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lazily reads an `f32` array from disk whether it was loaded inline or skipped.
+    pub fn read_f32_array<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        key: &str,
+    ) -> Result<Option<Vec<f32>>> {
+        let Some(val) = self.metadata.get(key) else {
+            return Ok(None);
+        };
+
+        match val {
+            MetadataValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(v) = item.as_f32() {
+                        out.push(v);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(out))
+            }
+            MetadataValue::SkippedArray {
+                elem_type: MetadataValueType::F32,
+                len,
+                data_offset,
+                ..
+            } => {
+                reader.seek(SeekFrom::Start(*data_offset))?;
+                let count = usize::try_from(*len)
+                    .map_err(|_| CoreError::IntegerOverflow("f32 array length"))?;
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    out.push(f32::from_le_bytes(read_exact_n::<4, _>(reader)?));
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lazily reads an `i32` (or `u32`) array from disk whether it was loaded inline or skipped.
+    pub fn read_i32_array<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        key: &str,
+    ) -> Result<Option<Vec<i32>>> {
+        let Some(val) = self.metadata.get(key) else {
+            return Ok(None);
+        };
+
+        match val {
+            MetadataValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        MetadataValue::I32(v) => out.push(*v),
+                        MetadataValue::U32(v) => out.push(*v as i32),
+                        MetadataValue::I8(v) => out.push(*v as i32),
+                        MetadataValue::U8(v) => out.push(*v as i32),
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(Some(out))
+            }
+            MetadataValue::SkippedArray {
+                elem_type: MetadataValueType::I32 | MetadataValueType::U32,
+                len,
+                data_offset,
+                ..
+            } => {
+                reader.seek(SeekFrom::Start(*data_offset))?;
+                let count = usize::try_from(*len)
+                    .map_err(|_| CoreError::IntegerOverflow("i32 array length"))?;
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    out.push(i32::from_le_bytes(read_exact_n::<4, _>(reader)?));
                 }
                 Ok(Some(out))
             }

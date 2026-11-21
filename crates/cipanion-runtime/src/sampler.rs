@@ -1,0 +1,237 @@
+//! Deterministic zero-dependency token sampling pipeline (Greedy, Temperature, Top-K, Top-P, Min-P, Repeat Penalty).
+
+/// Token sampling hyperparameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingParams {
+    /// Softmax temperature (`<= 0.0` selects deterministic greedy argmax).
+    pub temperature: f32,
+    /// Retain at most the top `k` highest-logit tokens (`0` disables top-k).
+    pub top_k: usize,
+    /// Nucleus probability mass cutoff in `(0.0, 1.0]` (`>= 1.0` disables top-p).
+    pub top_p: f32,
+    /// Relative probability floor (`prob >= min_p * max_prob`; `<= 0.0` disables min-p).
+    pub min_p: f32,
+    /// Multiplicative repetition penalty (`1.0` disables penalty).
+    pub repeat_penalty: f32,
+    /// Number of most recent tokens considered for repetition penalty.
+    pub repeat_last_n: usize,
+    /// PRNG seed for reproducible generation.
+    pub seed: u64,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.05,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            seed: 42,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Deterministic greedy decoding (`argmax`).
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 0,
+        }
+    }
+}
+
+/// Zero-dependency XorShift64* PRNG with SplitMix64 seeding.
+#[derive(Debug, Clone)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // SplitMix64 scramble so seed 0 still produces well-distributed state.
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let state = z ^ (z >> 31);
+        Self {
+            state: if state == 0 {
+                0xA5A5_5A5A_1234_5678
+            } else {
+                state
+            },
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform float in `[0.0, 1.0)`.
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        // Top 24 bits mapped cleanly into [0, 1).
+        let bits = (self.next_u64() >> 40) as u32;
+        (bits as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+}
+
+/// Stateful token sampler backed by reusable scratch buffers.
+#[derive(Debug, Clone)]
+pub struct Sampler {
+    params: SamplingParams,
+    rng: Rng,
+    work_logits: Vec<f32>,
+    candidates: Vec<(u32, f32)>,
+}
+
+impl Sampler {
+    pub fn new(params: SamplingParams) -> Self {
+        Self {
+            rng: Rng::new(params.seed),
+            params,
+            work_logits: Vec::new(),
+            candidates: Vec::new(),
+        }
+    }
+
+    pub fn params(&self) -> SamplingParams {
+        self.params
+    }
+
+    /// Samples the next token ID from raw vocabulary `logits`.
+    pub fn sample(&mut self, logits: &[f32], recent_tokens: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+
+        self.work_logits.clear();
+        self.work_logits.extend_from_slice(logits);
+
+        // Sanitize non-finite logits so sorting/argmax never misbehaves.
+        for v in &mut self.work_logits {
+            if !v.is_finite() {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+
+        // Apply repetition penalty over the last `repeat_last_n` tokens.
+        if (self.params.repeat_penalty - 1.0).abs() > 1e-6 && self.params.repeat_last_n > 0 {
+            let start = recent_tokens.len().saturating_sub(self.params.repeat_last_n);
+            let penalty = self.params.repeat_penalty;
+            for &tok in &recent_tokens[start..] {
+                if let Some(logit) = self.work_logits.get_mut(tok as usize)
+                    && logit.is_finite()
+                {
+                    if *logit > 0.0 {
+                        *logit /= penalty;
+                    } else {
+                        *logit *= penalty;
+                    }
+                }
+            }
+        }
+
+        // Fast greedy argmax path.
+        if self.params.temperature <= 0.0 || self.params.top_k == 1 {
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &v) in self.work_logits.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_id = i as u32;
+                }
+            }
+            return best_id;
+        }
+
+        let inv_temp = 1.0 / self.params.temperature.max(1e-5);
+        self.candidates.clear();
+        self.candidates.reserve(self.work_logits.len());
+        for (i, &v) in self.work_logits.iter().enumerate() {
+            if v.is_finite() {
+                self.candidates.push((i as u32, v * inv_temp));
+            }
+        }
+        if self.candidates.is_empty() {
+            return 0;
+        }
+
+        // Sort descending by scaled logit (partial select when top_k is small).
+        let vocab_len = self.candidates.len();
+        if self.params.top_k > 0 && self.params.top_k < vocab_len {
+            let k = self.params.top_k;
+            self.candidates
+                .select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            self.candidates.truncate(k);
+        }
+        self.candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+        // Convert surviving candidates to normalized probabilities.
+        let max_logit = self.candidates[0].1;
+        let mut sum = 0.0f32;
+        for (_, score) in &mut self.candidates {
+            let p = (*score - max_logit).exp();
+            *score = p;
+            sum += p;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return self.candidates[0].0;
+        }
+        let inv_sum = 1.0 / sum;
+        for (_, p) in &mut self.candidates {
+            *p *= inv_sum;
+        }
+
+        // Min-P filter relative to top candidate probability.
+        if self.params.min_p > 0.0 {
+            let threshold = self.candidates[0].1 * self.params.min_p;
+            let keep = self
+                .candidates
+                .iter()
+                .position(|&(_, p)| p < threshold)
+                .unwrap_or(self.candidates.len())
+                .max(1);
+            self.candidates.truncate(keep);
+        }
+
+        // Top-P (nucleus) filter.
+        if self.params.top_p > 0.0 && self.params.top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = self.candidates.len();
+            for (idx, &(_, p)) in self.candidates.iter().enumerate() {
+                cum += p;
+                if cum >= self.params.top_p {
+                    keep = idx + 1;
+                    break;
+                }
+            }
+            self.candidates.truncate(keep.max(1));
+        }
+
+        // Weighted random draw.
+        let total_p: f32 = self.candidates.iter().map(|&(_, p)| p).sum();
+        let target = self.rng.next_f32() * total_p;
+        let mut acc = 0.0f32;
+        for &(id, p) in &self.candidates {
+            acc += p;
+            if target <= acc {
+                return id;
+            }
+        }
+        self.candidates.last().map_or(0, |&(id, _)| id)
+    }
+}
