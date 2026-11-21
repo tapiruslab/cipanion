@@ -193,6 +193,18 @@ fn cmd_inspect(path: &str) -> cipanion_core::Result<()> {
         layout.avg_layer_bytes as f64 / MIB,
         layout.arch.is_moe()
     );
+    let mut type_counts: std::collections::BTreeMap<String, (usize, u64)> =
+        std::collections::BTreeMap::new();
+    for t in &index.tensors {
+        let entry = type_counts.entry(t.dtype.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += t.byte_size;
+    }
+    let summary: Vec<String> = type_counts
+        .into_iter()
+        .map(|(k, (cnt, bytes))| format!("{k}={cnt} ({:.1} MiB)", bytes as f64 / MIB))
+        .collect();
+    println!("Quant types: {}", summary.join(" | "));
     Ok(())
 }
 

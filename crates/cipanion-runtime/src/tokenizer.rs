@@ -388,7 +388,7 @@ impl Tokenizer {
             prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         } else if has_chatml {
             if !messages.iter().any(|m| m.role == ChatRole::System) {
-                prompt.push_str("<|im_start|>system\nYou are a helpful, accurate assistant. Always reply clearly in English or Bahasa Melayu matching the user's language.<|im_end|>\n");
+                prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
             }
             for msg in messages {
                 let role = match msg.role {

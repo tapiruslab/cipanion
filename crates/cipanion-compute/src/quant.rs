@@ -930,6 +930,17 @@ unsafe fn dot_q4_1_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
 }
 
 fn dot_q5_0(row_bytes: &[u8], x: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Guarded by runtime CPU feature detection (`avx2` + `fma`).
+            return unsafe { dot_q5_0_avx2_fma(row_bytes, x) };
+        }
+    }
+    dot_q5_0_scalar(row_bytes, x)
+}
+
+pub(crate) fn dot_q5_0_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0f32;
     for (blk, xb) in row_bytes.chunks_exact(22).zip(x.chunks_exact(32)) {
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -949,6 +960,67 @@ fn dot_q5_0(row_bytes: &[u8], x: &[f32]) -> f32 {
         total += (sum0 + sum1) * d;
     }
     total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q5_0_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let bit16 = _mm_set1_epi8(0x10);
+    let minus16 = _mm_set1_epi8(16);
+    let bit_mask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+
+    for (blk, xb) in row_bytes.chunks_exact(22).zip(x.chunks_exact(32)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let vd = _mm256_set1_ps(d);
+
+        // SAFETY: `blk` is 22 bytes (`[6..22]` is 16 bytes) and `xb` is 32 floats.
+        unsafe {
+            let raw128 = _mm_loadu_si128(blk.as_ptr().add(6) as *const __m128i);
+            let qh_lo = _mm_unpacklo_epi64(
+                _mm_set1_epi8(blk[2] as i8),
+                _mm_set1_epi8(blk[3] as i8),
+            );
+            let qh_hi = _mm_unpacklo_epi64(
+                _mm_set1_epi8(blk[4] as i8),
+                _mm_set1_epi8(blk[5] as i8),
+            );
+            let h_lo = _mm_and_si128(
+                _mm_cmpeq_epi8(_mm_and_si128(qh_lo, bit_mask), bit_mask),
+                bit16,
+            );
+            let h_hi = _mm_and_si128(
+                _mm_cmpeq_epi8(_mm_and_si128(qh_hi, bit_mask), bit_mask),
+                bit16,
+            );
+
+            let lo128 = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(raw128, mask_low), h_lo), minus16);
+            let hi128 = _mm_sub_epi8(
+                _mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low), h_hi),
+                minus16,
+            );
+
+            let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo128));
+            let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(lo128, 8)));
+            let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi128));
+            let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(hi128, 8)));
+
+            let xp = xb.as_ptr();
+            let x0 = _mm256_loadu_ps(xp);
+            let x1 = _mm256_loadu_ps(xp.add(8));
+            let x2 = _mm256_loadu_ps(xp.add(16));
+            let x3 = _mm256_loadu_ps(xp.add(24));
+
+            let s01 = _mm256_fmadd_ps(q0, x0, _mm256_mul_ps(q1, x1));
+            let s23 = _mm256_fmadd_ps(q2, x2, _mm256_mul_ps(q3, x3));
+            let s_blk = _mm256_add_ps(s01, s23);
+            acc = _mm256_fmadd_ps(s_blk, vd, acc);
+        }
+    }
+
+    unsafe { hsum256_ps(acc) }
 }
 
 fn dot_q8_0(row_bytes: &[u8], x: &[f32]) -> f32 {
@@ -1230,6 +1302,17 @@ unsafe fn dot_q4_k_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
 }
 
 fn dot_q5_k(row_bytes: &[u8], x: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Guarded by runtime CPU feature detection (`avx2` + `fma`).
+            return unsafe { dot_q5_k_avx2_fma(row_bytes, x) };
+        }
+    }
+    dot_q5_k_scalar(row_bytes, x)
+}
+
+pub(crate) fn dot_q5_k_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0f32;
     for (blk, xb) in row_bytes.chunks_exact(176).zip(x.chunks_exact(256)) {
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -1273,6 +1356,107 @@ fn dot_q5_k(row_bytes: &[u8], x: &[f32]) -> f32 {
         }
     }
     total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q5_k_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let bit16 = _mm_set1_epi8(0x10);
+
+    for (blk, xb) in row_bytes.chunks_exact(176).zip(x.chunks_exact(256)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+
+        // SAFETY: `qh` is 32 bytes.
+        let (qh_a, qh_b) = unsafe {
+            let qhp = qh.as_ptr();
+            (
+                _mm_loadu_si128(qhp as *const __m128i),
+                _mm_loadu_si128(qhp.add(16) as *const __m128i),
+            )
+        };
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let vd1 = _mm256_set1_ps(d * sc1 as f32);
+            let vmin1 = _mm256_set1_ps(dmin * m1 as f32);
+            let vd2 = _mm256_set1_ps(d * sc2 as f32);
+            let vmin2 = _mm256_set1_ps(dmin * m2 as f32);
+
+            let mask_u1 = _mm_set1_epi8((1u8 << (2 * chunk)) as i8);
+            let mask_u2 = _mm_set1_epi8((1u8 << (2 * chunk + 1)) as i8);
+
+            let q_slice = &qs[chunk * 32..chunk * 32 + 32];
+            let x_lo = &xb[chunk * 64..chunk * 64 + 32];
+            let x_hi = &xb[chunk * 64 + 32..chunk * 64 + 64];
+
+            // SAFETY: `q_slice` is 32 bytes, `x_lo` and `x_hi` are each 32 floats.
+            unsafe {
+                let qp = q_slice.as_ptr();
+                let raw_a = _mm_loadu_si128(qp as *const __m128i);
+                let raw_b = _mm_loadu_si128(qp.add(16) as *const __m128i);
+
+                let h1_a = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh_a, mask_u1), mask_u1), bit16);
+                let h1_b = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh_b, mask_u1), mask_u1), bit16);
+                let lo_a = _mm_or_si128(_mm_and_si128(raw_a, mask_low), h1_a);
+                let lo_b = _mm_or_si128(_mm_and_si128(raw_b, mask_low), h1_b);
+
+                let ql0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo_a));
+                let ql1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_bsrli_si128(lo_a, 8)));
+                let ql2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo_b));
+                let ql3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_bsrli_si128(lo_b, 8)));
+
+                let xlp = x_lo.as_ptr();
+                let xl0 = _mm256_loadu_ps(xlp);
+                let xl1 = _mm256_loadu_ps(xlp.add(8));
+                let xl2 = _mm256_loadu_ps(xlp.add(16));
+                let xl3 = _mm256_loadu_ps(xlp.add(24));
+
+                let qsum1 = _mm256_add_ps(
+                    _mm256_fmadd_ps(ql0, xl0, _mm256_mul_ps(ql1, xl1)),
+                    _mm256_fmadd_ps(ql2, xl2, _mm256_mul_ps(ql3, xl3)),
+                );
+                let xsum1 = _mm256_add_ps(_mm256_add_ps(xl0, xl1), _mm256_add_ps(xl2, xl3));
+
+                let h2_a = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh_a, mask_u2), mask_u2), bit16);
+                let h2_b = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh_b, mask_u2), mask_u2), bit16);
+                let hi_a = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw_a, 4), mask_low), h2_a);
+                let hi_b = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw_b, 4), mask_low), h2_b);
+
+                let qh0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi_a));
+                let qh1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_bsrli_si128(hi_a, 8)));
+                let qh2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi_b));
+                let qh3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_bsrli_si128(hi_b, 8)));
+
+                let xhp = x_hi.as_ptr();
+                let xh0 = _mm256_loadu_ps(xhp);
+                let xh1 = _mm256_loadu_ps(xhp.add(8));
+                let xh2 = _mm256_loadu_ps(xhp.add(16));
+                let xh3 = _mm256_loadu_ps(xhp.add(24));
+
+                let qsum2 = _mm256_add_ps(
+                    _mm256_fmadd_ps(qh0, xh0, _mm256_mul_ps(qh1, xh1)),
+                    _mm256_fmadd_ps(qh2, xh2, _mm256_mul_ps(qh3, xh3)),
+                );
+                let xsum2 = _mm256_add_ps(_mm256_add_ps(xh0, xh1), _mm256_add_ps(xh2, xh3));
+
+                acc = _mm256_fmadd_ps(qsum1, vd1, acc);
+                acc = _mm256_fnmadd_ps(xsum1, vmin1, acc);
+                acc = _mm256_fmadd_ps(qsum2, vd2, acc);
+                acc = _mm256_fnmadd_ps(xsum2, vmin2, acc);
+            }
+        }
+    }
+
+    unsafe { hsum256_ps(acc) }
 }
 
 fn dot_q6_k(row_bytes: &[u8], x: &[f32]) -> f32 {

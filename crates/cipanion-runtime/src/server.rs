@@ -162,6 +162,7 @@ fn run_accept_loop(
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(config.read_timeout);
                 let shared_clone = Arc::clone(&shared);
                 std::thread::spawn(move || {

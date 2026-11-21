@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cipanion_core::GgmlType;
 
-use crate::cuda::CudaAccelerator;
+use crate::cuda::{CudaAccelerator, CudaMatmulTask};
 use crate::error::{ComputeError, Result};
 use crate::quant::{
     QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
@@ -69,7 +69,7 @@ impl Default for ComputeConfig {
             num_threads: 0,
             parallel_min_ops: 32_768,
             use_gpu: true,
-            gpu_min_ops: 262_144,
+            gpu_min_ops: 32_768,
         }
     }
 }
@@ -689,17 +689,23 @@ impl ComputeEngine {
         }
 
         let start = Instant::now();
-        let ops = n_rows
-            .saturating_mul(n_cols)
-            .saturating_mul(batch_size);
+        let matrix_ops = n_rows.saturating_mul(n_cols);
+        let ops = matrix_ops.saturating_mul(batch_size);
 
-        if batch_size == 1
-            && self.use_gpu
-            && ops >= self.gpu_min_ops
+        if self.use_gpu
+            && matrix_ops >= self.gpu_min_ops
             && let Some(cuda) = &self.cuda
             && cuda.supports_type(weight_type)
         {
-            cuda.matvec(weight_bytes, weight_type, n_rows, n_cols, x_batch, out_batch)?;
+            cuda.matmul(
+                weight_bytes,
+                weight_type,
+                n_rows,
+                n_cols,
+                x_batch,
+                batch_size,
+                out_batch,
+            )?;
         } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops
@@ -739,6 +745,57 @@ impl ComputeEngine {
         self.total_matvec_ns
             .fetch_add(elapsed_ns, Ordering::Relaxed);
 
+        Ok(())
+    }
+
+    /// Executes a group of matrix projections sharing the same input `x_batch` (`batch_size * n_cols`).
+    ///
+    /// When all matrices in `tasks` qualify for CUDA GPU offload, executes the entire group in a
+    /// single CUDA stream transaction (one `x_batch` upload and one stream synchronization).
+    pub fn matmul_group(
+        &self,
+        n_cols: usize,
+        x_batch: &[f32],
+        batch_size: usize,
+        tasks: &mut [CudaMatmulTask<'_>],
+    ) -> Result<()> {
+        if batch_size == 0 || tasks.is_empty() {
+            return Ok(());
+        }
+        if self.use_gpu
+            && let Some(cuda) = &self.cuda
+            && tasks.iter().all(|t| {
+                t.n_rows.saturating_mul(n_cols) >= self.gpu_min_ops
+                    && cuda.supports_type(t.weight_type)
+            })
+        {
+            let start = Instant::now();
+            cuda.matmul_group(n_cols, x_batch, batch_size, tasks)?;
+            let total_ops: usize = tasks
+                .iter()
+                .map(|t| t.n_rows.saturating_mul(n_cols).saturating_mul(batch_size))
+                .sum();
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.matvec_calls
+                .fetch_add(tasks.len() as u64, Ordering::Relaxed);
+            self.total_flops
+                .fetch_add((total_ops as u64).saturating_mul(2), Ordering::Relaxed);
+            self.total_matvec_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        for t in tasks.iter_mut() {
+            self.matmul(
+                t.weight_bytes,
+                t.weight_type,
+                t.n_rows,
+                n_cols,
+                x_batch,
+                batch_size,
+                t.out_batch,
+            )?;
+        }
         Ok(())
     }
 

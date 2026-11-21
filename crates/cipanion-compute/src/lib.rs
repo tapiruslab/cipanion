@@ -380,11 +380,13 @@ mod tests {
                 GgmlType::BF16 => Some(quant::dot_bf16_scalar(&raw, &x)),
                 GgmlType::Q4_0 => Some(quant::dot_q4_0_scalar(&raw, &x)),
                 GgmlType::Q4_1 => Some(quant::dot_q4_1_scalar(&raw, &x)),
+                GgmlType::Q5_0 => Some(quant::dot_q5_0_scalar(&raw, &x)),
                 GgmlType::Q8_0 => Some(quant::dot_q8_0_scalar(&raw, &x)),
                 GgmlType::Q8_1 => Some(quant::dot_q8_1_scalar(&raw, &x)),
                 GgmlType::Q2_K => Some(quant::dot_q2_k_scalar(&raw, &x)),
                 GgmlType::Q3_K => Some(quant::dot_q3_k_scalar(&raw, &x)),
                 GgmlType::Q4_K => Some(quant::dot_q4_k_scalar(&raw, &x)),
+                GgmlType::Q5_K => Some(quant::dot_q5_k_scalar(&raw, &x)),
                 GgmlType::Q6_K => Some(quant::dot_q6_k_scalar(&raw, &x)),
                 GgmlType::Q8_K => Some(quant::dot_q8_k_scalar(&raw, &x)),
                 GgmlType::IQ4_NL => Some(quant::dot_iq4_nl_scalar(&raw, &x)),
@@ -1091,6 +1093,56 @@ mod tests {
                 assert!(
                     (c - g).abs() < 1e-2,
                     "CUDA PTX GPU Q6_K mismatch: cpu={c}, gpu={g}"
+                );
+            }
+
+            // Verify Q5_0 (22 B/block), Q5_1 (24 B/block), Q5_K (176 B/block), and F16 on CUDA PTX GPU.
+            let mut q5_0_w = vec![0u8; k_rows * (k_cols / 32) * 22];
+            for (b, blk) in q5_0_w.chunks_exact_mut(22).enumerate() {
+                let d_scale = if b % 3 == 0 { 1.8e-5 } else { 0.0625 };
+                blk[0..2].copy_from_slice(&f32_to_f16(d_scale).to_le_bytes());
+                blk[2..6].copy_from_slice(&0xA55A_3C96u32.rotate_left(b as u32).to_le_bytes());
+                for j in 0..16 {
+                    blk[6 + j] = ((j * 13 + b * 5) & 0xFF) as u8;
+                }
+            }
+            let mut q5_0_cpu = vec![0.0f32; k_rows];
+            let mut q5_0_gpu = vec![0.0f32; k_rows];
+            for r in 0..k_rows {
+                let row = &q5_0_w[r * (k_cols / 32) * 22..(r + 1) * (k_cols / 32) * 22];
+                q5_0_cpu[r] = quant::dot_q5_0_scalar(row, &xk);
+            }
+            engine
+                .matvec_gpu(&q5_0_w, GgmlType::Q5_0, k_rows, k_cols, &xk, &mut q5_0_gpu)
+                .unwrap();
+            for (c, g) in q5_0_cpu.iter().zip(q5_0_gpu.iter()) {
+                assert!(
+                    (c - g).abs() < 1e-2,
+                    "CUDA PTX GPU Q5_0 mismatch: cpu={c}, gpu={g}"
+                );
+            }
+
+            let mut q5k_w = vec![0u8; k_rows * 176];
+            for r in 0..k_rows {
+                let blk = &mut q5k_w[r * 176..(r + 1) * 176];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                for (i, b) in blk[4..].iter_mut().enumerate() {
+                    *b = ((r * 17 + i * 23 + 3) & 0xFF) as u8;
+                }
+            }
+            let mut q5k_cpu = vec![0.0f32; k_rows];
+            let mut q5k_gpu = vec![0.0f32; k_rows];
+            for r in 0..k_rows {
+                q5k_cpu[r] = quant::dot_q5_k_scalar(&q5k_w[r * 176..(r + 1) * 176], &xk);
+            }
+            engine
+                .matvec_gpu(&q5k_w, GgmlType::Q5_K, k_rows, k_cols, &xk, &mut q5k_gpu)
+                .unwrap();
+            for (c, g) in q5k_cpu.iter().zip(q5k_gpu.iter()) {
+                assert!(
+                    (c - g).abs() < 1e-2,
+                    "CUDA PTX GPU Q5_K mismatch: cpu={c}, gpu={g}"
                 );
             }
         }

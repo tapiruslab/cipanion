@@ -6,6 +6,7 @@ use cipanion_core::{GgmlType, GgufIndex, LayerTensorRole, ModelArchMeta};
 use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 
 use crate::backend::ComputeEngine;
+use crate::cuda::CudaMatmulTask;
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k};
@@ -207,40 +208,36 @@ pub fn forward_layer(
             },
         )?;
 
-        engine.matvec(
-            wq.bytes,
-            wq.ggml_type,
-            wq.n_rows,
-            wq.n_cols,
-            &scratch.normed,
-            &mut scratch.q,
-        )?;
+        let mut qkv_tasks = [
+            CudaMatmulTask {
+                weight_bytes: wq.bytes,
+                weight_type: wq.ggml_type,
+                n_rows: wq.n_rows,
+                out_batch: &mut scratch.q,
+            },
+            CudaMatmulTask {
+                weight_bytes: wk.bytes,
+                weight_type: wk.ggml_type,
+                n_rows: wk.n_rows,
+                out_batch: &mut scratch.k,
+            },
+            CudaMatmulTask {
+                weight_bytes: wv.bytes,
+                weight_type: wv.ggml_type,
+                n_rows: wv.n_rows,
+                out_batch: &mut scratch.v,
+            },
+        ];
+        engine.matmul_group(wq.n_cols, &scratch.normed, 1, &mut qkv_tasks)?;
+
         if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
             dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
             add_assign(&mut scratch.q, &scratch.tmp_1d)?;
         }
-
-        engine.matvec(
-            wk.bytes,
-            wk.ggml_type,
-            wk.n_rows,
-            wk.n_cols,
-            &scratch.normed,
-            &mut scratch.k,
-        )?;
         if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
             dequantize_1d_into(bk, &mut scratch.tmp_1d)?;
             add_assign(&mut scratch.k, &scratch.tmp_1d)?;
         }
-
-        engine.matvec(
-            wv.bytes,
-            wv.ggml_type,
-            wv.n_rows,
-            wv.n_cols,
-            &scratch.normed,
-            &mut scratch.v,
-        )?;
         if let Some(bv) = find_1d_tensor(index, layer, LayerTensorRole::AttnV, true) {
             dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
             add_assign(&mut scratch.v, &scratch.tmp_1d)?;
@@ -473,22 +470,21 @@ pub fn forward_layer(
         scratch.up.resize(ffn_dim, 0.0);
         scratch.ffn_out.resize(hidden_dim, 0.0);
 
-        engine.matvec(
-            w_gate.bytes,
-            w_gate.ggml_type,
-            w_gate.n_rows,
-            w_gate.n_cols,
-            &scratch.normed,
-            &mut scratch.gate,
-        )?;
-        engine.matvec(
-            w_up.bytes,
-            w_up.ggml_type,
-            w_up.n_rows,
-            w_up.n_cols,
-            &scratch.normed,
-            &mut scratch.up,
-        )?;
+        let mut ffn_gu_tasks = [
+            CudaMatmulTask {
+                weight_bytes: w_gate.bytes,
+                weight_type: w_gate.ggml_type,
+                n_rows: w_gate.n_rows,
+                out_batch: &mut scratch.gate,
+            },
+            CudaMatmulTask {
+                weight_bytes: w_up.bytes,
+                weight_type: w_up.ggml_type,
+                n_rows: w_up.n_rows,
+                out_batch: &mut scratch.up,
+            },
+        ];
+        engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut ffn_gu_tasks)?;
         swiglu_inplace(&mut scratch.gate, &scratch.up)?;
         engine.matvec(
             w_down.bytes,
@@ -684,15 +680,27 @@ pub fn forward_layer_batch(
     scratch.k.resize(batch_size * kv_dim, 0.0);
     scratch.v.resize(batch_size * kv_dim, 0.0);
 
-    engine.matmul(
-        wq.bytes,
-        wq.ggml_type,
-        wq.n_rows,
-        wq.n_cols,
-        &scratch.normed,
-        batch_size,
-        &mut scratch.q,
-    )?;
+    let mut qkv_batch_tasks = [
+        CudaMatmulTask {
+            weight_bytes: wq.bytes,
+            weight_type: wq.ggml_type,
+            n_rows: wq.n_rows,
+            out_batch: &mut scratch.q,
+        },
+        CudaMatmulTask {
+            weight_bytes: wk.bytes,
+            weight_type: wk.ggml_type,
+            n_rows: wk.n_rows,
+            out_batch: &mut scratch.k,
+        },
+        CudaMatmulTask {
+            weight_bytes: wv.bytes,
+            weight_type: wv.ggml_type,
+            n_rows: wv.n_rows,
+            out_batch: &mut scratch.v,
+        },
+    ];
+    engine.matmul_group(wq.n_cols, &scratch.normed, batch_size, &mut qkv_batch_tasks)?;
     if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
         dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
@@ -702,32 +710,12 @@ pub fn forward_layer_batch(
             )?;
         }
     }
-
-    engine.matmul(
-        wk.bytes,
-        wk.ggml_type,
-        wk.n_rows,
-        wk.n_cols,
-        &scratch.normed,
-        batch_size,
-        &mut scratch.k,
-    )?;
     if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
         dequantize_1d_into(bk, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
             add_assign(&mut scratch.k[b * kv_dim..(b + 1) * kv_dim], &scratch.tmp_1d)?;
         }
     }
-
-    engine.matmul(
-        wv.bytes,
-        wv.ggml_type,
-        wv.n_rows,
-        wv.n_cols,
-        &scratch.normed,
-        batch_size,
-        &mut scratch.v,
-    )?;
     if let Some(bv) = find_1d_tensor(index, layer, LayerTensorRole::AttnV, true) {
         dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
@@ -875,24 +863,21 @@ pub fn forward_layer_batch(
     scratch.up.resize(batch_size * ffn_dim, 0.0);
     scratch.ffn_out.resize(batch_size * hidden_dim, 0.0);
 
-    engine.matmul(
-        w_gate.bytes,
-        w_gate.ggml_type,
-        w_gate.n_rows,
-        w_gate.n_cols,
-        &scratch.normed,
-        batch_size,
-        &mut scratch.gate,
-    )?;
-    engine.matmul(
-        w_up.bytes,
-        w_up.ggml_type,
-        w_up.n_rows,
-        w_up.n_cols,
-        &scratch.normed,
-        batch_size,
-        &mut scratch.up,
-    )?;
+    let mut ffn_gu_batch_tasks = [
+        CudaMatmulTask {
+            weight_bytes: w_gate.bytes,
+            weight_type: w_gate.ggml_type,
+            n_rows: w_gate.n_rows,
+            out_batch: &mut scratch.gate,
+        },
+        CudaMatmulTask {
+            weight_bytes: w_up.bytes,
+            weight_type: w_up.ggml_type,
+            n_rows: w_up.n_rows,
+            out_batch: &mut scratch.up,
+        },
+    ];
+    engine.matmul_group(w_gate.n_cols, &scratch.normed, batch_size, &mut ffn_gu_batch_tasks)?;
     swiglu_inplace(&mut scratch.gate, &scratch.up)?;
     engine.matmul(
         w_down.bytes,
