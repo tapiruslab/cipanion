@@ -451,12 +451,26 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
             format!("none ({reason})")
         }
     };
+    let vk_status = match engine
+        .vulkan_accelerator()
+        .and_then(|v| v.primary_device())
+    {
+        Some(dev) => format!(
+            "{} [{}] ({:.2} GiB VRAM, Queue {})",
+            dev.device_name,
+            dev.vendor_name(),
+            dev.device_local_vram_bytes as f64 / GIB,
+            dev.compute_queue_family
+        ),
+        None => "none".to_owned(),
+    };
 
     println!(
-        "Cipanion Compute Benchmark | SIMD: {} | Threads: {} | CUDA GPU: {} | WGSL Kernels: {}",
+        "Cipanion Compute Benchmark | SIMD: {} | Threads: {} | CUDA: {} | Vulkan: {} | WGSL: {}",
         engine.simd_isa(),
         engine.num_threads(),
         gpu_status,
+        vk_status,
         WGSL_KERNEL_CATALOG.len()
     );
     println!("Matrix     : {rows} x {cols} | {iters} iteration(s) per quantization");
@@ -655,7 +669,7 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         out[0]
     );
 
-    // Live NVIDIA CUDA Driver + PTX JIT GPU benchmark if an NVIDIA GPU is active.
+    // Live NVIDIA CUDA Driver + PTX JIT GPU benchmark (Q8_0 & Q4_K Resident VRAM Cache).
     if let Some(cuda) = engine.cuda_accelerator() {
         engine.matvec_gpu(&q8_weights, GgmlType::Q8_0, rows, cols, &x, &mut out)?;
         let start_gpu = Instant::now();
@@ -665,13 +679,45 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         let secs_gpu = start_gpu.elapsed().as_secs_f64().max(1e-9);
         let gflops_gpu = (2.0 * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs_gpu;
         let gbps_gpu = ((q8_weights.len() as f64) * (iters as f64) / GIB) / secs_gpu;
+        let (hits, misses, vram_res) = cuda.vram_cache_stats();
         println!(
-            "  CUDA-Q8: {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s PTX GPU [{}] (checksum={:.3})",
+            "  CUDA-Q8: {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s PTX GPU [VRAM cache hits={hits}/{}, {:.2} MiB]",
             (secs_gpu * 1000.0) / (iters as f64),
             gbps_gpu,
             gflops_gpu,
-            cuda.device_name(),
-            out[0]
+            hits + misses,
+            vram_res as f64 / MIB
+        );
+
+        let q4k_stride = row_byte_size(GgmlType::Q4_K, cols)?;
+        let mut q4k_row = vec![0u8; q4k_stride];
+        let d = f32_to_f16(0.02).to_le_bytes();
+        let dmin = f32_to_f16(0.01).to_le_bytes();
+        for blk in q4k_row.chunks_exact_mut(144) {
+            blk[0..2].copy_from_slice(&d);
+            blk[2..4].copy_from_slice(&dmin);
+            for (idx, b) in blk[4..].iter_mut().enumerate() {
+                *b = ((idx * 31 + 7) & 0x3F) as u8;
+            }
+        }
+        let mut q4k_weights = Vec::with_capacity(rows * q4k_stride);
+        for _ in 0..rows {
+            q4k_weights.extend_from_slice(&q4k_row);
+        }
+        engine.matvec_gpu(&q4k_weights, GgmlType::Q4_K, rows, cols, &x, &mut out)?;
+        let start_q4k = Instant::now();
+        for _ in 0..iters {
+            engine.matvec_gpu(&q4k_weights, GgmlType::Q4_K, rows, cols, &x, &mut out)?;
+        }
+        let secs_q4k = start_q4k.elapsed().as_secs_f64().max(1e-9);
+        let gflops_q4k = (2.0 * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs_q4k;
+        let gbps_q4k = ((q4k_weights.len() as f64) * (iters as f64) / GIB) / secs_q4k;
+        println!(
+            "  CUDA-4K: {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s PTX Q4_K [{}]",
+            (secs_q4k * 1000.0) / (iters as f64),
+            gbps_q4k,
+            gflops_q4k,
+            cuda.device_name()
         );
     }
 
@@ -788,6 +834,7 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
         sampling: SamplingParams::greedy(),
         stop_sequences: Vec::new(),
         add_bos: Some(false),
+        json_mode: false,
     };
 
     // Turn 1: Cold Batched Prompt Prefill + Autoregressive Decode
@@ -1203,6 +1250,7 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         sampling,
         stop_sequences: Vec::new(),
         add_bos: None,
+        json_mode: false,
     };
 
     let mut stdout = io::stdout().lock();
@@ -1379,6 +1427,7 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         sampling,
         stop_sequences: Vec::new(),
         add_bos: None,
+        json_mode: false,
     };
 
     let stdin = io::stdin();

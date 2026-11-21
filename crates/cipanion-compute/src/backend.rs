@@ -13,6 +13,7 @@ use crate::error::{ComputeError, Result};
 use crate::quant::{
     QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
 };
+use crate::vulkan::VulkanAccelerator;
 
 /// Detected CPU SIMD instruction set acceleration path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,10 @@ pub struct ComputeConfig {
     pub num_threads: usize,
     /// Minimum multiply-add element count (`n_rows * n_cols`) before fanning out across threads.
     pub parallel_min_ops: usize,
+    /// Automatically offload large supported `matvec` projections to CUDA GPU VRAM when available.
+    pub use_gpu: bool,
+    /// Minimum multiply-add element count (`n_rows * n_cols`) before offloading to GPU.
+    pub gpu_min_ops: usize,
 }
 
 impl Default for ComputeConfig {
@@ -63,6 +68,8 @@ impl Default for ComputeConfig {
         Self {
             num_threads: 0,
             parallel_min_ops: 32_768,
+            use_gpu: true,
+            gpu_min_ops: 262_144,
         }
     }
 }
@@ -407,13 +414,16 @@ impl Drop for PersistentWorkerPool {
     }
 }
 
-/// Multi-threaded CPU SIMD & dynamic NVIDIA CUDA PTX compute engine executing fused quantized matrix projections.
+/// Multi-threaded CPU SIMD, dynamic NVIDIA CUDA PTX, & Vulkan Compute engine executing fused quantized matrix projections.
 pub struct ComputeEngine {
     num_threads: usize,
     parallel_min_ops: usize,
+    use_gpu: bool,
+    gpu_min_ops: usize,
     simd_isa: SimdIsa,
     pool: Option<PersistentWorkerPool>,
     cuda: Option<CudaAccelerator>,
+    vulkan: Option<VulkanAccelerator>,
     matvec_calls: AtomicU64,
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
@@ -421,7 +431,8 @@ pub struct ComputeEngine {
 
 impl ComputeEngine {
     /// Creates a new compute engine using `cfg`, initializes the persistent worker thread pool,
-    /// and probes the dynamic NVIDIA CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) PTX JIT backend.
+    /// and probes both the dynamic NVIDIA CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) and
+    /// cross-platform Vulkan Compute loader (`vulkan-1.dll` / `libvulkan.so.1`).
     pub fn new(cfg: ComputeConfig) -> Self {
         let detected_threads = thread::available_parallelism()
             .map(|n| n.get())
@@ -439,14 +450,26 @@ impl ComputeEngine {
             None
         };
 
-        let cuda = CudaAccelerator::try_init();
+        let cuda = if cfg.use_gpu {
+            CudaAccelerator::try_init()
+        } else {
+            None
+        };
+        let vulkan = if cfg.use_gpu {
+            VulkanAccelerator::try_init()
+        } else {
+            None
+        };
 
         Self {
             num_threads,
             parallel_min_ops: cfg.parallel_min_ops,
+            use_gpu: cfg.use_gpu,
+            gpu_min_ops: cfg.gpu_min_ops,
             simd_isa: SimdIsa::detect(),
             pool,
             cuda,
+            vulkan,
             matvec_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
@@ -473,6 +496,12 @@ impl ComputeEngine {
     #[inline]
     pub fn has_cuda_gpu(&self) -> bool {
         self.cuda.is_some()
+    }
+
+    /// Returns a reference to the live Vulkan Compute device probe (AMD/Intel/NVIDIA/Apple).
+    #[inline]
+    pub fn vulkan_accelerator(&self) -> Option<&VulkanAccelerator> {
+        self.vulkan.as_ref()
     }
 
     /// Executes `out = W * x` using hardware AVX2 integer dot-product instructions
@@ -664,7 +693,14 @@ impl ComputeEngine {
             .saturating_mul(n_cols)
             .saturating_mul(batch_size);
 
-        if let Some(pool) = &self.pool
+        if batch_size == 1
+            && self.use_gpu
+            && ops >= self.gpu_min_ops
+            && let Some(cuda) = &self.cuda
+            && cuda.supports_type(weight_type)
+        {
+            cuda.matvec(weight_bytes, weight_type, n_rows, n_cols, x_batch, out_batch)?;
+        } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops
         {

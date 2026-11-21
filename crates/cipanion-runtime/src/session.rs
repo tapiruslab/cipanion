@@ -18,7 +18,7 @@ use cipanion_io_streamer::{
 use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
 
 use crate::error::{Result, RuntimeError};
-use crate::sampler::{Sampler, SamplingParams};
+use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{ChatMessage, Tokenizer, Utf8StreamDecoder};
 
 /// Configuration for initializing a [`CipanionRuntime`] inference engine.
@@ -65,6 +65,8 @@ pub struct GenerationParams {
     pub stop_sequences: Vec<String>,
     /// Override whether BOS token is prepended (`None` uses tokenizer default).
     pub add_bos: Option<bool>,
+    /// Enforce valid JSON object/array output via incremental grammar masking (`response_format: json_object`).
+    pub json_mode: bool,
 }
 
 impl Default for GenerationParams {
@@ -74,6 +76,7 @@ impl Default for GenerationParams {
             sampling: SamplingParams::default(),
             stop_sequences: Vec::new(),
             add_bos: None,
+            json_mode: false,
         }
     }
 }
@@ -660,6 +663,12 @@ impl CipanionRuntime {
         // 2. Autoregressive decode loop.
         let decode_start = Instant::now();
         let mut sampler = Sampler::new(params.sampling);
+        let mut json_constraint = if params.json_mode {
+            Some(JsonConstraint::new())
+        } else {
+            None
+        };
+        let mut masked_logits: Vec<f32> = Vec::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut all_tokens: Vec<u32> = prompt_slice.to_vec();
         let mut generated_text = String::new();
@@ -673,13 +682,49 @@ impl CipanionRuntime {
                 break;
             }
 
-            let next_tok = sampler.sample(&self.logits, &all_tokens);
+            let next_tok = if let Some(ref jc) = json_constraint {
+                if jc.is_complete() {
+                    stop_reason = StopReason::EndOfSequence;
+                    break;
+                }
+                masked_logits.resize(self.logits.len(), f32::NEG_INFINITY);
+                let mut any_valid = false;
+                for (tid, (&logit, dst)) in self.logits.iter().zip(masked_logits.iter_mut()).enumerate()
+                {
+                    let tid_u32 = tid as u32;
+                    if self.tokenizer.is_stop_token(tid_u32) {
+                        *dst = if jc.is_complete() {
+                            logit
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                    } else {
+                        let bytes = self.tokenizer.token_to_bytes(tid_u32, true);
+                        if !bytes.is_empty() && jc.accepts_bytes(&bytes) {
+                            *dst = logit;
+                            any_valid = true;
+                        } else {
+                            *dst = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                if any_valid {
+                    sampler.sample(&masked_logits, &all_tokens)
+                } else {
+                    sampler.sample(&self.logits, &all_tokens)
+                }
+            } else {
+                sampler.sample(&self.logits, &all_tokens)
+            };
             if self.tokenizer.is_stop_token(next_tok) {
                 stop_reason = StopReason::EndOfSequence;
                 break;
             }
 
             let raw_bytes = self.tokenizer.token_to_bytes(next_tok, true);
+            if let Some(ref mut jc) = json_constraint {
+                jc.advance(&raw_bytes);
+            }
             let mut delta = decoder.push_bytes(&raw_bytes);
 
             let mut matched_stop = false;

@@ -9,7 +9,7 @@ pub mod tokenizer;
 
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
-pub use sampler::{Rng, Sampler, SamplingParams};
+pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{ServerConfig, serve_http, serve_on_listener};
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig, StopReason,
@@ -495,6 +495,15 @@ mod tests {
         let seq1: Vec<u32> = (0..16).map(|_| s1.sample(&logits, &[])).collect();
         let seq2: Vec<u32> = (0..16).map(|_| s2.sample(&logits, &[])).collect();
         assert_eq!(seq1, seq2);
+
+        // JsonConstraint enforces valid JSON start, string escapes, and balanced completion.
+        let mut jc = JsonConstraint::new();
+        assert!(!jc.accepts_bytes(b"hello"));
+        assert!(jc.accepts_bytes(b"{\"key\":"));
+        jc.advance(b"{\"key\": \"val\\\"1\", \"n\": [1, 2]}");
+        assert!(jc.is_complete());
+        assert!(!jc.accepts_bytes(b"extra"));
+        assert!(jc.accepts_bytes(b"\n"));
     }
 
     #[test]
@@ -527,6 +536,7 @@ mod tests {
                     sampling: SamplingParams::greedy(),
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
+                    json_mode: false,
                 },
                 |tok| {
                     streamed_pieces.push(tok.text.clone());
@@ -549,6 +559,7 @@ mod tests {
                     sampling: SamplingParams::greedy(),
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
+                    json_mode: false,
                 },
                 |_| true,
             )
@@ -588,6 +599,7 @@ mod tests {
                     },
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
+                    json_mode: false,
                 },
                 |_| true,
             )

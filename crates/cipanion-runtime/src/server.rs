@@ -414,11 +414,18 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
         }
     }
 
+    let json_mode = json
+        .get("response_format")
+        .and_then(|rf| rf.get("type"))
+        .and_then(JsonValue::as_str)
+        .is_some_and(|t| t == "json_object");
+
     GenerationParams {
         max_tokens,
         sampling,
         stop_sequences,
         add_bos: None,
+        json_mode,
     }
 }
 

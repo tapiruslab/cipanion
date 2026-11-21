@@ -235,3 +235,113 @@ impl Sampler {
         self.candidates.last().map_or(0, |&(id, _)| id)
     }
 }
+
+/// Zero-dependency incremental JSON state machine for Structured Output (`response_format: json_object`).
+///
+/// Tracks structural JSON nesting (`{...}`, `[...]`, strings, escapes, and top-level completion)
+/// so token sampling can mask out any token piece that would violate valid JSON syntax.
+#[derive(Debug, Clone)]
+pub struct JsonConstraint {
+    started: bool,
+    completed: bool,
+    in_string: bool,
+    escape_next: bool,
+    stack: Vec<u8>, // b'{' or b'['
+}
+
+impl Default for JsonConstraint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsonConstraint {
+    pub fn new() -> Self {
+        Self {
+            started: false,
+            completed: false,
+            in_string: false,
+            escape_next: false,
+            stack: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if a complete top-level JSON object/array has been closed.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.completed
+    }
+
+    /// Checks whether appending `bytes` keeps the JSON stream in a syntactically valid prefix state.
+    pub fn accepts_bytes(&self, bytes: &[u8]) -> bool {
+        if self.completed {
+            return bytes.iter().all(|b| b.is_ascii_whitespace());
+        }
+        let mut probe = self.clone();
+        probe.advance_checked(bytes)
+    }
+
+    /// Advances the JSON state machine with emitted `bytes`.
+    pub fn advance(&mut self, bytes: &[u8]) {
+        let _ = self.advance_checked(bytes);
+    }
+
+    fn advance_checked(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            if self.completed {
+                if !b.is_ascii_whitespace() {
+                    return false;
+                }
+                continue;
+            }
+            if !self.started {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'{' || b == b'[' {
+                    self.started = true;
+                    self.stack.push(b);
+                    continue;
+                }
+                return false;
+            }
+            if self.in_string {
+                if self.escape_next {
+                    self.escape_next = false;
+                } else if b == b'\\' {
+                    self.escape_next = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                } else if b < 0x20 {
+                    return false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.stack.push(b),
+                b'}' => {
+                    if self.stack.pop() != Some(b'{') {
+                        return false;
+                    }
+                    if self.stack.is_empty() {
+                        self.completed = true;
+                    }
+                }
+                b']' => {
+                    if self.stack.pop() != Some(b'[') {
+                        return false;
+                    }
+                    if self.stack.is_empty() {
+                        self.completed = true;
+                    }
+                }
+                b':' | b',' | b' ' | b'\n' | b'\r' | b'\t' => {}
+                b'0'..=b'9' | b'-' | b'.' | b'e' | b'E' | b'+' | b't' | b'r' | b'u' | b'f'
+                | b'a' | b'l' | b's' | b'n' => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}

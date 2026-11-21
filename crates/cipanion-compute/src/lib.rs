@@ -15,6 +15,7 @@ pub mod kv_cache;
 pub mod moe;
 pub mod ops;
 pub mod quant;
+pub mod vulkan;
 pub mod wgsl;
 
 pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
@@ -38,6 +39,7 @@ pub use quant::{
     is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
     vec_dot_q8_activated, vec_dot_row,
 };
+pub use vulkan::{VulkanAccelerator, VulkanDeviceInfo};
 pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};
 
 #[cfg(test)]
@@ -537,10 +539,12 @@ mod tests {
         let single = ComputeEngine::new(ComputeConfig {
             num_threads: 1,
             parallel_min_ops: 1,
+            ..ComputeConfig::default()
         });
         let multi = ComputeEngine::new(ComputeConfig {
             num_threads: 4,
             parallel_min_ops: 1,
+            ..ComputeConfig::default()
         });
 
         let mut out_single = vec![0.0f32; rows];
@@ -981,6 +985,7 @@ mod tests {
         let engine = ComputeEngine::new(ComputeConfig {
             num_threads: 4,
             parallel_min_ops: 1,
+            ..ComputeConfig::default()
         });
         let mut out_batch = vec![0.0f32; batch * rows];
         engine
@@ -1028,6 +1033,61 @@ mod tests {
                 assert!(
                     (a - g).abs() < 1e-3,
                     "CUDA PTX GPU Q8_0 matvec mismatch: cpu={a}, gpu={g}"
+                );
+            }
+
+            // Verify Q4_K (256 cols, 144 bytes/row) and Q6_K (256 cols, 210 bytes/row) on CUDA PTX GPU.
+            let k_cols = 256usize;
+            let k_rows = 8usize;
+            let xk: Vec<f32> = (0..k_cols).map(|i| ((i as f32) * 0.07).cos()).collect();
+
+            let mut q4k_w = vec![0u8; k_rows * 144];
+            for r in 0..k_rows {
+                let blk = &mut q4k_w[r * 144..(r + 1) * 144];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                for (i, b) in blk[4..].iter_mut().enumerate() {
+                    *b = ((r * 13 + i * 19 + 7) & 0xFF) as u8;
+                }
+            }
+            let mut q4k_cpu = vec![0.0f32; k_rows];
+            let mut q4k_gpu = vec![0.0f32; k_rows];
+            engine
+                .matvec(&q4k_w, GgmlType::Q4_K, k_rows, k_cols, &xk, &mut q4k_cpu)
+                .unwrap();
+            engine
+                .matvec_gpu(&q4k_w, GgmlType::Q4_K, k_rows, k_cols, &xk, &mut q4k_gpu)
+                .unwrap();
+            for (c, g) in q4k_cpu.iter().zip(q4k_gpu.iter()) {
+                assert!(
+                    (c - g).abs() < 1e-2,
+                    "CUDA PTX GPU Q4_K mismatch: cpu={c}, gpu={g}"
+                );
+            }
+
+            let mut q6k_w = vec![0u8; k_rows * 210];
+            for r in 0..k_rows {
+                let blk = &mut q6k_w[r * 210..(r + 1) * 210];
+                for (i, b) in blk[..192].iter_mut().enumerate() {
+                    *b = ((r * 11 + i * 29 + 3) & 0xFF) as u8;
+                }
+                for (i, b) in blk[192..208].iter_mut().enumerate() {
+                    *b = ((i as i8) - 8) as u8;
+                }
+                blk[208..210].copy_from_slice(&f32_to_f16(0.025).to_le_bytes());
+            }
+            let mut q6k_cpu = vec![0.0f32; k_rows];
+            let mut q6k_gpu = vec![0.0f32; k_rows];
+            engine
+                .matvec(&q6k_w, GgmlType::Q6_K, k_rows, k_cols, &xk, &mut q6k_cpu)
+                .unwrap();
+            engine
+                .matvec_gpu(&q6k_w, GgmlType::Q6_K, k_rows, k_cols, &xk, &mut q6k_gpu)
+                .unwrap();
+            for (c, g) in q6k_cpu.iter().zip(q6k_gpu.iter()) {
+                assert!(
+                    (c - g).abs() < 1e-2,
+                    "CUDA PTX GPU Q6_K mismatch: cpu={c}, gpu={g}"
                 );
             }
         }
