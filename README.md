@@ -13,7 +13,7 @@ Cipanion is structured as a 5-crate Rust workspace:
 | :--- | :---: | :--- | :---: |
 | `cipanion-core` | Phase 1 | Zero-weight GGUF v2/v3 parser, GGML quantization math (`Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`), and per-layer SSD byte-offset planner (`ModelLayout`). | Ready |
 | `cipanion-scheduler` | Phase 2 | Zero-config CPU/RAM/VRAM auto-profiler, 3-tier memory scheduler (`FullVram`, `HybridVramRam`, `ThreeTierStreaming`, `MoeSmartCaching`), double-buffered `VramRingBuffer`, and byte-budgeted O(1) `MoeExpertCache` (LRU + pinning). | Ready |
-| `cipanion-io-streamer` | Phase 3 | Async NVMe-to-RAM prefetching and OS page-cache hinting (`tokio` + `memmap2`). | Planned |
+| `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache hinting. | Ready |
 | `cipanion-compute` | Phase 4 | Cross-platform `wgpu`/WGSL compute shaders and multi-threaded CPU SIMD fallback. | Planned |
 | `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, and local inference. | Active |
 
@@ -34,6 +34,9 @@ cargo run -p cipanion-cli -- plan /path/to/model.gguf
 
 # Simulate a 4 GiB VRAM + 16 GiB RAM machine on any GGUF model
 cargo run -p cipanion-cli -- plan /path/to/model.gguf --vram-gb 4 --ram-gb 16 --ctx 4096
+
+# Benchmark async double-buffered NVMe layer prefetch streaming
+cargo run -p cipanion-cli -- bench-io /path/to/model.gguf --passes 1 --ring-slots 2 --workers 2
 ```
 
 ## Author & License

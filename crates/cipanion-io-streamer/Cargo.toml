@@ -1,6 +1,6 @@
 [package]
 name = "cipanion-io-streamer"
-description = "Async NVMe-to-RAM prefetching and OS page-cache hinting streamer for Cipanion"
+description = "Async NVMe-to-RAM prefetching, MoE expert slice streaming, and OS page-cache hinting for Cipanion"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -9,3 +9,4 @@ rust-version.workspace = true
 
 [dependencies]
 cipanion-core.workspace = true
+cipanion-scheduler.workspace = true

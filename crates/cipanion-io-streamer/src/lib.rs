@@ -1,5 +1,485 @@
-//! Async NVMe-to-RAM prefetching and OS page-cache hinting (`Phase 3`).
-//!
-//! Will stream layer byte ranges indexed by `cipanion_core::ModelLayout` via `tokio` + `memmap2`.
+//! Async NVMe-to-RAM prefetching, MoE expert slice streaming, zero-churn aligned staging buffers,
+//! and OS page-cache hinting (`Phase 3`).
 
+pub mod aligned_buf;
+pub mod error;
+pub mod moe_slice;
+pub mod moe_store;
+pub mod prefetcher;
+pub mod reader;
+
+pub use aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN, PoolStats, PooledBuffer, StagingBufferPool};
 pub use cipanion_core::{LayerOffsetMap, TensorInfo};
+pub use error::{Result, StreamError};
+pub use moe_slice::{
+    ExpertLayoutKind, ExpertReadPlan, ExpertTensorSlice, resolve_expert_slices,
+};
+pub use moe_store::{
+    ExpertLoadResult, ExpertPayload, ExpertTensorView, MoeExpertStore, MoeStoreIoStats,
+};
+pub use prefetcher::{
+    LayerPrefetcher, LoadedLayer, PrefetchConfig, PrefetchStatus, StreamTelemetry,
+};
+pub use reader::{
+    AccessPattern, CoalescedSpan, DEFAULT_MAX_COALESCE_GAP_BYTES, DEFAULT_MAX_READ_CHUNK_BYTES,
+    GgufFileReader, IoHint, LayerReadFilter, LayerReadPlan, ReadMetrics, TensorSlice,
+    build_layer_read_plan,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cipanion_core::{
+        GGUF_MAGIC, GgmlType, GgufIndex, LayerTensorRole, MetadataValueType, ModelLayout,
+        ParseOptions,
+    };
+    use cipanion_scheduler::ExpertKey;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn create(tag: &str, bytes: &[u8]) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "cipanion_p3_{tag}_{}_{}.gguf",
+                std::process::id(),
+                nanos
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    struct TestGgufBuilder {
+        buf: Vec<u8>,
+    }
+
+    impl TestGgufBuilder {
+        fn new(tensor_count: u64, kv_count: u64) -> Self {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&GGUF_MAGIC);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&tensor_count.to_le_bytes());
+            buf.extend_from_slice(&kv_count.to_le_bytes());
+            Self { buf }
+        }
+
+        fn push_str(&mut self, s: &str) {
+            self.buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            self.buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn push_kv_str(&mut self, key: &str, val: &str) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::String as u32).to_le_bytes());
+            self.push_str(val);
+        }
+
+        fn push_kv_u32(&mut self, key: &str, val: u32) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::U32 as u32).to_le_bytes());
+            self.buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        fn push_tensor(&mut self, name: &str, dims: &[u64], dtype: GgmlType, rel_offset: u64) {
+            self.push_str(name);
+            self.buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                self.buf.extend_from_slice(&d.to_le_bytes());
+            }
+            self.buf.extend_from_slice(&(dtype as u32).to_le_bytes());
+            self.buf.extend_from_slice(&rel_offset.to_le_bytes());
+        }
+
+        fn pad_to_alignment(&mut self, alignment: usize) {
+            let rem = self.buf.len() % alignment;
+            if rem != 0 {
+                self.buf.resize(self.buf.len() + (alignment - rem), 0);
+            }
+        }
+    }
+
+    fn build_synthetic_dense_gguf(n_layers: u32) -> (TempFile, Vec<Vec<u8>>) {
+        // Each layer has 2 tensors: attn_norm (F32 [64] = 256 B) and attn_q (Q4_0 [32, 32] = 576 B)
+        let norm_bytes = GgmlType::F32.tensor_byte_size("norm", &[64]).unwrap();
+        let q_bytes = GgmlType::Q4_0.tensor_byte_size("q", &[32, 32]).unwrap();
+        let alignment = 64u64;
+
+        let mut b = TestGgufBuilder::new((n_layers as u64) * 2, 3);
+        b.push_kv_str("general.architecture", "llama");
+        b.push_kv_u32("general.alignment", alignment as u32);
+        b.push_kv_u32("llama.block_count", n_layers);
+
+        let mut rel = 0u64;
+        let mut layout_offsets = Vec::new();
+        for l in 0..n_layers {
+            let r_norm = rel;
+            rel = (rel + norm_bytes).next_multiple_of(alignment);
+            let r_q = rel;
+            rel = (rel + q_bytes).next_multiple_of(alignment);
+            b.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[64], GgmlType::F32, r_norm);
+            b.push_tensor(&format!("blk.{l}.attn_q.weight"), &[32, 32], GgmlType::Q4_0, r_q);
+            layout_offsets.push((r_norm, r_q));
+        }
+
+        b.pad_to_alignment(alignment as usize);
+        let data_start = b.buf.len();
+        b.buf.resize(data_start + rel as usize, 0);
+
+        let mut expected_q = Vec::with_capacity(n_layers as usize);
+        for (l, &(r_norm, r_q)) in layout_offsets.iter().enumerate() {
+            let norm_fill = (0x10u8).wrapping_add(l as u8);
+            b.buf[data_start + r_norm as usize..data_start + r_norm as usize + norm_bytes as usize]
+                .fill(norm_fill);
+
+            let q_data: Vec<u8> = (0..q_bytes as usize)
+                .map(|i| ((l * 31 + i * 7) & 0xFF) as u8)
+                .collect();
+            b.buf[data_start + r_q as usize..data_start + r_q as usize + q_bytes as usize]
+                .copy_from_slice(&q_data);
+            expected_q.push(q_data);
+        }
+
+        (TempFile::create("dense", &b.buf), expected_q)
+    }
+
+    fn build_synthetic_moe_stacked_gguf(n_layers: u32, n_experts: u32) -> TempFile {
+        // Per layer: attn_norm (F32 [64]=256 B), ffn_gate_inp (F32 [64, n_experts]),
+        // ffn_gate_exps (Q4_0 [32, 16, n_experts]), ffn_down_exps (Q4_0 [32, 16, n_experts]).
+        let norm_bytes = GgmlType::F32.tensor_byte_size("norm", &[64]).unwrap();
+        let router_bytes = GgmlType::F32
+            .tensor_byte_size("router", &[64, n_experts as u64])
+            .unwrap();
+        let exps_bytes = GgmlType::Q4_0
+            .tensor_byte_size("exps", &[32, 16, n_experts as u64])
+            .unwrap();
+        let single_exp_bytes = (exps_bytes / n_experts as u64) as usize;
+        let alignment = 64u64;
+
+        let mut b = TestGgufBuilder::new((n_layers as u64) * 4, 5);
+        b.push_kv_str("general.architecture", "mixtral");
+        b.push_kv_u32("general.alignment", alignment as u32);
+        b.push_kv_u32("mixtral.block_count", n_layers);
+        b.push_kv_u32("mixtral.expert_count", n_experts);
+        b.push_kv_u32("mixtral.expert_used_count", 2);
+
+        let mut rel = 0u64;
+        let mut offsets = Vec::new();
+        for l in 0..n_layers {
+            let r_norm = rel;
+            rel = (rel + norm_bytes).next_multiple_of(alignment);
+            let r_router = rel;
+            rel = (rel + router_bytes).next_multiple_of(alignment);
+            let r_gate = rel;
+            rel = (rel + exps_bytes).next_multiple_of(alignment);
+            let r_down = rel;
+            rel = (rel + exps_bytes).next_multiple_of(alignment);
+
+            b.push_tensor(&format!("blk.{l}.attn_norm.weight"), &[64], GgmlType::F32, r_norm);
+            b.push_tensor(
+                &format!("blk.{l}.ffn_gate_inp.weight"),
+                &[64, n_experts as u64],
+                GgmlType::F32,
+                r_router,
+            );
+            b.push_tensor(
+                &format!("blk.{l}.ffn_gate_exps.weight"),
+                &[32, 16, n_experts as u64],
+                GgmlType::Q4_0,
+                r_gate,
+            );
+            b.push_tensor(
+                &format!("blk.{l}.ffn_down_exps.weight"),
+                &[32, 16, n_experts as u64],
+                GgmlType::Q4_0,
+                r_down,
+            );
+            offsets.push((r_gate, r_down));
+        }
+
+        b.pad_to_alignment(alignment as usize);
+        let data_start = b.buf.len();
+        b.buf.resize(data_start + rel as usize, 0);
+
+        // Stamp each (layer, expert) slice with a unique deterministic byte signature.
+        for (l, &(r_gate, r_down)) in offsets.iter().enumerate() {
+            for e in 0..n_experts as usize {
+                let gate_tag = ((l * 16 + e) as u8).wrapping_add(1);
+                let down_tag = ((l * 16 + e) as u8).wrapping_add(101);
+                let g_off = data_start + r_gate as usize + e * single_exp_bytes;
+                let d_off = data_start + r_down as usize + e * single_exp_bytes;
+                b.buf[g_off..g_off + single_exp_bytes].fill(gate_tag);
+                b.buf[d_off..d_off + single_exp_bytes].fill(down_tag);
+            }
+        }
+
+        TempFile::create("moe_stacked", &b.buf)
+    }
+
+    #[test]
+    fn aligned_buffer_respects_64_byte_alignment_and_reuses_pool_slots() {
+        let pool = StagingBufferPool::new(2, 4096);
+        {
+            let b0 = pool.acquire();
+            let b1 = pool.acquire();
+            assert_eq!(b0.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+            assert_eq!(b1.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+            assert!(pool.try_acquire().is_none());
+        }
+        // After dropping both handles, pool reuses existing allocations without new heap allocs.
+        let b2 = pool.acquire();
+        assert_eq!(b2.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+        let stats = pool.stats();
+        assert_eq!(stats.heap_allocations, 2);
+        assert_eq!(stats.total_acquires, 3);
+        assert_eq!(stats.buffer_reuses, 1);
+    }
+
+    #[test]
+    fn coalesces_adjacent_layer_tensors_and_streams_double_buffered_with_zero_churn() {
+        let n_layers = 6u32;
+        let (tmp, expected_q) = build_synthetic_dense_gguf(n_layers);
+        let index = GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+
+        let mut prefetcher = LayerPrefetcher::open(
+            &tmp.path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 2,
+                io_workers: 2,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Each layer's 2 tensors are 64-byte aligned (< 256 KiB gap), so each layer coalesces to 1 span!
+        let plan0 = prefetcher.layer_plan(0).unwrap();
+        assert_eq!(plan0.spans.len(), 1);
+        assert_eq!(plan0.slices.len(), 2);
+
+        // Kick off layer 0 prefetch before entering the layer loop.
+        assert!(matches!(
+            prefetcher.prefetch_layer(0).unwrap(),
+            PrefetchStatus::Scheduled { .. }
+        ));
+
+        for l in 0..n_layers {
+            let loaded = prefetcher.take_layer(l).unwrap();
+
+            // Overlap: while computing layer `l`, asynchronously prefetch `l + 1` into the other ring slot.
+            if l + 1 < n_layers {
+                let status = prefetcher.prefetch_layer(l + 1).unwrap();
+                assert!(matches!(status, PrefetchStatus::Scheduled { .. }));
+            }
+
+            // Verify byte-exact tensor integrity.
+            let norm = loaded.tensor_by_role(LayerTensorRole::AttnNorm).unwrap();
+            assert_eq!(norm.len(), 256);
+            assert!(norm.iter().all(|&b| b == 0x10u8.wrapping_add(l as u8)));
+
+            let q = loaded.tensor_by_role(LayerTensorRole::AttnQ).unwrap();
+            assert_eq!(q, expected_q[l as usize].as_slice());
+
+            // Simulate GPU compute work overlapping with background NVMe read of l + 1.
+            thread::sleep(Duration::from_millis(2));
+
+            prefetcher.release_layer(loaded, false).unwrap();
+        }
+
+        let telem = prefetcher.telemetry();
+        assert_eq!(telem.layers_loaded, n_layers as u64);
+        assert_eq!(telem.total_read_syscalls, n_layers as u64);
+        assert_eq!(telem.pool_stats.heap_allocations, 2);
+        assert!(telem.pool_stats.buffer_reuses >= 4);
+    }
+
+    #[test]
+    fn resolves_and_caches_stacked_3d_moe_expert_slices_with_strict_lru_budget() {
+        let tmp = build_synthetic_moe_stacked_gguf(2, 4);
+        let index = Arc::new(GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        // Each expert has gate + down = 2 * (32*16 / 32 * 18) = 2 * 288 = 576 bytes.
+        let plan = resolve_expert_slices(&index, &layout.layers[0], 2, Some(4)).unwrap();
+        assert_eq!(plan.slices.len(), 2);
+        assert_eq!(plan.total_bytes, 576);
+        assert!(plan.slices.iter().all(|s| s.kind == ExpertLayoutKind::Stacked3D));
+
+        // Cache budget = 1200 B -> holds at most 2 experts (2 * 576 = 1152 B <= 1200 B).
+        let mut store =
+            MoeExpertStore::open(&tmp.path, Arc::clone(&index), Arc::clone(&layout), 1200).unwrap();
+
+        let gate_t0 = index.tensor_index("blk.0.ffn_gate_exps.weight").unwrap();
+        let down_t0 = index.tensor_index("blk.0.ffn_down_exps.weight").unwrap();
+
+        // Load (L0, E1) -> miss, verify exact tag bytes (0*16 + 1 + 1 = 2, down = 102).
+        {
+            let r = store.load_expert(0, 1).unwrap();
+            assert!(!r.cache_hit);
+            assert!(r.payload.tensor_bytes(gate_t0).unwrap().iter().all(|&b| b == 2));
+            assert!(r.payload.tensor_bytes(down_t0).unwrap().iter().all(|&b| b == 102));
+        }
+
+        // Load (L0, E3) -> miss, admitted (used = 1152 B).
+        {
+            let r = store.load_expert(0, 3).unwrap();
+            assert!(!r.cache_hit);
+            assert!(r.payload.tensor_bytes(gate_t0).unwrap().iter().all(|&b| b == 4));
+            assert!(r.payload.tensor_bytes(down_t0).unwrap().iter().all(|&b| b == 104));
+        }
+
+        // Re-load (L0, E1) -> cache HIT (zero disk I/O), promotes E1 to MRU.
+        {
+            let r = store.load_expert(0, 1).unwrap();
+            assert!(r.cache_hit);
+            assert_eq!(r.io_duration, Duration::ZERO);
+        }
+
+        // Load (L1, E0) -> miss, evicts LRU (L0, E3), keeps (L0, E1).
+        let gate_t1 = index.tensor_index("blk.1.ffn_gate_exps.weight").unwrap();
+        {
+            let r = store.load_expert(1, 0).unwrap();
+            assert!(!r.cache_hit);
+            assert_eq!(r.evicted, vec![ExpertKey::new(0, 3)]);
+            assert!(r.payload.tensor_bytes(gate_t1).unwrap().iter().all(|&b| b == 17));
+        }
+
+        assert!(store.contains(ExpertKey::new(0, 1)));
+        assert!(store.contains(ExpertKey::new(1, 0)));
+        assert!(!store.contains(ExpertKey::new(0, 3)));
+
+        let io = store.io_stats();
+        assert_eq!(io.disk_reads, 3);
+        assert_eq!(io.cache_hits, 1);
+        assert_eq!(io.bytes_read_from_disk, 3 * 576);
+        assert_eq!(io.bytes_served_from_cache, 576);
+    }
+
+    #[test]
+    fn resolves_indexed_per_expert_moe_tensors() {
+        let single_bytes = GgmlType::Q4_0.tensor_byte_size("e", &[32, 8]).unwrap();
+        let alignment = 64u64;
+        let mut b = TestGgufBuilder::new(4, 3);
+        b.push_kv_str("general.architecture", "mixtral");
+        b.push_kv_u32("general.alignment", alignment as u32);
+        b.push_kv_u32("mixtral.expert_count", 2);
+
+        let mut rel = 0u64;
+        let r0g = rel;
+        rel = (rel + single_bytes).next_multiple_of(alignment);
+        let r0d = rel;
+        rel = (rel + single_bytes).next_multiple_of(alignment);
+        let r1g = rel;
+        rel = (rel + single_bytes).next_multiple_of(alignment);
+        let r1d = rel;
+        rel = (rel + single_bytes).next_multiple_of(alignment);
+
+        b.push_tensor("blk.0.ffn_gate.0.weight", &[32, 8], GgmlType::Q4_0, r0g);
+        b.push_tensor("blk.0.ffn_down.0.weight", &[32, 8], GgmlType::Q4_0, r0d);
+        b.push_tensor("blk.0.ffn_gate.1.weight", &[32, 8], GgmlType::Q4_0, r1g);
+        b.push_tensor("blk.0.ffn_down.1.weight", &[32, 8], GgmlType::Q4_0, r1d);
+
+        b.pad_to_alignment(alignment as usize);
+        let data_start = b.buf.len();
+        b.buf.resize(data_start + rel as usize, 0);
+        b.buf[data_start + r1g as usize..data_start + r1g as usize + single_bytes as usize]
+            .fill(0x7A);
+        b.buf[data_start + r1d as usize..data_start + r1d as usize + single_bytes as usize]
+            .fill(0x7B);
+
+        let tmp = TempFile::create("moe_indexed", &b.buf);
+        let index = Arc::new(GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        let plan = resolve_expert_slices(&index, &layout.layers[0], 1, Some(2)).unwrap();
+        assert_eq!(plan.slices.len(), 2);
+        assert!(plan.slices.iter().all(|s| s.kind == ExpertLayoutKind::Indexed));
+
+        let mut store =
+            MoeExpertStore::open(&tmp.path, Arc::clone(&index), Arc::clone(&layout), 4096).unwrap();
+        let res = store.load_expert(0, 1).unwrap();
+        assert_eq!(res.payload.slices().len(), 2);
+        assert!(res.payload.slice_bytes(0).unwrap().iter().all(|&x| x == 0x7A));
+        assert!(res.payload.slice_bytes(1).unwrap().iter().all(|&x| x == 0x7B));
+    }
+
+    #[test]
+    fn non_expert_filter_streams_only_attention_and_router_weights() {
+        let tmp = build_synthetic_moe_stacked_gguf(1, 4);
+        let index = GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+
+        let plan = build_layer_read_plan(
+            &index,
+            &layout.layers[0],
+            DEFAULT_MAX_COALESCE_GAP_BYTES,
+            LayerReadFilter::NonExpertOnly,
+        )
+        .unwrap();
+
+        assert_eq!(plan.slices.len(), 2);
+        assert!(plan.slices.iter().all(|s| !s.role.is_moe_expert()));
+    }
+
+    #[test]
+    fn warm_ring_slot_serves_repeat_layer_with_zero_extra_disk_io() {
+        let (tmp, expected_q) = build_synthetic_dense_gguf(3);
+        let index = GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+
+        let mut prefetcher = LayerPrefetcher::open(
+            &tmp.path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 2,
+                io_workers: 1,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+
+        // First load of layer 0 reads from disk; release with keep_warm=true.
+        let l0 = prefetcher.take_layer(0).unwrap();
+        assert!(!l0.warm_hit);
+        assert_eq!(
+            l0.tensor_by_role(LayerTensorRole::AttnQ).unwrap(),
+            expected_q[0].as_slice()
+        );
+        prefetcher.release_layer(l0, true).unwrap();
+
+        // Second load of layer 0 hits the warm ring slot with zero extra disk I/O!
+        let l0_again = prefetcher.take_layer(0).unwrap();
+        assert!(l0_again.warm_hit);
+        assert_eq!(l0_again.bytes_read, 0);
+        assert_eq!(
+            l0_again.tensor_by_role(LayerTensorRole::AttnQ).unwrap(),
+            expected_q[0].as_slice()
+        );
+        prefetcher.release_layer(l0_again, true).unwrap();
+
+        let telem = prefetcher.telemetry();
+        assert_eq!(telem.layers_loaded, 2);
+        assert_eq!(telem.warm_hits, 1);
+        assert_eq!(telem.total_read_syscalls, 1);
+    }
+}
