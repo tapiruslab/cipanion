@@ -39,19 +39,23 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    static TEST_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     struct TempFile {
         path: PathBuf,
     }
 
     impl TempFile {
         fn create(tag: &str, bytes: &[u8]) -> Self {
+            let seq = TEST_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "cipanion_p3_{tag}_{}_{}.gguf",
+                "cipanion_p3_{tag}_{}_{}_{}.gguf",
                 std::process::id(),
+                seq,
                 nanos
             ));
             std::fs::write(&path, bytes).unwrap();

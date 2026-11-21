@@ -12,10 +12,16 @@ pub struct ModelArchMeta {
     pub embedding_length: Option<u32>,
     pub head_count: Option<u32>,
     pub head_count_kv: Option<u32>,
+    /// Explicit per-head dimension (`{arch}.attention.key_length`, used when `n_heads * head_dim != embedding_length`, e.g., Gemma 2/3 & Qwen3).
+    pub head_dim_override: Option<u32>,
     pub feed_forward_length: Option<u32>,
     pub expert_count: Option<u32>,
     pub expert_used_count: Option<u32>,
     pub rope_freq_base: Option<f32>,
+    /// Local sliding-window RoPE base frequency (`{arch}.rope.local_freq_base` in Gemma 3).
+    pub rope_freq_base_local: Option<f32>,
+    /// Sliding window global-attention layer stride (`{arch}.attention.sliding_window_pattern`, default 6 for Gemma 3).
+    pub sliding_window_pattern: Option<u32>,
     pub rope_dimension_count: Option<u32>,
     pub rope_freq_scale: Option<f32>,
     pub rms_norm_eps: Option<f32>,
@@ -42,10 +48,13 @@ impl ModelArchMeta {
             embedding_length: gguf.get_u32(&key("embedding_length")),
             head_count: gguf.get_u32(&key("attention.head_count")),
             head_count_kv: gguf.get_u32(&key("attention.head_count_kv")),
+            head_dim_override: gguf.get_u32(&key("attention.key_length")),
             feed_forward_length: gguf.get_u32(&key("feed_forward_length")),
             expert_count: gguf.get_u32(&key("expert_count")),
             expert_used_count: gguf.get_u32(&key("expert_used_count")),
             rope_freq_base: gguf.get_f32(&key("rope.freq_base")),
+            rope_freq_base_local: gguf.get_f32(&key("rope.local_freq_base")),
+            sliding_window_pattern: gguf.get_u32(&key("attention.sliding_window_pattern")),
             rope_dimension_count: gguf.get_u32(&key("rope.dimension_count")),
             rope_freq_scale,
             rms_norm_eps: gguf.get_f32(&key("attention.layer_norm_rms_epsilon")),
@@ -59,6 +68,58 @@ impl ModelArchMeta {
     #[inline]
     pub fn is_moe(&self) -> bool {
         self.expert_count.is_some_and(|n| n > 1)
+    }
+
+    /// Returns the effective attention `head_dim`, honoring explicit `{arch}.attention.key_length`
+    /// when `n_heads * head_dim != embedding_length` (Gemma 2/3, Qwen3).
+    #[inline]
+    pub fn effective_head_dim(&self) -> Option<usize> {
+        if let Some(kd) = self.head_dim_override
+            && kd > 0
+        {
+            return Some(kd as usize);
+        }
+        let embd = self.embedding_length? as usize;
+        let heads = self.head_count? as usize;
+        if heads == 0 || embd % heads != 0 {
+            return None;
+        }
+        Some(embd / heads)
+    }
+
+    /// Returns `true` for architectures using GeGLU (`gelu_tanh(gate) * up`) instead of SwiGLU.
+    #[inline]
+    pub fn uses_geglu(&self) -> bool {
+        matches!(
+            self.architecture.as_str(),
+            "gemma" | "gemma2" | "gemma3" | "gemma-embedding"
+        )
+    }
+
+    /// Returns `true` for architectures that scale token embeddings by `sqrt(embedding_length)`.
+    #[inline]
+    pub fn scales_embeddings(&self) -> bool {
+        matches!(
+            self.architecture.as_str(),
+            "gemma" | "gemma2" | "gemma3" | "gemma-embedding"
+        )
+    }
+
+    /// Returns the RoPE base frequency for `layer_idx`, supporting Gemma 3 alternating local/global layers.
+    #[inline]
+    pub fn layer_rope_freq_base(&self, layer_idx: u32) -> f32 {
+        let global_base = self.rope_freq_base.unwrap_or(10_000.0);
+        if self.architecture == "gemma3" {
+            let pattern = self.sliding_window_pattern.unwrap_or(6).max(1);
+            let is_global = (layer_idx + 1) % pattern == 0;
+            if is_global {
+                global_base
+            } else {
+                self.rope_freq_base_local.unwrap_or(10_000.0)
+            }
+        } else {
+            global_base
+        }
     }
 }
 

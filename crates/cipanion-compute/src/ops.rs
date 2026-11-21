@@ -133,6 +133,13 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// Gaussian Error Linear Unit (tanh approximation, used by Gemma / Gemma 2 / Gemma 3 GeGLU).
+#[inline]
+pub fn gelu_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
+}
+
 /// Fused in-place SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<()> {
     if gate.len() != up.len() {
@@ -144,6 +151,21 @@ pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<()> {
     }
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
         *g = silu(*g) * u;
+    }
+    Ok(())
+}
+
+/// Fused in-place GeGLU activation: `gate[i] = gelu_tanh(gate[i]) * up[i]`.
+pub fn geglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<()> {
+    if gate.len() != up.len() {
+        return Err(ComputeError::DimensionMismatch {
+            context: "geglu_inplace",
+            expected: gate.len(),
+            actual: up.len(),
+        });
+    }
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        *g = gelu_tanh(*g) * u;
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k};
 use crate::ops::{
-    RopeStyle, add_assign, add_scaled_assign, apply_rope_scaled_inplace, rms_norm,
+    RopeStyle, add_assign, add_scaled_assign, apply_rope_scaled_inplace, geglu_inplace, rms_norm,
     rms_norm_heads_inplace, softcap_logits_inplace, swiglu_inplace,
 };
 use crate::quant::dequantize_row;
@@ -115,9 +115,9 @@ pub fn forward_layer(
             "ModelArchMeta missing head_count",
         ))? as usize;
     let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
-    if n_heads == 0 || hidden_dim % n_heads != 0 {
+    if n_heads == 0 || arch.effective_head_dim().is_none() {
         return Err(ComputeError::InvalidConfig(
-            "embedding_length must be divisible by head_count",
+            "embedding_length must be divisible by head_count or key_length must be set",
         ));
     }
     if hidden.len() != hidden_dim {
@@ -128,17 +128,20 @@ pub fn forward_layer(
         });
     }
 
-    let head_dim = hidden_dim / n_heads;
+    let head_dim = arch.effective_head_dim().ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
-    let freq_base = arch.rope_freq_base.unwrap_or(10_000.0);
+    let layer_idx = layer.layer_index;
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
     let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
     let rope_dim = arch
         .rope_dimension_count
         .map(|d| (d as usize).clamp(2, head_dim))
         .unwrap_or(head_dim);
     let rope_style = RopeStyle::for_architecture(&arch.architecture);
-    let layer_idx = layer.layer_index;
 
     // -----------------------------------------------------------------------
     // 1. Pre-Attention RMSNorm + Q/K/V Projections + RoPE + GQA Attention
@@ -155,12 +158,12 @@ pub fn forward_layer(
     dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
     rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
 
-    scratch.q.resize(hidden_dim, 0.0);
+    scratch.q.resize(q_dim, 0.0);
     scratch.k.resize(kv_dim, 0.0);
     scratch.v.resize(kv_dim, 0.0);
 
     if let Some(qkv_w) = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv) {
-        let total_qkv = hidden_dim + 2 * kv_dim;
+        let total_qkv = q_dim + 2 * kv_dim;
         if qkv_w.n_rows != total_qkv {
             return Err(ComputeError::DimensionMismatch {
                 context: "attn_qkv rows",
@@ -181,13 +184,13 @@ pub fn forward_layer(
             dequantize_1d_into(bias, &mut scratch.tmp_1d)?;
             add_assign(&mut scratch.qkv_fused, &scratch.tmp_1d)?;
         }
-        scratch.q.copy_from_slice(&scratch.qkv_fused[..hidden_dim]);
+        scratch.q.copy_from_slice(&scratch.qkv_fused[..q_dim]);
         scratch
             .k
-            .copy_from_slice(&scratch.qkv_fused[hidden_dim..hidden_dim + kv_dim]);
+            .copy_from_slice(&scratch.qkv_fused[q_dim..q_dim + kv_dim]);
         scratch
             .v
-            .copy_from_slice(&scratch.qkv_fused[hidden_dim + kv_dim..total_qkv]);
+            .copy_from_slice(&scratch.qkv_fused[q_dim + kv_dim..total_qkv]);
     } else {
         let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
             ComputeError::MissingTensor {
@@ -277,7 +280,7 @@ pub fn forward_layer(
 
     kv_cache.append(layer_idx as usize, pos, &scratch.k, &scratch.v)?;
 
-    scratch.attn_out.resize(hidden_dim, 0.0);
+    scratch.attn_out.resize(q_dim, 0.0);
     if scratch.attn_scores.len() < pos + 1 {
         scratch.attn_scores.resize(pos + 1, 0.0);
     }
@@ -485,7 +488,11 @@ pub fn forward_layer(
             },
         ];
         engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut ffn_gu_tasks)?;
-        swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+        if arch.uses_geglu() {
+            geglu_inplace(&mut scratch.gate, &scratch.up)?;
+        } else {
+            swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+        }
         engine.matvec(
             w_down.bytes,
             w_down.ggml_type,
@@ -572,9 +579,9 @@ pub fn forward_layer_batch(
             "ModelArchMeta missing head_count",
         ))? as usize;
     let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
-    if n_heads == 0 || hidden_dim % n_heads != 0 {
+    if n_heads == 0 || arch.effective_head_dim().is_none() {
         return Err(ComputeError::InvalidConfig(
-            "embedding_length must be divisible by head_count",
+            "embedding_length must be divisible by head_count or key_length must be set",
         ));
     }
     let expected_batch_len = batch_size.saturating_mul(hidden_dim);
@@ -623,17 +630,20 @@ pub fn forward_layer_batch(
         return Ok(rep);
     }
 
-    let head_dim = hidden_dim / n_heads;
+    let head_dim = arch.effective_head_dim().ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
-    let freq_base = arch.rope_freq_base.unwrap_or(10_000.0);
+    let layer_idx = layer.layer_index;
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
     let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
     let rope_dim = arch
         .rope_dimension_count
         .map(|d| (d as usize).clamp(2, head_dim))
         .unwrap_or(head_dim);
     let rope_style = RopeStyle::for_architecture(&arch.architecture);
-    let layer_idx = layer.layer_index;
 
     // -----------------------------------------------------------------------
     // 1. Batched Pre-Attention RMSNorm + Batched Q/K/V GEMM (`matmul`)
@@ -676,7 +686,7 @@ pub fn forward_layer_batch(
         },
     )?;
 
-    scratch.q.resize(batch_size * hidden_dim, 0.0);
+    scratch.q.resize(batch_size * q_dim, 0.0);
     scratch.k.resize(batch_size * kv_dim, 0.0);
     scratch.v.resize(batch_size * kv_dim, 0.0);
 
@@ -704,10 +714,7 @@ pub fn forward_layer_batch(
     if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
         dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
-            add_assign(
-                &mut scratch.q[b * hidden_dim..(b + 1) * hidden_dim],
-                &scratch.tmp_1d,
-            )?;
+            add_assign(&mut scratch.q[b * q_dim..(b + 1) * q_dim], &scratch.tmp_1d)?;
         }
     }
     if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
@@ -727,7 +734,7 @@ pub fn forward_layer_batch(
         dequantize_1d_into(q_norm_w, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
             rms_norm_heads_inplace(
-                &mut scratch.q[b * hidden_dim..(b + 1) * hidden_dim],
+                &mut scratch.q[b * q_dim..(b + 1) * q_dim],
                 n_heads,
                 head_dim,
                 &scratch.tmp_1d,
@@ -748,7 +755,7 @@ pub fn forward_layer_batch(
         }
     }
 
-    scratch.attn_out.resize(batch_size * hidden_dim, 0.0);
+    scratch.attn_out.resize(batch_size * q_dim, 0.0);
     let max_pos = start_pos + batch_size;
     if scratch.attn_scores.len() < max_pos {
         scratch.attn_scores.resize(max_pos, 0.0);
@@ -756,7 +763,7 @@ pub fn forward_layer_batch(
 
     for b in 0..batch_size {
         let pos = start_pos + b;
-        let q_b = &mut scratch.q[b * hidden_dim..(b + 1) * hidden_dim];
+        let q_b = &mut scratch.q[b * q_dim..(b + 1) * q_dim];
         let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
         let v_b = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
 
@@ -773,7 +780,7 @@ pub fn forward_layer_batch(
             q_b,
             n_heads,
             arch.attn_logit_softcapping,
-            &mut scratch.attn_out[b * hidden_dim..(b + 1) * hidden_dim],
+            &mut scratch.attn_out[b * q_dim..(b + 1) * q_dim],
             &mut scratch.attn_scores,
         )?;
     }
@@ -878,7 +885,11 @@ pub fn forward_layer_batch(
         },
     ];
     engine.matmul_group(w_gate.n_cols, &scratch.normed, batch_size, &mut ffn_gu_batch_tasks)?;
-    swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+    if arch.uses_geglu() {
+        geglu_inplace(&mut scratch.gate, &scratch.up)?;
+    } else {
+        swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+    }
     engine.matmul(
         w_down.bytes,
         w_down.ggml_type,

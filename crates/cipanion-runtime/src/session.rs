@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, GgmlType, KvCache, KvCacheConfig, KvCachePrecision,
-    TransformerScratch, dequantize_embedding_row, forward_layer, forward_layer_batch,
-    forward_lm_head_with_softcap,
+    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_layer,
+    forward_layer_batch, forward_lm_head_with_softcap, rms_norm,
 };
 use cipanion_core::{GgufIndex, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo};
 use cipanion_io_streamer::{
@@ -319,12 +319,9 @@ impl CipanionRuntime {
                 "GGUF missing `{arch}.attention.head_count`",
             ))? as usize;
         let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
-        if n_heads == 0 || hidden_dim % n_heads != 0 {
-            return Err(RuntimeError::InvalidConfig(
-                "embedding_length must be divisible by head_count",
-            ));
-        }
-        let head_dim = hidden_dim / n_heads;
+        let head_dim = arch.effective_head_dim().ok_or(RuntimeError::InvalidConfig(
+            "embedding_length must be divisible by head_count or key_length must be set",
+        ))?;
 
         let model_ctx = arch.context_length.unwrap_or(4096) as usize;
         let max_seq_len = config
@@ -526,6 +523,12 @@ impl CipanionRuntime {
             clamped_id,
             &mut self.hidden,
         )?;
+        if self.layout.arch.scales_embeddings() {
+            let scale = (self.globals.hidden_dim as f32).sqrt();
+            for v in &mut self.hidden {
+                *v *= scale;
+            }
+        }
 
         if let Some(&first_layer) = self.layer_ids.first() {
             let _ = self.prefetcher.prefetch_layer(first_layer)?;
@@ -606,19 +609,30 @@ impl CipanionRuntime {
         let hidden_dim = self.globals.hidden_dim;
         let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
 
+        let embd_scale = if self.layout.arch.scales_embeddings() {
+            (hidden_dim as f32).sqrt()
+        } else {
+            1.0
+        };
         for (b, &token_id) in tokens.iter().enumerate() {
             let clamped_id = if (token_id as usize) < self.globals.vocab_size {
                 token_id as usize
             } else {
                 0
             };
+            let dst = &mut hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
             dequantize_embedding_row(
                 &self.globals.token_embd_bytes,
                 self.globals.token_embd_type,
                 hidden_dim,
                 clamped_id,
-                &mut hidden_batch[b * hidden_dim..(b + 1) * hidden_dim],
+                dst,
             )?;
+            if embd_scale != 1.0 {
+                for v in dst {
+                    *v *= embd_scale;
+                }
+            }
         }
 
         if let Some(&first_layer) = self.layer_ids.first() {
@@ -710,6 +724,43 @@ impl CipanionRuntime {
             .tokenizer
             .format_chat_prompt(&self.layout.arch.architecture, messages);
         self.generate(&prompt, params, on_token)
+    }
+
+    /// Computes an L2-normalized dense text embedding vector (`Vec<f32>`) and prompt token count
+    /// for `text` (supporting OpenAI `POST /v1/embeddings` on EmbeddingGemma, Qwen3-Embedding, or
+    /// any loaded GGUF model).
+    pub fn embed(&mut self, text: &str) -> Result<(Vec<f32>, usize)> {
+        let mut tokens = self.tokenizer.encode(text, None);
+        if tokens.is_empty() {
+            tokens.push(self.tokenizer.bos_token_id().unwrap_or(0));
+        }
+        if tokens.len() > self.max_seq_len {
+            tokens.truncate(self.max_seq_len);
+        }
+        let prompt_len = tokens.len();
+        self.clear_kv_cache();
+        self.forward_tokens_batch(&tokens, 0, false)?;
+
+        let hidden_dim = self.globals.hidden_dim;
+        let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
+        self.scratch.tmp_1d.resize(hidden_dim, 0.0);
+        dequantize_row(
+            &self.globals.output_norm_bytes,
+            self.globals.output_norm_type,
+            &mut self.scratch.tmp_1d,
+        )?;
+        let mut out = vec![0.0f32; hidden_dim];
+        rms_norm(&mut out, &self.hidden, &self.scratch.tmp_1d, eps)?;
+
+        let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-12 {
+            let inv = 1.0 / norm;
+            for v in &mut out {
+                *v *= inv;
+            }
+        }
+        self.clear_kv_cache();
+        Ok((out, prompt_len))
     }
 
     /// Generates autoregressive tokens starting from pre-tokenized `prompt_tokens`.

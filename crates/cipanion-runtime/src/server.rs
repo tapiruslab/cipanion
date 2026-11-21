@@ -482,6 +482,19 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                 );
             }
         }
+        ("POST", "/v1/embeddings") => {
+            if let Err(err) = handle_embeddings(&mut stream, shared, &req.body) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"server_error"}}}}"#,
+                        json_string(&err.to_string())
+                    ),
+                );
+            }
+        }
         _ => {
             write_json_response(
                 &mut stream,
@@ -749,6 +762,104 @@ fn handle_chat_completions(
                 400,
                 "Bad Request",
                 r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_embeddings(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let mut inputs: Vec<String> = Vec::new();
+    match json.get("input") {
+        Some(JsonValue::String(s)) => inputs.push(s.clone()),
+        Some(JsonValue::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    inputs.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    if inputs.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string or string[] field `input`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    }
+
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
+
+    type EmbeddingBatch = (String, Vec<(Vec<f32>, usize)>);
+    let ran = shared.with_runtime_mut(|guard| -> Result<EmbeddingBatch> {
+        let model_id = guard.model_id().to_owned();
+        let mut results = Vec::with_capacity(inputs.len());
+        for text in &inputs {
+            results.push(guard.embed(text)?);
+        }
+        Ok((model_id, results))
+    })?;
+
+    match ran {
+        Some(Ok((model_id, results))) => {
+            let mut total_tokens = 0usize;
+            let mut data_items = Vec::with_capacity(results.len());
+            for (idx, (vec, toks)) in results.iter().enumerate() {
+                total_tokens += *toks;
+                let floats = vec
+                    .iter()
+                    .map(|v| {
+                        if v.is_finite() {
+                            format!("{v:.6}")
+                        } else {
+                            "0.0".to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                data_items.push(format!(
+                    r#"{{"object":"embedding","index":{idx},"embedding":[{floats}]}}"#
+                ));
+            }
+            let body = format!(
+                r#"{{"object":"list","data":[{}],"model":{},"usage":{{"prompt_tokens":{total_tokens},"total_tokens":{total_tokens}}}}}"#,
+                data_items.join(","),
+                json_string(&model_id),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"no model loaded yet; load an embedding or GGUF model first","type":"invalid_request_error"}}"#,
             )?;
         }
     }

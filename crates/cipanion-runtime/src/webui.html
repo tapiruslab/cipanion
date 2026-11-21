@@ -90,6 +90,8 @@ button{cursor:pointer;border:none;background:none}
 .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;font-family:var(--font-mono);background:var(--accent-soft);color:var(--accent);flex-shrink:0}
 .badge.green{background:var(--emerald-soft);color:var(--emerald)}
 .badge.amber{background:var(--amber-soft);color:var(--amber)}
+.badge.rose{background:var(--rose-soft);color:var(--rose)}
+.danger-box{padding:7px 9px;border-radius:8px;background:var(--rose-soft);color:var(--rose);font-size:11px;line-height:1.4;border:1px solid rgba(244,63,94,.25)}
 
 .seg{display:inline-flex;background:var(--bg-input);border:1px solid var(--border);border-radius:9px;padding:2px}
 .seg button{padding:4px 9px;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--text-muted);transition:all .15s}
@@ -427,8 +429,15 @@ button{cursor:pointer;border:none;background:none}
 
       <!-- 1-Click Curated HuggingFace Model Hub -->
       <div>
-        <div class="card-title" style="margin-bottom:8px">
+        <div class="card-title" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
           <span data-i18n="curatedHubTitle">1-Click Model Hub (Smart Hardware Fit Advisor)</span>
+          <div class="presets" id="hubCatTabs">
+            <button class="pill active" data-cat="all">All (17)</button>
+            <button class="pill" data-cat="edge">Edge &amp; Lite</button>
+            <button class="pill" data-cat="latest">Latest (Qwen3 / Gemma 3 / R1)</button>
+            <button class="pill" data-cat="embedding">Embeddings</button>
+            <button class="pill" data-cat="frontier">MoE &amp; Frontier (Kimi / 30B+)</button>
+          </div>
         </div>
         <div class="hub-grid" id="catalogModelsGrid"></div>
       </div>
@@ -512,6 +521,7 @@ button{cursor:pointer;border:none;background:none}
   let state = loadState();
   let statusData = null;
   let hubData = null;
+  let hubCategory = "all";
   let abortCtrl = null;
   let isBusy = false;
 
@@ -880,10 +890,13 @@ button{cursor:pointer;border:none;background:none}
         { name: "SmolLM2 135M Instruct", filename: "SmolLM2-135M-Instruct-Q4_K_M.gguf", path: "preview-smol", size_bytes: 105400000, architecture: "llama", layers: 30, strategy: "Full-VRAM", recommended_profile: "eco", lang_badge: "EN Only • Ultra-Lite" }
       ],
       catalog: [
-        { id: "smollm2-135m", name: "SmolLM2 135M Instruct", params: "135M", quant: "Q4_K_M", size_bytes: 105400000, tier_en: "English Only • Ultra-Lite • Instant on any 2–4 GB RAM PC", tier_bm: "Bahasa Inggeris Sahaja • Ultra-Ringan pada PC 2–4 GB RAM", lang_badge: "EN Only • Ultra-Lite", installed: true, local_path: "preview-smol", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "eco" },
-        { id: "qwen2.5-1.5b", name: "Qwen2.5 1.5B Instruct", params: "1.5B", quant: "Q4_K_M", size_bytes: 1120000000, tier_en: "Fluent BM & EN (29+ Langs) + Code • Great for 8 GB RAM PCs", tier_bm: "Fasih BM & EN (29+ Bahasa) + Kod • Terbaik untuk PC 8 GB RAM", lang_badge: "Fluent BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "balanced" },
-        { id: "qwen2.5-3b", name: "Qwen2.5 3B Instruct", params: "3.1B", quant: "Q4_K_M", size_bytes: 2100000000, tier_en: "Strong BM & EN + Reasoning • Recommended Daily Driver (8–16 GB RAM)", tier_bm: "Kuat BM & EN + Penaakulan • Pilihan Harian Terbaik (8–16 GB RAM)", lang_badge: "Strong BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "Hybrid-VRAM+RAM", fit_level: "good", recommended_profile: "balanced" },
-        { id: "qwen2.5-7b", name: "Qwen2.5 7B Instruct", params: "7.6B", quant: "Q4_K_M", size_bytes: 4680000000, tier_en: "Pro BM & EN Fluency + Advanced Coding • 16 GB RAM / 3-Tier NVMe", tier_bm: "Kefasihan BM & EN Tahap Pro + Kod Lanjutan • 16 GB RAM / 3-Tier NVMe", lang_badge: "Strong BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "3-Tier-NVMe-Eco", fit_level: "eco_stream", recommended_profile: "eco" }
+        { id: "gemma3-270m", name: "Gemma 3 270M Instruct", category: "edge", params: "270M", quant: "Q4_K_M", size_bytes: 253115424, tier_en: "Google Edge Micro • Ultra-fast on-device text", tier_bm: "Google Edge Mikro • Sangat pantas", lang_badge: "Edge EN + Basic Multilingual (270M)", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", fit_warning: "", recommended_profile: "eco" },
+        { id: "embeddinggemma-300m", name: "EmbeddingGemma 300M", category: "embedding", params: "300M", quant: "Q8_0", size_bytes: 333590944, tier_en: "Google Edge Embedding • RAG & vector search", tier_bm: "Google Edge Embedding • RAG & carian vektor", lang_badge: "Vector Embedding • 100+ Langs (BM & EN)", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", fit_warning: "", recommended_profile: "eco" },
+        { id: "gemma3-1b", name: "Gemma 3 1B Instruct", category: "edge", params: "1.0B", quant: "Q4_K_M", size_bytes: 806058496, tier_en: "Google Gemma 3 Edge • 140+ languages", tier_bm: "Google Gemma 3 Edge • 140+ bahasa", lang_badge: "Fluent BM/SEA & EN (140+ Langs)", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", fit_warning: "", recommended_profile: "balanced" },
+        { id: "qwen3-4b", name: "Qwen3 4B", category: "latest", params: "4.0B", quant: "Q4_K_M", size_bytes: 2497281312, tier_en: "Latest Qwen3 4B • Best daily driver", tier_bm: "Qwen3 4B Terkini • Pilihan harian terbaik", lang_badge: "Strong BM & EN (100+ Langs) + Code", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", fit_warning: "", recommended_profile: "balanced" },
+        { id: "deepseek-r1-7b", name: "DeepSeek-R1 Distill 7B", category: "latest", params: "7.6B", quant: "Q4_K_M", size_bytes: 4683073248, tier_en: "DeepSeek-R1 7B • Deep reasoning & coding", tier_bm: "DeepSeek-R1 7B • Penaakulan mendalam & kod", lang_badge: "Deep Reasoning (R1) • EN / ZH / BM + Code", installed: false, local_path: "", fit_badge: "Hybrid-VRAM+RAM", fit_level: "good", fit_warning: "", recommended_profile: "balanced" },
+        { id: "qwen3-30b-a3b-moe", name: "Qwen3 30B-A3B (MoE)", category: "frontier", params: "30B (3B active)", quant: "Q4_K_M", size_bytes: 18556686912, tier_en: "Sparse MoE Flagship • 30B total, 3B active via Smart LRU", tier_bm: "MoE Jarang Terkini • 30B ilmu, 3B aktif", lang_badge: "Strong BM & EN (100+ Langs) + Code", installed: false, local_path: "", fit_badge: "3-Tier-NVMe-Eco", fit_level: "eco_stream", fit_warning: "Exceeds free RAM/VRAM. Will stream 17.3 GiB from NVMe SSD in Eco mode.", recommended_profile: "eco" },
+        { id: "kimi-dev-72b", name: "Kimi-Dev 72B (Moonshot AI)", category: "frontier", params: "72B", quant: "Q3_K_M", size_bytes: 37698725312, tier_en: "Moonshot Frontier 72B SWE • 3-Tier NVMe Stream", tier_bm: "Moonshot Frontier 72B SWE • Aliran 3-Tier NVMe", lang_badge: "Frontier SWE & Code • EN / ZH / Multilingual", installed: false, local_path: "", fit_badge: "Heavy • NVMe Stream", fit_level: "heavy_warning", fit_warning: "Heavy for this PC (35.1 GiB model). Runs via 3-Tier NVMe Streaming without OOM, expect slow speeds.", recommended_profile: "eco" }
       ]
     };
     $("connDot").className = "dot";
@@ -931,33 +944,44 @@ button{cursor:pointer;border:none;background:none}
     } else {
       localEl.innerHTML = hubData.local_models.map(m => {
         const isCurrent = activePath && activePath === m.path;
+        const warnHtml = m.fit_warning
+          ? `<div class="${m.fit_level === "heavy_warning" ? "danger-box" : "warn-box"}" style="margin-top:6px">⚠ ${esc(m.fit_warning)}</div>`
+          : "";
         return `<div class="hub-card">
           <div>
             <div class="hub-card-top">
               <strong>${esc(m.name)}</strong>
-              <span class="badge ${isCurrent ? "green" : ""}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
+              <span class="badge ${isCurrent ? "green" : (m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : ""))}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
             </div>
             <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L • ${fmtBytes(m.size_bytes)}</div>
             ${m.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--emerald);font-weight:600;font-size:11.5px">🌐 ${esc(m.lang_badge)}</div>` : ""}
+            ${warnHtml}
           </div>
           <div class="hub-actions">
             <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
-            <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}">${esc(t("loadBtn"))}</button>
+            <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
           </div>
         </div>`;
       }).join("");
       localEl.querySelectorAll("[data-load-path]").forEach(btn => {
-        btn.addEventListener("click", () => loadModelByPath(btn.dataset.loadPath));
+        btn.addEventListener("click", () => {
+          if (btn.dataset.warn && !window.confirm(`Hardware Capability Warning:\n\n${btn.dataset.warn}\n\nProceed to load this model?`)) return;
+          loadModelByPath(btn.dataset.loadPath);
+        });
       });
     }
 
     const catEl = $("catalogModelsGrid");
-    catEl.innerHTML = (hubData.catalog || []).map(c => {
-      const badgeCls = c.fit_level === "optimal" ? "green" : (c.fit_level === "eco_stream" ? "amber" : "");
+    const filteredCat = (hubData.catalog || []).filter(c => hubCategory === "all" || c.category === hubCategory);
+    catEl.innerHTML = filteredCat.map(c => {
+      const badgeCls = c.fit_level === "optimal" ? "green" : (c.fit_level === "heavy_warning" ? "rose" : (c.fit_level === "eco_stream" ? "amber" : ""));
       const desc = state.lang === "bm" ? c.tier_bm : c.tier_en;
+      const warnHtml = c.fit_warning
+        ? `<div class="${c.fit_level === "heavy_warning" ? "danger-box" : "warn-box"}" style="margin-top:6px">${c.fit_level === "heavy_warning" ? "🚨" : "⚠"} ${esc(c.fit_warning)}</div>`
+        : "";
       const actionBtn = c.installed
-        ? `<button class="btn btn-sm btn-emerald" data-cat-load="${esc(c.local_path)}">✓ ${esc(t("loadBtn"))}</button>`
-        : `<button class="btn btn-sm btn-primary" data-cat-dl="${esc(c.id)}">⬇ ${esc(t("downloadBtn"))}</button>`;
+        ? `<button class="btn btn-sm btn-emerald" data-cat-load="${esc(c.local_path)}" data-warn="${esc(c.fit_warning || "")}">✓ ${esc(t("loadBtn"))}</button>`
+        : `<button class="btn btn-sm ${c.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary"}" data-cat-dl="${esc(c.id)}" data-warn="${esc(c.fit_warning || "")}">⬇ ${esc(t("downloadBtn"))}</button>`;
       return `<div class="hub-card">
         <div>
           <div class="hub-card-top">
@@ -967,6 +991,7 @@ button{cursor:pointer;border:none;background:none}
           <div class="hub-meta">${esc(c.params)} • ${esc(c.quant)} • ${fmtBytes(c.size_bytes)}</div>
           ${c.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--emerald);font-weight:600;font-size:11.5px">🌐 ${esc(c.lang_badge)}</div>` : ""}
           <div class="hub-desc" style="margin-top:4px">${esc(desc)}</div>
+          ${warnHtml}
         </div>
         <div class="hub-actions">
           <span class="badge">Rec: ${esc(c.recommended_profile)}</span>
@@ -976,10 +1001,16 @@ button{cursor:pointer;border:none;background:none}
     }).join("");
 
     catEl.querySelectorAll("[data-cat-load]").forEach(btn => {
-      btn.addEventListener("click", () => loadModelByPath(btn.dataset.catLoad));
+      btn.addEventListener("click", () => {
+        if (btn.dataset.warn && !window.confirm(`Hardware Capability Warning:\n\n${btn.dataset.warn}\n\nProceed to load this model?`)) return;
+        loadModelByPath(btn.dataset.catLoad);
+      });
     });
     catEl.querySelectorAll("[data-cat-dl]").forEach(btn => {
-      btn.addEventListener("click", () => startCatalogDownload(btn.dataset.catDl));
+      btn.addEventListener("click", () => {
+        if (btn.dataset.warn && !window.confirm(`Hardware Capability Warning:\n\n${btn.dataset.warn}\n\nDo you still want to download this model?`)) return;
+        startCatalogDownload(btn.dataset.catDl);
+      });
     });
   }
 
@@ -1166,6 +1197,13 @@ button{cursor:pointer;border:none;background:none}
   $("btnCloseHub").addEventListener("click", () => $("hubModal").classList.remove("open"));
   $("hubModal").addEventListener("click", e => { if (e.target === $("hubModal")) $("hubModal").classList.remove("open"); });
   $("btnRescanHub").addEventListener("click", fetchHubData);
+  document.querySelectorAll("#hubCatTabs button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      hubCategory = btn.dataset.cat || "all";
+      document.querySelectorAll("#hubCatTabs button").forEach(b => b.classList.toggle("active", b === btn));
+      renderHubModal();
+    });
+  });
   $("btnLoadPath").addEventListener("click", () => loadModelByPath($("inCustomPath").value.trim()));
   $("btnUnloadModel").addEventListener("click", async () => {
     await fetch("/api/models/unload", { method: "POST" });
