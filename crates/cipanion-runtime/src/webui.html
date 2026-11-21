@@ -241,6 +241,14 @@ button{cursor:pointer;border:none;background:none}
         <button class="btn btn-sm" style="flex:1" id="btnExport" data-i18n="exportMd">Export MD</button>
         <button class="btn btn-sm" style="flex:1" id="btnClearKv" data-i18n="clearKv">Clear KV</button>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text-dim);padding:2px 2px 0">
+        <span>UI Language</span>
+        <span style="display:inline-flex;gap:6px">
+          <button id="langEn" style="font-size:11px;font-weight:700;color:var(--accent)">EN</button>
+          <span>·</span>
+          <button id="langBm" style="font-size:11px;color:var(--text-dim)">BM</button>
+        </span>
+      </div>
     </div>
   </aside>
 
@@ -261,10 +269,6 @@ button{cursor:pointer;border:none;background:none}
         </div>
       </div>
       <div class="top-right">
-        <div class="seg" title="Language">
-          <button id="langBm">BM</button>
-          <button id="langEn" class="active">EN</button>
-        </div>
         <div class="seg" title="UI Mode">
           <button id="modeSimple" data-i18n="simple">Simple</button>
           <button id="modePro" class="active" data-i18n="pro">Pro</button>
@@ -608,8 +612,10 @@ button{cursor:pointer;border:none;background:none}
   function applyThemeAndLang() {
     document.documentElement.setAttribute("data-theme", state.theme);
     document.documentElement.lang = state.lang;
-    $("langBm").classList.toggle("active", state.lang === "bm");
-    $("langEn").classList.toggle("active", state.lang === "en");
+    $("langBm").style.color = state.lang === "bm" ? "var(--accent)" : "var(--text-dim)";
+    $("langBm").style.fontWeight = state.lang === "bm" ? "700" : "500";
+    $("langEn").style.color = state.lang === "en" ? "var(--accent)" : "var(--text-dim)";
+    $("langEn").style.fontWeight = state.lang === "en" ? "700" : "500";
     $("modeSimple").classList.toggle("active", state.mode === "simple");
     $("modePro").classList.toggle("active", state.mode === "pro");
     $("app").classList.toggle("hide-right", state.mode === "simple");
@@ -871,13 +877,13 @@ button{cursor:pointer;border:none;background:none}
     hubData = {
       models_dir: "~/.cipanion/models (Web Preview — Download Cipanion for Windows/Linux/macOS to run locally)",
       local_models: [
-        { name: "SmolLM2 135M Instruct", filename: "SmolLM2-135M-Instruct-Q4_K_M.gguf", path: "preview-smol", size_bytes: 105400000, architecture: "llama", layers: 30, strategy: "Full-VRAM", recommended_profile: "eco" }
+        { name: "SmolLM2 135M Instruct", filename: "SmolLM2-135M-Instruct-Q4_K_M.gguf", path: "preview-smol", size_bytes: 105400000, architecture: "llama", layers: 30, strategy: "Full-VRAM", recommended_profile: "eco", lang_badge: "EN Only • Ultra-Lite" }
       ],
       catalog: [
-        { id: "smollm2-135m", name: "SmolLM2 135M Instruct", params: "135M", quant: "Q4_K_M", size_bytes: 105400000, tier_en: "Ultra-Lite • Instant on any 2–4 GB RAM PC", tier_bm: "Ultra-Ringan • Pantas pada mana-mana PC 2–4 GB RAM", installed: true, local_path: "preview-smol", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "eco" },
-        { id: "qwen2.5-1.5b", name: "Qwen2.5 1.5B Instruct", params: "1.5B", quant: "Q4_K_M", size_bytes: 1120000000, tier_en: "Multilingual & Code • Great for 8 GB RAM PCs", tier_bm: "Dwibahasa & Kod • Terbaik untuk PC 8 GB RAM", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "balanced" },
-        { id: "qwen2.5-3b", name: "Qwen2.5 3B Instruct", params: "3.1B", quant: "Q4_K_M", size_bytes: 2100000000, tier_en: "Balanced Daily Driver • 8–16 GB RAM or 4 GB VRAM", tier_bm: "Harian Seimbang • 8–16 GB RAM atau 4 GB VRAM", installed: false, local_path: "", fit_badge: "Hybrid-VRAM+RAM", fit_level: "good", recommended_profile: "balanced" },
-        { id: "qwen2.5-7b", name: "Qwen2.5 7B Instruct", params: "7.6B", quant: "Q4_K_M", size_bytes: 4680000000, tier_en: "Pro Coding & Analysis • 16 GB RAM / 3-Tier NVMe Stream", tier_bm: "Pro Kod & Analisis • 16 GB RAM / Aliran 3-Tier NVMe", installed: false, local_path: "", fit_badge: "3-Tier-NVMe-Eco", fit_level: "eco_stream", recommended_profile: "eco" }
+        { id: "smollm2-135m", name: "SmolLM2 135M Instruct", params: "135M", quant: "Q4_K_M", size_bytes: 105400000, tier_en: "English Only • Ultra-Lite • Instant on any 2–4 GB RAM PC", tier_bm: "Bahasa Inggeris Sahaja • Ultra-Ringan pada PC 2–4 GB RAM", lang_badge: "EN Only • Ultra-Lite", installed: true, local_path: "preview-smol", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "eco" },
+        { id: "qwen2.5-1.5b", name: "Qwen2.5 1.5B Instruct", params: "1.5B", quant: "Q4_K_M", size_bytes: 1120000000, tier_en: "Fluent BM & EN (29+ Langs) + Code • Great for 8 GB RAM PCs", tier_bm: "Fasih BM & EN (29+ Bahasa) + Kod • Terbaik untuk PC 8 GB RAM", lang_badge: "Fluent BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "balanced" },
+        { id: "qwen2.5-3b", name: "Qwen2.5 3B Instruct", params: "3.1B", quant: "Q4_K_M", size_bytes: 2100000000, tier_en: "Strong BM & EN + Reasoning • Recommended Daily Driver (8–16 GB RAM)", tier_bm: "Kuat BM & EN + Penaakulan • Pilihan Harian Terbaik (8–16 GB RAM)", lang_badge: "Strong BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "Hybrid-VRAM+RAM", fit_level: "good", recommended_profile: "balanced" },
+        { id: "qwen2.5-7b", name: "Qwen2.5 7B Instruct", params: "7.6B", quant: "Q4_K_M", size_bytes: 4680000000, tier_en: "Pro BM & EN Fluency + Advanced Coding • 16 GB RAM / 3-Tier NVMe", tier_bm: "Kefasihan BM & EN Tahap Pro + Kod Lanjutan • 16 GB RAM / 3-Tier NVMe", lang_badge: "Strong BM & EN (29+ Langs) + Code", installed: false, local_path: "", fit_badge: "3-Tier-NVMe-Eco", fit_level: "eco_stream", recommended_profile: "eco" }
       ]
     };
     $("connDot").className = "dot";
@@ -932,6 +938,7 @@ button{cursor:pointer;border:none;background:none}
               <span class="badge ${isCurrent ? "green" : ""}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
             </div>
             <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L • ${fmtBytes(m.size_bytes)}</div>
+            ${m.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--emerald);font-weight:600;font-size:11.5px">🌐 ${esc(m.lang_badge)}</div>` : ""}
           </div>
           <div class="hub-actions">
             <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
@@ -958,7 +965,8 @@ button{cursor:pointer;border:none;background:none}
             <span class="badge ${badgeCls}">${esc(c.fit_badge)}</span>
           </div>
           <div class="hub-meta">${esc(c.params)} • ${esc(c.quant)} • ${fmtBytes(c.size_bytes)}</div>
-          <div class="hub-desc" style="margin-top:6px">${esc(desc)}</div>
+          ${c.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--emerald);font-weight:600;font-size:11.5px">🌐 ${esc(c.lang_badge)}</div>` : ""}
+          <div class="hub-desc" style="margin-top:4px">${esc(desc)}</div>
         </div>
         <div class="hub-actions">
           <span class="badge">Rec: ${esc(c.recommended_profile)}</span>

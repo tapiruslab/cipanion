@@ -41,8 +41,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 105_400_000,
         url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf",
-        tier_en: "Ultra-Lite • Instant on any 2–4 GB RAM PC",
-        tier_bm: "Ultra-Ringan • Pantas pada mana-mana PC 2–4 GB RAM",
+        tier_en: "English Only • Ultra-Lite • Instant on any 2–4 GB RAM PC",
+        tier_bm: "Bahasa Inggeris Sahaja • Ultra-Ringan • Pantas pada PC 2–4 GB RAM",
     },
     CatalogModel {
         id: "qwen2.5-0.5b",
@@ -53,8 +53,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 416_000_000,
         url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-        tier_en: "Lite Assistant • Everyday 4 GB+ RAM laptops",
-        tier_bm: "Pembantu Ringan • Sesuai untuk laptop biasa 4 GB+ RAM",
+        tier_en: "Good EN / Basic BM (Mixes ID) • Ultra-Compact 4 GB+ RAM",
+        tier_bm: "EN Baik / BM Asas (Bercampur ID) • Sangat Padat 4 GB+ RAM",
     },
     CatalogModel {
         id: "llama3.2-1b",
@@ -65,8 +65,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 808_000_000,
         url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-        tier_en: "Compact General • Fast reasoning on 4–8 GB RAM",
-        tier_bm: "Padat & Umum • Penaakulan pantas pada 4–8 GB RAM",
+        tier_en: "Strong English & EU Langs • Fast reasoning on 4–8 GB RAM",
+        tier_bm: "Kuat Bahasa Inggeris & Eropah • Penaakulan pantas 4–8 GB RAM",
     },
     CatalogModel {
         id: "qwen2.5-1.5b",
@@ -77,8 +77,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 1_120_000_000,
         url: "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
-        tier_en: "Multilingual & Code • Great for 8 GB RAM PCs",
-        tier_bm: "Dwibahasa & Kod • Terbaik untuk PC 8 GB RAM",
+        tier_en: "Fluent BM & EN (29+ Langs) + Code • Great for 8 GB RAM PCs",
+        tier_bm: "Fasih BM & EN (29+ Bahasa) + Kod • Terbaik untuk PC 8 GB RAM",
     },
     CatalogModel {
         id: "qwen2.5-3b",
@@ -89,8 +89,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 2_100_000_000,
         url: "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
-        tier_en: "Balanced Daily Driver • 8–16 GB RAM or 4 GB VRAM",
-        tier_bm: "Harian Seimbang • 8–16 GB RAM atau 4 GB VRAM",
+        tier_en: "Strong BM & EN + Reasoning • Recommended Daily Driver (8–16 GB RAM)",
+        tier_bm: "Kuat BM & EN + Penaakulan • Pilihan Harian Terbaik (8–16 GB RAM)",
     },
     CatalogModel {
         id: "qwen2.5-7b",
@@ -101,8 +101,8 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         quant: "Q4_K_M",
         size_bytes: 4_680_000_000,
         url: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
-        tier_en: "Pro Coding & Analysis • 16 GB RAM / 3-Tier NVMe Stream",
-        tier_bm: "Pro Kod & Analisis • 16 GB RAM / Aliran 3-Tier NVMe",
+        tier_en: "Pro BM & EN Fluency + Advanced Coding • 16 GB RAM / 3-Tier NVMe",
+        tier_bm: "Kefasihan BM & EN Tahap Pro + Kod Lanjutan • 16 GB RAM / 3-Tier NVMe",
     },
 ];
 
@@ -137,6 +137,33 @@ pub struct LocalModelInfo {
     pub is_moe: bool,
     pub strategy: String,
     pub recommended_profile: &'static str,
+    pub lang_badge: &'static str,
+}
+
+/// Infers the model's multilingual & Bahasa Melayu capability from its family and parameter size.
+pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'static str {
+    let lower = format!("{name} {arch}").to_ascii_lowercase();
+    if lower.contains("smollm") || size_bytes < 220 * MIB {
+        "EN Only • Ultra-Lite"
+    } else if lower.contains("qwen") {
+        if size_bytes < 700 * MIB {
+            "EN + Basic BM/SEA (0.5B)"
+        } else if size_bytes < 1700 * MIB {
+            "Fluent BM & EN (29+ Langs) + Code"
+        } else {
+            "Strong BM & EN (29+ Langs) + Code"
+        }
+    } else if lower.contains("gemma") || lower.contains("sea-lion") || lower.contains("sailor") {
+        "Fluent BM/SEA & EN"
+    } else if lower.contains("llama") || lower.contains("mistral") {
+        if size_bytes < 1200 * MIB {
+            "Strong EN • Basic Multilingual"
+        } else {
+            "Strong EN & Multilingual"
+        }
+    } else {
+        "Multilingual GGUF"
+    }
 }
 
 /// Scans `models_dir()` and the current working directory for `.gguf` files,
@@ -192,6 +219,8 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     .unwrap_or_else(|| filename.clone());
                 let is_moe = layout.layers.iter().any(|l| l.has_moe_experts());
                 let recommended_profile = recommend_profile(size_bytes, hw);
+                let lang_badge =
+                    infer_language_capability(&name, &layout.arch.architecture, size_bytes);
                 out.push(LocalModelInfo {
                     name,
                     filename,
@@ -202,9 +231,11 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     is_moe,
                     strategy: plan.strategy.to_string(),
                     recommended_profile,
+                    lang_badge,
                 });
             } else {
                 let recommended_profile = recommend_profile(size_bytes, hw);
+                let lang_badge = infer_language_capability(&filename, "gguf", size_bytes);
                 out.push(LocalModelInfo {
                     name: filename.clone(),
                     filename,
@@ -215,6 +246,7 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     is_moe: false,
                     strategy: "Auto-3-Tier".to_owned(),
                     recommended_profile,
+                    lang_badge,
                 });
             }
         }
@@ -422,7 +454,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
         .iter()
         .map(|m| {
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"is_moe":{},"strategy":{},"recommended_profile":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"is_moe":{},"strategy":{},"recommended_profile":{},"lang_badge":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -432,6 +464,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 m.is_moe,
                 json_string(&m.strategy),
                 json_string(m.recommended_profile),
+                json_string(m.lang_badge),
             )
         })
         .collect::<Vec<_>>()
@@ -447,8 +480,9 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(|l| l.path.clone())
                 .unwrap_or_else(|| local_file.to_string_lossy().into_owned());
             let (fit_badge, fit_level, rec_prof) = evaluate_hardware_fit(c.size_bytes, hw);
+            let lang_badge = infer_language_capability(c.name, c.architecture, c.size_bytes);
             format!(
-                r#"{{"id":{},"name":{},"filename":{},"architecture":{},"params":{},"quant":{},"size_bytes":{},"url":{},"tier_en":{},"tier_bm":{},"installed":{},"local_path":{},"fit_badge":{},"fit_level":{},"recommended_profile":{}}}"#,
+                r#"{{"id":{},"name":{},"filename":{},"architecture":{},"params":{},"quant":{},"size_bytes":{},"url":{},"tier_en":{},"tier_bm":{},"lang_badge":{},"installed":{},"local_path":{},"fit_badge":{},"fit_level":{},"recommended_profile":{}}}"#,
                 json_string(c.id),
                 json_string(c.name),
                 json_string(c.filename),
@@ -459,6 +493,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 json_string(c.url),
                 json_string(c.tier_en),
                 json_string(c.tier_bm),
+                json_string(lang_badge),
                 installed,
                 json_string(&path_str),
                 json_string(fit_badge),
