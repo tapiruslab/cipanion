@@ -835,21 +835,73 @@ button{cursor:pointer;border:none;background:none}
       }
       if (!activeChat().messages.length) renderMessages();
     } catch (_) {
+      if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") {
+        enableWebPreviewMode();
+        return;
+      }
       $("connDot").className = "dot off";
       $("modelDot").className = "dot off";
       $("connText").textContent = t("offline");
     }
   }
 
+  function enableWebPreviewMode() {
+    statusData = {
+      loaded: true,
+      generating: false,
+      version: "0.1.0",
+      profile: state.profile || "balanced",
+      model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
+      plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
+      hardware: { cpu_cores: 12, num_threads: 12, simd_isa: "x86_64 AVX2+FMA", ram_total_bytes: 16416849920, ram_available_bytes: 11274289152, cuda: { active: true, device_name: "NVIDIA RTX 3050 6GB (Preview)", vram_cache_hits: 121, vram_cache_misses: 5, vram_cache_bytes: 31488000 }, vulkan: { active: true, vendor: "NVIDIA", vram_bytes: 6291456000 } },
+      telemetry: { gflops: 72.3, nvme_bytes_read: 0 }
+    };
+    hubData = {
+      models_dir: "~/.cipanion/models (Web Preview — Download Cipanion for Windows/Linux/macOS to run locally)",
+      local_models: [
+        { name: "SmolLM2 135M Instruct", filename: "SmolLM2-135M-Instruct-Q4_K_M.gguf", path: "preview-smol", size_bytes: 105400000, architecture: "llama", layers: 30, strategy: "Full-VRAM", recommended_profile: "eco" }
+      ],
+      catalog: [
+        { id: "smollm2-135m", name: "SmolLM2 135M Instruct", params: "135M", quant: "Q4_K_M", size_bytes: 105400000, tier_en: "Ultra-Lite • Instant on any 2–4 GB RAM PC", tier_bm: "Ultra-Ringan • Pantas pada mana-mana PC 2–4 GB RAM", installed: true, local_path: "preview-smol", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "eco" },
+        { id: "qwen2.5-1.5b", name: "Qwen2.5 1.5B Instruct", params: "1.5B", quant: "Q4_K_M", size_bytes: 1120000000, tier_en: "Multilingual & Code • Great for 8 GB RAM PCs", tier_bm: "Dwibahasa & Kod • Terbaik untuk PC 8 GB RAM", installed: false, local_path: "", fit_badge: "Full-VRAM", fit_level: "optimal", recommended_profile: "balanced" },
+        { id: "qwen2.5-3b", name: "Qwen2.5 3B Instruct", params: "3.1B", quant: "Q4_K_M", size_bytes: 2100000000, tier_en: "Balanced Daily Driver • 8–16 GB RAM or 4 GB VRAM", tier_bm: "Harian Seimbang • 8–16 GB RAM atau 4 GB VRAM", installed: false, local_path: "", fit_badge: "Hybrid-VRAM+RAM", fit_level: "good", recommended_profile: "balanced" },
+        { id: "qwen2.5-7b", name: "Qwen2.5 7B Instruct", params: "7.6B", quant: "Q4_K_M", size_bytes: 4680000000, tier_en: "Pro Coding & Analysis • 16 GB RAM / 3-Tier NVMe Stream", tier_bm: "Pro Kod & Analisis • 16 GB RAM / Aliran 3-Tier NVMe", installed: false, local_path: "", fit_badge: "3-Tier-NVMe-Eco", fit_level: "eco_stream", recommended_profile: "eco" }
+      ]
+    };
+    $("connDot").className = "dot";
+    $("modelDot").className = "dot";
+    $("connText").textContent = "Web UI Preview Mode";
+    $("modelName").textContent = statusData.model.id;
+    $("strategyBadge").textContent = statusData.plan.strategy;
+    $("modeBadge").textContent = "Preview";
+    $("statProfile").textContent = statusData.profile;
+    $("barVram").style.width = "67%"; $("barRam").style.width = "33%"; $("barNvme").style.width = "0%";
+    $("tierLegend").innerHTML = '<span><i style="background:var(--emerald)"></i>VRAM: 24</span><span><i style="background:var(--accent)"></i>RAM: 12</span><span><i style="background:var(--amber)"></i>NVMe: 0</span>';
+    $("statKv").textContent = "32 / 4096"; $("kvMini").textContent = "KV: 32 / 4096";
+    $("statKvMem").textContent = "72.0 MiB"; $("statNvme").textContent = "0 B";
+    $("simdBadge").textContent = statusData.hardware.simd_isa;
+    $("statCpu").textContent = "12 / 12 threads"; $("statRam").textContent = "10.5 GiB free / 15.3 GiB";
+    $("statCuda").textContent = statusData.hardware.cuda.device_name;
+    $("statVramCache").textContent = "121/126 (30.0 MiB)";
+    $("statVulkan").textContent = "NVIDIA (5.86 GiB)";
+    $("statGflops").textContent = "72.3 GFLOP/s";
+    if (!activeChat().messages.length) renderMessages();
+  }
+
   async function fetchHubData() {
     try {
       const res = await fetch("/api/models/local", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error("HTTP " + res.status);
       hubData = await res.json();
       $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
       updateDownloadBar(hubData.download);
       renderHubModal();
-    } catch (_) {}
+    } catch (_) {
+      if (hubData) {
+        $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
+        renderHubModal();
+      }
+    }
   }
 
   function renderHubModal() {

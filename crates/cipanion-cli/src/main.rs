@@ -107,9 +107,20 @@ fn main() {
                 process::exit(1);
             }
         }
-        _ => {
+        None => {
+            println!(
+                "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
+                env!("CARGO_PKG_VERSION")
+            );
+            if let Err(err) = cmd_serve(None, &[], true) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some(_) => {
             println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
+            println!("  cipanion                                          Launch zero-CLI Cipanion Studio Web UI in browser");
             println!("  cipanion hw                                       Auto-profile host CPU, RAM, and GPU/VRAM");
             println!("  cipanion inspect <model.gguf>                     Inspect GGUF metadata & per-layer SSD offsets");
             println!("  cipanion plan <model.gguf> [--vram-gb N] [--ram-gb N] [--ctx N]");
