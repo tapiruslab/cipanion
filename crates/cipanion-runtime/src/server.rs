@@ -1,11 +1,18 @@
-//! Zero-dependency OpenAI-compatible HTTP/1.1 inference server (`GET /`, `GET /api/status`,
-//! `POST /api/cache/clear`, `GET /api/models/local`, `POST /api/models/load`,
-//! `POST /api/models/unload`, `POST /api/models/download`, `GET /metrics`, `GET /v1/models`,
-//! `POST /v1/completions`, `POST /v1/chat/completions`, with SSE `stream: true`) and embedded
-//! Cipanion Studio Web UI.
+//! Zero-dependency Universal Local & Self-Hosted AI Gateway HTTP/1.1 server supporting:
+//! - **OpenAI API**: `GET /v1/models`, `POST /v1/chat/completions` (SSE + Vision + Tool Calling + JSON mode),
+//!   `POST /v1/completions`, `POST /v1/embeddings`
+//! - **Anthropic Messages API** (Claude Code & SDKs): `POST /v1/messages` (SSE + Vision + Tool Calling),
+//!   `POST /v1/messages/count_tokens`
+//! - **Ollama Native API** (VS Code, OpenCode, Open WebUI, n8n): `GET /api/version`, `GET /api/tags`,
+//!   `GET /api/ps`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`
+//! - **Cipanion Studio & Ops**: `GET /`, `GET /api/status`, `GET /api/models/local`, `POST /api/models/load`,
+//!   `POST /api/models/unload`, `POST /api/models/download`, `POST /api/cache/clear`,
+//!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
+//! - Optional Bearer / `x-api-key` authentication (`CIPANION_API_KEY` or `--api-key`).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,11 +23,15 @@ use cipanion_scheduler::{HardwareProfile, MemoryTier};
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
 use crate::model_hub::{
-    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir,
+    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, scan_local_models,
 };
 use crate::sampler::SamplingParams;
-use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile};
+use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
 use crate::tokenizer::{ChatRole, MultimodalMessage};
+use crate::tools::{
+    ParsedToolCall, ToolDef, extract_tool_calls, format_assistant_tool_calls_for_prompt,
+    inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools,
+};
 use crate::webui::INDEX_HTML;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -49,20 +60,28 @@ pub trait StudioMemoryBackend: Send + Sync {
     fn forget(&self, id: u64) -> Result<bool>;
 }
 
-/// Configuration for the local OpenAI-compatible HTTP server.
+/// Configuration for the local Universal AI Gateway HTTP server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub read_timeout: Option<Duration>,
+    /// Optional API key required via `Authorization: Bearer <key>` or `x-api-key: <key>`.
+    /// Automatically populated from `CIPANION_API_KEY` when using [`ServerConfig::default`].
+    pub api_key: Option<String>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
+        let env_key = std::env::var("CIPANION_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             host: "127.0.0.1".to_owned(),
             port: 11434,
             read_timeout: Some(Duration::from_secs(30)),
+            api_key: env_key,
         }
     }
 }
@@ -121,6 +140,7 @@ pub fn serve_on_listener(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         memory: None,
+        api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
@@ -185,6 +205,7 @@ pub fn serve_on_listener_optional_with_memory(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         memory,
+        api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
@@ -234,6 +255,7 @@ struct ServerShared {
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
+    api_key: Option<String>,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
@@ -357,6 +379,38 @@ struct HttpRequest {
     method: String,
     path: String,
     body: String,
+    auth_token: Option<String>,
+}
+
+/// Constant-time byte comparison to prevent timing side-channels on API key checks.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn requires_api_auth(path: &str) -> bool {
+    path.starts_with("/v1/")
+        || path == "/metrics"
+        || matches!(
+            path,
+            "/api/tags"
+                | "/api/ps"
+                | "/api/show"
+                | "/api/chat"
+                | "/api/generate"
+                | "/api/embed"
+                | "/api/embeddings"
+                | "/api/models/load"
+                | "/api/models/unload"
+                | "/api/models/download"
+                | "/api/cache/clear"
+        )
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
@@ -382,8 +436,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
     if req.method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\n\
             Access-Control-Allow-Origin: *\r\n\
-            Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-            Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+            Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
+            Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title\r\n\
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
         stream.write_all(resp.as_bytes())?;
@@ -391,9 +445,32 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         return Ok(());
     }
 
+    if let Some(ref expected) = shared.api_key
+        && requires_api_auth(path)
+    {
+        let authorized = req
+            .auth_token
+            .as_deref()
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            let err_body = if path.starts_with("/v1/messages") {
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid or missing API key (provide x-api-key or Authorization: Bearer)"}}"#
+            } else {
+                r#"{"error":{"message":"invalid or missing API key (provide Authorization: Bearer or x-api-key)","type":"authentication_error","code":"invalid_api_key"}}"#
+            };
+            write_json_response(&mut stream, 401, "Unauthorized", err_body)?;
+            return Ok(());
+        }
+    }
+
     match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_html_response(&mut stream, 200, "OK", INDEX_HTML)?;
+        }
+        ("HEAD", "/") => {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes())?;
+            let _ = stream.flush();
         }
         ("GET", "/health") => {
             write_json_response(
@@ -499,18 +576,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
         }
         ("GET", "/v1/models") => {
-            let model_opt = shared.with_runtime_mut(|rt| rt.model_id().to_owned())?;
-            let created = unix_timestamp();
-            let body = if let Some(model_id) = model_opt {
-                format!(
-                    r#"{{"object":"list","data":[{{"id":{},"object":"model","created":{},"owned_by":"cipanion"}}]}}"#,
-                    json_string(&model_id),
-                    created
-                )
-            } else {
-                r#"{"object":"list","data":[]}"#.to_owned()
-            };
-            write_json_response(&mut stream, 200, "OK", &body)?;
+            handle_openai_models(&mut stream, shared)?;
         }
         ("POST", "/v1/completions") => {
             if let Err(err) = handle_completions(&mut stream, shared, &req.body) {
@@ -551,6 +617,91 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                 );
             }
         }
+        // Anthropic Messages API (Claude Code & Anthropic SDK plug-and-play)
+        ("POST", "/v1/messages") => {
+            if let Err(err) = handle_anthropic_messages(&mut stream, shared, &req.body) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(
+                        r#"{{"type":"error","error":{{"type":"api_error","message":{}}}}}"#,
+                        json_string(&err.to_string())
+                    ),
+                );
+            }
+        }
+        ("POST", "/v1/messages/count_tokens") => {
+            if let Err(err) = handle_anthropic_count_tokens(&mut stream, shared, &req.body) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(
+                        r#"{{"type":"error","error":{{"type":"api_error","message":{}}}}}"#,
+                        json_string(&err.to_string())
+                    ),
+                );
+            }
+        }
+        // Ollama Native API (VS Code, OpenCode, Open WebUI, Continue, Cline, n8n, Dify)
+        ("GET", "/api/version") => {
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &format!(r#"{{"version":"{}-cipanion"}}"#, env!("CARGO_PKG_VERSION")),
+            )?;
+        }
+        ("GET", "/api/tags") => {
+            handle_ollama_tags(&mut stream, shared)?;
+        }
+        ("GET", "/api/ps") => {
+            handle_ollama_ps(&mut stream, shared)?;
+        }
+        ("POST", "/api/show") => {
+            handle_ollama_show(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/chat") => {
+            if let Err(err) = handle_ollama_chat(&mut stream, shared, &req.body) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
+                );
+            }
+        }
+        ("POST", "/api/generate") => {
+            if let Err(err) = handle_ollama_generate(&mut stream, shared, &req.body) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
+                );
+            }
+        }
+        ("POST", "/api/embed") => {
+            if let Err(err) = handle_ollama_embed(&mut stream, shared, &req.body, false) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
+                );
+            }
+        }
+        ("POST", "/api/embeddings") => {
+            if let Err(err) = handle_ollama_embed(&mut stream, shared, &req.body, true) {
+                let _ = write_json_response(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
+                );
+            }
+        }
         _ => {
             write_json_response(
                 &mut stream,
@@ -561,6 +712,127 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
     }
 
+    Ok(())
+}
+
+/// Checks whether `requested` matches the currently loaded model, or automatically loads
+/// a matching local `.gguf` from `~/.cipanion/models` (Ollama / OpenRouter style).
+/// If `requested` does not match any different local `.gguf` and a model is already loaded
+/// (e.g. Claude Code sending `"claude-sonnet-..."` or VS Code sending `"gpt-4o"`), keeps
+/// the currently active model seamlessly.
+fn ensure_model_loaded_for_request(
+    shared: &Arc<ServerShared>,
+    requested: Option<&str>,
+) -> Result<()> {
+    let req = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_suffix(":latest").unwrap_or(s));
+
+    let active_info: Option<(String, String)> = shared.with_runtime_mut(|rt| {
+        let stem = rt
+            .model_path()
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        (rt.model_id().to_owned(), stem)
+    })?;
+
+    let is_generic = req.is_none_or(|r| {
+        r.eq_ignore_ascii_case("cipanion")
+            || r.eq_ignore_ascii_case("default")
+            || r.eq_ignore_ascii_case("local")
+            || r.eq_ignore_ascii_case("auto")
+    });
+
+    if let (Some((active_id, active_stem)), Some(r)) = (&active_info, req)
+        && (is_generic
+            || active_id.eq_ignore_ascii_case(r)
+            || active_stem.eq_ignore_ascii_case(r))
+    {
+        return Ok(());
+    }
+    if active_info.is_some() && is_generic {
+        return Ok(());
+    }
+
+    // Only attempt auto-load when running with a hot-swappable Optional slot.
+    if matches!(shared.slot, RuntimeSlot::Fixed(_)) {
+        return Ok(());
+    }
+
+    let locals = scan_local_models(&shared.host_hw);
+    if locals.is_empty() {
+        return Ok(());
+    }
+
+    let target_path = if let Some(r) = req.filter(|_| !is_generic) {
+        let r_lower = r.to_ascii_lowercase();
+        let catalog_filename = CURATED_MODELS
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(r) || c.name.eq_ignore_ascii_case(r))
+            .map(|c| c.filename);
+
+        locals
+            .iter()
+            .find(|m| {
+                let stem = Path::new(&m.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&m.filename);
+                m.filename.eq_ignore_ascii_case(r)
+                    || stem.eq_ignore_ascii_case(r)
+                    || m.name.eq_ignore_ascii_case(r)
+                    || catalog_filename.is_some_and(|cf| m.filename.eq_ignore_ascii_case(cf))
+                    || stem.to_ascii_lowercase().contains(&r_lower)
+            })
+            .map(|m| m.path.clone())
+    } else if active_info.is_none() {
+        // Standby mode + generic model requested: pick the first available local GGUF.
+        locals.first().map(|m| m.path.clone())
+    } else {
+        None
+    };
+
+    if let Some(path) = target_path {
+        let cfg = RuntimeConfig::for_profile(shared.current_profile());
+        let new_rt = CipanionRuntime::open(&path, cfg)?;
+        shared.install_runtime(new_rt)?;
+    }
+
+    Ok(())
+}
+
+fn handle_openai_models(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let active_opt = shared.with_runtime_mut(|rt| rt.model_id().to_owned())?;
+    let created = unix_timestamp();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(id) = active_opt {
+        ids.push(id);
+    }
+    for local in scan_local_models(&shared.host_hw) {
+        let stem = Path::new(&local.filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&local.filename)
+            .to_owned();
+        if !ids.iter().any(|x| x.eq_ignore_ascii_case(&stem)) {
+            ids.push(stem);
+        }
+    }
+    let data = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"{{"id":{},"object":"model","created":{created},"owned_by":"cipanion"}}"#,
+                json_string(id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(r#"{{"object":"list","data":[{data}]}}"#);
+    write_json_response(stream, 200, "OK", &body)?;
     Ok(())
 }
 
@@ -594,6 +866,8 @@ fn handle_completions(
         )?;
         return Ok(());
     };
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
 
     let is_stream = json
         .get("stream")
@@ -683,6 +957,77 @@ fn handle_completions(
     Ok(())
 }
 
+fn format_openai_tool_calls_json(calls: &[ParsedToolCall]) -> String {
+    calls
+        .iter()
+        .map(|tc| {
+            format!(
+                r#"{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+                json_string(&tc.id),
+                json_string(&tc.name),
+                json_string(&tc.arguments_json),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_openai_messages(msg_arr: &[JsonValue]) -> Vec<MultimodalMessage> {
+    let mut messages = Vec::with_capacity(msg_arr.len());
+    for item in msg_arr {
+        let role_str = item.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+        let (mut content, mut images) = parse_message_content(item.get("content"));
+
+        // Support Ollama-style top-level `images: ["<base64>"]` array on messages too.
+        if let Some(img_arr) = item.get("images").and_then(JsonValue::as_array) {
+            for img in img_arr {
+                if let Some(s) = img.as_str()
+                    && !s.is_empty()
+                {
+                    images.push(s.to_owned());
+                }
+            }
+        }
+
+        if role_str.eq_ignore_ascii_case("tool") {
+            let tool_name = item
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .or_else(|| item.get("tool_call_id").and_then(JsonValue::as_str))
+                .unwrap_or("tool");
+            let wrapped = format!(
+                "<tool_response name=\"{tool_name}\">\n{content}\n</tool_response>"
+            );
+            messages.push(MultimodalMessage {
+                role: ChatRole::User,
+                content: wrapped,
+                images,
+            });
+            continue;
+        }
+
+        if role_str.eq_ignore_ascii_case("assistant")
+            && let Some(tc_arr) = item.get("tool_calls").and_then(JsonValue::as_array)
+            && !tc_arr.is_empty()
+        {
+            let tc_text = format_assistant_tool_calls_for_prompt(tc_arr);
+            if !tc_text.is_empty() {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&tc_text);
+            }
+        }
+
+        messages.push(MultimodalMessage {
+            role: ChatRole::parse(role_str),
+            content,
+            images,
+        });
+    }
+    messages
+}
+
 fn handle_chat_completions(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -714,16 +1059,7 @@ fn handle_chat_completions(
         return Ok(());
     };
 
-    let mut messages = Vec::with_capacity(msg_arr.len());
-    for item in msg_arr {
-        let role_str = item.get("role").and_then(JsonValue::as_str).unwrap_or("user");
-        let (content, images) = parse_message_content(item.get("content"));
-        messages.push(MultimodalMessage {
-            role: ChatRole::parse(role_str),
-            content,
-            images,
-        });
-    }
+    let mut messages = parse_openai_messages(msg_arr);
     if messages.is_empty() {
         write_json_response(
             stream,
@@ -733,6 +1069,21 @@ fn handle_chat_completions(
         )?;
         return Ok(());
     }
+
+    let tool_choice_none = json
+        .get("tool_choice")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    let tools: Vec<ToolDef> = if tool_choice_none {
+        Vec::new()
+    } else {
+        parse_openai_tools(json.get("tools"))
+    };
+    if !tools.is_empty() {
+        inject_tools_into_messages(&mut messages, &tools);
+    }
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
 
     let is_stream = json
         .get("stream")
@@ -770,20 +1121,52 @@ fn handle_chat_completions(
             stream.write_all(role_chunk.as_bytes())?;
             stream.flush()?;
 
-            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
-                let chunk = format!(
-                    "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                    json_string(&tok.text)
-                );
-                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-            })?;
+            let (stats, finish_reason) = if tools.is_empty() {
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
+                    let chunk = format!(
+                        "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                        json_string(&tok.text)
+                    );
+                    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+                })?;
+                let reason = stats.stop_reason.as_openai_reason().to_owned();
+                (stats, reason)
+            } else {
+                // When tools are declared, inspect the output cleanly to emit structured `tool_calls`
+                // deltas for coding agents (OpenCode, Cline, Roo Code, VS Code) without leaking raw tags.
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+                let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "call_cipanion");
+                if !plain_text.is_empty() {
+                    let text_chunk = format!(
+                        "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                        json_string(&plain_text)
+                    );
+                    stream.write_all(text_chunk.as_bytes())?;
+                }
+                let reason = if !calls.is_empty() {
+                    for (idx, tc) in calls.iter().enumerate() {
+                        let tc_chunk = format!(
+                            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                            json_string(&tc.id),
+                            json_string(&tc.name),
+                            json_string(&tc.arguments_json),
+                        );
+                        stream.write_all(tc_chunk.as_bytes())?;
+                    }
+                    "tool_calls".to_owned()
+                } else {
+                    stats.stop_reason.as_openai_reason().to_owned()
+                };
+                stream.flush()?;
+                (stats, reason)
+            };
 
             let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
             let decode_tps = safe_f64(stats.decode_tok_per_sec());
             let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
             let done_chunk = format!(
                 "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
-                json_string(stats.stop_reason.as_openai_reason()),
+                json_string(&finish_reason),
                 stats.prompt_tokens,
                 stats.generated_tokens,
                 stats.prompt_tokens + stats.generated_tokens,
@@ -798,17 +1181,36 @@ fn handle_chat_completions(
             let _ = stream.flush();
         } else {
             let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
-            let resp_body = format!(
-                r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-                json_string(&req_id),
-                created,
-                json_string(&model_id),
-                json_string(&stats.text),
-                json_string(stats.stop_reason.as_openai_reason()),
-                stats.prompt_tokens,
-                stats.generated_tokens,
-                stats.prompt_tokens + stats.generated_tokens,
-            );
+            let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "call_cipanion");
+            let resp_body = if !calls.is_empty() {
+                let content_json = if plain_text.is_empty() {
+                    "null".to_owned()
+                } else {
+                    json_string(&plain_text)
+                };
+                format!(
+                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{content_json},"tool_calls":[{}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                    json_string(&req_id),
+                    created,
+                    json_string(&model_id),
+                    format_openai_tool_calls_json(&calls),
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                )
+            } else {
+                format!(
+                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                    json_string(&req_id),
+                    created,
+                    json_string(&model_id),
+                    json_string(&plain_text),
+                    json_string(stats.stop_reason.as_openai_reason()),
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                )
+            };
             write_json_response(stream, 200, "OK", &resp_body)?;
         }
         Ok((
@@ -936,6 +1338,8 @@ fn handle_embeddings(
         return Ok(());
     }
 
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
@@ -979,11 +1383,1036 @@ fn handle_embeddings(
         }
         Some(Err(e)) => return Err(e),
         None => {
+    write_json_response(
+        stream,
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"no model loaded yet; load an embedding or GGUF model first","type":"invalid_request_error"}}"#,
+    )?;
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
+// Enables plug-and-play usage with Claude Code & Anthropic SDKs.
+// ---------------------------------------------------------------------------
+
+fn parse_anthropic_messages(json: &JsonValue) -> Vec<MultimodalMessage> {
+    let mut messages = Vec::new();
+
+    if let Some(sys_val) = json.get("system") {
+        let mut sys_text = String::new();
+        match sys_val {
+            JsonValue::String(s) => sys_text.push_str(s),
+            JsonValue::Array(blocks) => {
+                for blk in blocks {
+                    if let Some(t) = blk.get("text").and_then(JsonValue::as_str) {
+                        if !sys_text.is_empty() {
+                            sys_text.push('\n');
+                        }
+                        sys_text.push_str(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !sys_text.trim().is_empty() {
+            messages.push(MultimodalMessage {
+                role: ChatRole::System,
+                content: sys_text,
+                images: Vec::new(),
+            });
+        }
+    }
+
+    if let Some(msg_arr) = json.get("messages").and_then(JsonValue::as_array) {
+        for item in msg_arr {
+            let role_str = item.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+            let mut text = String::new();
+            let mut images = Vec::new();
+
+            match item.get("content") {
+                Some(JsonValue::String(s)) => text.push_str(s),
+                Some(JsonValue::Array(blocks)) => {
+                    for blk in blocks {
+                        let btype = blk.get("type").and_then(JsonValue::as_str).unwrap_or("");
+                        match btype {
+                            "text" => {
+                                if let Some(t) = blk.get("text").and_then(JsonValue::as_str) {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(t);
+                                }
+                            }
+                            "image" => {
+                                if let Some(src) = blk.get("source")
+                                    && let Some(data) = src.get("data").and_then(JsonValue::as_str)
+                                {
+                                    let media = src
+                                        .get("media_type")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("image/png");
+                                    images.push(format!("data:{media};base64,{data}"));
+                                }
+                            }
+                            "tool_use" => {
+                                let name = blk
+                                    .get("name")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("tool");
+                                let input_json = blk
+                                    .get("input")
+                                    .map(JsonValue::to_json_string)
+                                    .unwrap_or_else(|| "{}".to_owned());
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&format!(
+                                    "<tool_call>\n{{\"name\":{},\"arguments\":{input_json}}}\n</tool_call>",
+                                    json_string(name)
+                                ));
+                            }
+                            "tool_result" => {
+                                let tid = blk
+                                    .get("tool_use_id")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("tool");
+                                let result_str = match blk.get("content") {
+                                    Some(JsonValue::String(s)) => s.clone(),
+                                    Some(JsonValue::Array(arr)) => arr
+                                        .iter()
+                                        .filter_map(|p| p.get("text").and_then(JsonValue::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                    Some(other) => other.to_json_string(),
+                                    None => String::new(),
+                                };
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&format!(
+                                    "<tool_response name=\"{tid}\">\n{result_str}\n</tool_response>"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            messages.push(MultimodalMessage {
+                role: ChatRole::parse(role_str),
+                content: text,
+                images,
+            });
+        }
+    }
+
+    messages
+}
+
+fn anthropic_stop_reason(stop: StopReason, has_tool_calls: bool) -> &'static str {
+    if has_tool_calls {
+        "tool_use"
+    } else {
+        match stop {
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::StopSequence => "stop_sequence",
+            _ => "end_turn",
+        }
+    }
+}
+
+fn handle_anthropic_messages(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
             write_json_response(
                 stream,
                 400,
                 "Bad Request",
-                r#"{"error":{"message":"no model loaded yet; load an embedding or GGUF model first","type":"invalid_request_error"}}"#,
+                &format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":{}}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let mut messages = parse_anthropic_messages(&json);
+    if messages.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing or empty `messages` array"}}"#,
+        )?;
+        return Ok(());
+    }
+
+    let tools = parse_anthropic_tools(json.get("tools"));
+    if !tools.is_empty() {
+        inject_tools_into_messages(&mut messages, &tools);
+    }
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
+    let is_stream = json
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let gen_params = parse_generation_params(&json);
+    let msg_id = format!("msg_cipanion_{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
+
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
+
+    let has_images = messages.iter().any(|m| !m.images.is_empty());
+    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if has_images && !guard.has_vision() {
+            return Err(RuntimeError::Http(
+                "Active model is text-only (no mmproj vision projector). Load a Vision model in Cipanion Studio."
+                    .to_owned(),
+            ));
+        }
+        let model_id = guard.model_id().to_owned();
+
+        if is_stream {
+            write_sse_headers(stream)?;
+            let id_json = json_string(&msg_id);
+            let model_json = json_string(&model_id);
+
+            let start_ev = format!(
+                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":{id_json},\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":{model_json},\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n"
+            );
+            stream.write_all(start_ev.as_bytes())?;
+            stream.flush()?;
+
+            let (stats, stop_reason) = if tools.is_empty() {
+                let blk_start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+                stream.write_all(blk_start.as_bytes())?;
+                stream.flush()?;
+
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
+                    let ev = format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n",
+                        json_string(&tok.text)
+                    );
+                    stream.write_all(ev.as_bytes()).is_ok() && stream.flush().is_ok()
+                })?;
+
+                let blk_stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+                let _ = stream.write_all(blk_stop.as_bytes());
+                let sr = anthropic_stop_reason(stats.stop_reason, false);
+                (stats, sr)
+            } else {
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+                let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "toolu_cipanion");
+                let mut block_idx = 0usize;
+
+                if !plain_text.is_empty() || calls.is_empty() {
+                    let ev_start = format!(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+                    );
+                    let ev_delta = format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n",
+                        json_string(&plain_text)
+                    );
+                    let ev_stop = format!(
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
+                    );
+                    stream.write_all(ev_start.as_bytes())?;
+                    stream.write_all(ev_delta.as_bytes())?;
+                    stream.write_all(ev_stop.as_bytes())?;
+                    block_idx += 1;
+                }
+
+                for tc in &calls {
+                    let ev_start = format!(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}\n\n",
+                        json_string(&tc.id),
+                        json_string(&tc.name),
+                    );
+                    let ev_delta = format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}\n\n",
+                        json_string(&tc.arguments_json),
+                    );
+                    let ev_stop = format!(
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
+                    );
+                    stream.write_all(ev_start.as_bytes())?;
+                    stream.write_all(ev_delta.as_bytes())?;
+                    stream.write_all(ev_stop.as_bytes())?;
+                    block_idx += 1;
+                }
+                stream.flush()?;
+                let sr = anthropic_stop_reason(stats.stop_reason, !calls.is_empty());
+                (stats, sr)
+            };
+
+            let msg_delta = format!(
+                "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+                json_string(stop_reason),
+                stats.generated_tokens,
+            );
+            let _ = stream.write_all(msg_delta.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+            let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "toolu_cipanion");
+            let mut blocks = Vec::new();
+            if !plain_text.is_empty() || calls.is_empty() {
+                blocks.push(format!(
+                    r#"{{"type":"text","text":{}}}"#,
+                    json_string(&plain_text)
+                ));
+            }
+            for tc in &calls {
+                blocks.push(format!(
+                    r#"{{"type":"tool_use","id":{},"name":{},"input":{}}}"#,
+                    json_string(&tc.id),
+                    json_string(&tc.name),
+                    tc.arguments_json,
+                ));
+            }
+            let stop_reason = anthropic_stop_reason(stats.stop_reason, !calls.is_empty());
+            let resp_body = format!(
+                r#"{{"id":{},"type":"message","role":"assistant","model":{},"content":[{}],"stop_reason":{},"stop_sequence":null,"usage":{{"input_tokens":{},"output_tokens":{}}}}}"#,
+                json_string(&msg_id),
+                json_string(&model_id),
+                blocks.join(","),
+                json_string(stop_reason),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+            );
+            write_json_response(stream, 200, "OK", &resp_body)?;
+        }
+
+        Ok((
+            format_status_inner(guard),
+            format_prometheus_metrics(guard, false),
+        ))
+    })?;
+
+    match ran {
+        Some(Ok((fresh_st, fresh_m))) => {
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh_st;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_m;
+            }
+        }
+        Some(Err(RuntimeError::Http(msg))) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":{}}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first"}}"#,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_anthropic_count_tokens(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":{}}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let mut messages = parse_anthropic_messages(&json);
+    let tools = parse_anthropic_tools(json.get("tools"));
+    if !tools.is_empty() {
+        inject_tools_into_messages(&mut messages, &tools);
+    }
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
+    let count_opt = shared.with_runtime_mut(|guard| {
+        let (prompt, _) = guard
+            .tokenizer()
+            .format_multimodal_prompt(&guard.arch().architecture, &messages);
+        guard.tokenizer().encode(&prompt, Some(true)).len()
+    })?;
+
+    match count_opt {
+        Some(n) => {
+            write_json_response(stream, 200, "OK", &format!(r#"{{"input_tokens":{n}}}"#))?;
+        }
+        None => {
+            // Rough fallback estimate when in standby mode.
+            let chars: usize = messages.iter().map(|m| m.content.len()).sum();
+            let approx = (chars / 4).max(1);
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"input_tokens":{approx}}}"#),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Ollama Native API (`/api/tags`, `/api/ps`, `/api/show`, `/api/chat`,
+// `/api/generate`, `/api/embed`, `/api/embeddings`)
+// ---------------------------------------------------------------------------
+
+fn handle_ollama_tags(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let now_iso = format_iso_utc_timestamp();
+    let mut entries = Vec::new();
+    let mut seen_names: Vec<String> = Vec::new();
+
+    if let Some((active_id, active_arch, active_size)) = shared.with_runtime_mut(|rt| {
+        let sz = std::fs::metadata(rt.model_path()).map_or(0, |m| m.len());
+        (
+            rt.model_id().to_owned(),
+            rt.arch().architecture.clone(),
+            sz,
+        )
+    })? {
+        seen_names.push(active_id.to_ascii_lowercase());
+        entries.push(format!(
+            r#"{{"name":{},"model":{},"modified_at":{},"size":{active_size},"digest":"cipanion-local","details":{{"parent_model":"","format":"gguf","family":{},"families":[{}],"parameter_size":"local","quantization_level":"GGUF"}}}}"#,
+            json_string(&active_id),
+            json_string(&active_id),
+            json_string(&now_iso),
+            json_string(&active_arch),
+            json_string(&active_arch),
+        ));
+    }
+
+    for m in scan_local_models(&shared.host_hw) {
+        let stem = Path::new(&m.filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&m.filename)
+            .to_owned();
+        if seen_names.iter().any(|s| s == &stem.to_ascii_lowercase()) {
+            continue;
+        }
+        seen_names.push(stem.to_ascii_lowercase());
+        entries.push(format!(
+            r#"{{"name":{},"model":{},"modified_at":{},"size":{},"digest":"cipanion-local","details":{{"parent_model":"","format":"gguf","family":{},"families":[{}],"parameter_size":"local","quantization_level":"GGUF"}}}}"#,
+            json_string(&stem),
+            json_string(&stem),
+            json_string(&now_iso),
+            m.size_bytes,
+            json_string(&m.architecture),
+            json_string(&m.architecture),
+        ));
+    }
+
+    let body = format!(r#"{{"models":[{}]}}"#, entries.join(","));
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
+fn handle_ollama_ps(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let active = shared.with_runtime_mut(|rt| {
+        let plan = rt.execution_plan();
+        (
+            rt.model_id().to_owned(),
+            rt.arch().architecture.clone(),
+            plan.vram_used_bytes + plan.ram_used_bytes,
+            plan.vram_used_bytes,
+        )
+    })?;
+    let body = if let Some((id, arch, total_sz, vram_sz)) = active {
+        format!(
+            r#"{{"models":[{{"name":{},"model":{},"size":{total_sz},"digest":"cipanion-local","details":{{"format":"gguf","family":{},"families":[{}]}},"size_vram":{vram_sz}}}]}}"#,
+            json_string(&id),
+            json_string(&id),
+            json_string(&arch),
+            json_string(&arch),
+        )
+    } else {
+        r#"{"models":[]}"#.to_owned()
+    };
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
+fn handle_ollama_show(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let req_model = parse_json(body_str)
+        .ok()
+        .and_then(|v| {
+            v.get("model")
+                .or_else(|| v.get("name"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        });
+    let info = shared.with_runtime_mut(|rt| {
+        (
+            rt.model_id().to_owned(),
+            rt.arch().architecture.clone(),
+            rt.max_seq_len(),
+            rt.has_vision(),
+        )
+    })?;
+    let (name, family, ctx_len, has_vision) = info.unwrap_or_else(|| {
+        (
+            req_model.unwrap_or_else(|| "cipanion".to_owned()),
+            "gguf".to_owned(),
+            4096,
+            false,
+        )
+    });
+    let caps = if has_vision {
+        r#"["completion","tools","vision"]"#
+    } else {
+        r#"["completion","tools"]"#
+    };
+    let body = format!(
+        r##"{{"modelfile":"# Cipanion GGUF","parameters":"num_ctx {ctx_len}","template":"","capabilities":{caps},"details":{{"format":"gguf","family":{},"families":[{}],"parameter_size":"local","quantization_level":"GGUF"}},"model_info":{{"general.architecture":{},"general.name":{},"context_length":{ctx_len}}}}}"##,
+        json_string(&family),
+        json_string(&family),
+        json_string(&family),
+        json_string(&name),
+    );
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
+fn parse_ollama_generation_params(json: &JsonValue) -> GenerationParams {
+    let mut params = parse_generation_params(json);
+    if let Some(opts) = json.get("options") {
+        if let Some(t) = opts.get("temperature").and_then(JsonValue::as_f64) {
+            params.sampling.temperature = t as f32;
+        }
+        if let Some(p) = opts.get("top_p").and_then(JsonValue::as_f64) {
+            params.sampling.top_p = p as f32;
+        }
+        if let Some(k) = opts.get("top_k").and_then(JsonValue::as_u64) {
+            params.sampling.top_k = k as usize;
+        }
+        if let Some(rp) = opts.get("repeat_penalty").and_then(JsonValue::as_f64) {
+            params.sampling.repeat_penalty = rp as f32;
+        }
+        if let Some(seed) = opts.get("seed").and_then(JsonValue::as_u64) {
+            params.sampling.seed = seed;
+        }
+        if let Some(n) = opts.get("num_predict").and_then(JsonValue::as_u64) {
+            params.max_tokens = (n as usize).clamp(1, 32_768);
+        }
+        if let Some(stop_val) = opts.get("stop") {
+            if let Some(s) = stop_val.as_str() {
+                params.stop_sequences.push(s.to_owned());
+            } else if let Some(arr) = stop_val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        params.stop_sequences.push(s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if json
+        .get("format")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+    {
+        params.json_mode = true;
+    }
+    params
+}
+
+fn format_ollama_tool_calls_json(calls: &[ParsedToolCall]) -> String {
+    calls
+        .iter()
+        .map(|tc| {
+            format!(
+                r#"{{"function":{{"name":{},"arguments":{}}}}}"#,
+                json_string(&tc.name),
+                tc.arguments_json,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn handle_ollama_chat(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let Some(msg_arr) = json.get("messages").and_then(JsonValue::as_array) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing array field `messages`"}"#,
+        )?;
+        return Ok(());
+    };
+
+    let mut messages = parse_openai_messages(msg_arr);
+    let tools = parse_openai_tools(json.get("tools"));
+    if !tools.is_empty() {
+        inject_tools_into_messages(&mut messages, &tools);
+    }
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
+    // Per Ollama spec, `stream` defaults to `true`.
+    let is_stream = json
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let gen_params = parse_ollama_generation_params(&json);
+
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
+
+    let has_images = messages.iter().any(|m| !m.images.is_empty());
+    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if has_images && !guard.has_vision() {
+            return Err(RuntimeError::Http(
+                "Active model is text-only (no mmproj vision projector).".to_owned(),
+            ));
+        }
+        let model_id = guard.model_id().to_owned();
+        let created_at = format_iso_utc_timestamp();
+
+        if is_stream {
+            write_ndjson_headers(stream)?;
+            let model_json = json_string(&model_id);
+            let ts_json = json_string(&created_at);
+
+            let (stats, tool_calls) = if tools.is_empty() {
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
+                    let line = format!(
+                        "{{\"model\":{model_json},\"created_at\":{ts_json},\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"done\":false}}\n",
+                        json_string(&tok.text)
+                    );
+                    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+                })?;
+                (stats, Vec::new())
+            } else {
+                let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+                let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "call_cipanion");
+                let msg_json = if calls.is_empty() {
+                    format!(
+                        r#"{{"role":"assistant","content":{}}}"#,
+                        json_string(&plain_text)
+                    )
+                } else {
+                    format!(
+                        r#"{{"role":"assistant","content":{},"tool_calls":[{}]}}"#,
+                        json_string(&plain_text),
+                        format_ollama_tool_calls_json(&calls),
+                    )
+                };
+                let line = format!(
+                    "{{\"model\":{model_json},\"created_at\":{ts_json},\"message\":{msg_json},\"done\":false}}\n"
+                );
+                let _ = stream.write_all(line.as_bytes());
+                (stats, calls)
+            };
+
+            let done_reason = if !tool_calls.is_empty() {
+                "stop"
+            } else {
+                stats.stop_reason.as_openai_reason()
+            };
+            let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
+            let eval_ns = stats.decode_duration.as_nanos() as u64;
+            let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            let done_line = format!(
+                "{{\"model\":{model_json},\"created_at\":{ts_json},\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":{},\"total_duration\":{total_ns},\"prompt_eval_count\":{},\"prompt_eval_duration\":{prompt_ns},\"eval_count\":{},\"eval_duration\":{eval_ns}}}\n",
+                json_string(done_reason),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+            );
+            let _ = stream.write_all(done_line.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+            let (plain_text, calls) = extract_tool_calls(&stats.text, &tools, "call_cipanion");
+            let msg_json = if calls.is_empty() {
+                format!(
+                    r#"{{"role":"assistant","content":{}}}"#,
+                    json_string(&plain_text)
+                )
+            } else {
+                format!(
+                    r#"{{"role":"assistant","content":{},"tool_calls":[{}]}}"#,
+                    json_string(&plain_text),
+                    format_ollama_tool_calls_json(&calls),
+                )
+            };
+            let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
+            let eval_ns = stats.decode_duration.as_nanos() as u64;
+            let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            let body = format!(
+                r#"{{"model":{},"created_at":{},"message":{msg_json},"done":true,"done_reason":{},"total_duration":{total_ns},"prompt_eval_count":{},"prompt_eval_duration":{prompt_ns},"eval_count":{},"eval_duration":{eval_ns}}}"#,
+                json_string(&model_id),
+                json_string(&created_at),
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+
+        Ok((
+            format_status_inner(guard),
+            format_prometheus_metrics(guard, false),
+        ))
+    })?;
+
+    match ran {
+        Some(Ok((fresh_st, fresh_m))) => {
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh_st;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_m;
+            }
+        }
+        Some(Err(RuntimeError::Http(msg))) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&msg)),
+            )?;
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":"no model loaded yet; load or download a GGUF model in Cipanion Studio first"}"#,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_ollama_generate(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let prompt = json.get("prompt").and_then(JsonValue::as_str).unwrap_or("");
+    let system = json
+        .get("system")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let mut images = Vec::new();
+    if let Some(arr) = json.get("images").and_then(JsonValue::as_array) {
+        for img in arr {
+            if let Some(s) = img.as_str()
+                && !s.is_empty()
+            {
+                images.push(s.to_owned());
+            }
+        }
+    }
+    let raw_mode = json
+        .get("raw")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
+    let is_stream = json
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let gen_params = parse_ollama_generation_params(&json);
+
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
+
+    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        let model_id = guard.model_id().to_owned();
+        let created_at = format_iso_utc_timestamp();
+
+        let use_chat_wrap = !raw_mode && (system.is_some() || !images.is_empty());
+        let mut wrapped_msgs = Vec::new();
+        if use_chat_wrap {
+            if let Some(sys) = system {
+                wrapped_msgs.push(MultimodalMessage {
+                    role: ChatRole::System,
+                    content: sys.to_owned(),
+                    images: Vec::new(),
+                });
+            }
+            wrapped_msgs.push(MultimodalMessage {
+                role: ChatRole::User,
+                content: prompt.to_owned(),
+                images: images.clone(),
+            });
+        }
+
+        if is_stream {
+            write_ndjson_headers(stream)?;
+            let model_json = json_string(&model_id);
+            let ts_json = json_string(&created_at);
+
+            let stats = if use_chat_wrap {
+                guard.generate_multimodal_chat(&wrapped_msgs, &gen_params, |tok| {
+                    let line = format!(
+                        "{{\"model\":{model_json},\"created_at\":{ts_json},\"response\":{},\"done\":false}}\n",
+                        json_string(&tok.text)
+                    );
+                    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+                })?
+            } else {
+                guard.generate(prompt, &gen_params, |tok| {
+                    let line = format!(
+                        "{{\"model\":{model_json},\"created_at\":{ts_json},\"response\":{},\"done\":false}}\n",
+                        json_string(&tok.text)
+                    );
+                    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+                })?
+            };
+
+            let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
+            let eval_ns = stats.decode_duration.as_nanos() as u64;
+            let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            let done_line = format!(
+                "{{\"model\":{model_json},\"created_at\":{ts_json},\"response\":\"\",\"done\":true,\"done_reason\":{},\"total_duration\":{total_ns},\"prompt_eval_count\":{},\"prompt_eval_duration\":{prompt_ns},\"eval_count\":{},\"eval_duration\":{eval_ns}}}\n",
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+            );
+            let _ = stream.write_all(done_line.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let stats = if use_chat_wrap {
+                guard.generate_multimodal_chat(&wrapped_msgs, &gen_params, |_| true)?
+            } else {
+                guard.generate(prompt, &gen_params, |_| true)?
+            };
+            let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
+            let eval_ns = stats.decode_duration.as_nanos() as u64;
+            let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            let body = format!(
+                r#"{{"model":{},"created_at":{},"response":{},"done":true,"done_reason":{},"total_duration":{total_ns},"prompt_eval_count":{},"prompt_eval_duration":{prompt_ns},"eval_count":{},"eval_duration":{eval_ns}}}"#,
+                json_string(&model_id),
+                json_string(&created_at),
+                json_string(&stats.text),
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+
+        Ok((
+            format_status_inner(guard),
+            format_prometheus_metrics(guard, false),
+        ))
+    })?;
+
+    match ran {
+        Some(Ok((fresh_st, fresh_m))) => {
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh_st;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_m;
+            }
+        }
+        Some(Err(RuntimeError::Http(msg))) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&msg)),
+            )?;
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":"no model loaded yet; load or download a GGUF model in Cipanion Studio first"}"#,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_ollama_embed(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+    legacy_single: bool,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let mut inputs = Vec::new();
+    let field = if legacy_single {
+        json.get("prompt").or_else(|| json.get("input"))
+    } else {
+        json.get("input").or_else(|| json.get("prompt"))
+    };
+    match field {
+        Some(JsonValue::String(s)) => inputs.push(s.clone()),
+        Some(JsonValue::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    inputs.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    if inputs.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing string or string[] field `input`/`prompt`"}"#,
+        )?;
+        return Ok(());
+    }
+
+    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+
+    shared.generating.store(true, Ordering::Relaxed);
+    let _busy = BusyGuard(&shared.generating);
+
+    type EmbedOut = (String, Vec<(Vec<f32>, usize)>);
+    let ran = shared.with_runtime_mut(|guard| -> Result<EmbedOut> {
+        let model_id = guard.model_id().to_owned();
+        let mut results = Vec::with_capacity(inputs.len());
+        for text in &inputs {
+            results.push(guard.embed(text)?);
+        }
+        Ok((model_id, results))
+    })?;
+
+    match ran {
+        Some(Ok((model_id, results))) => {
+            let format_vec = |v: &[f32]| -> String {
+                v.iter()
+                    .map(|x| {
+                        if x.is_finite() {
+                            format!("{x:.6}")
+                        } else {
+                            "0.0".to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            if legacy_single {
+                let first = results
+                    .first()
+                    .map(|(v, _)| format_vec(v))
+                    .unwrap_or_default();
+                write_json_response(stream, 200, "OK", &format!(r#"{{"embedding":[{first}]}}"#))?;
+            } else {
+                let total_tokens: usize = results.iter().map(|(_, t)| *t).sum();
+                let vecs = results
+                    .iter()
+                    .map(|(v, _)| format!("[{}]", format_vec(v)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let body = format!(
+                    r#"{{"model":{},"embeddings":[{vecs}],"prompt_eval_count":{total_tokens}}}"#,
+                    json_string(&model_id),
+                );
+                write_json_response(stream, 200, "OK", &body)?;
+            }
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":"no model loaded yet"}"#,
             )?;
         }
     }
@@ -1434,13 +2863,14 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
 
     let max_tokens = json
         .get("max_tokens")
+        .or_else(|| json.get("max_completion_tokens"))
         .and_then(JsonValue::as_u64)
         .map(|n| n as usize)
-        .unwrap_or(128)
+        .unwrap_or(512)
         .clamp(1, 32_768);
 
     let mut stop_sequences = Vec::new();
-    if let Some(stop_val) = json.get("stop") {
+    if let Some(stop_val) = json.get("stop").or_else(|| json.get("stop_sequences")) {
         if let Some(s) = stop_val.as_str() {
             stop_sequences.push(s.to_owned());
         } else if let Some(arr) = stop_val.as_array() {
@@ -1504,14 +2934,28 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         .to_owned();
 
     let mut content_length = 0usize;
+    let mut auth_token: Option<String> = None;
     for line in lines {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = val
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| RuntimeError::Http("invalid Content-Length header".to_owned()))?;
+        if let Some((name, val)) = line.split_once(':') {
+            let hdr = name.trim();
+            let v = val.trim();
+            if hdr.eq_ignore_ascii_case("content-length") {
+                content_length = v
+                    .parse::<usize>()
+                    .map_err(|_| RuntimeError::Http("invalid Content-Length header".to_owned()))?;
+            } else if hdr.eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = v
+                    .strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    auth_token = Some(tok.to_owned());
+                }
+            } else if hdr.eq_ignore_ascii_case("x-api-key") && !v.is_empty() && auth_token.is_none()
+            {
+                auth_token = Some(v.to_owned());
+            }
         }
     }
     if content_length > MAX_BODY_BYTES {
@@ -1536,7 +2980,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     let body = String::from_utf8(body_bytes)
         .map_err(|_| RuntimeError::Http("request body is not valid UTF-8".to_owned()))?;
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        body,
+        auth_token,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -1814,6 +3263,40 @@ fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
         Connection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()
+}
+
+fn write_ndjson_headers(stream: &mut TcpStream) -> io::Result<()> {
+    let headers = "HTTP/1.1 200 OK\r\n\
+        Content-Type: application/x-ndjson\r\n\
+        Cache-Control: no-cache\r\n\
+        Access-Control-Allow-Origin: *\r\n\
+        Connection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes())?;
+    stream.flush()
+}
+
+fn format_iso_utc_timestamp() -> String {
+    let secs = unix_timestamp();
+    // Minimal Gregorian UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) with zero external dependencies.
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3_600;
+    let m = (rem % 3_600) / 60;
+    let s = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 fn unix_timestamp() -> u64 {

@@ -135,10 +135,10 @@ fn main() {
             println!("                                                    Run end-to-end streaming LLM text generation");
             println!("  cipanion chat <model.gguf> [--profile eco|balanced|hpc] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
-            println!("  cipanion ui [<model.gguf>] [--profile eco|balanced|hpc] [--port 11434] [options]");
+            println!("  cipanion ui [<model.gguf>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
             println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
-            println!("  cipanion serve [<model.gguf>] [--profile eco|balanced|hpc] [--open] [options]");
-            println!("                                                    Start local Web UI + OpenAI HTTP/SSE + Prometheus server");
+            println!("  cipanion serve [<model.gguf>] [--profile eco|balanced|hpc] [--open] [--api-key KEY]");
+            println!("                                                    Start Universal AI Gateway (OpenAI + Anthropic + Ollama + Studio)");
         }
     }
 }
@@ -1632,6 +1632,15 @@ fn cmd_serve(
                     continue;
                 }
             }
+            "--api-key" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    srv_cfg.api_key = Some(val.trim().to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
             "--ctx" => {
                 if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
                     rt_cfg.context_len = Some(val.max(1));
@@ -1680,10 +1689,18 @@ fn cmd_serve(
     let ui_url = format!("http://{browse_host}:{}/", srv_cfg.port);
 
     println!(
-        "Cipanion Studio & OpenAI-compatible server listening on http://{}:{}",
+        "Cipanion Universal AI Gateway listening on http://{}:{}",
         srv_cfg.host, srv_cfg.port
     );
     println!("  Web UI   : {ui_url}");
+    println!(
+        "  Security : {}",
+        if srv_cfg.api_key.is_some() {
+            "API Key Required (Bearer / x-api-key)"
+        } else {
+            "Local Open (set CIPANION_API_KEY or --api-key to protect APIs)"
+        }
+    );
     if let Some(ref runtime) = runtime_opt {
         println!(
             "  Model    : {} ({}) | Profile: {} | Strategy: {}",
@@ -1705,7 +1722,7 @@ fn cmd_serve(
             models_dir().display()
         );
     }
-    println!("  Endpoints: GET / | GET /api/status | GET /api/models/local | POST /api/models/load | POST /api/models/unload | POST /api/models/download | POST /api/cache/clear | GET /metrics | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+    println!("  Protocols: OpenAI (/v1/chat/completions + tools, /v1/models, /v1/embeddings) | Anthropic (/v1/messages for Claude Code) | Ollama (/api/chat, /api/generate, /api/tags, /api/ps, /api/show) | Prometheus (/metrics)");
 
     if open_ui {
         let url_clone = ui_url.clone();

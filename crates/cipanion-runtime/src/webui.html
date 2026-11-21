@@ -302,6 +302,10 @@ body.is-desktop .main{height:100%;min-height:0}
         <span>🧠 <span data-i18n="memoryBtn">Memory (TapirusDB)</span></span>
         <span class="badge green" id="memCountBadge">0</span>
       </button>
+      <button class="btn btn-full" id="btnOpenConnect" style="justify-content:space-between">
+        <span>🔌 Connect IDE &amp; API</span>
+        <span class="badge">3 Protocols</span>
+      </button>
     </div>
     <div class="chat-list" id="chatList"></div>
     <div class="sidebar-foot">
@@ -463,6 +467,37 @@ body.is-desktop .main{height:100%;min-height:0}
       </div>
     </div>
   </aside>
+</div>
+
+<!-- Connect IDE, Coding Agents & Universal API Modal -->
+<div class="modal-backdrop" id="connectModal">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,100%)">
+    <div class="modal-head">
+      <div>
+        <strong style="font-size:15px">🔌 Connect IDE, Coding Agents &amp; APIs</strong>
+        <div style="font-size:11.5px;color:var(--emerald);font-family:var(--font-mono)">Universal Gateway: OpenAI (/v1/*) · Anthropic (/v1/messages) · Ollama (/api/*)</div>
+      </div>
+      <button class="btn btn-icon" id="btnCloseConnect">✕</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+      <div class="card">
+        <div class="card-title"><span>1. Claude Code (Anthropic Messages API · <code>POST /v1/messages</code>)</span><button class="btn btn-sm" data-copy-el="cfgClaudeCode">Copy</button></div>
+        <pre id="cfgClaudeCode" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>2. OpenCode (<code>opencode.json</code> · OpenAI Compatible + Tool Calling)</span><button class="btn btn-sm" data-copy-el="cfgOpenCode">Copy</button></div>
+        <pre id="cfgOpenCode" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>3. VS Code (Continue / Cline / Roo Code / Copilot BYOK) &amp; Ollama Clients</span><button class="btn btn-sm" data-copy-el="cfgVsCode">Copy</button></div>
+        <pre id="cfgVsCode" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>4. Secure Self-Hosted Team Gateway (Bearer / <code>x-api-key</code> Auth)</span><button class="btn btn-sm" data-copy-el="cfgGateway">Copy</button></div>
+        <pre id="cfgGateway" style="margin:0;padding:10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- TapirusDB Persistent Studio Memory Modal -->
@@ -2006,6 +2041,61 @@ body.is-desktop .main{height:100%;min-height:0}
         `<div style="padding:7px 9px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-size:12px"><span class="badge green" style="margin-right:6px">score ${(r.score || 0).toFixed(2)}</span>${esc(r.content)}</div>`
       ).join("");
     }
+  });
+
+  function populateConnectSnippets() {
+    const base = window.location.origin;
+    const activeModel = (statusData?.model?.id || "cipanion").trim();
+    const cc = $("cfgClaudeCode");
+    if (cc) {
+      cc.textContent =
+        `# macOS / Linux\nANTHROPIC_BASE_URL=${base} ANTHROPIC_API_KEY=cipanion claude\n\n` +
+        `# Windows PowerShell\n$env:ANTHROPIC_BASE_URL="${base}"; $env:ANTHROPIC_API_KEY="cipanion"; claude`;
+    }
+    const oc = $("cfgOpenCode");
+    if (oc) {
+      oc.textContent = JSON.stringify({
+        "$schema": "https://opencode.ai/config.json",
+        provider: {
+          cipanion: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Cipanion Local",
+            options: { baseURL: `${base}/v1`, apiKey: "cipanion" },
+            models: { [activeModel]: { name: activeModel } }
+          }
+        }
+      }, null, 2);
+    }
+    const vs = $("cfgVsCode");
+    if (vs) {
+      vs.textContent =
+        `OpenAI-Compatible Base URL : ${base}/v1   (supports Tool Calling, Vision, JSON Mode)\n` +
+        `Ollama-Compatible Base URL : ${base}      (GET /api/tags, POST /api/chat, /api/generate)\n` +
+        `Active / Auto-Load Model   : ${activeModel}`;
+    }
+    const gw = $("cfgGateway");
+    if (gw) {
+      gw.textContent =
+        `# Expose securely to LAN / Docker / Cloud with API Key protection\n` +
+        `cipanion serve --host 0.0.0.0 --port 11434 --api-key YOUR_SECRET_KEY\n` +
+        `# Clients authenticate with: Authorization: Bearer YOUR_SECRET_KEY  OR  x-api-key: YOUR_SECRET_KEY`;
+    }
+  }
+  $("btnOpenConnect")?.addEventListener("click", () => {
+    populateConnectSnippets();
+    $("connectModal").classList.add("open");
+  });
+  $("btnCloseConnect")?.addEventListener("click", () => $("connectModal").classList.remove("open"));
+  $("connectModal")?.addEventListener("click", e => { if (e.target === $("connectModal")) $("connectModal").classList.remove("open"); });
+  document.querySelectorAll("[data-copy-el]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = $(btn.dataset.copyEl);
+      if (!target) return;
+      navigator.clipboard?.writeText(target.textContent || "");
+      const old = btn.textContent;
+      btn.textContent = "✓ Copied";
+      setTimeout(() => { btn.textContent = old; }, 1400);
+    });
   });
 
   syncControlsFromState();

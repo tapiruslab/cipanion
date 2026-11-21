@@ -7,6 +7,7 @@ pub mod sampler;
 pub mod server;
 pub mod session;
 pub mod tokenizer;
+pub mod tools;
 pub mod vision;
 pub mod webui;
 
@@ -28,6 +29,10 @@ pub use session::{
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
+};
+pub use tools::{
+    ParsedToolCall, ToolDef, build_tools_system_prompt, extract_tool_calls,
+    inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools,
 };
 pub use vision::{
     RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta, decode_image_bytes,
@@ -1066,6 +1071,207 @@ mod tests {
 
         let _ = fs::remove_file(&llm_path);
         let _ = fs::remove_file(&mm_path);
+    }
+
+    #[test]
+    fn tool_calling_prompt_injection_and_multi_format_parser() {
+        let raw_tools = parse_json(
+            r#"[
+              {
+                "type": "function",
+                "function": {
+                  "name": "read_file",
+                  "description": "Read a file from the workspace",
+                  "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+                }
+              },
+              {
+                "type": "function",
+                "function": {
+                  "name": "run_shell",
+                  "description": "Run a shell command",
+                  "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                }
+              }
+            ]"#,
+        )
+        .unwrap();
+        let tools = parse_openai_tools(Some(&raw_tools));
+        assert_eq!(tools.len(), 2);
+
+        let mut msgs = vec![MultimodalMessage {
+            role: ChatRole::User,
+            content: "Check Cargo.toml".to_owned(),
+            images: Vec::new(),
+        }];
+        inject_tools_into_messages(&mut msgs, &tools);
+        assert_eq!(msgs[0].role, ChatRole::System);
+        assert!(msgs[0].content.contains("<tools>"));
+        assert!(msgs[0].content.contains("read_file"));
+
+        // Case 1: Multiple `<tool_call>` XML tags with surrounding text.
+        let model_out = "Checking now.\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"run_shell\",\"arguments\":{\"cmd\":\"cargo test\"}}\n</tool_call>";
+        let (plain, calls) = extract_tool_calls(model_out, &tools, "call_test");
+        assert_eq!(plain, "Checking now.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"Cargo.toml"}"#);
+        assert!(calls[0].id.starts_with("call_test_"));
+        assert_eq!(calls[1].name, "run_shell");
+
+        // Case 2: Fenced JSON block fallback.
+        let fenced = "```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n```";
+        let (plain2, calls2) = extract_tool_calls(fenced, &tools, "toolu_test");
+        assert!(plain2.is_empty());
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "read_file");
+
+        // Case 3: Plain text without tool calls stays untouched.
+        let (plain3, calls3) = extract_tool_calls("All tests pass!", &tools, "call_test");
+        assert_eq!(plain3, "All tests pass!");
+        assert!(calls3.is_empty());
+    }
+
+    #[test]
+    fn universal_gateway_anthropic_ollama_tools_and_auth() {
+        let path = temp_gguf_path("gateway");
+        write_synthetic_model(&path, false, false);
+
+        let runtime = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                context_len: Some(128),
+                num_threads: 1,
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let rt_arc = Arc::new(Mutex::new(runtime));
+
+        let srv_cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(std::time::Duration::from_secs(5)),
+            api_key: Some("secret-cipanion-key".to_owned()),
+        };
+
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener(listener, rt_arc, srv_cfg, shutdown_bg);
+        });
+
+        // 1. Unauthenticated request to `/v1/models` must return 401 Unauthorized.
+        let unauth = http_exchange(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401"), "got: {unauth}");
+
+        // 2. `/health` remains accessible without auth.
+        let health = http_exchange(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(health.starts_with("HTTP/1.1 200"), "got: {health}");
+
+        // 3. Anthropic Messages API (`POST /v1/messages`) with `x-api-key` (non-streaming).
+        let anth_body = r#"{"model":"claude-sonnet-4-5","max_tokens":4,"system":"Be concise.","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"read_file","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}"#;
+        let anth_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-cipanion-key\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            anth_body.len(),
+            anth_body
+        );
+        let anth_resp = http_exchange(addr, &anth_req);
+        assert!(anth_resp.starts_with("HTTP/1.1 200"), "got: {anth_resp}");
+        assert!(anth_resp.contains(r#""type":"message""#), "got: {anth_resp}");
+        assert!(anth_resp.contains(r#""input_tokens""#), "got: {anth_resp}");
+
+        // 4. Anthropic streaming SSE (`POST /v1/messages` with `"stream":true`).
+        let anth_stream_body = r#"{"model":"claude-sonnet-4-5","max_tokens":3,"stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+        let anth_stream_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            anth_stream_body.len(),
+            anth_stream_body
+        );
+        let anth_stream_resp = http_exchange(addr, &anth_stream_req);
+        assert!(anth_stream_resp.contains("event: message_start"), "got: {anth_stream_resp}");
+        assert!(anth_stream_resp.contains("event: content_block_delta"), "got: {anth_stream_resp}");
+        assert!(anth_stream_resp.contains("event: message_stop"), "got: {anth_stream_resp}");
+
+        // 5. Anthropic token counting (`POST /v1/messages/count_tokens`).
+        let cnt_body = r#"{"model":"cipanion","messages":[{"role":"user","content":"hello world"}]}"#;
+        let cnt_req = format!(
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            cnt_body.len(),
+            cnt_body
+        );
+        let cnt_resp = http_exchange(addr, &cnt_req);
+        assert!(cnt_resp.starts_with("HTTP/1.1 200"), "got: {cnt_resp}");
+        assert!(cnt_resp.contains(r#""input_tokens":"#), "got: {cnt_resp}");
+
+        // 6. Ollama Native API (`GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`).
+        let tags = http_exchange(
+            addr,
+            "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nConnection: close\r\n\r\n",
+        );
+        assert!(tags.starts_with("HTTP/1.1 200"), "got: {tags}");
+        assert!(tags.contains(r#""models":["#), "got: {tags}");
+
+        let ps = http_exchange(
+            addr,
+            "GET /api/ps HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ps.starts_with("HTTP/1.1 200"), "got: {ps}");
+        assert!(ps.contains(r#""size_vram""#), "got: {ps}");
+
+        let show_body = r#"{"model":"cipanion"}"#;
+        let show_req = format!(
+            "POST /api/show HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            show_body.len(),
+            show_body
+        );
+        let show_resp = http_exchange(addr, &show_req);
+        assert!(show_resp.contains(r#""tools""#), "got: {show_resp}");
+
+        let ollama_chat_body = r#"{"model":"cipanion","stream":false,"options":{"num_predict":3,"temperature":0},"messages":[{"role":"user","content":"hello"}]}"#;
+        let ollama_chat_req = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ollama_chat_body.len(),
+            ollama_chat_body
+        );
+        let ollama_chat_resp = http_exchange(addr, &ollama_chat_req);
+        assert!(ollama_chat_resp.starts_with("HTTP/1.1 200"), "got: {ollama_chat_resp}");
+        assert!(ollama_chat_resp.contains(r#""done":true"#), "got: {ollama_chat_resp}");
+
+        let ollama_gen_body = r#"{"model":"cipanion","prompt":"hello","stream":true,"options":{"num_predict":2}}"#;
+        let ollama_gen_req = format!(
+            "POST /api/generate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ollama_gen_body.len(),
+            ollama_gen_body
+        );
+        let ollama_gen_resp = http_exchange(addr, &ollama_gen_req);
+        assert!(ollama_gen_resp.contains("application/x-ndjson"), "got: {ollama_gen_resp}");
+        assert!(ollama_gen_resp.contains(r#""done":true"#), "got: {ollama_gen_resp}");
+
+        // 7. OpenAI `/v1/chat/completions` with `max_completion_tokens` + `tools` + Bearer auth.
+        let oai_body = r#"{"model":"gpt-4o","max_completion_tokens":3,"temperature":0,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object"}}}]}"#;
+        let oai_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-cipanion-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oai_body.len(),
+            oai_body
+        );
+        let oai_resp = http_exchange(addr, &oai_req);
+        assert!(oai_resp.starts_with("HTTP/1.1 200"), "got: {oai_resp}");
+        assert!(oai_resp.contains(r#""chat.completion""#), "got: {oai_resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_file(&path);
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {
