@@ -11,8 +11,8 @@ use cipanion_compute::{
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
-    ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, SamplingParams,
-    ServerConfig, serve_http,
+    ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile,
+    SamplingParams, ServerConfig, serve_http,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -1121,8 +1121,21 @@ fn parse_kv_precision(raw: &str) -> Option<KvCachePrecision> {
     }
 }
 
+fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] == "--profile"
+            && let Some(profile) = flags.get(i + 1).and_then(|s| RuntimeProfile::parse(s))
+        {
+            return RuntimeConfig::for_profile(profile);
+        }
+        i += 1;
+    }
+    RuntimeConfig::default()
+}
+
 fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
-    let mut rt_cfg = RuntimeConfig::default();
+    let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut sampling = SamplingParams::default();
     let mut max_tokens = 128usize;
     let mut prompt = String::new();
@@ -1227,6 +1240,13 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
                     continue;
                 }
             }
+            "--profile" => {
+                i += 2;
+                continue;
+            }
+            "--no-gpu" => {
+                rt_cfg.use_gpu = false;
+            }
             _ => {}
         }
         i += 1;
@@ -1242,10 +1262,11 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
     eprintln!(
-        "Loaded {} ({}) in {:.1} ms | Strategy: {} | SIMD: {} ({} threads) | KV: {:.2} MiB (ctx={}) | Mode: {}",
+        "Loaded {} ({}) in {:.1} ms | Profile: {} | Strategy: {} | SIMD: {} ({} threads) | KV: {:.2} MiB (ctx={}) | Mode: {}",
         runtime.model_id(),
         runtime.arch().architecture,
         load_ms,
+        runtime.profile(),
         runtime.execution_plan().strategy,
         runtime.compute_engine().simd_isa(),
         runtime.compute_engine().num_threads(),
@@ -1311,7 +1332,7 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
 }
 
 fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
-    let mut rt_cfg = RuntimeConfig::default();
+    let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut sampling = SamplingParams::default();
     let mut max_tokens = 256usize;
     let mut system_prompt: Option<String> = None;
@@ -1403,6 +1424,13 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
                     continue;
                 }
             }
+            "--profile" => {
+                i += 2;
+                continue;
+            }
+            "--no-gpu" => {
+                rt_cfg.use_gpu = false;
+            }
             _ => {}
         }
         i += 1;
@@ -1413,9 +1441,10 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "Cipanion Interactive Chat | {} ({}) loaded in {:.1} ms",
+        "Cipanion Interactive Chat | {} ({}) [profile={}] loaded in {:.1} ms",
         runtime.model_id(),
         runtime.arch().architecture,
+        runtime.profile(),
         load_ms
     );
     println!(
@@ -1522,7 +1551,7 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
 }
 
 fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime::Result<()> {
-    let mut rt_cfg = RuntimeConfig::default();
+    let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut srv_cfg = ServerConfig::default();
     let mut open_ui = auto_open;
 
@@ -1531,6 +1560,15 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
         match flags[i].as_str() {
             "--open" => {
                 open_ui = true;
+                i += 1;
+                continue;
+            }
+            "--profile" => {
+                i += 2;
+                continue;
+            }
+            "--no-gpu" => {
+                rt_cfg.use_gpu = false;
                 i += 1;
                 continue;
             }
@@ -1595,9 +1633,10 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
     );
     println!("  Web UI   : {ui_url}");
     println!(
-        "  Model    : {} ({}) | Strategy: {}",
+        "  Model    : {} ({}) | Profile: {} | Strategy: {}",
         runtime.model_id(),
         runtime.arch().architecture,
+        runtime.profile(),
         runtime.execution_plan().strategy
     );
     println!(
@@ -1607,7 +1646,7 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
         runtime.kv_cache_bytes() as f64 / MIB,
         runtime.max_seq_len()
     );
-    println!("  Endpoints: GET / | GET /api/status | POST /api/cache/clear | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+    println!("  Endpoints: GET / | GET /api/status | POST /api/cache/clear | GET /metrics | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
 
     if open_ui {
         let url_clone = ui_url.clone();

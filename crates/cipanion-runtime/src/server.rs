@@ -1,6 +1,6 @@
 //! Zero-dependency OpenAI-compatible HTTP/1.1 inference server (`GET /`, `GET /api/status`,
-//! `POST /api/cache/clear`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`,
-//! with SSE `stream: true`) and embedded Cipanion Studio Web UI.
+//! `POST /api/cache/clear`, `GET /metrics`, `GET /v1/models`, `POST /v1/completions`,
+//! `POST /v1/chat/completions`, with SSE `stream: true`) and embedded Cipanion Studio Web UI.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,14 +57,15 @@ pub fn serve_on_listener(
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
 
-    let initial_status = runtime
+    let (initial_status, initial_metrics) = runtime
         .lock()
-        .map(|rt| format_status_inner(&rt))
+        .map(|rt| (format_status_inner(&rt), format_prometheus_metrics(&rt, false)))
         .unwrap_or_default();
     let shared = Arc::new(ServerShared {
         runtime,
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
+        cached_metrics: Mutex::new(initial_metrics),
     });
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -92,6 +93,7 @@ struct ServerShared {
     runtime: Arc<Mutex<CipanionRuntime>>,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
+    cached_metrics: Mutex<String>,
 }
 
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -152,6 +154,29 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                 r#"{"status":"ok","engine":"cipanion"}"#,
             )?;
         }
+        ("GET", "/metrics") => {
+            let is_gen = shared.generating.load(Ordering::Relaxed);
+            let body = if let Ok(guard) = shared.runtime.try_lock() {
+                let fresh = format_prometheus_metrics(&guard, is_gen);
+                if let Ok(mut slot) = shared.cached_metrics.lock() {
+                    *slot = fresh.clone();
+                }
+                fresh
+            } else {
+                shared
+                    .cached_metrics
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|_| "cipanion_up 1\n".to_owned())
+            };
+            write_text_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &body,
+            )?;
+        }
         ("GET", "/api/status") => {
             let is_gen = shared.generating.load(Ordering::Relaxed);
             let inner = if let Ok(guard) = shared.runtime.try_lock() {
@@ -180,10 +205,14 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                 .lock()
                 .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
             guard.clear_kv_cache();
-            let fresh = format_status_inner(&guard);
+            let fresh_status = format_status_inner(&guard);
+            let fresh_metrics = format_prometheus_metrics(&guard, false);
             drop(guard);
             if let Ok(mut slot) = shared.cached_status_inner.lock() {
-                *slot = fresh;
+                *slot = fresh_status;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_metrics;
             }
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
         }
@@ -664,8 +693,9 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .join(",");
 
     format!(
-        r#""engine":"cipanion","version":{},"model":{{"id":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""engine":"cipanion","version":{},"profile":{},"model":{{"id":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
+        json_string(rt.profile().as_str()),
         json_string(rt.model_id()),
         json_string(&rt.arch().architecture),
         plan.layers.len(),
@@ -700,9 +730,94 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     )
 }
 
+fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
+    let engine = rt.compute_engine();
+    let ct = engine.telemetry();
+    let st = rt.stream_telemetry();
+    let gflops = if ct.total_matvec_duration.as_secs_f64() > 0.0 {
+        safe_f64((ct.total_flops as f64 / 1e9) / ct.total_matvec_duration.as_secs_f64())
+    } else {
+        0.0
+    };
+    let (vram_hits, vram_misses, vram_bytes) = engine
+        .cuda_accelerator()
+        .map_or((0, 0, 0), |c| c.vram_cache_stats());
+
+    format!(
+        "# HELP cipanion_up Engine readiness status (1 = ready).\n\
+         # TYPE cipanion_up gauge\n\
+         cipanion_up 1\n\
+         # HELP cipanion_generating Whether the engine is actively generating tokens.\n\
+         # TYPE cipanion_generating gauge\n\
+         cipanion_generating {}\n\
+         # HELP cipanion_matvec_calls_total Total matrix-vector / GEMM kernel invocations.\n\
+         # TYPE cipanion_matvec_calls_total counter\n\
+         cipanion_matvec_calls_total {}\n\
+         # HELP cipanion_compute_gflops Cumulative effective compute throughput in GFLOP/s.\n\
+         # TYPE cipanion_compute_gflops gauge\n\
+         cipanion_compute_gflops {gflops:.2}\n\
+         # HELP cipanion_kv_cache_tokens Currently cached prefix tokens in KV-cache.\n\
+         # TYPE cipanion_kv_cache_tokens gauge\n\
+         cipanion_kv_cache_tokens {}\n\
+         # HELP cipanion_kv_cache_max_tokens Maximum configured context sequence length.\n\
+         # TYPE cipanion_kv_cache_max_tokens gauge\n\
+         cipanion_kv_cache_max_tokens {}\n\
+         # HELP cipanion_kv_cache_bytes Allocated KV-cache memory in bytes.\n\
+         # TYPE cipanion_kv_cache_bytes gauge\n\
+         cipanion_kv_cache_bytes {}\n\
+         # HELP cipanion_nvme_bytes_read_total Total weight bytes streamed from storage.\n\
+         # TYPE cipanion_nvme_bytes_read_total counter\n\
+         cipanion_nvme_bytes_read_total {}\n\
+         # HELP cipanion_layers_loaded_total Total Transformer layers served by prefetcher.\n\
+         # TYPE cipanion_layers_loaded_total counter\n\
+         cipanion_layers_loaded_total {}\n\
+         # HELP cipanion_layer_warm_hits_total Layer requests served directly from warm ring slots.\n\
+         # TYPE cipanion_layer_warm_hits_total counter\n\
+         cipanion_layer_warm_hits_total {}\n\
+         # HELP cipanion_vram_cache_hits_total Resident CUDA VRAM weight cache hits.\n\
+         # TYPE cipanion_vram_cache_hits_total counter\n\
+         cipanion_vram_cache_hits_total {vram_hits}\n\
+         # HELP cipanion_vram_cache_misses_total Resident CUDA VRAM weight cache misses.\n\
+         # TYPE cipanion_vram_cache_misses_total counter\n\
+         cipanion_vram_cache_misses_total {vram_misses}\n\
+         # HELP cipanion_vram_cache_bytes Bytes pinned in CUDA resident VRAM weight cache.\n\
+         # TYPE cipanion_vram_cache_bytes gauge\n\
+         cipanion_vram_cache_bytes {vram_bytes}\n",
+        u8::from(generating),
+        ct.matvec_calls,
+        rt.cached_token_count(),
+        rt.max_seq_len(),
+        rt.kv_cache_bytes(),
+        st.total_bytes_read,
+        st.layers_loaded,
+        st.warm_hits,
+    )
+}
+
 #[inline]
 fn safe_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+fn write_text_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status_code} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Cache-Control: no-cache\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
 }
 
 fn write_html_response(

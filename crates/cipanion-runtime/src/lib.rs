@@ -13,7 +13,8 @@ pub use json::{JsonValue, json_string, parse_json};
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{ServerConfig, serve_http, serve_on_listener};
 pub use session::{
-    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig, StopReason,
+    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig,
+    RuntimeProfile, StopReason,
 };
 pub use tokenizer::{ChatMessage, ChatRole, Tokenizer, TokenizerKind, Utf8StreamDecoder};
 pub use webui::INDEX_HTML;
@@ -724,7 +725,7 @@ mod tests {
         assert!(chat_resp.contains("\"cipanion\":{"));
         assert!(chat_resp.contains("data: [DONE]"));
 
-        // 4. POST /api/cache/clear
+        // 4. POST /api/cache/clear & GET /metrics (Prometheus)
         let clear_resp = http_exchange(
             addr,
             "POST /api/cache/clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
@@ -737,6 +738,20 @@ mod tests {
             clear_json.get("cached_tokens").and_then(JsonValue::as_u64),
             Some(0)
         );
+
+        let metrics_resp = http_exchange(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(metrics_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(metrics_resp.contains("text/plain; version=0.0.4"));
+        assert!(metrics_resp.contains("cipanion_up 1"));
+        assert!(metrics_resp.contains("cipanion_kv_cache_tokens 0"));
+
+        // Verify edition profile defaults (Eco / Balanced / HPC)
+        let eco = RuntimeConfig::for_profile(RuntimeProfile::Eco);
+        assert_eq!(eco.kv_precision, KvCachePrecision::Q8_0);
+        assert_eq!(eco.ring_slots, Some(2));
+        let hpc = RuntimeConfig::for_profile(RuntimeProfile::Hpc);
+        assert_eq!(hpc.io_workers, 4);
+        assert!(!hpc.evict_os_page_cache);
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();

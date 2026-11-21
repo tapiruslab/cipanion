@@ -55,9 +55,20 @@ cargo run --release -p cipanion-cli -- chat /path/to/model.gguf --system "You ar
 # Launch embedded zero-dependency Cipanion Studio Web UI directly in your browser
 cargo run --release -p cipanion-cli -- ui /path/to/model.gguf --port 11434
 
-# Start a local Web UI + OpenAI-compatible API server (with SSE streaming)
-cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 127.0.0.1 --port 11434 --open
+# Low-RAM / Everyday PC mode (4-8 GB RAM, Q8_0 KV-cache, strict 2-slot NVMe ring)
+cargo run --release -p cipanion-cli -- ui /path/to/model.gguf --profile eco
+
+# Enterprise / HPC Server mode (OpenAI API + Web UI + Prometheus GET /metrics)
+cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 0.0.0.0 --port 11434 --profile hpc
 ```
+
+## Multi-Edition Packaging & Installers
+
+- **Windows 1-Click Installer (Inno Setup 6):** `packaging/windows/cipanion.iss`
+- **Linux & macOS Universal Installer:** `packaging/install.sh` (auto-detects `x86_64`/`aarch64` + SHA-256 verification)
+- **Linux Enterprise / HPC `systemd` Unit:** `packaging/systemd/cipanion.service`
+- **Minimal Container Image (`FROM scratch`):** `Dockerfile` (~5 MiB static musl runtime exposing port `11434` and `/metrics`)
+- **Automated Cross-Platform Release CI:** `.github/workflows/release.yml` (Windows, Linux GNU/musl `x86_64` & `aarch64`, macOS `arm64` & `x86_64`)
 
 ## Author & License
 

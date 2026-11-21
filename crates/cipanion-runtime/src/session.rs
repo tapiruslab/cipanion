@@ -21,15 +21,62 @@ use crate::error::{Result, RuntimeError};
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{ChatMessage, Tokenizer, Utf8StreamDecoder};
 
+/// Edition / hardware tuning profile controlling memory headroom, KV-cache precision,
+/// NVMe streaming aggressiveness, and GPU offload thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeProfile {
+    /// **Cipanion Lite / Eco** for everyday 4–8 GB RAM PCs without discrete GPUs:
+    /// `Q8_0` KV-cache (75% savings), 2048 default context, strict 2-slot NVMe ring, 30% OS RAM headroom.
+    Eco,
+    /// **Cipanion Universal / Balanced** (default):
+    /// `F16` KV-cache, 4096 default context, auto 3-tier VRAM/RAM/NVMe + GPU offload.
+    #[default]
+    Balanced,
+    /// **Cipanion Enterprise / HPC** for workstations, servers, and data centers:
+    /// up to 8192 default context, 4 parallel NVMe I/O workers, warm OS cache, aggressive GPU offload.
+    Hpc,
+}
+
+impl RuntimeProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eco" | "lite" | "low-ram" | "portable" => Some(Self::Eco),
+            "balanced" | "universal" | "default" | "standard" => Some(Self::Balanced),
+            "hpc" | "enterprise" | "perf" | "datacenter" | "performance" => Some(Self::Hpc),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eco => "eco",
+            Self::Balanced => "balanced",
+            Self::Hpc => "hpc",
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Configuration for initializing a [`CipanionRuntime`] inference engine.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
-    /// Active context length (KV-cache capacity). `None` chooses `min(model_ctx, 4096)`.
+    /// Active edition / tuning profile (`eco`, `balanced`, `hpc`).
+    pub profile: RuntimeProfile,
+    /// Active context length (KV-cache capacity). `None` chooses profile default clamped to model ctx.
     pub context_len: Option<usize>,
     /// KV-cache storage precision (`F16` default halves memory vs `F32`; `Q8_0` quarters it).
     pub kv_precision: KvCachePrecision,
     /// CPU compute worker thread count (`0` = auto-detect logical cores).
     pub num_threads: usize,
+    /// Enable dynamic CUDA/Vulkan GPU acceleration when available.
+    pub use_gpu: bool,
+    /// Minimum multiply-add element count (`n_rows * n_cols`) before GPU offload.
+    pub gpu_min_ops: usize,
     /// Optional override for staging ring buffer slots (`None` follows [`ExecutionPlan`]).
     pub ring_slots: Option<usize>,
     /// Background NVMe I/O worker threads (clamped to `1..=8`).
@@ -42,18 +89,72 @@ pub struct RuntimeConfig {
     pub scheduler: SchedulerConfig,
 }
 
+impl RuntimeConfig {
+    /// Builds a tuned [`RuntimeConfig`] for the selected [`RuntimeProfile`].
+    pub fn for_profile(profile: RuntimeProfile) -> Self {
+        match profile {
+            RuntimeProfile::Eco => {
+                let scheduler = SchedulerConfig {
+                    ram_headroom_ratio: 0.30,
+                    vram_headroom_ratio: 0.20,
+                    kv_cache_bytes_per_elem: 1,
+                    ..SchedulerConfig::default()
+                };
+                Self {
+                    profile,
+                    context_len: Some(2048),
+                    kv_precision: KvCachePrecision::Q8_0,
+                    num_threads: 0,
+                    use_gpu: true,
+                    gpu_min_ops: 262_144,
+                    ring_slots: Some(2),
+                    io_workers: 2,
+                    moe_cache_bytes: None,
+                    evict_os_page_cache: true,
+                    scheduler,
+                }
+            }
+            RuntimeProfile::Balanced => Self {
+                profile,
+                context_len: None,
+                kv_precision: KvCachePrecision::F16,
+                num_threads: 0,
+                use_gpu: true,
+                gpu_min_ops: 262_144,
+                ring_slots: None,
+                io_workers: 2,
+                moe_cache_bytes: None,
+                evict_os_page_cache: true,
+                scheduler: SchedulerConfig::default(),
+            },
+            RuntimeProfile::Hpc => {
+                let scheduler = SchedulerConfig {
+                    ram_headroom_ratio: 0.10,
+                    vram_headroom_ratio: 0.10,
+                    kv_cache_bytes_per_elem: 2,
+                    ..SchedulerConfig::default()
+                };
+                Self {
+                    profile,
+                    context_len: Some(8192),
+                    kv_precision: KvCachePrecision::F16,
+                    num_threads: 0,
+                    use_gpu: true,
+                    gpu_min_ops: 65_536,
+                    ring_slots: None,
+                    io_workers: 4,
+                    moe_cache_bytes: None,
+                    evict_os_page_cache: false,
+                    scheduler,
+                }
+            }
+        }
+    }
+}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        Self {
-            context_len: None,
-            kv_precision: KvCachePrecision::F16,
-            num_threads: 0,
-            ring_slots: None,
-            io_workers: 2,
-            moe_cache_bytes: None,
-            evict_os_page_cache: true,
-            scheduler: SchedulerConfig::default(),
-        }
+        Self::for_profile(RuntimeProfile::Balanced)
     }
 }
 
@@ -170,6 +271,7 @@ impl GlobalWeights {
 
 /// Complete end-to-end Cipanion inference runtime for dense and MoE GGUF models.
 pub struct CipanionRuntime {
+    profile: RuntimeProfile,
     model_path: PathBuf,
     model_id: String,
     index: Arc<GgufIndex>,
@@ -287,6 +389,8 @@ impl CipanionRuntime {
 
         let engine = ComputeEngine::new(ComputeConfig {
             num_threads: config.num_threads,
+            use_gpu: config.use_gpu,
+            gpu_min_ops: config.gpu_min_ops,
             ..ComputeConfig::default()
         });
 
@@ -313,6 +417,7 @@ impl CipanionRuntime {
             });
 
         Ok(Self {
+            profile: config.profile,
             model_path,
             model_id,
             index,
@@ -333,6 +438,10 @@ impl CipanionRuntime {
             logits: vec![0.0; vocab_size],
             max_seq_len,
         })
+    }
+
+    pub fn profile(&self) -> RuntimeProfile {
+        self.profile
     }
 
     pub fn model_path(&self) -> &Path {

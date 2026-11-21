@@ -1,0 +1,122 @@
+name: Release Multi-Platform Matrix
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: cipanion.exe
+            archive: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: cipanion
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: cipanion
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: cipanion
+            archive: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: cipanion
+            archive: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            bin: cipanion
+            archive: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools (Linux musl target)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Run workspace test suite (native target)
+        if: matrix.target != 'x86_64-unknown-linux-musl'
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p cipanion-cli
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          cp LICENSE README.md dist/
+          tar -C dist -czf cipanion-${{ matrix.target }}.tar.gz ${{ matrix.bin }} LICENSE README.md
+
+      - name: Package Windows archive & Inno Setup installer
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} dist\
+          Copy-Item LICENSE, README.md dist\
+          Compress-Archive -Path dist\${{ matrix.bin }}, dist\LICENSE, dist\README.md -DestinationPath cipanion-${{ matrix.target }}.zip -Force
+          if (Get-Command iscc.exe -ErrorAction SilentlyContinue) {
+            Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} target\release\ -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path target\release | Out-Null
+            Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} target\release\${{ matrix.bin }} -Force
+            iscc.exe packaging\windows\cipanion.iss
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cipanion-${{ matrix.target }}
+          path: |
+            cipanion-${{ matrix.target }}.tar.gz
+            cipanion-${{ matrix.target }}.zip
+            dist/Cipanion-*-setup.exe
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

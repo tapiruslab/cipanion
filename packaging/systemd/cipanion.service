@@ -1,0 +1,36 @@
+# Cipanion Enterprise / HPC Headless systemd Service Unit
+# Copyright (c) 2026 Ahmad Faiz (faiz@tapirusdb.com) - Tapirus Tech Lab
+#
+# Install:
+#   sudo install -m 0755 target/release/cipanion /usr/local/bin/cipanion
+#   sudo cp packaging/systemd/cipanion.service /etc/systemd/system/cipanion.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cipanion
+
+[Unit]
+Description=Cipanion Pure-Rust LLM Inference Server (OpenAI API + Web UI + Prometheus)
+Documentation=https://tapirusdb.com/cipanion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cipanion
+Group=cipanion
+Environment="CIPANION_MODEL=/var/lib/cipanion/models/default.gguf"
+Environment="CIPANION_HOST=0.0.0.0"
+Environment="CIPANION_PORT=11434"
+Environment="CIPANION_PROFILE=hpc"
+ExecStart=/usr/local/bin/cipanion serve ${CIPANION_MODEL} --host ${CIPANION_HOST} --port ${CIPANION_PORT} --profile ${CIPANION_PROFILE}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+# Security hardening (GPU device nodes remain accessible when attached)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/cipanion/models
+
+[Install]
+WantedBy=multi-user.target
