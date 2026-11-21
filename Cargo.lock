@@ -17,6 +17,7 @@ name = "cipanion-compute"
 version = "0.1.0"
 dependencies = [
  "cipanion-core",
+ "cipanion-io-streamer",
 ]
 
 [[package]]

@@ -1,0 +1,321 @@
+//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`).
+
+use cipanion_core::GgmlType;
+
+use crate::error::{ComputeError, Result};
+use crate::float16::{f16_to_f32, f32_to_f16};
+use crate::ops::softmax_inplace;
+use crate::quant::{dot_f32, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked};
+
+/// Storage precision for cached Key and Value vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCachePrecision {
+    /// Full 32-bit float (4 bytes/element).
+    F32,
+    /// IEEE 754 half precision (2 bytes/element, 2x memory savings).
+    F16,
+    /// GGML `Q8_0` block quantization (34 bytes per 32 elements, ~3.76x memory savings).
+    Q8_0,
+}
+
+impl KvCachePrecision {
+    #[inline]
+    pub const fn ggml_type(self) -> GgmlType {
+        match self {
+            Self::F32 => GgmlType::F32,
+            Self::F16 => GgmlType::F16,
+            Self::Q8_0 => GgmlType::Q8_0,
+        }
+    }
+}
+
+/// Configuration for constructing a [`KvCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvCacheConfig {
+    pub n_layers: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub max_seq_len: usize,
+    pub precision: KvCachePrecision,
+}
+
+/// Contiguous multi-layer KV-cache supporting Multi-Head Attention (MHA) and Grouped-Query Attention (GQA).
+pub struct KvCache {
+    cfg: KvCacheConfig,
+    head_stride_bytes: usize,
+    pos_stride_bytes: usize,
+    layer_stride_bytes: usize,
+    k_data: Vec<u8>,
+    v_data: Vec<u8>,
+    seq_len: usize,
+}
+
+impl KvCache {
+    /// Allocates zeroed K and V backing buffers for `cfg`.
+    pub fn new(cfg: KvCacheConfig) -> Result<Self> {
+        if cfg.n_layers == 0 || cfg.n_kv_heads == 0 || cfg.head_dim == 0 || cfg.max_seq_len == 0 {
+            return Err(ComputeError::InvalidConfig(
+                "KvCache dimensions (n_layers, n_kv_heads, head_dim, max_seq_len) must be > 0",
+            ));
+        }
+
+        let head_stride_bytes = row_byte_size(cfg.precision.ggml_type(), cfg.head_dim)?;
+        let pos_stride_bytes = cfg
+            .n_kv_heads
+            .checked_mul(head_stride_bytes)
+            .ok_or(ComputeError::InvalidConfig("KV pos stride overflow"))?;
+        let layer_stride_bytes = cfg
+            .max_seq_len
+            .checked_mul(pos_stride_bytes)
+            .ok_or(ComputeError::InvalidConfig("KV layer stride overflow"))?;
+        let total_per_tensor = cfg
+            .n_layers
+            .checked_mul(layer_stride_bytes)
+            .ok_or(ComputeError::InvalidConfig("KV total buffer overflow"))?;
+
+        Ok(Self {
+            cfg,
+            head_stride_bytes,
+            pos_stride_bytes,
+            layer_stride_bytes,
+            k_data: vec![0u8; total_per_tensor],
+            v_data: vec![0u8; total_per_tensor],
+            seq_len: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn config(&self) -> KvCacheConfig {
+        self.cfg
+    }
+
+    /// Number of sequence positions currently stored (`0..=max_seq_len`).
+    #[inline]
+    pub const fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    /// Total resident memory consumed by both K and V buffers in bytes.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.k_data.len() + self.v_data.len()
+    }
+
+    /// Resets the logical sequence length to 0 without deallocating backing storage.
+    pub fn clear(&mut self) {
+        self.seq_len = 0;
+    }
+
+    #[inline]
+    fn head_offset(&self, layer_idx: usize, pos: usize, kv_head: usize) -> usize {
+        layer_idx * self.layer_stride_bytes
+            + pos * self.pos_stride_bytes
+            + kv_head * self.head_stride_bytes
+    }
+
+    /// Writes projected Key and Value vectors (`len == n_kv_heads * head_dim`) for `(layer_idx, pos)`.
+    pub fn append(
+        &mut self,
+        layer_idx: usize,
+        pos: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers {
+            return Err(ComputeError::InvalidConfig(
+                "KV-cache layer_idx out of bounds",
+            ));
+        }
+        if pos >= self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: pos,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        let expected_elems = self.cfg.n_kv_heads * self.cfg.head_dim;
+        if k.len() != expected_elems || v.len() != expected_elems {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::append",
+                expected: expected_elems,
+                actual: if k.len() != expected_elems {
+                    k.len()
+                } else {
+                    v.len()
+                },
+            });
+        }
+
+        let hd = self.cfg.head_dim;
+        for h in 0..self.cfg.n_kv_heads {
+            let off = self.head_offset(layer_idx, pos, h);
+            let k_src = &k[h * hd..(h + 1) * hd];
+            let v_src = &v[h * hd..(h + 1) * hd];
+            encode_head(
+                self.cfg.precision,
+                k_src,
+                &mut self.k_data[off..off + self.head_stride_bytes],
+            )?;
+            encode_head(
+                self.cfg.precision,
+                v_src,
+                &mut self.v_data[off..off + self.head_stride_bytes],
+            )?;
+        }
+
+        if pos + 1 > self.seq_len {
+            self.seq_len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Computes causal Grouped-Query Attention for query `q` (`n_heads * head_dim`) attending over
+    /// positions `0..=pos` in `layer_idx`, writing the result into `out` with zero heap allocation.
+    pub fn compute_gqa_attention(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        out: &mut [f32],
+        scores_scratch: &mut [f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers {
+            return Err(ComputeError::InvalidConfig(
+                "KV-cache layer_idx out of bounds",
+            ));
+        }
+        if pos >= self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: pos,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        if n_heads == 0 || n_heads % self.cfg.n_kv_heads != 0 {
+            return Err(ComputeError::InvalidConfig(
+                "n_heads must be a positive multiple of n_kv_heads",
+            ));
+        }
+
+        let hd = self.cfg.head_dim;
+        let q_len = n_heads * hd;
+        if q.len() != q_len || out.len() != q_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::compute_gqa_attention",
+                expected: q_len,
+                actual: if q.len() != q_len { q.len() } else { out.len() },
+            });
+        }
+        let attend_len = pos + 1;
+        if scores_scratch.len() < attend_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::compute_gqa_attention scores_scratch",
+                expected: attend_len,
+                actual: scores_scratch.len(),
+            });
+        }
+
+        let kv_group_size = n_heads / self.cfg.n_kv_heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let ty = self.cfg.precision.ggml_type();
+        let stride = self.head_stride_bytes;
+        let scores = &mut scores_scratch[..attend_len];
+
+        for h in 0..n_heads {
+            let kv_h = h / kv_group_size;
+            let q_head = &q[h * hd..(h + 1) * hd];
+
+            for (t, score) in scores.iter_mut().enumerate() {
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let k_bytes = &self.k_data[off..off + stride];
+                let dot = match self.cfg.precision {
+                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
+                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
+                        vec_dot_row_unchecked(k_bytes, ty, q_head)
+                    }
+                };
+                *score = dot * scale;
+            }
+
+            softmax_inplace(scores);
+
+            let out_head = &mut out[h * hd..(h + 1) * hd];
+            out_head.fill(0.0);
+            for (t, &weight) in scores.iter().enumerate() {
+                if weight == 0.0 {
+                    continue;
+                }
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let v_bytes = &self.v_data[off..off + stride];
+                accumulate_weighted_head(self.cfg.precision, v_bytes, weight, out_head);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn encode_head(precision: KvCachePrecision, src: &[f32], dst: &mut [u8]) -> Result<()> {
+    match precision {
+        KvCachePrecision::F32 => {
+            for (&val, chunk) in src.iter().zip(dst.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        KvCachePrecision::F16 => {
+            for (&val, chunk) in src.iter().zip(dst.chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&f32_to_f16(val).to_le_bytes());
+            }
+        }
+        KvCachePrecision::Q8_0 => {
+            quantize_f32_to_q8_0(src, dst)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn dot_f32_le_bytes(bytes: &[u8], q: &[f32]) -> f32 {
+    #[cfg(target_endian = "little")]
+    {
+        if (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+            // SAFETY: 4-byte aligned little-endian buffer with exact length `q.len() * 4`.
+            let k = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, q.len()) };
+            return dot_f32(k, q);
+        }
+    }
+    let mut sum = 0.0f32;
+    for (chunk, &qv) in bytes.chunks_exact(4).zip(q.iter()) {
+        sum += f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * qv;
+    }
+    sum
+}
+
+fn accumulate_weighted_head(
+    precision: KvCachePrecision,
+    v_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+) {
+    match precision {
+        KvCachePrecision::F32 => {
+            for (chunk, o) in v_bytes.chunks_exact(4).zip(out.iter_mut()) {
+                *o += f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * weight;
+            }
+        }
+        KvCachePrecision::F16 => {
+            for (chunk, o) in v_bytes.chunks_exact(2).zip(out.iter_mut()) {
+                let v = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                *o += v * weight;
+            }
+        }
+        KvCachePrecision::Q8_0 => {
+            for (blk, out_blk) in v_bytes.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * weight;
+                let qs = &blk[2..34];
+                for j in 0..32 {
+                    out_blk[j] += (qs[j] as i8) as f32 * scale;
+                }
+            }
+        }
+    }
+}

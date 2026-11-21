@@ -1,3 +1,861 @@
-//! Cross-platform `wgpu`/WGSL compute shaders and multi-threaded CPU SIMD fallback (`Phase 4`).
+//! Cross-platform `wgpu`/WGSL compute shaders and multi-threaded CPU SIMD engine (`Phase 4`).
+//!
+//! Executes fused GGML quantized dot products (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`,
+//! `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), allocation-free Transformer primitives (`RMSNorm`, `RoPE`,
+//! `SwiGLU`, `Softmax`), multi-precision GQA [`KvCache`] (`F32`/`F16`/`Q8_0`), MoE Top-K
+//! routing, and full decoder-block forward passes directly on streamed [`LoadedLayer`] and
+//! [`MoeExpertStore`] buffers from `cipanion-io-streamer`.
 
+pub mod backend;
+pub mod error;
+pub mod executor;
+pub mod float16;
+pub mod kv_cache;
+pub mod moe;
+pub mod ops;
+pub mod quant;
+pub mod wgsl;
+
+pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
 pub use cipanion_core::GgmlType;
+pub use error::{ComputeError, Result};
+pub use executor::{LayerForwardReport, TransformerScratch, forward_layer, forward_lm_head};
+pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
+pub use moe::{ExpertFfnWeights, ExpertMatrixView, SelectedExpert, resolve_expert_ffn_weights, route_top_k};
+pub use ops::{
+    RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace, dequantize_embedding_row,
+    rms_norm, silu, softmax_inplace, swiglu_inplace,
+};
+pub use quant::{
+    dequantize_row, dot_f32, is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0,
+    row_byte_size, vec_dot_row,
+};
+pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use cipanion_core::{GgmlType, GgufIndex, ModelLayout, ParseOptions};
+    use cipanion_io_streamer::{LayerPrefetcher, LayerReadFilter, MoeExpertStore, PrefetchConfig};
+
+    use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_gguf_path(tag: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "cipanion_compute_test_{}_{}_{}.gguf",
+            std::process::id(),
+            id,
+            tag
+        ))
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(buf, val);
+    }
+
+    fn write_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_kv_f32(buf: &mut Vec<u8>, key: &str, val: f32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn build_gguf_bytes(
+        arch: &str,
+        kvs_u32: &[(&str, u32)],
+        kvs_f32: &[(&str, f32)],
+        tensors: &[(&str, &[u64], GgmlType, Vec<u8>)],
+    ) -> Vec<u8> {
+        let alignment = 32usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let kv_count = 1 + kvs_u32.len() + kvs_f32.len();
+        buf.extend_from_slice(&(kv_count as u64).to_le_bytes());
+
+        write_kv_str(&mut buf, "general.architecture", arch);
+        for &(k, v) in kvs_u32 {
+            write_kv_u32(&mut buf, k, v);
+        }
+        for &(k, v) in kvs_f32 {
+            write_kv_f32(&mut buf, k, v);
+        }
+
+        let mut data_section = Vec::new();
+        let mut rel_offsets = Vec::with_capacity(tensors.len());
+        for (_, _, _, payload) in tensors {
+            let aligned = data_section.len().next_multiple_of(alignment);
+            data_section.resize(aligned, 0);
+            rel_offsets.push(data_section.len() as u64);
+            data_section.extend_from_slice(payload);
+        }
+
+        for ((name, dims, ty, _), rel_off) in tensors.iter().zip(rel_offsets.iter()) {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in *dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(*ty as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+        }
+
+        let aligned_hdr = buf.len().next_multiple_of(alignment);
+        buf.resize(aligned_hdr, 0);
+        buf.extend_from_slice(&data_section);
+        buf
+    }
+
+    fn f32_slice_to_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn deterministic_f32_matrix(rows: usize, cols: usize, seed: u32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(rows * cols);
+        let mut state = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        for _ in 0..(rows * cols) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = ((state >> 8) as f32) / ((1u32 << 24) as f32);
+            out.push((u - 0.5) * 0.4);
+        }
+        out
+    }
+
+    #[test]
+    fn float16_and_bf16_conversions_match_ieee754() {
+        let samples = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            3.25,
+            -65504.0,
+            6.1035156e-5, // smallest normal f16
+            5.9604645e-8, // smallest subnormal f16 (2^-24)
+        ];
+        for &v in &samples {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!(
+                (back - v).abs() <= 1e-6,
+                "f16 mismatch for {v}: got {back} (bits={h:#06x})"
+            );
+        }
+        assert!(f16_to_f32(f32_to_f16(f32::INFINITY)).is_infinite());
+        assert!(f16_to_f32(f32_to_f16(f32::NEG_INFINITY)).is_infinite());
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+
+        for &v in &[0.0f32, 1.0, -2.5, 128.0, -0.0078125] {
+            let b = f32_to_bf16(v);
+            let back = bf16_to_f32(b);
+            assert!((back - v).abs() <= 1e-6, "bf16 mismatch for {v}: got {back}");
+        }
+    }
+
+    #[test]
+    fn fused_quantized_dot_matches_dequantized_reference_across_all_types() {
+        // Use 256 elements (1 super-block for Q4_K/Q5_K/Q6_K, 8 blocks for Q4_0/Q8_0/etc.).
+        let n = 256usize;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+
+        // Build deterministic synthetic valid block bytes for every supported GgmlType.
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+        ];
+
+        for ty in types {
+            let byte_len = row_byte_size(ty, n).unwrap();
+            let mut raw = vec![0u8; byte_len];
+
+            match ty {
+                GgmlType::F32 => {
+                    for (i, chunk) in raw.chunks_exact_mut(4).enumerate() {
+                        let v = ((i as f32) * 0.07).cos();
+                        chunk.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                GgmlType::F16 => {
+                    for (i, chunk) in raw.chunks_exact_mut(2).enumerate() {
+                        let v = ((i as f32) * 0.07).cos();
+                        chunk.copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                    }
+                }
+                GgmlType::BF16 => {
+                    for (i, chunk) in raw.chunks_exact_mut(2).enumerate() {
+                        let v = ((i as f32) * 0.07).cos();
+                        chunk.copy_from_slice(&f32_to_bf16(v).to_le_bytes());
+                    }
+                }
+                GgmlType::Q4_0 => {
+                    let src: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.09).cos()).collect();
+                    quantize_f32_to_q4_0(&src, &mut raw).unwrap();
+                }
+                GgmlType::Q8_0 => {
+                    let src: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.09).cos()).collect();
+                    quantize_f32_to_q8_0(&src, &mut raw).unwrap();
+                }
+                GgmlType::Q4_1 => {
+                    for (b, blk) in raw.chunks_exact_mut(20).enumerate() {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.125 + b as f32 * 0.01).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(-0.5).to_le_bytes());
+                        for j in 0..16 {
+                            blk[4 + j] = (((b * 7 + j * 3) & 0x0F) as u8)
+                                | ((((b * 5 + j * 11) & 0x0F) as u8) << 4);
+                        }
+                    }
+                }
+                GgmlType::Q5_0 => {
+                    for (b, blk) in raw.chunks_exact_mut(22).enumerate() {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.0625 + b as f32 * 0.01).to_le_bytes());
+                        blk[2..6].copy_from_slice(&0xA55A_3C96u32.rotate_left(b as u32).to_le_bytes());
+                        for j in 0..16 {
+                            blk[6 + j] = ((j * 13 + b * 5) & 0xFF) as u8;
+                        }
+                    }
+                }
+                GgmlType::Q4_K => {
+                    raw[0..2].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+                    raw[2..4].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                    for i in 0..12 {
+                        raw[4 + i] = ((i * 19 + 7) & 0xFF) as u8;
+                    }
+                    for i in 0..128 {
+                        raw[16 + i] = ((i * 29 + 11) & 0xFF) as u8;
+                    }
+                }
+                GgmlType::Q5_K => {
+                    raw[0..2].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
+                    raw[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                    for i in 0..12 {
+                        raw[4 + i] = ((i * 23 + 3) & 0xFF) as u8;
+                    }
+                    for i in 0..32 {
+                        raw[16 + i] = ((i * 37 + 9) & 0xFF) as u8;
+                    }
+                    for i in 0..128 {
+                        raw[48 + i] = ((i * 31 + 13) & 0xFF) as u8;
+                    }
+                }
+                GgmlType::Q6_K => {
+                    for (i, b) in raw.iter_mut().take(128).enumerate() {
+                        *b = ((i * 17 + 5) & 0xFF) as u8;
+                    }
+                    for (i, b) in raw[128..192].iter_mut().enumerate() {
+                        *b = ((i * 41 + 3) & 0xFF) as u8;
+                    }
+                    for (i, b) in raw[192..208].iter_mut().enumerate() {
+                        *b = ((i as i8) - 8) as u8;
+                    }
+                    raw[208..210].copy_from_slice(&f32_to_f16(0.025).to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+
+            let mut deq = vec![0.0f32; n];
+            dequantize_row(&raw, ty, &mut deq).unwrap();
+            let ref_dot = quant::dot_f32_scalar(&deq, &x);
+            let fused_dot = vec_dot_row(&raw, ty, &x).unwrap();
+
+            assert!(
+                (ref_dot - fused_dot).abs() < 1e-3,
+                "fused dot mismatch for {ty}: ref={ref_dot}, fused={fused_dot}"
+            );
+        }
+
+        // Verify AVX2+FMA `dot_f32` matches scalar path on non-multiple-of-16 lengths too.
+        let a: Vec<f32> = (0..137).map(|i| (i as f32 * 0.11).sin()).collect();
+        let b: Vec<f32> = (0..137).map(|i| (i as f32 * 0.17).cos()).collect();
+        let simd = dot_f32(&a, &b);
+        let scalar = quant::dot_f32_scalar(&a, &b);
+        assert!((simd - scalar).abs() < 1e-4, "simd={simd}, scalar={scalar}");
+    }
+
+    #[test]
+    fn transformer_ops_and_rope_preserve_mathematical_invariants() {
+        // RMSNorm: unit weights -> output RMS should be ~1.0.
+        let x = [3.0f32, -4.0, 0.0, 5.0];
+        let w = [1.0f32; 4];
+        let mut out = [0.0f32; 4];
+        rms_norm(&mut out, &x, &w, 1e-6).unwrap();
+        let mean_sq = dot_f32(&out, &out) / 4.0;
+        assert!((mean_sq - 1.0).abs() < 1e-5);
+
+        // Softmax: sums to 1.0 even with large logits.
+        let mut logits = [1000.0f32, 1001.0, 999.0];
+        softmax_inplace(&mut logits);
+        let sum: f32 = logits.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(logits[1] > logits[0] && logits[0] > logits[2]);
+
+        // RoPE preserves L2 norm for both Interleaved and NeoX conventions.
+        for style in [RopeStyle::Interleaved, RopeStyle::NeoX] {
+            let orig = vec![0.5f32, -1.2, 0.8, 0.3, -0.4, 0.9, 1.1, -0.7];
+            let norm_before = dot_f32(&orig, &orig);
+            let mut rotated = orig.clone();
+            apply_rope_inplace(&mut rotated, 2, 4, 17, 10_000.0, style).unwrap();
+            let norm_after = dot_f32(&rotated, &rotated);
+            assert!(
+                (norm_before - norm_after).abs() < 1e-5,
+                "RoPE {style:?} changed norm: {norm_before} -> {norm_after}"
+            );
+            assert_ne!(orig, rotated);
+        }
+    }
+
+    #[test]
+    fn gqa_kv_cache_f16_and_q8_0_match_f32_reference_with_memory_savings() {
+        let head_dim = 32;
+        let n_heads = 4;
+        let n_kv_heads = 2;
+
+        let mut kv_f32 = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 8,
+            precision: KvCachePrecision::F32,
+        })
+        .unwrap();
+        let mut kv_f16 = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 8,
+            precision: KvCachePrecision::F16,
+        })
+        .unwrap();
+        let mut kv_q8 = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 8,
+            precision: KvCachePrecision::Q8_0,
+        })
+        .unwrap();
+
+        assert!(kv_f16.memory_bytes() * 2 == kv_f32.memory_bytes());
+        assert!(kv_q8.memory_bytes() < kv_f16.memory_bytes());
+
+        for pos in 0..4 {
+            let k: Vec<f32> = (0..n_kv_heads * head_dim)
+                .map(|i| (((pos * 31 + i) as f32) * 0.13).sin())
+                .collect();
+            let v: Vec<f32> = (0..n_kv_heads * head_dim)
+                .map(|i| (((pos * 19 + i) as f32) * 0.17).cos())
+                .collect();
+            kv_f32.append(0, pos, &k, &v).unwrap();
+            kv_f16.append(0, pos, &k, &v).unwrap();
+            kv_q8.append(0, pos, &k, &v).unwrap();
+        }
+
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.21).sin())
+            .collect();
+        let mut out_f32 = vec![0.0; n_heads * head_dim];
+        let mut out_f16 = vec![0.0; n_heads * head_dim];
+        let mut out_q8 = vec![0.0; n_heads * head_dim];
+        let mut scratch = vec![0.0; 8];
+
+        kv_f32
+            .compute_gqa_attention(0, 3, &q, n_heads, &mut out_f32, &mut scratch)
+            .unwrap();
+        kv_f16
+            .compute_gqa_attention(0, 3, &q, n_heads, &mut out_f16, &mut scratch)
+            .unwrap();
+        kv_q8
+            .compute_gqa_attention(0, 3, &q, n_heads, &mut out_q8, &mut scratch)
+            .unwrap();
+
+        for i in 0..out_f32.len() {
+            assert!(
+                (out_f32[i] - out_f16[i]).abs() < 5e-3,
+                "F16 KV mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_f16[i]
+            );
+            assert!(
+                (out_f32[i] - out_q8[i]).abs() < 2e-2,
+                "Q8_0 KV mismatch at {i}: {} vs {}",
+                out_f32[i],
+                out_q8[i]
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_matvec_matches_single_threaded_bit_for_bit() {
+        let rows = 128;
+        let cols = 256;
+        let weights_f32 = deterministic_f32_matrix(rows, cols, 42);
+        let mut q4_bytes = vec![0u8; rows * row_byte_size(GgmlType::Q4_0, cols).unwrap()];
+        let row_stride = row_byte_size(GgmlType::Q4_0, cols).unwrap();
+        for r in 0..rows {
+            quantize_f32_to_q4_0(
+                &weights_f32[r * cols..(r + 1) * cols],
+                &mut q4_bytes[r * row_stride..(r + 1) * row_stride],
+            )
+            .unwrap();
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.05).sin()).collect();
+
+        let single = ComputeEngine::new(ComputeConfig {
+            num_threads: 1,
+            parallel_min_ops: 1,
+        });
+        let multi = ComputeEngine::new(ComputeConfig {
+            num_threads: 4,
+            parallel_min_ops: 1,
+        });
+
+        let mut out_single = vec![0.0f32; rows];
+        let mut out_multi = vec![0.0f32; rows];
+
+        single
+            .matvec(&q4_bytes, GgmlType::Q4_0, rows, cols, &x, &mut out_single)
+            .unwrap();
+        multi
+            .matvec(&q4_bytes, GgmlType::Q4_0, rows, cols, &x, &mut out_multi)
+            .unwrap();
+
+        assert_eq!(out_single, out_multi);
+        assert_eq!(multi.telemetry().matvec_calls, 1);
+        assert_eq!(multi.telemetry().total_flops, (rows * cols * 2) as u64);
+    }
+
+    #[test]
+    fn end_to_end_dense_transformer_streams_quantized_layers_and_produces_logits() {
+        let hidden = 32usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = hidden / n_heads; // 8
+        let kv_dim = n_kv_heads * head_dim; // 16
+        let ffn_dim = 64usize;
+        let vocab_size = 16usize;
+        let n_layers = 2u32;
+
+        let quant_mat_q8 = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let f = deterministic_f32_matrix(rows, cols, seed);
+            let stride = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                quantize_f32_to_q8_0(
+                    &f[r * cols..(r + 1) * cols],
+                    &mut out[r * stride..(r + 1) * stride],
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let quant_mat_q4 = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let f = deterministic_f32_matrix(rows, cols, seed);
+            let stride = row_byte_size(GgmlType::Q4_0, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                quantize_f32_to_q4_0(
+                    &f[r * cols..(r + 1) * cols],
+                    &mut out[r * stride..(r + 1) * stride],
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let norm_ones = f32_slice_to_bytes(&vec![1.0f32; hidden]);
+        let mut owned_tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+
+        owned_tensors.push((
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            quant_mat_q8(vocab_size, hidden, 1),
+        ));
+
+        for l in 0..n_layers {
+            let base = (l + 1) * 100;
+            owned_tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                norm_ones.clone(),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![hidden as u64, hidden as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(hidden, hidden, base + 1),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(kv_dim, hidden, base + 2),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(kv_dim, hidden, base + 3),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![hidden as u64, hidden as u64],
+                GgmlType::Q8_0,
+                quant_mat_q8(hidden, hidden, base + 4),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                norm_ones.clone(),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden as u64, ffn_dim as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(ffn_dim, hidden, base + 5),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden as u64, ffn_dim as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(ffn_dim, hidden, base + 6),
+            ));
+            owned_tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![ffn_dim as u64, hidden as u64],
+                GgmlType::Q4_0,
+                quant_mat_q4(hidden, ffn_dim, base + 7),
+            ));
+        }
+
+        owned_tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            norm_ones.clone(),
+        ));
+        owned_tensors.push((
+            "output.weight".to_owned(),
+            vec![hidden as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            quant_mat_q8(vocab_size, hidden, 999),
+        ));
+
+        let tensor_refs: Vec<(&str, &[u64], GgmlType, Vec<u8>)> = owned_tensors
+            .iter()
+            .map(|(n, d, t, b)| (n.as_str(), d.as_slice(), *t, b.clone()))
+            .collect();
+
+        let bytes = build_gguf_bytes(
+            "llama",
+            &[
+                ("llama.block_count", n_layers),
+                ("llama.embedding_length", hidden as u32),
+                ("llama.attention.head_count", n_heads as u32),
+                ("llama.attention.head_count_kv", n_kv_heads as u32),
+                ("llama.feed_forward_length", ffn_dim as u32),
+                ("llama.context_length", 16),
+            ],
+            &[
+                ("llama.rope.freq_base", 10_000.0),
+                ("llama.attention.layer_norm_rms_epsilon", 1e-5),
+            ],
+            &tensor_refs,
+        );
+
+        let path = temp_gguf_path("dense_e2e");
+        fs::write(&path, &bytes).unwrap();
+
+        let index = GgufIndex::from_file(&path, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+
+        let mut prefetcher = LayerPrefetcher::open(
+            &path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 2,
+                io_workers: 2,
+                evict_os_page_cache: false,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+
+        let engine = ComputeEngine::new(ComputeConfig::default());
+        let mut kv_cache = KvCache::new(KvCacheConfig {
+            n_layers: n_layers as usize,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 16,
+            precision: KvCachePrecision::F16,
+        })
+        .unwrap();
+        let mut scratch = TransformerScratch::for_arch(&layout.arch, 16);
+
+        let embd_bytes = &owned_tensors[0].3;
+        let out_norm_bytes = &owned_tensors[owned_tensors.len() - 2].3;
+        let lm_head_bytes = &owned_tensors[owned_tensors.len() - 1].3;
+
+        let mut logits = vec![0.0f32; vocab_size];
+        for (pos, &token_id) in [3usize, 7, 11].iter().enumerate() {
+            let mut hidden_vec = vec![0.0f32; hidden];
+            dequantize_embedding_row(embd_bytes, GgmlType::Q8_0, hidden, token_id, &mut hidden_vec)
+                .unwrap();
+
+            prefetcher.prefetch_layer(0).unwrap();
+            for l in 0..n_layers {
+                let loaded = prefetcher.take_layer(l).unwrap();
+                if l + 1 < n_layers {
+                    let _ = prefetcher.prefetch_layer(l + 1).unwrap();
+                }
+                let report = forward_layer(
+                    &engine,
+                    &index,
+                    &layout.arch,
+                    &loaded,
+                    pos,
+                    &mut hidden_vec,
+                    &mut kv_cache,
+                    None,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert!(!report.used_moe);
+                prefetcher.release_layer(loaded, false).unwrap();
+            }
+
+            forward_lm_head(
+                &engine,
+                &hidden_vec,
+                out_norm_bytes,
+                GgmlType::F32,
+                lm_head_bytes,
+                GgmlType::Q8_0,
+                vocab_size,
+                1e-5,
+                &mut scratch,
+                &mut logits,
+            )
+            .unwrap();
+
+            assert!(logits.iter().all(|v| v.is_finite()));
+            assert!(logits.iter().any(|&v| v.abs() > 1e-6));
+        }
+
+        assert_eq!(kv_cache.seq_len(), 3);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn end_to_end_moe_transformer_routes_top_k_and_reuses_lru_expert_cache() {
+        let hidden = 32usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = hidden / n_heads;
+        let kv_dim = n_kv_heads * head_dim;
+        let ffn_dim = 32usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+
+        let quant_mat_q8 = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let f = deterministic_f32_matrix(rows, cols, seed);
+            let stride = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                quantize_f32_to_q8_0(
+                    &f[r * cols..(r + 1) * cols],
+                    &mut out[r * stride..(r + 1) * stride],
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        // Construct stacked 3D expert tensors `[in, out, n_experts]` in Q8_0.
+        let mut gate_exps = Vec::new();
+        let mut up_exps = Vec::new();
+        let mut down_exps = Vec::new();
+        for e in 0..n_experts {
+            gate_exps.extend_from_slice(&quant_mat_q8(ffn_dim, hidden, 500 + e as u32));
+            up_exps.extend_from_slice(&quant_mat_q8(ffn_dim, hidden, 600 + e as u32));
+            down_exps.extend_from_slice(&quant_mat_q8(hidden, ffn_dim, 700 + e as u32));
+        }
+
+        // Router matrix `[hidden, n_experts]` in F32 biased strongly toward experts 1 and 3.
+        let mut router = vec![0.0f32; n_experts * hidden];
+        for c in 0..hidden {
+            router[c] = -1.0; // expert 0
+            router[hidden + c] = 3.0; // expert 1
+            router[2 * hidden + c] = -0.5; // expert 2
+            router[3 * hidden + c] = 2.0; // expert 3
+        }
+
+        let norm_ones = f32_slice_to_bytes(&vec![1.0f32; hidden]);
+        let tensors: Vec<(&str, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+            ("blk.0.attn_norm.weight", vec![hidden as u64], GgmlType::F32, norm_ones.clone()),
+            ("blk.0.attn_q.weight", vec![hidden as u64, hidden as u64], GgmlType::Q8_0, quant_mat_q8(hidden, hidden, 10)),
+            ("blk.0.attn_k.weight", vec![hidden as u64, kv_dim as u64], GgmlType::Q8_0, quant_mat_q8(kv_dim, hidden, 11)),
+            ("blk.0.attn_v.weight", vec![hidden as u64, kv_dim as u64], GgmlType::Q8_0, quant_mat_q8(kv_dim, hidden, 12)),
+            ("blk.0.attn_output.weight", vec![hidden as u64, hidden as u64], GgmlType::Q8_0, quant_mat_q8(hidden, hidden, 13)),
+            ("blk.0.ffn_norm.weight", vec![hidden as u64], GgmlType::F32, norm_ones),
+            ("blk.0.ffn_gate_inp.weight", vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_slice_to_bytes(&router)),
+            ("blk.0.ffn_gate_exps.weight", vec![hidden as u64, ffn_dim as u64, n_experts as u64], GgmlType::Q8_0, gate_exps),
+            ("blk.0.ffn_up_exps.weight", vec![hidden as u64, ffn_dim as u64, n_experts as u64], GgmlType::Q8_0, up_exps),
+            ("blk.0.ffn_down_exps.weight", vec![ffn_dim as u64, hidden as u64, n_experts as u64], GgmlType::Q8_0, down_exps),
+        ];
+
+        let tensor_refs: Vec<(&str, &[u64], GgmlType, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, d, t, b)| (*n, d.as_slice(), *t, b.clone()))
+            .collect();
+
+        let bytes = build_gguf_bytes(
+            "qwen2moe",
+            &[
+                ("qwen2moe.block_count", 1),
+                ("qwen2moe.embedding_length", hidden as u32),
+                ("qwen2moe.attention.head_count", n_heads as u32),
+                ("qwen2moe.attention.head_count_kv", n_kv_heads as u32),
+                ("qwen2moe.feed_forward_length", ffn_dim as u32),
+                ("qwen2moe.expert_count", n_experts as u32),
+                ("qwen2moe.expert_used_count", top_k as u32),
+            ],
+            &[("qwen2moe.rope.freq_base", 1_000_000.0)],
+            &tensor_refs,
+        );
+
+        let path = temp_gguf_path("moe_e2e");
+        fs::write(&path, &bytes).unwrap();
+
+        let index = Arc::new(GgufIndex::from_file(&path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        // Stream ONLY attention + norms + router into the ring buffer; experts come from MoeExpertStore!
+        let mut prefetcher = LayerPrefetcher::open(
+            &path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 1,
+                io_workers: 1,
+                read_filter: LayerReadFilter::NonExpertOnly,
+                evict_os_page_cache: false,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut moe_store = MoeExpertStore::open(
+            &path,
+            Arc::clone(&index),
+            Arc::clone(&layout),
+            1024 * 1024, // 1 MiB RAM LRU cache (easily holds active experts)
+        )
+        .unwrap();
+
+        let engine = ComputeEngine::new(ComputeConfig::default());
+        let mut kv_cache = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 8,
+            precision: KvCachePrecision::F32,
+        })
+        .unwrap();
+        let mut scratch = TransformerScratch::for_arch(&layout.arch, 8);
+
+        // Positive hidden vector so router picks experts 1 and 3 deterministically.
+        let mut h0 = vec![0.5f32; hidden];
+        let loaded = prefetcher.take_layer(0).unwrap();
+        let r0 = forward_layer(
+            &engine,
+            &index,
+            &layout.arch,
+            &loaded,
+            0,
+            &mut h0,
+            &mut kv_cache,
+            Some(&mut moe_store),
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(r0.used_moe);
+        assert_eq!(r0.selected_experts.len(), 2);
+        assert_eq!(r0.selected_experts[0].expert_id, 1);
+        assert_eq!(r0.selected_experts[1].expert_id, 3);
+        let w_sum: f32 = r0.selected_experts.iter().map(|e| e.weight).sum();
+        assert!((w_sum - 1.0).abs() < 1e-5);
+        assert_eq!(r0.moe_cache_misses, 2);
+        assert_eq!(r0.moe_cache_hits, 0);
+        assert_eq!(moe_store.io_stats().disk_reads, 2);
+
+        // Second token with same positive polarity -> hits RAM LRU cache with ZERO extra disk reads!
+        let mut h1 = vec![0.6f32; hidden];
+        let r1 = forward_layer(
+            &engine,
+            &index,
+            &layout.arch,
+            &loaded,
+            1,
+            &mut h1,
+            &mut kv_cache,
+            Some(&mut moe_store),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(r1.moe_cache_hits, 2);
+        assert_eq!(r1.moe_cache_misses, 0);
+        assert_eq!(moe_store.io_stats().disk_reads, 2);
+        assert!(h1.iter().all(|v| v.is_finite()));
+
+        prefetcher.release_layer(loaded, false).unwrap();
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wgsl_kernel_catalog_contains_core_transformer_shaders() {
+        assert_eq!(WGSL_KERNEL_CATALOG.len(), 5);
+        for spec in WGSL_KERNEL_CATALOG {
+            assert!(!spec.source.trim().is_empty());
+            assert!(spec.source.contains("@compute"));
+            assert!(spec.source.contains(spec.entry_point));
+        }
+    }
+}

@@ -3,6 +3,10 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cipanion_compute::{
+    ComputeConfig, ComputeEngine, GgmlType, WGSL_KERNEL_CATALOG, f32_to_f16, quantize_f32_to_q4_0,
+    quantize_f32_to_q8_0, row_byte_size,
+};
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
@@ -46,6 +50,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("bench-compute") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_bench_compute(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         _ => {
             println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
             println!("Usage:");
@@ -55,6 +66,8 @@ fn main() {
             println!("                                                    Compute 3-tier VRAM/RAM/NVMe execution plan");
             println!("  cipanion bench-io <model.gguf> [--passes N] [--ring-slots N] [--workers N] [--compute-ms N]");
             println!("                                                    Benchmark async NVMe layer prefetch streaming");
+            println!("  cipanion bench-compute [--rows N] [--cols N] [--iters N] [--threads N]");
+            println!("                                                    Benchmark quantized CPU SIMD matvec kernels");
         }
     }
 }
@@ -322,5 +335,142 @@ fn cmd_bench_io(path: &str, flags: &[String]) -> cipanion_io_streamer::Result<()
         "BufferPool : {} heap alloc(s) | {} reuse(s) (64-byte aligned)",
         telem.pool_stats.heap_allocations, telem.pool_stats.buffer_reuses
     );
+    Ok(())
+}
+
+fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
+    let mut rows = 2048usize;
+    let mut cols = 2048usize;
+    let mut iters = 10usize;
+    let mut threads = 0usize;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--rows" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rows = val.max(256);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--cols" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    cols = val.max(256).next_multiple_of(256);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--iters" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    iters = val.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let engine = ComputeEngine::new(ComputeConfig {
+        num_threads: threads,
+        ..ComputeConfig::default()
+    });
+
+    println!(
+        "Cipanion Compute Benchmark | SIMD: {} | Threads: {} | WGSL Kernels: {}",
+        engine.simd_isa(),
+        engine.num_threads(),
+        WGSL_KERNEL_CATALOG.len()
+    );
+    println!("Matrix     : {rows} x {cols} | {iters} iteration(s) per quantization");
+
+    let x: Vec<f32> = (0..cols).map(|k| ((k as f32) * 0.013).sin()).collect();
+    let sample_row: Vec<f32> = (0..cols).map(|k| ((k as f32) * 0.017).cos()).collect();
+    let mut out = vec![0.0f32; rows];
+
+    let formats = [
+        GgmlType::Q4_0,
+        GgmlType::Q8_0,
+        GgmlType::Q4_K,
+        GgmlType::Q6_K,
+        GgmlType::F32,
+    ];
+
+    for ty in formats {
+        let stride = row_byte_size(ty, cols)?;
+        let mut row_buf = vec![0u8; stride];
+        match ty {
+            GgmlType::Q4_0 => quantize_f32_to_q4_0(&sample_row, &mut row_buf)?,
+            GgmlType::Q8_0 => quantize_f32_to_q8_0(&sample_row, &mut row_buf)?,
+            GgmlType::F32 => {
+                for (&v, chunk) in sample_row.iter().zip(row_buf.chunks_exact_mut(4)) {
+                    chunk.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            GgmlType::Q4_K => {
+                let d = f32_to_f16(0.02).to_le_bytes();
+                let dmin = f32_to_f16(0.01).to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(144) {
+                    blk[0..2].copy_from_slice(&d);
+                    blk[2..4].copy_from_slice(&dmin);
+                    for (idx, b) in blk[4..].iter_mut().enumerate() {
+                        *b = ((idx * 31 + 7) & 0x3F) as u8;
+                    }
+                }
+            }
+            GgmlType::Q6_K => {
+                let d = f32_to_f16(0.02).to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(210) {
+                    for (idx, b) in blk[..208].iter_mut().enumerate() {
+                        *b = ((idx * 29 + 11) & 0x3F) as u8;
+                    }
+                    blk[208..210].copy_from_slice(&d);
+                }
+            }
+            _ => {
+                for (idx, b) in row_buf.iter_mut().enumerate() {
+                    *b = ((idx * 31 + 7) & 0x7F) as u8;
+                }
+            }
+        }
+
+        let mut weights = Vec::with_capacity(rows * stride);
+        for _ in 0..rows {
+            weights.extend_from_slice(&row_buf);
+        }
+
+        // Warmup
+        engine.matvec(&weights, ty, rows, cols, &x, &mut out)?;
+
+        let start = Instant::now();
+        for _ in 0..iters {
+            engine.matvec(&weights, ty, rows, cols, &x, &mut out)?;
+        }
+        let elapsed = start.elapsed();
+        let secs = elapsed.as_secs_f64().max(1e-9);
+        let bytes_moved = (weights.len() as f64) * (iters as f64);
+        let gbps = (bytes_moved / GIB) / secs;
+        let gflops = (2.0 * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs;
+        let ms_per_op = (secs * 1000.0) / (iters as f64);
+
+        println!(
+            "  {:<5} : {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s (checksum={:.3})",
+            ty.as_str(),
+            ms_per_op,
+            gbps,
+            gflops,
+            out[0]
+        );
+    }
+
     Ok(())
 }
