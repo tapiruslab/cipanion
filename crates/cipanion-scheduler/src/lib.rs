@@ -55,6 +55,7 @@ mod tests {
                 expert_used_count: None,
                 rope_freq_base: Some(500_000.0),
                 rms_norm_eps: Some(1e-5),
+                ..ModelArchMeta::default()
             },
             global_tensor_indices: Vec::new(),
             layers,
@@ -101,6 +102,7 @@ mod tests {
                 expert_used_count: Some(2),
                 rope_freq_base: Some(1_000_000.0),
                 rms_norm_eps: Some(1e-5),
+                ..ModelArchMeta::default()
             },
             global_tensor_indices: Vec::new(),
             layers,

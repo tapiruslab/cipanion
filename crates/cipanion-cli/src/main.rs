@@ -62,6 +62,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("bench-model") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_bench_model(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("run") => {
             let Some(path) = args.next() else {
                 eprintln!("Usage: cipanion run <model.gguf> --prompt \"...\" [--system \"...\"] [--max-tokens N] [--temp F] [--top-k N] [--top-p F] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N] [--seed N]");
@@ -105,7 +112,9 @@ fn main() {
             println!("  cipanion bench-io <model.gguf> [--passes N] [--ring-slots N] [--workers N] [--compute-ms N]");
             println!("                                                    Benchmark async NVMe layer prefetch streaming");
             println!("  cipanion bench-compute [--rows N] [--cols N] [--iters N] [--threads N]");
-            println!("                                                    Benchmark quantized CPU SIMD matvec kernels");
+            println!("                                                    Benchmark quantized CPU SIMD matvec & matmul kernels");
+            println!("  cipanion bench-model [<model.gguf> | --synthetic dense|moe] [--prompt-tokens N] [--gen-tokens N]");
+            println!("                                                    Benchmark end-to-end batched prefill, decode & KV reuse");
             println!("  cipanion run <model.gguf> --prompt \"...\" [options]");
             println!("                                                    Run end-to-end streaming LLM text generation");
             println!("  cipanion chat <model.gguf> [--system \"...\"] [options]");
@@ -444,8 +453,13 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
     let formats = [
         GgmlType::Q4_0,
         GgmlType::Q8_0,
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
         GgmlType::Q4_K,
         GgmlType::Q6_K,
+        GgmlType::Q8_K,
+        GgmlType::IQ4_NL,
+        GgmlType::MXFP4,
         GgmlType::F32,
     ];
 
@@ -458,6 +472,26 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
             GgmlType::F32 => {
                 for (&v, chunk) in sample_row.iter().zip(row_buf.chunks_exact_mut(4)) {
                     chunk.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            GgmlType::Q2_K => {
+                let d = f32_to_f16(0.02).to_le_bytes();
+                let dmin = f32_to_f16(0.01).to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(84) {
+                    for (idx, b) in blk[..80].iter_mut().enumerate() {
+                        *b = ((idx * 23 + 5) & 0x3F) as u8;
+                    }
+                    blk[80..82].copy_from_slice(&d);
+                    blk[82..84].copy_from_slice(&dmin);
+                }
+            }
+            GgmlType::Q3_K => {
+                let d = f32_to_f16(0.02).to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(110) {
+                    for (idx, b) in blk[..108].iter_mut().enumerate() {
+                        *b = ((idx * 29 + 9) & 0x3F) as u8;
+                    }
+                    blk[108..110].copy_from_slice(&d);
                 }
             }
             GgmlType::Q4_K => {
@@ -478,6 +512,32 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
                         *b = ((idx * 29 + 11) & 0x3F) as u8;
                     }
                     blk[208..210].copy_from_slice(&d);
+                }
+            }
+            GgmlType::Q8_K => {
+                let d = 0.02f32.to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(292) {
+                    blk[0..4].copy_from_slice(&d);
+                    for (idx, b) in blk[4..260].iter_mut().enumerate() {
+                        *b = (((idx * 17 + 5) % 90) as i8 - 45) as u8;
+                    }
+                }
+            }
+            GgmlType::IQ4_NL => {
+                let d = f32_to_f16(0.015).to_le_bytes();
+                for blk in row_buf.chunks_exact_mut(18) {
+                    blk[0..2].copy_from_slice(&d);
+                    for (idx, b) in blk[2..18].iter_mut().enumerate() {
+                        *b = ((idx * 19 + 7) & 0xFF) as u8;
+                    }
+                }
+            }
+            GgmlType::MXFP4 => {
+                for blk in row_buf.chunks_exact_mut(17) {
+                    blk[0] = 124; // 2^-3 scale in E8M0
+                    for (idx, b) in blk[1..17].iter_mut().enumerate() {
+                        *b = ((idx * 13 + 3) & 0xFF) as u8;
+                    }
                 }
             }
             _ => {
@@ -507,7 +567,7 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         let ms_per_op = (secs * 1000.0) / (iters as f64);
 
         println!(
-            "  {:<5} : {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s (checksum={:.3})",
+            "  {:<6} : {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s (checksum={:.3})",
             ty.as_str(),
             ms_per_op,
             gbps,
@@ -516,6 +576,427 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         );
     }
 
+    // Batched Prefill GEMM (`matmul`) benchmark with batch_size=16 on Q8_0.
+    let batch_size = 16usize;
+    let q8_stride = row_byte_size(GgmlType::Q8_0, cols)?;
+    let mut q8_row = vec![0u8; q8_stride];
+    quantize_f32_to_q8_0(&sample_row, &mut q8_row)?;
+    let mut q8_weights = Vec::with_capacity(rows * q8_stride);
+    for _ in 0..rows {
+        q8_weights.extend_from_slice(&q8_row);
+    }
+    let mut x_batch = Vec::with_capacity(batch_size * cols);
+    for _ in 0..batch_size {
+        x_batch.extend_from_slice(&x);
+    }
+    let mut out_batch = vec![0.0f32; batch_size * rows];
+    engine.matmul(
+        &q8_weights,
+        GgmlType::Q8_0,
+        rows,
+        cols,
+        &x_batch,
+        batch_size,
+        &mut out_batch,
+    )?;
+    let start = Instant::now();
+    for _ in 0..iters {
+        engine.matmul(
+            &q8_weights,
+            GgmlType::Q8_0,
+            rows,
+            cols,
+            &x_batch,
+            batch_size,
+            &mut out_batch,
+        )?;
+    }
+    let elapsed = start.elapsed();
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let gflops =
+        (2.0 * (batch_size as f64) * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs;
+    let ms_per_batch = (secs * 1000.0) / (iters as f64);
+    println!(
+        "  Q8_0x{batch_size:<2}: {:6.2} ms/batch ({:.2} ms/tok) | {:6.2} GFLOP/s batched prefill GEMM",
+        ms_per_batch,
+        ms_per_batch / (batch_size as f64),
+        gflops
+    );
+
+    Ok(())
+}
+
+fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut model_path: Option<String> = None;
+    let mut synthetic_kind = "dense".to_owned();
+    let mut prompt_tokens = 16usize;
+    let mut gen_tokens = 8usize;
+    let mut rt_cfg = RuntimeConfig::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--synthetic" => {
+                if let Some(val) = flags.get(i + 1) {
+                    synthetic_kind = val.to_ascii_lowercase();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--prompt-tokens" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    prompt_tokens = val.max(2);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--gen-tokens" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    gen_tokens = val.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.num_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ring-slots" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.ring_slots = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-prec" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
+                    rt_cfg.kv_precision = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            arg if !arg.starts_with("--") && model_path.is_none() => {
+                model_path = Some(arg.to_owned());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut temp_file: Option<std::path::PathBuf> = None;
+    let target_path = if let Some(p) = model_path {
+        std::path::PathBuf::from(p)
+    } else {
+        let is_moe = synthetic_kind == "moe";
+        let path = std::env::temp_dir().join(format!(
+            "cipanion_bench_synthetic_{}_{}.gguf",
+            synthetic_kind,
+            std::process::id()
+        ));
+        write_bench_synthetic_gguf(&path, is_moe)?;
+        temp_file = Some(path.clone());
+        path
+    };
+
+    let open_start = Instant::now();
+    let mut runtime = CipanionRuntime::open(&target_path, rt_cfg)?;
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Cipanion End-to-End Model Benchmark | {} ({})",
+        runtime.model_id(),
+        runtime.arch().architecture
+    );
+    println!(
+        "  Startup    : {:.2} ms | Strategy: {} | SIMD: {} ({} threads) | Mode: {}",
+        open_ms,
+        runtime.execution_plan().strategy,
+        runtime.compute_engine().simd_isa(),
+        runtime.compute_engine().num_threads(),
+        if runtime.keep_layers_warm() {
+            "resident-warm"
+        } else {
+            "nvme-streaming"
+        }
+    );
+
+    let vocab_limit = runtime.tokenizer().vocab_size().max(4) as u32;
+    let prompt_seq_1: Vec<u32> = (0..prompt_tokens)
+        .map(|idx| 3 + ((idx as u32) % (vocab_limit - 3)))
+        .collect();
+    let mut prompt_seq_2 = prompt_seq_1.clone();
+    prompt_seq_2.push(3);
+    prompt_seq_2.push(4.min(vocab_limit - 1));
+
+    let params = GenerationParams {
+        max_tokens: gen_tokens,
+        sampling: SamplingParams::greedy(),
+        stop_sequences: Vec::new(),
+        add_bos: Some(false),
+    };
+
+    // Turn 1: Cold Batched Prompt Prefill + Autoregressive Decode
+    let stats1 = runtime.generate_from_tokens(&prompt_seq_1, &params, |_| true)?;
+    println!(
+        "  Turn 1 (Cold Batched Prefill) : prompt={} tok @ {:7.1} tok/s (TTFT={:.2} ms) | decode={} tok @ {:6.2} tok/s | NVMe={:.2} MiB | MoE hits={}/{}",
+        stats1.prompt_tokens,
+        stats1.prefill_tok_per_sec(),
+        stats1.prefill_duration.as_secs_f64() * 1000.0,
+        stats1.generated_tokens,
+        stats1.decode_tok_per_sec(),
+        stats1.nvme_bytes_read as f64 / MIB,
+        stats1.moe_cache_hits,
+        stats1.moe_cache_hits + stats1.moe_cache_misses
+    );
+
+    // Turn 2: Warm Prefix KV-Cache Reuse + Follow-up Decode
+    let stats2 = runtime.generate_from_tokens(&prompt_seq_2, &params, |_| true)?;
+    println!(
+        "  Turn 2 (Warm Prefix KV-Cache) : prompt={} tok (cached={} tok | {:.2} ms) | decode={} tok @ {:6.2} tok/s | NVMe={:.2} MiB | MoE hits={}/{}",
+        stats2.prompt_tokens,
+        stats2.prefix_cache_tokens,
+        stats2.prefill_duration.as_secs_f64() * 1000.0,
+        stats2.generated_tokens,
+        stats2.decode_tok_per_sec(),
+        stats2.nvme_bytes_read as f64 / MIB,
+        stats2.moe_cache_hits,
+        stats2.moe_cache_hits + stats2.moe_cache_misses
+    );
+
+    if let Some(tmp) = temp_file {
+        let _ = std::fs::remove_file(tmp);
+    }
+    Ok(())
+}
+
+fn write_bench_synthetic_gguf(
+    path: &std::path::Path,
+    is_moe: bool,
+) -> cipanion_runtime::Result<()> {
+    let hidden = 256usize;
+    let ffn = 512usize;
+    let n_heads = 8u32;
+    let n_kv_heads = 4u32;
+    let kv_dim = (hidden / n_heads as usize) * n_kv_heads as usize;
+    let n_layers = 4usize;
+    let vocab_size = 32usize;
+
+    let q8_mat = |rows: usize, cols: usize, seed: f32| -> Vec<u8> {
+        let row_bytes = (cols / 32) * 34;
+        let mut out = vec![0u8; rows * row_bytes];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = (((r * 19 + c * 7) as f32) * 0.05 + seed).sin() * 0.25;
+            }
+            quantize_f32_to_q8_0(&row, &mut out[r * row_bytes..(r + 1) * row_bytes])
+                .expect("valid Q8_0 row");
+        }
+        out
+    };
+    let q4_mat = |rows: usize, cols: usize, seed: f32| -> Vec<u8> {
+        let row_bytes = (cols / 32) * 18;
+        let mut out = vec![0u8; rows * row_bytes];
+        let mut row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = (((r * 13 + c * 5) as f32) * 0.04 + seed).cos() * 0.25;
+            }
+            quantize_f32_to_q4_0(&row, &mut out[r * row_bytes..(r + 1) * row_bytes])
+                .expect("valid Q4_0 row");
+        }
+        out
+    };
+    let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    let ones = f32_bytes(&vec![1.0f32; hidden]);
+    let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+    tensors.push((
+        "token_embd.weight".to_owned(),
+        vec![hidden as u64, vocab_size as u64],
+        GgmlType::Q8_0,
+        q8_mat(vocab_size, hidden, 0.1),
+    ));
+
+    for l in 0..n_layers {
+        let s = (l + 1) as f32 * 0.25;
+        tensors.push((
+            format!("blk.{l}.attn_norm.weight"),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_q.weight"),
+            vec![hidden as u64, hidden as u64],
+            GgmlType::Q4_0,
+            q4_mat(hidden, hidden, s),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k.weight"),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::Q8_0,
+            q8_mat(kv_dim, hidden, s + 0.1),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_v.weight"),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::Q8_0,
+            q8_mat(kv_dim, hidden, s + 0.2),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_output.weight"),
+            vec![hidden as u64, hidden as u64],
+            GgmlType::Q4_0,
+            q4_mat(hidden, hidden, s + 0.3),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_norm.weight"),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones.clone(),
+        ));
+        if is_moe {
+            let n_experts = 4usize;
+            tensors.push((
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_bytes(
+                    &(0..n_experts * hidden)
+                        .map(|i| ((i as f32) * 0.13).sin())
+                        .collect::<Vec<_>>(),
+                ),
+            ));
+            let mut gate_exps = Vec::new();
+            let mut up_exps = Vec::new();
+            let mut down_exps = Vec::new();
+            for e in 0..n_experts {
+                let es = s + (e as f32) * 0.17;
+                gate_exps.extend_from_slice(&q4_mat(ffn, hidden, es));
+                up_exps.extend_from_slice(&q4_mat(ffn, hidden, es + 0.05));
+                down_exps.extend_from_slice(&q4_mat(hidden, ffn, es + 0.09));
+            }
+            tensors.push((
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::Q4_0,
+                gate_exps,
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::Q4_0,
+                up_exps,
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![ffn as u64, hidden as u64, n_experts as u64],
+                GgmlType::Q4_0,
+                down_exps,
+            ));
+        } else {
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::Q4_0,
+                q4_mat(ffn, hidden, s + 0.4),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::Q4_0,
+                q4_mat(ffn, hidden, s + 0.5),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![ffn as u64, hidden as u64],
+                GgmlType::Q4_0,
+                q4_mat(hidden, ffn, s + 0.6),
+            ));
+        }
+    }
+    tensors.push((
+        "output_norm.weight".to_owned(),
+        vec![hidden as u64],
+        GgmlType::F32,
+        ones,
+    ));
+
+    let write_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let write_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        write_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(buf, v);
+    };
+    let write_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        write_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    let kv_count: u64 = if is_moe { 10 } else { 8 };
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&kv_count.to_le_bytes());
+
+    write_kv_str(&mut buf, "general.architecture", "llama");
+    write_kv_str(
+        &mut buf,
+        "general.name",
+        if is_moe {
+            "Cipanion-Bench-MoE-4x256"
+        } else {
+            "Cipanion-Bench-Dense-256"
+        },
+    );
+    write_kv_u32(&mut buf, "llama.block_count", n_layers as u32);
+    write_kv_u32(&mut buf, "llama.context_length", 256);
+    write_kv_u32(&mut buf, "llama.embedding_length", hidden as u32);
+    write_kv_u32(&mut buf, "llama.attention.head_count", n_heads);
+    write_kv_u32(&mut buf, "llama.attention.head_count_kv", n_kv_heads);
+    write_kv_u32(&mut buf, "llama.feed_forward_length", ffn as u32);
+    if is_moe {
+        write_kv_u32(&mut buf, "llama.expert_count", 4);
+        write_kv_u32(&mut buf, "llama.expert_used_count", 2);
+    }
+
+    let alignment = 32usize;
+    let mut data_section = Vec::new();
+    let mut rel_offsets = Vec::with_capacity(tensors.len());
+    for (_, _, _, payload) in &tensors {
+        let aligned = data_section.len().next_multiple_of(alignment);
+        data_section.resize(aligned, 0);
+        rel_offsets.push(data_section.len() as u64);
+        data_section.extend_from_slice(payload);
+    }
+    for ((name, dims, ty, _), rel_off) in tensors.iter().zip(rel_offsets.iter()) {
+        write_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&(*ty as u32).to_le_bytes());
+        buf.extend_from_slice(&rel_off.to_le_bytes());
+    }
+    let aligned_hdr = buf.len().next_multiple_of(alignment);
+    buf.resize(aligned_hdr, 0);
+    buf.extend_from_slice(&data_section);
+    std::fs::write(path, &buf)?;
     Ok(())
 }
 

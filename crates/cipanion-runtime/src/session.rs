@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, GgmlType, KvCache, KvCacheConfig, KvCachePrecision,
-    TransformerScratch, dequantize_embedding_row, forward_layer, forward_lm_head,
+    TransformerScratch, dequantize_embedding_row, forward_layer, forward_layer_batch,
+    forward_lm_head_with_softcap,
 };
 use cipanion_core::{GgufIndex, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo};
 use cipanion_io_streamer::{
@@ -444,7 +445,7 @@ impl CipanionRuntime {
         }
 
         if compute_logits {
-            forward_lm_head(
+            forward_lm_head_with_softcap(
                 &self.engine,
                 &self.hidden,
                 &self.globals.output_norm_bytes,
@@ -453,6 +454,7 @@ impl CipanionRuntime {
                 self.globals.output_type,
                 self.globals.vocab_size,
                 eps,
+                arch.final_logit_softcapping,
                 &mut self.scratch,
                 &mut self.logits,
             )?;
@@ -460,6 +462,104 @@ impl CipanionRuntime {
 
         if pos == self.cached_tokens.len() {
             self.cached_tokens.push(token_id);
+        }
+
+        Ok(())
+    }
+
+    /// Executes a Layer-Major Batched Prefill pass for `tokens` at sequence positions
+    /// `start_pos..start_pos + tokens.len()`.
+    ///
+    /// Streams each Transformer layer from NVMe/RAM **once** across the entire token batch and
+    /// uses [`ComputeEngine::matmul`] to amortize weight memory bandwidth and thread syncs.
+    pub fn forward_tokens_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() == 1 {
+            return self.forward_token(tokens[0], start_pos, compute_last_logits);
+        }
+
+        if start_pos < self.cached_tokens.len() {
+            self.cached_tokens.truncate(start_pos);
+            self.kv_cache.truncate(start_pos);
+        }
+
+        let batch_size = tokens.len();
+        let hidden_dim = self.globals.hidden_dim;
+        let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
+
+        for (b, &token_id) in tokens.iter().enumerate() {
+            let clamped_id = if (token_id as usize) < self.globals.vocab_size {
+                token_id as usize
+            } else {
+                0
+            };
+            dequantize_embedding_row(
+                &self.globals.token_embd_bytes,
+                self.globals.token_embd_type,
+                hidden_dim,
+                clamped_id,
+                &mut hidden_batch[b * hidden_dim..(b + 1) * hidden_dim],
+            )?;
+        }
+
+        if let Some(&first_layer) = self.layer_ids.first() {
+            let _ = self.prefetcher.prefetch_layer(first_layer)?;
+        }
+
+        let arch = &self.layout.arch;
+        let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+
+        for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+            let loaded = self.prefetcher.take_layer(layer_id)?;
+            if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                let _ = self.prefetcher.prefetch_layer(next_id)?;
+            }
+
+            let res = forward_layer_batch(
+                &self.engine,
+                &self.index,
+                arch,
+                &loaded,
+                start_pos,
+                batch_size,
+                &mut hidden_batch,
+                &mut self.kv_cache,
+                self.moe_store.as_mut(),
+                &mut self.scratch,
+            );
+            let release_res = self.prefetcher.release_layer(loaded, self.keep_layers_warm);
+            res?;
+            release_res?;
+        }
+
+        let last_hidden = &hidden_batch[(batch_size - 1) * hidden_dim..batch_size * hidden_dim];
+        self.hidden.copy_from_slice(last_hidden);
+
+        if compute_last_logits {
+            forward_lm_head_with_softcap(
+                &self.engine,
+                &self.hidden,
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                self.globals.vocab_size,
+                eps,
+                arch.final_logit_softcapping,
+                &mut self.scratch,
+                &mut self.logits,
+            )?;
+        }
+
+        if start_pos == self.cached_tokens.len() {
+            self.cached_tokens.extend_from_slice(tokens);
         }
 
         Ok(())
@@ -540,11 +640,20 @@ impl CipanionRuntime {
         self.cached_tokens.truncate(prefix_reuse);
         self.kv_cache.truncate(prefix_reuse);
 
-        // 1. Prompt prefill for uncached suffix tokens (skip LM head for all but the last prompt token).
+        // 1. Layer-Major Batched Prompt Prefill for uncached suffix tokens.
         let prefill_start = Instant::now();
-        for (pos, &tok) in prompt_slice.iter().enumerate().skip(prefix_reuse) {
-            let is_last = pos + 1 == prompt_slice.len();
-            self.forward_token(tok, pos, is_last)?;
+        let uncached = &prompt_slice[prefix_reuse..];
+        const PREFILL_BATCH_CHUNK: usize = 64;
+        let mut chunk_start = 0usize;
+        while chunk_start < uncached.len() {
+            let chunk_end = (chunk_start + PREFILL_BATCH_CHUNK).min(uncached.len());
+            let is_last_chunk = chunk_end == uncached.len();
+            self.forward_tokens_batch(
+                &uncached[chunk_start..chunk_end],
+                prefix_reuse + chunk_start,
+                is_last_chunk,
+            )?;
+            chunk_start = chunk_end;
         }
         let prefill_duration = prefill_start.elapsed();
 

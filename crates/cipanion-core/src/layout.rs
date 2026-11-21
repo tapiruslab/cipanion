@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::gguf::{GgufIndex, TensorInfo};
 
 /// High-level Transformer hyperparameters extracted from GGUF metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelArchMeta {
     pub architecture: String,
     pub model_name: Option<String>,
@@ -16,7 +16,11 @@ pub struct ModelArchMeta {
     pub expert_count: Option<u32>,
     pub expert_used_count: Option<u32>,
     pub rope_freq_base: Option<f32>,
+    pub rope_dimension_count: Option<u32>,
+    pub rope_freq_scale: Option<f32>,
     pub rms_norm_eps: Option<f32>,
+    pub attn_logit_softcapping: Option<f32>,
+    pub final_logit_softcapping: Option<f32>,
 }
 
 impl ModelArchMeta {
@@ -28,6 +32,9 @@ impl ModelArchMeta {
         let model_name = gguf.get_str("general.name").map(str::to_owned);
 
         let key = |suffix: &str| format!("{arch}.{suffix}");
+        let rope_freq_scale = gguf
+            .get_f32(&key("rope.scaling.factor"))
+            .or_else(|| gguf.get_f32(&key("rope.scale_linear")));
 
         Self {
             block_count: gguf.get_u32(&key("block_count")),
@@ -39,7 +46,11 @@ impl ModelArchMeta {
             expert_count: gguf.get_u32(&key("expert_count")),
             expert_used_count: gguf.get_u32(&key("expert_used_count")),
             rope_freq_base: gguf.get_f32(&key("rope.freq_base")),
+            rope_dimension_count: gguf.get_u32(&key("rope.dimension_count")),
+            rope_freq_scale,
             rms_norm_eps: gguf.get_f32(&key("attention.layer_norm_rms_epsilon")),
+            attn_logit_softcapping: gguf.get_f32(&key("attention.logit_softcapping")),
+            final_logit_softcapping: gguf.get_f32(&key("final_logit_softcapping")),
             architecture: arch,
             model_name,
         }
@@ -59,8 +70,16 @@ pub enum LayerTensorRole {
     AttnK,
     AttnV,
     AttnQkv,
+    /// Per-head or full-projection Query RMSNorm (`attn_q_norm` in Qwen3 / Gemma-3 / Cohere).
+    AttnQNorm,
+    /// Per-head or full-projection Key RMSNorm (`attn_k_norm` in Qwen3 / Gemma-3 / Cohere).
+    AttnKNorm,
     AttnOutput,
+    /// Optional Post-Attention RMSNorm (`attn_post_norm` in Gemma-2).
+    AttnPostNorm,
     FfnNorm,
+    /// Optional Post-FFN RMSNorm (`ffn_post_norm` / `post_ffw_norm` in Gemma-2).
+    FfnPostNorm,
     FfnGate,
     FfnUp,
     FfnDown,
@@ -86,8 +105,12 @@ impl LayerTensorRole {
             "attn_k" => Self::AttnK,
             "attn_v" => Self::AttnV,
             "attn_qkv" => Self::AttnQkv,
+            "attn_q_norm" => Self::AttnQNorm,
+            "attn_k_norm" => Self::AttnKNorm,
             "attn_output" => Self::AttnOutput,
+            "attn_post_norm" => Self::AttnPostNorm,
             "ffn_norm" | "post_attention_norm" => Self::FfnNorm,
+            "ffn_post_norm" | "post_ffw_norm" => Self::FfnPostNorm,
             "ffn_gate" => Self::FfnGate,
             "ffn_up" => Self::FfnUp,
             "ffn_down" => Self::FfnDown,

@@ -14,9 +14,9 @@ Cipanion is structured as a 6-crate pure-Rust workspace (zero external crate dep
 | `cipanion-core` | Phase 1 | Zero-weight GGUF v2/v3 parser, GGML quantization math (`Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`), and per-layer SSD byte-offset planner (`ModelLayout`). | Ready |
 | `cipanion-scheduler` | Phase 2 | Zero-config CPU/RAM/VRAM auto-profiler, 3-tier memory scheduler (`FullVram`, `HybridVramRam`, `ThreeTierStreaming`, `MoeSmartCaching`), double-buffered `VramRingBuffer`, and byte-budgeted O(1) `MoeExpertCache` (LRU + pinning). | Ready |
 | `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache hinting. | Ready |
-| `cipanion-compute` | Phase 4 & 6 | Vectorized `AVX2+FMA` & `ARM64 NEON` quantized dot-product & dequant kernels (`F32`/`F16`/`BF16`/`Q4_0`/`Q4_1`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`), persistent zero-spawn CPU worker thread pool, multi-precision GQA `KvCache` (`F32`/`F16`/`Q8_0`), MoE Top-K router & Transformer block executor, and cross-platform WGSL GPU shader catalog. | Ready |
-| `cipanion-runtime` | Phase 5 & 6 | Pure-Rust GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + streaming UTF-8 decoder + chat templates), deterministic sampler (Greedy/Temp/Top-K/Top-P/Min-P/Repeat Penalty), automatic Prefix KV-Cache reuse, end-to-end `CipanionRuntime` orchestrator, and local OpenAI-compatible HTTP/SSE server. | Ready |
-| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O & compute benchmarking, streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), and OpenAI-compatible serving (`serve`). | Ready |
+| `cipanion-compute` | Phase 4, 6–9 | Vectorized `AVX2+FMA` & `ARM64 NEON` quantized dot-product & dequant kernels across 22 GGML types (`F32`/`F16`/`BF16`/`F64`/`I8`–`I32`/`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q2_K`–`Q8_K`/`IQ4_NL`/`IQ4_XS`/`MXFP4`), persistent zero-spawn CPU worker pool, batched GEMM (`matmul`) & Layer-Major Batched Prefill (`forward_layer_batch`), QK-Norm / Post-Norm / Gemma-2 Soft-Capping / Partial RoPE, multi-precision GQA `KvCache` (`F32`/`F16`/`Q8_0`), MoE Top-K router, and 8-shader WGSL GPU catalog. | Ready |
+| `cipanion-runtime` | Phase 5–8 | Pure-Rust GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + streaming UTF-8 decoder + chat templates), deterministic sampler, Layer-Major Batched Prompt Prefill (`forward_tokens_batch`), automatic Prefix KV-Cache reuse, end-to-end `CipanionRuntime` orchestrator, and local OpenAI-compatible HTTP/SSE server. | Ready |
+| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), and OpenAI-compatible serving (`serve`). | Ready |
 
 ## Quick Start
 
@@ -39,8 +39,12 @@ cargo run -p cipanion-cli -- plan /path/to/model.gguf --vram-gb 4 --ram-gb 16 --
 # Benchmark async double-buffered NVMe layer prefetch streaming
 cargo run -p cipanion-cli -- bench-io /path/to/model.gguf --passes 1 --ring-slots 2 --workers 2
 
-# Benchmark multi-threaded quantized CPU SIMD matvec kernels (Q4_0, Q8_0, Q4_K, Q6_K, F32)
+# Benchmark multi-threaded quantized CPU SIMD matvec & batched GEMM kernels
 cargo run --release -p cipanion-cli -- bench-compute --rows 2048 --cols 2048 --iters 10
+
+# Benchmark end-to-end batched prefill, decode & prefix KV-cache reuse (real GGUF or synthetic Dense/MoE)
+cargo run --release -p cipanion-cli -- bench-model --synthetic dense --prompt-tokens 32 --gen-tokens 16
+cargo run --release -p cipanion-cli -- bench-model --synthetic moe --prompt-tokens 32 --gen-tokens 16
 
 # Run end-to-end streaming inference on a local GGUF model
 cargo run --release -p cipanion-cli -- run /path/to/model.gguf --prompt "Explain Rust ownership:" --max-tokens 128

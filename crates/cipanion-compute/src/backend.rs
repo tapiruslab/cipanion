@@ -83,6 +83,7 @@ struct MatvecJob {
     n_cols: usize,
     out_ptr: usize,
     n_rows: usize,
+    batch_size: usize,
     rows_per_chunk: usize,
     active_workers: usize,
     remaining_bg: usize,
@@ -100,6 +101,7 @@ impl Default for MatvecJob {
             n_cols: 0,
             out_ptr: 0,
             n_rows: 0,
+            batch_size: 1,
             rows_per_chunk: 0,
             active_workers: 0,
             remaining_bg: 0,
@@ -149,16 +151,33 @@ unsafe fn execute_worker_chunk(job: &MatvecJob, worker_id: usize) {
     let chunk_rows = end_row - start_row;
 
     // SAFETY: Caller holds borrows to `weight_bytes`, `x`, and `out` for the full duration of the
-    // barrier, and each `worker_id` accesses a strictly disjoint row range `start_row..end_row`.
+    // barrier, and each `worker_id` accesses a strictly disjoint row range `start_row..end_row`
+    // (including `b * job.n_rows + (start_row + r)` across all `b in 0..job.batch_size`).
     unsafe {
         let w_base = (job.weight_ptr as *const u8).add(start_row * job.row_stride);
-        let x_slice = std::slice::from_raw_parts(job.x_ptr as *const f32, job.n_cols);
-        let out_slice =
-            std::slice::from_raw_parts_mut((job.out_ptr as *mut f32).add(start_row), chunk_rows);
+        let x_base = job.x_ptr as *const f32;
+        let out_base = job.out_ptr as *mut f32;
 
-        for (r, slot) in out_slice.iter_mut().enumerate() {
-            let row = std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
-            *slot = vec_dot_row_unchecked(row, job.weight_type, x_slice);
+        if job.batch_size == 1 {
+            let x_slice = std::slice::from_raw_parts(x_base, job.n_cols);
+            let out_slice = std::slice::from_raw_parts_mut(out_base.add(start_row), chunk_rows);
+            for (r, slot) in out_slice.iter_mut().enumerate() {
+                let row =
+                    std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+                *slot = vec_dot_row_unchecked(row, job.weight_type, x_slice);
+            }
+        } else {
+            for r in 0..chunk_rows {
+                let row =
+                    std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+                let global_row = start_row + r;
+                for b in 0..job.batch_size {
+                    let x_slice =
+                        std::slice::from_raw_parts(x_base.add(b * job.n_cols), job.n_cols);
+                    *out_base.add(b * job.n_rows + global_row) =
+                        vec_dot_row_unchecked(row, job.weight_type, x_slice);
+                }
+            }
         }
     }
 }
@@ -231,6 +250,7 @@ impl PersistentWorkerPool {
         row_stride: usize,
         x: &[f32],
         out: &mut [f32],
+        batch_size: usize,
         active_workers: usize,
     ) {
         let _dispatch_guard = self
@@ -255,6 +275,7 @@ impl PersistentWorkerPool {
             job.n_cols = n_cols;
             job.out_ptr = out.as_mut_ptr() as usize;
             job.n_rows = n_rows;
+            job.batch_size = batch_size;
             job.rows_per_chunk = rows_per_chunk;
             job.active_workers = active_workers;
             job.remaining_bg = bg_active;
@@ -370,35 +391,66 @@ impl ComputeEngine {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
-        if x.len() != n_cols {
+        self.matmul(weight_bytes, weight_type, n_rows, n_cols, x, 1, out)
+    }
+
+    /// Computes batched quantized matrix-matrix multiplication `out_batch[b, r] = dot(W[r, :], x_batch[b, :])`
+    /// across `batch_size` input vectors (`x_batch.len() == batch_size * n_cols`,
+    /// `out_batch.len() == batch_size * n_rows`).
+    ///
+    /// Reuses each quantized weight row `W[r, :]` in CPU L1/L2 cache across all `batch_size` tokens
+    /// with a single thread-pool barrier synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x_batch: &[f32],
+        batch_size: usize,
+        out_batch: &mut [f32],
+    ) -> Result<()> {
+        if batch_size == 0 {
+            return Ok(());
+        }
+        let expected_x = batch_size
+            .checked_mul(n_cols)
+            .ok_or(ComputeError::InvalidConfig("matmul x_batch length overflow"))?;
+        if x_batch.len() != expected_x {
             return Err(ComputeError::DimensionMismatch {
-                context: "ComputeEngine::matvec input x",
-                expected: n_cols,
-                actual: x.len(),
+                context: "ComputeEngine::matmul input x_batch",
+                expected: expected_x,
+                actual: x_batch.len(),
             });
         }
-        if out.len() != n_rows {
+        let expected_out = batch_size
+            .checked_mul(n_rows)
+            .ok_or(ComputeError::InvalidConfig("matmul out_batch length overflow"))?;
+        if out_batch.len() != expected_out {
             return Err(ComputeError::DimensionMismatch {
-                context: "ComputeEngine::matvec output",
-                expected: n_rows,
-                actual: out.len(),
+                context: "ComputeEngine::matmul output",
+                expected: expected_out,
+                actual: out_batch.len(),
             });
         }
 
         let row_stride = row_byte_size(weight_type, n_cols)?;
         let expected_bytes = n_rows
             .checked_mul(row_stride)
-            .ok_or(ComputeError::InvalidConfig("matvec weight byte size overflow"))?;
+            .ok_or(ComputeError::InvalidConfig("matmul weight byte size overflow"))?;
         if weight_bytes.len() != expected_bytes {
             return Err(ComputeError::InvalidBufferSize {
-                context: "ComputeEngine::matvec weight_bytes",
+                context: "ComputeEngine::matmul weight_bytes",
                 expected: expected_bytes,
                 actual: weight_bytes.len(),
             });
         }
 
         let start = Instant::now();
-        let ops = n_rows.saturating_mul(n_cols);
+        let ops = n_rows
+            .saturating_mul(n_cols)
+            .saturating_mul(batch_size);
 
         if let Some(pool) = &self.pool
             && n_rows >= 8
@@ -412,14 +464,23 @@ impl ComputeEngine {
                 n_rows,
                 n_cols,
                 row_stride,
-                x,
-                out,
+                x_batch,
+                out_batch,
+                batch_size,
                 active_workers,
             );
-        } else {
-            for (r, slot) in out.iter_mut().enumerate() {
+        } else if batch_size == 1 {
+            for (r, slot) in out_batch.iter_mut().enumerate() {
                 let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];
-                *slot = vec_dot_row_unchecked(row, weight_type, x);
+                *slot = vec_dot_row_unchecked(row, weight_type, x_batch);
+            }
+        } else {
+            for r in 0..n_rows {
+                let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];
+                for b in 0..batch_size {
+                    let x_slice = &x_batch[b * n_cols..(b + 1) * n_cols];
+                    out_batch[b * n_rows + r] = vec_dot_row_unchecked(row, weight_type, x_slice);
+                }
             }
         }
 

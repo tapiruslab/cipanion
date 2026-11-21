@@ -12,6 +12,23 @@ pub struct WgslKernelSpec {
     pub source: &'static str,
 }
 
+impl WgslKernelSpec {
+    /// Computes the 3D GPU workgroup dispatch grid `(gx, gy, gz)` required to cover `problem_size`.
+    #[inline]
+    pub const fn dispatch_grid(&self, problem_size: [u32; 3]) -> [u32; 3] {
+        [
+            problem_size[0].div_ceil(self.workgroup_size[0]),
+            problem_size[1].div_ceil(self.workgroup_size[1]),
+            problem_size[2].div_ceil(self.workgroup_size[2]),
+        ]
+    }
+}
+
+/// Look up a built-in WGSL compute shader specification by kernel name.
+pub fn find_wgsl_kernel(name: &str) -> Option<&'static WgslKernelSpec> {
+    WGSL_KERNEL_CATALOG.iter().find(|k| k.name == name)
+}
+
 /// WGSL compute shader for Root Mean Square Layer Normalization (`RMSNorm`).
 pub const WGSL_RMS_NORM: &str = r#"
 struct RmsParams {
@@ -199,6 +216,124 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// WGSL compute shader for fused GGML `Q8_0` dequantization + Matrix-Vector multiplication.
+pub const WGSL_MATVEC_Q8_0: &str = r#"
+struct MatVecParams {
+    n_rows: u32,
+    n_cols: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: MatVecParams;
+@group(0) @binding(1) var<storage, read> q8_words: array<u32>;
+@group(0) @binding(2) var<storage, read> x_in: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+fn read_u8(byte_off: u32) -> u32 {
+    let word = q8_words[byte_off >> 2u];
+    let shift = (byte_off & 3u) << 3u;
+    return (word >> shift) & 0xFFu;
+}
+
+fn read_i8(byte_off: u32) -> i32 {
+    let u = read_u8(byte_off);
+    return select(i32(u), i32(u) - 256, u >= 128u);
+}
+
+fn read_f16(byte_off: u32) -> f32 {
+    let lo = read_u8(byte_off);
+    let hi = read_u8(byte_off + 1u);
+    return unpack2x16float(lo | (hi << 16u)).x;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if (row >= params.n_rows) {
+        return;
+    }
+    let blocks_per_row = params.n_cols >> 5u;
+    let row_byte_base = row * blocks_per_row * 34u;
+    var total: f32 = 0.0;
+
+    for (var b: u32 = 0u; b < blocks_per_row; b = b + 1u) {
+        let blk_off = row_byte_base + b * 34u;
+        let d = read_f16(blk_off);
+        let x_base = b << 5u;
+        var s: f32 = 0.0;
+        for (var j: u32 = 0u; j < 32u; j = j + 1u) {
+            let q = f32(read_i8(blk_off + 2u + j));
+            s = fma(q, x_in[x_base + j], s);
+        }
+        total = fma(s, d, total);
+    }
+    y_out[row] = total;
+}
+"#;
+
+/// WGSL compute shader for batched Matrix-Matrix multiplication (`Y[B, R] = X[B, C] * W^T[R, C]`).
+pub const WGSL_MATMUL_F32: &str = r#"
+struct MatMulParams {
+    n_rows: u32,
+    n_cols: u32,
+    batch_size: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: MatMulParams;
+@group(0) @binding(1) var<storage, read> weights: array<f32>;
+@group(0) @binding(2) var<storage, read> x_batch: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y_batch: array<f32>;
+
+@compute @workgroup_size(16, 4, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let b = gid.y;
+    if (row >= params.n_rows || b >= params.batch_size) {
+        return;
+    }
+    let w_base = row * params.n_cols;
+    let x_base = b * params.n_cols;
+    var acc: f32 = 0.0;
+    for (var col: u32 = 0u; col < params.n_cols; col = col + 1u) {
+        acc = fma(weights[w_base + col], x_batch[x_base + col], acc);
+    }
+    y_batch[b * params.n_rows + row] = acc;
+}
+"#;
+
+/// WGSL compute shader for causal Grouped-Query Attention (GQA) score computation.
+pub const WGSL_GQA_ATTENTION: &str = r#"
+struct GqaParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    seq_len: u32,
+    scale: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: GqaParams;
+@group(0) @binding(1) var<storage, read> q_in: array<f32>;
+@group(0) @binding(2) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> scores_out: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.x;
+    let h = gid.y;
+    if (t >= params.seq_len || h >= params.n_heads) {
+        return;
+    }
+    let group_size = params.n_heads / params.n_kv_heads;
+    let kv_h = h / group_size;
+    let q_base = h * params.head_dim;
+    let k_base = (t * params.n_kv_heads + kv_h) * params.head_dim;
+    var dot: f32 = 0.0;
+    for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+        dot = fma(q_in[q_base + d], k_cache[k_base + d], dot);
+    }
+    scores_out[h * params.seq_len + t] = dot * params.scale;
+}
+"#;
+
 /// Catalog of all built-in Cipanion WGSL GPU kernels.
 pub const WGSL_KERNEL_CATALOG: &[WgslKernelSpec] = &[
     WgslKernelSpec {
@@ -230,5 +365,23 @@ pub const WGSL_KERNEL_CATALOG: &[WgslKernelSpec] = &[
         entry_point: "main",
         workgroup_size: [64, 1, 1],
         source: WGSL_MATVEC_Q4_0,
+    },
+    WgslKernelSpec {
+        name: "matvec_q8_0",
+        entry_point: "main",
+        workgroup_size: [64, 1, 1],
+        source: WGSL_MATVEC_Q8_0,
+    },
+    WgslKernelSpec {
+        name: "matmul_f32",
+        entry_point: "main",
+        workgroup_size: [16, 4, 1],
+        source: WGSL_MATMUL_F32,
+    },
+    WgslKernelSpec {
+        name: "gqa_attention",
+        entry_point: "main",
+        workgroup_size: [64, 1, 1],
+        source: WGSL_GQA_ATTENTION,
     },
 ];

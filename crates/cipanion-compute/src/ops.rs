@@ -48,6 +48,61 @@ pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<
     Ok(())
 }
 
+/// Applies in-place RMSNorm to `vec` (`n_heads * head_dim`), supporting both per-head norm weights
+/// (`weight.len() == head_dim`, used by Qwen3 / Gemma-3 QK-Norm) and full-vector norm weights
+/// (`weight.len() == n_heads * head_dim`, used by Cohere).
+pub fn rms_norm_heads_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    weight: &[f32],
+    eps: f32,
+) -> Result<()> {
+    let total = n_heads.saturating_mul(head_dim);
+    if vec.len() != total || head_dim == 0 {
+        return Err(ComputeError::DimensionMismatch {
+            context: "rms_norm_heads_inplace vec",
+            expected: total,
+            actual: vec.len(),
+        });
+    }
+    if weight.len() == head_dim {
+        for h in 0..n_heads {
+            let head = &mut vec[h * head_dim..(h + 1) * head_dim];
+            let ss = dot_f32(head, head);
+            let inv_rms = 1.0 / ((ss / head_dim as f32) + eps).sqrt();
+            for (v, &w) in head.iter_mut().zip(weight.iter()) {
+                *v = *v * inv_rms * w;
+            }
+        }
+        Ok(())
+    } else if weight.len() == total {
+        let ss = dot_f32(vec, vec);
+        let inv_rms = 1.0 / ((ss / total as f32) + eps).sqrt();
+        for (v, &w) in vec.iter_mut().zip(weight.iter()) {
+            *v = *v * inv_rms * w;
+        }
+        Ok(())
+    } else {
+        Err(ComputeError::DimensionMismatch {
+            context: "rms_norm_heads_inplace weight",
+            expected: head_dim,
+            actual: weight.len(),
+        })
+    }
+}
+
+/// Applies Gemma-2 style tanh logit soft-capping in-place: `x[i] = cap * tanh(x[i] / cap)`.
+pub fn softcap_logits_inplace(logits: &mut [f32], cap: f32) {
+    if cap <= 0.0 {
+        return;
+    }
+    let inv_cap = 1.0 / cap;
+    for v in logits.iter_mut() {
+        *v = cap * (*v * inv_cap).tanh();
+    }
+}
+
 /// Numerically stable in-place softmax over `logits`.
 pub fn softmax_inplace(logits: &mut [f32]) {
     if logits.is_empty() {
@@ -102,23 +157,41 @@ pub fn apply_rope_inplace(
     freq_base: f32,
     style: RopeStyle,
 ) -> Result<()> {
+    apply_rope_scaled_inplace(vec, n_heads, head_dim, head_dim, pos, freq_base, 1.0, style)
+}
+
+/// Applies Rotary Position Embeddings (RoPE) in-place with optional partial rotary dimension
+/// (`rope_dim <= head_dim`) and linear frequency scaling factor (`freq_scale`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_rope_scaled_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    freq_scale: f32,
+    style: RopeStyle,
+) -> Result<()> {
     let expected = n_heads.saturating_mul(head_dim);
     if vec.len() != expected {
         return Err(ComputeError::DimensionMismatch {
-            context: "apply_rope_inplace",
+            context: "apply_rope_scaled_inplace",
             expected,
             actual: vec.len(),
         });
     }
-    if head_dim == 0 || head_dim % 2 != 0 {
+    let active_dim = rope_dim.clamp(2, head_dim);
+    if head_dim == 0 || head_dim % 2 != 0 || active_dim % 2 != 0 {
         return Err(ComputeError::InvalidConfig(
-            "RoPE head_dim must be a positive even integer",
+            "RoPE head_dim and rope_dim must be positive even integers",
         ));
     }
 
-    let half = head_dim / 2;
-    let pos_f = pos as f32;
-    let inv_dim = -2.0 / head_dim as f32;
+    let half = active_dim / 2;
+    let scale = if freq_scale > 0.0 { freq_scale } else { 1.0 };
+    let pos_f = (pos as f32) / scale;
+    let inv_dim = -2.0 / active_dim as f32;
     let ln_base = freq_base.ln();
 
     for h in 0..n_heads {

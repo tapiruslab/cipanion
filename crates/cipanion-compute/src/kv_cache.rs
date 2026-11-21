@@ -4,7 +4,7 @@ use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::float16::{f16_to_f32, f32_to_f16};
-use crate::ops::softmax_inplace;
+use crate::ops::{softcap_logits_inplace, softmax_inplace};
 use crate::quant::{dot_f32, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked};
 
 /// Storage precision for cached Key and Value vectors.
@@ -186,6 +186,29 @@ impl KvCache {
         out: &mut [f32],
         scores_scratch: &mut [f32],
     ) -> Result<()> {
+        self.compute_gqa_attention_with_softcap(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            None,
+            out,
+            scores_scratch,
+        )
+    }
+
+    /// Computes causal Grouped-Query Attention with optional Gemma-2 attention logit soft-capping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_gqa_attention_with_softcap(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        logit_softcap: Option<f32>,
+        out: &mut [f32],
+        scores_scratch: &mut [f32],
+    ) -> Result<()> {
         if layer_idx >= self.cfg.n_layers {
             return Err(ComputeError::InvalidConfig(
                 "KV-cache layer_idx out of bounds",
@@ -243,6 +266,9 @@ impl KvCache {
                 *score = dot * scale;
             }
 
+            if let Some(cap) = logit_softcap {
+                softcap_logits_inplace(scores, cap);
+            }
             softmax_inplace(scores);
 
             let out_head = &mut out[h * hd..(h + 1) * hd];

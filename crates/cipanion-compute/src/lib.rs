@@ -19,19 +19,23 @@ pub mod wgsl;
 pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
 pub use cipanion_core::GgmlType;
 pub use error::{ComputeError, Result};
-pub use executor::{LayerForwardReport, TransformerScratch, forward_layer, forward_lm_head};
+pub use executor::{
+    LayerForwardReport, TransformerScratch, forward_layer, forward_layer_batch, forward_lm_head,
+    forward_lm_head_with_softcap,
+};
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
 pub use moe::{ExpertFfnWeights, ExpertMatrixView, SelectedExpert, resolve_expert_ffn_weights, route_top_k};
 pub use ops::{
-    RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace, dequantize_embedding_row,
-    rms_norm, silu, softmax_inplace, swiglu_inplace,
+    RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace, apply_rope_scaled_inplace,
+    dequantize_embedding_row, rms_norm, rms_norm_heads_inplace, silu, softcap_logits_inplace,
+    softmax_inplace, swiglu_inplace,
 };
 pub use quant::{
-    dequantize_row, dot_f32, is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0,
-    row_byte_size, vec_dot_row,
+    KVALUES_IQ4NL, MXFP4_E2M1_LUT, dequantize_row, dot_f32, is_supported_quant,
+    quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size, vec_dot_row,
 };
-pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec};
+pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};
 
 #[cfg(test)]
 mod tests {
@@ -192,10 +196,18 @@ mod tests {
             GgmlType::Q4_0,
             GgmlType::Q4_1,
             GgmlType::Q5_0,
+            GgmlType::Q5_1,
             GgmlType::Q8_0,
+            GgmlType::Q8_1,
+            GgmlType::Q2_K,
+            GgmlType::Q3_K,
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
+            GgmlType::Q8_K,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
         ];
 
         for ty in types {
@@ -248,6 +260,38 @@ mod tests {
                         }
                     }
                 }
+                GgmlType::Q5_1 => {
+                    for (b, blk) in raw.chunks_exact_mut(24).enumerate() {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(-0.25).to_le_bytes());
+                        blk[4..8].copy_from_slice(&0x5AA5_C369u32.rotate_left(b as u32).to_le_bytes());
+                        for j in 0..16 {
+                            blk[8 + j] = ((j * 17 + b * 3) & 0xFF) as u8;
+                        }
+                    }
+                }
+                GgmlType::Q8_1 => {
+                    for (b, blk) in raw.chunks_exact_mut(36).enumerate() {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(0.0).to_le_bytes());
+                        for j in 0..32 {
+                            blk[4 + j] = (((j * 11 + b * 7) % 100) as i32 - 50) as i8 as u8;
+                        }
+                    }
+                }
+                GgmlType::Q2_K => {
+                    for (i, b) in raw[..80].iter_mut().enumerate() {
+                        *b = ((i * 23 + 5) & 0x3F) as u8;
+                    }
+                    raw[80..82].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+                    raw[82..84].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                }
+                GgmlType::Q3_K => {
+                    for (i, b) in raw[..108].iter_mut().enumerate() {
+                        *b = ((i * 29 + 9) & 0x7F) as u8;
+                    }
+                    raw[108..110].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
+                }
                 GgmlType::Q4_K => {
                     raw[0..2].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
                     raw[2..4].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
@@ -283,6 +327,35 @@ mod tests {
                     }
                     raw[208..210].copy_from_slice(&f32_to_f16(0.025).to_le_bytes());
                 }
+                GgmlType::Q8_K => {
+                    raw[0..4].copy_from_slice(&0.02f32.to_le_bytes());
+                    for i in 0..256 {
+                        raw[4 + i] = (((i * 13 + 7) % 100) as i8 - 50) as u8;
+                    }
+                }
+                GgmlType::IQ4_NL => {
+                    for (b, blk) in raw.chunks_exact_mut(18).enumerate() {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                        for j in 0..16 {
+                            blk[2 + j] = ((j * 19 + b * 7) & 0xFF) as u8;
+                        }
+                    }
+                }
+                GgmlType::IQ4_XS => {
+                    raw[0..2].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
+                    raw[2..4].copy_from_slice(&0x5A3Cu16.to_le_bytes());
+                    for (i, b) in raw[4..136].iter_mut().enumerate() {
+                        *b = ((i * 31 + 5) & 0xFF) as u8;
+                    }
+                }
+                GgmlType::MXFP4 => {
+                    for (b, blk) in raw.chunks_exact_mut(17).enumerate() {
+                        blk[0] = 124; // 2^-3 scale in E8M0
+                        for j in 0..16 {
+                            blk[1 + j] = ((j * 11 + b * 5) & 0xFF) as u8;
+                        }
+                    }
+                }
                 _ => unreachable!(),
             }
 
@@ -302,8 +375,11 @@ mod tests {
                 GgmlType::Q4_0 => Some(quant::dot_q4_0_scalar(&raw, &x)),
                 GgmlType::Q4_1 => Some(quant::dot_q4_1_scalar(&raw, &x)),
                 GgmlType::Q8_0 => Some(quant::dot_q8_0_scalar(&raw, &x)),
+                GgmlType::Q8_1 => Some(quant::dot_q8_1_scalar(&raw, &x)),
                 GgmlType::Q4_K => Some(quant::dot_q4_k_scalar(&raw, &x)),
                 GgmlType::Q6_K => Some(quant::dot_q6_k_scalar(&raw, &x)),
+                GgmlType::Q8_K => Some(quant::dot_q8_k_scalar(&raw, &x)),
+                GgmlType::IQ4_NL => Some(quant::dot_iq4_nl_scalar(&raw, &x)),
                 _ => None,
             };
             if let Some(sq) = scalar_quant_dot {
@@ -868,11 +944,54 @@ mod tests {
 
     #[test]
     fn wgsl_kernel_catalog_contains_core_transformer_shaders() {
-        assert_eq!(WGSL_KERNEL_CATALOG.len(), 5);
+        assert_eq!(WGSL_KERNEL_CATALOG.len(), 8);
         for spec in WGSL_KERNEL_CATALOG {
             assert!(!spec.source.trim().is_empty());
             assert!(spec.source.contains("@compute"));
             assert!(spec.source.contains(spec.entry_point));
+        }
+        let matmul_spec = find_wgsl_kernel("matmul_f32").unwrap();
+        assert_eq!(matmul_spec.dispatch_grid([128, 8, 1]), [8, 2, 1]);
+
+        // Also verify batched `matmul` matches sequential `matvec` bit-for-bit across 4 threads.
+        let rows = 64usize;
+        let cols = 128usize;
+        let batch = 5usize;
+        let weights_f32 = deterministic_f32_matrix(rows, cols, 77);
+        let row_stride = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+        let mut q8_bytes = vec![0u8; rows * row_stride];
+        for r in 0..rows {
+            quantize_f32_to_q8_0(
+                &weights_f32[r * cols..(r + 1) * cols],
+                &mut q8_bytes[r * row_stride..(r + 1) * row_stride],
+            )
+            .unwrap();
+        }
+        let x_batch: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.031).sin())
+            .collect();
+        let engine = ComputeEngine::new(ComputeConfig {
+            num_threads: 4,
+            parallel_min_ops: 1,
+        });
+        let mut out_batch = vec![0.0f32; batch * rows];
+        engine
+            .matmul(&q8_bytes, GgmlType::Q8_0, rows, cols, &x_batch, batch, &mut out_batch)
+            .unwrap();
+
+        for b in 0..batch {
+            let mut single_out = vec![0.0f32; rows];
+            engine
+                .matvec(
+                    &q8_bytes,
+                    GgmlType::Q8_0,
+                    rows,
+                    cols,
+                    &x_batch[b * cols..(b + 1) * cols],
+                    &mut single_out,
+                )
+                .unwrap();
+            assert_eq!(&out_batch[b * rows..(b + 1) * rows], single_out.as_slice());
         }
     }
 }
