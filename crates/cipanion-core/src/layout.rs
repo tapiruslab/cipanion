@@ -1,0 +1,250 @@
+use std::collections::BTreeMap;
+
+use crate::gguf::{GgufIndex, TensorInfo};
+
+/// High-level Transformer hyperparameters extracted from GGUF metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelArchMeta {
+    pub architecture: String,
+    pub model_name: Option<String>,
+    pub block_count: Option<u32>,
+    pub context_length: Option<u32>,
+    pub embedding_length: Option<u32>,
+    pub head_count: Option<u32>,
+    pub head_count_kv: Option<u32>,
+    pub feed_forward_length: Option<u32>,
+    pub expert_count: Option<u32>,
+    pub expert_used_count: Option<u32>,
+    pub rope_freq_base: Option<f32>,
+    pub rms_norm_eps: Option<f32>,
+}
+
+impl ModelArchMeta {
+    pub fn from_gguf(gguf: &GgufIndex) -> Self {
+        let arch = gguf
+            .get_str("general.architecture")
+            .unwrap_or("unknown")
+            .to_owned();
+        let model_name = gguf.get_str("general.name").map(str::to_owned);
+
+        let key = |suffix: &str| format!("{arch}.{suffix}");
+
+        Self {
+            block_count: gguf.get_u32(&key("block_count")),
+            context_length: gguf.get_u32(&key("context_length")),
+            embedding_length: gguf.get_u32(&key("embedding_length")),
+            head_count: gguf.get_u32(&key("attention.head_count")),
+            head_count_kv: gguf.get_u32(&key("attention.head_count_kv")),
+            feed_forward_length: gguf.get_u32(&key("feed_forward_length")),
+            expert_count: gguf.get_u32(&key("expert_count")),
+            expert_used_count: gguf.get_u32(&key("expert_used_count")),
+            rope_freq_base: gguf.get_f32(&key("rope.freq_base")),
+            rms_norm_eps: gguf.get_f32(&key("attention.layer_norm_rms_epsilon")),
+            architecture: arch,
+            model_name,
+        }
+    }
+
+    #[inline]
+    pub fn is_moe(&self) -> bool {
+        self.expert_count.is_some_and(|n| n > 1)
+    }
+}
+
+/// Semantic role of a tensor within a Transformer block (`blk.{i}.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LayerTensorRole {
+    AttnNorm,
+    AttnQ,
+    AttnK,
+    AttnV,
+    AttnQkv,
+    AttnOutput,
+    FfnNorm,
+    FfnGate,
+    FfnUp,
+    FfnDown,
+    /// MoE router gating projection (`ffn_gate_inp`).
+    FfnGateInp,
+    /// Stacked or indexed MoE expert weights (`ffn_*_exps` or `ffn_*.{expert}`).
+    FfnExpert,
+    /// Shared MoE expert weights (`ffn_*_shexp`).
+    FfnSharedExpert,
+    Other,
+}
+
+impl LayerTensorRole {
+    pub fn classify(suffix: &str) -> Self {
+        let stem = suffix
+            .strip_suffix(".weight")
+            .or_else(|| suffix.strip_suffix(".bias"))
+            .unwrap_or(suffix);
+
+        match stem {
+            "attn_norm" => Self::AttnNorm,
+            "attn_q" => Self::AttnQ,
+            "attn_k" => Self::AttnK,
+            "attn_v" => Self::AttnV,
+            "attn_qkv" => Self::AttnQkv,
+            "attn_output" => Self::AttnOutput,
+            "ffn_norm" | "post_attention_norm" => Self::FfnNorm,
+            "ffn_gate" => Self::FfnGate,
+            "ffn_up" => Self::FfnUp,
+            "ffn_down" => Self::FfnDown,
+            "ffn_gate_inp" => Self::FfnGateInp,
+            s if s.contains("_shexp") => Self::FfnSharedExpert,
+            s if s.contains("_exps") || is_indexed_expert_stem(s) => Self::FfnExpert,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub const fn is_moe_expert(self) -> bool {
+        matches!(self, Self::FfnExpert)
+    }
+}
+
+fn is_indexed_expert_stem(stem: &str) -> bool {
+    // Matches patterns like `ffn_gate.0`, `ffn_up.15`, `ffn_down.3`.
+    if let Some((prefix, rest)) = stem.split_once('.') {
+        matches!(prefix, "ffn_gate" | "ffn_up" | "ffn_down")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// Reference to a single tensor within [`GgufIndex::tensors`] plus its classified role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerTensorRef {
+    pub tensor_index: usize,
+    pub role: LayerTensorRole,
+}
+
+/// SSD byte-offset map for a single Transformer layer (`blk.{layer_index}.*`).
+#[derive(Debug, Clone)]
+pub struct LayerOffsetMap {
+    pub layer_index: u32,
+    pub tensors: Vec<LayerTensorRef>,
+    /// Earliest absolute file byte offset among all tensors in this layer.
+    pub min_abs_offset: u64,
+    /// Latest exclusive ending byte offset among all tensors in this layer.
+    pub max_end_offset: u64,
+    /// Exact sum of tensor byte sizes in this layer (without alignment gaps).
+    pub exact_bytes: u64,
+    /// `max_end_offset - min_abs_offset` (contiguous prefetch span on SSD).
+    pub contiguous_span_bytes: u64,
+    /// Bytes belonging to attention, norms, and MoE router (resident tier in MoE mode).
+    pub non_expert_bytes: u64,
+    /// Bytes belonging to MoE expert weights (streamed/LRU-cached in MoE mode).
+    pub moe_expert_bytes: u64,
+}
+
+impl LayerOffsetMap {
+    #[inline]
+    pub fn has_moe_experts(&self) -> bool {
+        self.moe_expert_bytes > 0
+    }
+}
+
+/// Full layer-by-layer SSD layout derived from a [`GgufIndex`] without loading weights.
+#[derive(Debug, Clone)]
+pub struct ModelLayout {
+    pub arch: ModelArchMeta,
+    /// Non-layer tensor indices (`token_embd.weight`, `output_norm.weight`, `output.weight`, etc.).
+    pub global_tensor_indices: Vec<usize>,
+    pub layers: Vec<LayerOffsetMap>,
+    pub total_weight_bytes: u64,
+    pub max_layer_bytes: u64,
+    pub avg_layer_bytes: u64,
+}
+
+impl ModelLayout {
+    /// Groups all tensors in `gguf` into global tensors and per-layer SSD offset maps.
+    pub fn from_gguf(gguf: &GgufIndex) -> Self {
+        let arch = ModelArchMeta::from_gguf(gguf);
+        let mut global_tensor_indices = Vec::new();
+        let mut per_layer: BTreeMap<u32, Vec<LayerTensorRef>> = BTreeMap::new();
+
+        for (idx, tensor) in gguf.tensors.iter().enumerate() {
+            if let Some((layer_idx, suffix)) = parse_block_tensor_name(&tensor.name) {
+                let role = LayerTensorRole::classify(suffix);
+                per_layer.entry(layer_idx).or_default().push(LayerTensorRef {
+                    tensor_index: idx,
+                    role,
+                });
+            } else {
+                global_tensor_indices.push(idx);
+            }
+        }
+
+        let mut layers = Vec::with_capacity(per_layer.len());
+        let mut max_layer_bytes = 0u64;
+        let mut sum_layer_bytes = 0u64;
+
+        for (layer_index, mut refs) in per_layer {
+            // Sort tensors within a layer by SSD offset for sequential disk prefetching.
+            refs.sort_by_key(|r| gguf.tensors[r.tensor_index].abs_offset);
+
+            let mut min_abs_offset = u64::MAX;
+            let mut max_end_offset = 0u64;
+            let mut exact_bytes = 0u64;
+            let mut non_expert_bytes = 0u64;
+            let mut moe_expert_bytes = 0u64;
+
+            for r in &refs {
+                let t: &TensorInfo = &gguf.tensors[r.tensor_index];
+                min_abs_offset = min_abs_offset.min(t.abs_offset);
+                max_end_offset = max_end_offset.max(t.abs_end_offset());
+                exact_bytes = exact_bytes.saturating_add(t.byte_size);
+                if r.role.is_moe_expert() {
+                    moe_expert_bytes = moe_expert_bytes.saturating_add(t.byte_size);
+                } else {
+                    non_expert_bytes = non_expert_bytes.saturating_add(t.byte_size);
+                }
+            }
+
+            if min_abs_offset == u64::MAX {
+                min_abs_offset = 0;
+            }
+            let contiguous_span_bytes = max_end_offset.saturating_sub(min_abs_offset);
+
+            max_layer_bytes = max_layer_bytes.max(exact_bytes);
+            sum_layer_bytes = sum_layer_bytes.saturating_add(exact_bytes);
+
+            layers.push(LayerOffsetMap {
+                layer_index,
+                tensors: refs,
+                min_abs_offset,
+                max_end_offset,
+                exact_bytes,
+                contiguous_span_bytes,
+                non_expert_bytes,
+                moe_expert_bytes,
+            });
+        }
+
+        let avg_layer_bytes = if layers.is_empty() {
+            0
+        } else {
+            sum_layer_bytes / layers.len() as u64
+        };
+
+        Self {
+            arch,
+            global_tensor_indices,
+            layers,
+            total_weight_bytes: gguf.total_tensor_bytes(),
+            max_layer_bytes,
+            avg_layer_bytes,
+        }
+    }
+}
+
+fn parse_block_tensor_name(name: &str) -> Option<(u32, &str)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (idx_str, suffix) = rest.split_once('.')?;
+    let layer_idx = idx_str.parse::<u32>().ok()?;
+    Some((layer_idx, suffix))
+}

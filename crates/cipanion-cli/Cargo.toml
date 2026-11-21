@@ -1,0 +1,18 @@
+[package]
+name = "cipanion-cli"
+description = "Consumer-friendly zero-config CLI for Cipanion"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cipanion"
+path = "src/main.rs"
+
+[dependencies]
+cipanion-core.workspace = true
+cipanion-io-streamer.workspace = true
+cipanion-compute.workspace = true
+cipanion-scheduler.workspace = true

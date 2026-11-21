@@ -1,0 +1,251 @@
+pub mod error;
+pub mod ggml;
+pub mod gguf;
+pub mod layout;
+
+pub use error::{CoreError, Result};
+pub use ggml::{GGML_MAX_DIMS, GgmlType};
+pub use gguf::{
+    GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GgufHeader, GgufIndex, MetadataValue, MetadataValueType,
+    ParseOptions, TensorInfo,
+};
+pub use layout::{
+    LayerOffsetMap, LayerTensorRef, LayerTensorRole, ModelArchMeta, ModelLayout,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct GgufBuilder {
+        buf: Vec<u8>,
+    }
+
+    impl GgufBuilder {
+        fn new(version: u32, tensor_count: u64, kv_count: u64) -> Self {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&GGUF_MAGIC);
+            buf.extend_from_slice(&version.to_le_bytes());
+            buf.extend_from_slice(&tensor_count.to_le_bytes());
+            buf.extend_from_slice(&kv_count.to_le_bytes());
+            Self { buf }
+        }
+
+        fn push_str(&mut self, s: &str) {
+            self.buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            self.buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn push_kv_str(&mut self, key: &str, val: &str) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::String as u32).to_le_bytes());
+            self.push_str(val);
+        }
+
+        fn push_kv_u32(&mut self, key: &str, val: u32) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::U32 as u32).to_le_bytes());
+            self.buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        fn push_kv_f32(&mut self, key: &str, val: f32) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::F32 as u32).to_le_bytes());
+            self.buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        fn push_kv_str_array(&mut self, key: &str, items: &[String]) {
+            self.push_str(key);
+            self.buf
+                .extend_from_slice(&(MetadataValueType::Array as u32).to_le_bytes());
+            self.buf
+                .extend_from_slice(&(MetadataValueType::String as u32).to_le_bytes());
+            self.buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                self.push_str(item);
+            }
+        }
+
+        fn push_tensor(&mut self, name: &str, dims: &[u64], dtype: GgmlType, rel_offset: u64) {
+            self.push_str(name);
+            self.buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                self.buf.extend_from_slice(&d.to_le_bytes());
+            }
+            self.buf.extend_from_slice(&(dtype as u32).to_le_bytes());
+            self.buf.extend_from_slice(&rel_offset.to_le_bytes());
+        }
+
+        fn pad_to_alignment(&mut self, alignment: usize) {
+            let rem = self.buf.len() % alignment;
+            if rem != 0 {
+                self.buf.resize(self.buf.len() + (alignment - rem), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn parses_metadata_and_aligned_tensor_offsets_without_loading_weights() {
+        let mut b = GgufBuilder::new(3, 5, 6);
+        b.push_kv_str("general.architecture", "llama");
+        b.push_kv_str("general.name", "Llama-3-Test");
+        b.push_kv_u32("general.alignment", 64);
+        b.push_kv_u32("llama.block_count", 1);
+        b.push_kv_u32("llama.context_length", 8192);
+        b.push_kv_f32("llama.rope.freq_base", 500_000.0);
+
+        // Compute expected byte sizes:
+        // t0: token_embd.weight [256, 4] Q4_K -> 1024 elems = 4 blocks * 144 = 576 bytes
+        // t1: blk.0.attn_norm.weight [256] F32 -> 256 * 4 = 1024 bytes
+        // t2: blk.0.attn_q.weight [256, 256] Q4_K -> 65536 elems = 256 blocks * 144 = 36864 bytes
+        // t3: blk.0.ffn_gate_inp.weight [256, 8] F32 -> 2048 * 4 = 8192 bytes
+        // t4: blk.0.ffn_gate_exps.weight [256, 512, 8] IQ4_XS -> 1048576 elems = 4096 blocks * 136 = 557056 bytes
+        let s0 = GgmlType::Q4_K.tensor_byte_size("t0", &[256, 4]).unwrap();
+        let s1 = GgmlType::F32.tensor_byte_size("t1", &[256]).unwrap();
+        let s2 = GgmlType::Q4_K.tensor_byte_size("t2", &[256, 256]).unwrap();
+        let s3 = GgmlType::F32.tensor_byte_size("t3", &[256, 8]).unwrap();
+        let s4 = GgmlType::IQ4_XS
+            .tensor_byte_size("t4", &[256, 512, 8])
+            .unwrap();
+
+        assert_eq!(s0, 576);
+        assert_eq!(s1, 1024);
+        assert_eq!(s2, 36_864);
+        assert_eq!(s3, 8192);
+        assert_eq!(s4, 557_056);
+
+        let r0 = 0u64;
+        let r1 = (r0 + s0).next_multiple_of(64);
+        let r2 = (r1 + s1).next_multiple_of(64);
+        let r3 = (r2 + s2).next_multiple_of(64);
+        let r4 = (r3 + s3).next_multiple_of(64);
+        let total_data_bytes = r4 + s4;
+
+        b.push_tensor("token_embd.weight", &[256, 4], GgmlType::Q4_K, r0);
+        b.push_tensor("blk.0.attn_norm.weight", &[256], GgmlType::F32, r1);
+        b.push_tensor("blk.0.attn_q.weight", &[256, 256], GgmlType::Q4_K, r2);
+        b.push_tensor("blk.0.ffn_gate_inp.weight", &[256, 8], GgmlType::F32, r3);
+        b.push_tensor(
+            "blk.0.ffn_gate_exps.weight",
+            &[256, 512, 8],
+            GgmlType::IQ4_XS,
+            r4,
+        );
+
+        b.pad_to_alignment(64);
+        let expected_data_offset = b.buf.len() as u64;
+        // Append fake weight payload filled with 0xAB (never read by parser).
+        b.buf
+            .resize(b.buf.len() + total_data_bytes as usize, 0xAB);
+
+        let file_len = b.buf.len() as u64;
+        let mut cursor = Cursor::new(&b.buf);
+        let index =
+            GgufIndex::from_reader(&mut cursor, Some(file_len), &ParseOptions::default()).unwrap();
+
+        assert_eq!(index.header.version, 3);
+        assert_eq!(index.alignment, 64);
+        assert_eq!(index.tensor_data_offset, expected_data_offset);
+        // Cursor must stop at the end of the tensor table, before padding & weights.
+        assert!(cursor.position() <= expected_data_offset);
+
+        let q = index.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!(q.abs_offset, expected_data_offset + r2);
+        assert_eq!(q.byte_size, 36_864);
+        assert_eq!(q.shape(), &[256, 256]);
+
+        let layout = ModelLayout::from_gguf(&index);
+        assert_eq!(layout.arch.architecture, "llama");
+        assert_eq!(layout.arch.block_count, Some(1));
+        assert_eq!(layout.global_tensor_indices.len(), 1);
+        assert_eq!(layout.layers.len(), 1);
+        assert!(layout.layers[0].has_moe_experts());
+        assert_eq!(layout.layers[0].non_expert_bytes, s1 + s2 + s3);
+        assert_eq!(layout.layers[0].moe_expert_bytes, s4);
+        assert_eq!(layout.max_layer_bytes, s1 + s2 + s3 + s4);
+    }
+
+    #[test]
+    fn skips_large_tokenizer_array_in_bounded_mode_and_supports_lazy_read() {
+        let tokens: Vec<String> = (0..5000).map(|i| format!("tok_{i}")).collect();
+        let mut b = GgufBuilder::new(3, 1, 2);
+        b.push_kv_str("general.architecture", "qwen2");
+        b.push_kv_str_array("tokenizer.ggml.tokens", &tokens);
+        b.push_tensor("token_embd.weight", &[32, 4], GgmlType::Q8_0, 0);
+        b.pad_to_alignment(32);
+        let weight_bytes = GgmlType::Q8_0
+            .tensor_byte_size("token_embd.weight", &[32, 4])
+            .unwrap();
+        b.buf.resize(b.buf.len() + weight_bytes as usize, 0);
+
+        let file_len = b.buf.len() as u64;
+        let mut cursor = Cursor::new(&b.buf);
+        let opts = ParseOptions {
+            max_array_inline_elems: 64,
+            ..ParseOptions::default()
+        };
+        let index = GgufIndex::from_reader(&mut cursor, Some(file_len), &opts).unwrap();
+
+        match index.metadata("tokenizer.ggml.tokens").unwrap() {
+            MetadataValue::SkippedArray {
+                elem_type, len, ..
+            } => {
+                assert_eq!(*elem_type, MetadataValueType::String);
+                assert_eq!(*len, 5000);
+            }
+            other => panic!("expected SkippedArray, got {other:?}"),
+        }
+
+        let loaded = index
+            .read_string_array(&mut cursor, "tokenizer.ggml.tokens", opts.max_string_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.len(), 5000);
+        assert_eq!(loaded[4999], "tok_4999");
+    }
+
+    #[test]
+    fn rejects_invalid_magic_and_out_of_bounds_tensors() {
+        let bad_magic = b"NOPE\x03\x00\x00\x00";
+        let mut cursor = Cursor::new(bad_magic);
+        let err = GgufIndex::from_reader(&mut cursor, None, &ParseOptions::default()).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidMagic([b'N', b'O', b'P', b'E'])));
+
+        // Truncated weight file -> InvalidTensorBounds
+        let mut b = GgufBuilder::new(2, 1, 0);
+        b.push_tensor("blk.0.attn_q.weight", &[256, 4], GgmlType::Q4_K, 0);
+        b.pad_to_alignment(32);
+        // Intentionally omit weight bytes!
+        let file_len = b.buf.len() as u64;
+        let mut cursor = Cursor::new(&b.buf);
+        let err = GgufIndex::from_reader(&mut cursor, Some(file_len), &ParseOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidTensorBounds { .. }));
+    }
+
+    #[test]
+    fn parses_real_file_via_bufreader_without_reading_weights() {
+        let mut b = GgufBuilder::new(3, 1, 1);
+        b.push_kv_str("general.architecture", "llama");
+        b.push_tensor("blk.0.attn_v.weight", &[32, 8], GgmlType::Q4_0, 0);
+        b.pad_to_alignment(32);
+        let bytes = GgmlType::Q4_0
+            .tensor_byte_size("blk.0.attn_v.weight", &[32, 8])
+            .unwrap();
+        b.buf.resize(b.buf.len() + bytes as usize, 0x55);
+
+        let tmp = std::env::temp_dir().join("cipanion_phase1_test.gguf");
+        std::fs::write(&tmp, &b.buf).unwrap();
+
+        let index = GgufIndex::from_file(&tmp, &ParseOptions::default()).unwrap();
+        let t = index.tensor("blk.0.attn_v.weight").unwrap();
+        assert_eq!(t.byte_size, 144); // 256 / 32 * 18 = 144
+        assert_eq!(t.abs_offset + t.byte_size, b.buf.len() as u64);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

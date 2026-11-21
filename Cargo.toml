@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cipanion-core",
+    "crates/cipanion-io-streamer",
+    "crates/cipanion-compute",
+    "crates/cipanion-scheduler",
+    "crates/cipanion-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Ahmad Faiz <faiz@tapirusdb.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/tapiruslab/cipanion"
+rust-version = "1.85"
+
+[workspace.dependencies]
+cipanion-core = { path = "crates/cipanion-core" }
+cipanion-io-streamer = { path = "crates/cipanion-io-streamer" }
+cipanion-compute = { path = "crates/cipanion-compute" }
+cipanion-scheduler = { path = "crates/cipanion-scheduler" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,11 @@
+[package]
+name = "cipanion-scheduler"
+description = "Zero-config hardware auto-profiler, 3-tier memory scheduler, VRAM ring buffer, and MoE LRU cache"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cipanion-core.workspace = true

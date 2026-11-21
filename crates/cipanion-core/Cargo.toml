@@ -1,0 +1,10 @@
+[package]
+name = "cipanion-core"
+description = "Core types, GGUF zero-copy metadata/tensor-offset reader, and layer layout planner for Cipanion"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

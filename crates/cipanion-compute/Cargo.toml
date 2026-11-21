@@ -1,0 +1,11 @@
+[package]
+name = "cipanion-compute"
+description = "Cross-platform wgpu/WGSL GPU kernels and CPU SIMD fallback backend for Cipanion"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cipanion-core.workspace = true
