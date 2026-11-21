@@ -1,6 +1,8 @@
 //! Zero-dependency OpenAI-compatible HTTP/1.1 inference server (`GET /`, `GET /api/status`,
-//! `POST /api/cache/clear`, `GET /metrics`, `GET /v1/models`, `POST /v1/completions`,
-//! `POST /v1/chat/completions`, with SSE `stream: true`) and embedded Cipanion Studio Web UI.
+//! `POST /api/cache/clear`, `GET /api/models/local`, `POST /api/models/load`,
+//! `POST /api/models/unload`, `POST /api/models/download`, `GET /metrics`, `GET /v1/models`,
+//! `POST /v1/completions`, `POST /v1/chat/completions`, with SSE `stream: true`) and embedded
+//! Cipanion Studio Web UI.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -8,12 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cipanion_scheduler::MemoryTier;
+use cipanion_compute::SimdIsa;
+use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
+use crate::model_hub::{
+    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir,
+};
 use crate::sampler::SamplingParams;
-use crate::session::{CipanionRuntime, GenerationParams};
+use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile};
 use crate::tokenizer::{ChatMessage, ChatRole};
 use crate::webui::INDEX_HTML;
 
@@ -42,10 +48,27 @@ impl Default for ServerConfig {
 
 /// Binds `{host}:{port}` and serves OpenAI-compatible inference requests until stopped.
 pub fn serve_http(runtime: CipanionRuntime, config: ServerConfig) -> Result<()> {
+    let profile = runtime.profile();
+    serve_http_optional(Some(runtime), profile, config)
+}
+
+/// Binds `{host}:{port}` and serves Cipanion Studio Web UI + OpenAI API, starting either with
+/// an already-loaded model (`Some(runtime)`) or in zero-CLI Model Hub standby mode (`None`).
+pub fn serve_http_optional(
+    runtime: Option<CipanionRuntime>,
+    default_profile: RuntimeProfile,
+    config: ServerConfig,
+) -> Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    serve_on_listener(listener, Arc::new(Mutex::new(runtime)), config, shutdown)
+    serve_on_listener_optional(
+        listener,
+        Arc::new(Mutex::new(runtime)),
+        default_profile,
+        config,
+        shutdown,
+    )
 }
 
 /// Runs the HTTP accept loop on an already-bound [`TcpListener`] with cooperative `shutdown`.
@@ -55,18 +78,85 @@ pub fn serve_on_listener(
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    listener.set_nonblocking(true)?;
-
-    let (initial_status, initial_metrics) = runtime
+    let (host_hw, profile, initial_status, initial_metrics) = runtime
         .lock()
-        .map(|rt| (format_status_inner(&rt), format_prometheus_metrics(&rt, false)))
-        .unwrap_or_default();
+        .map(|rt| {
+            (
+                rt.hardware().clone(),
+                rt.profile(),
+                format_status_inner(&rt),
+                format_prometheus_metrics(&rt, false),
+            )
+        })
+        .unwrap_or_else(|_| {
+            let hw = HardwareProfile::detect();
+            let st = format_standby_status_inner(&hw, RuntimeProfile::Balanced);
+            (hw, RuntimeProfile::Balanced, st, "cipanion_up 1\n".to_owned())
+        });
+
     let shared = Arc::new(ServerShared {
-        runtime,
+        slot: RuntimeSlot::Fixed(runtime),
+        host_hw,
+        active_profile: Mutex::new(profile),
+        downloader: DownloadManager::new(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
     });
+
+    run_accept_loop(listener, shared, config, shutdown)
+}
+
+/// Runs the HTTP accept loop with a hot-swappable / optional [`CipanionRuntime`] slot.
+pub fn serve_on_listener_optional(
+    listener: TcpListener,
+    runtime: Arc<Mutex<Option<CipanionRuntime>>>,
+    default_profile: RuntimeProfile,
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    let (host_hw, profile, initial_status, initial_metrics) = match runtime.lock() {
+        Ok(guard) => {
+            if let Some(ref rt) = *guard {
+                (
+                    rt.hardware().clone(),
+                    rt.profile(),
+                    format_status_inner(rt),
+                    format_prometheus_metrics(rt, false),
+                )
+            } else {
+                let hw = HardwareProfile::detect();
+                let st = format_standby_status_inner(&hw, default_profile);
+                (hw, default_profile, st, "cipanion_up 1\ncipanion_generating 0\n".to_owned())
+            }
+        }
+        Err(_) => {
+            let hw = HardwareProfile::detect();
+            let st = format_standby_status_inner(&hw, default_profile);
+            (hw, default_profile, st, "cipanion_up 1\n".to_owned())
+        }
+    };
+
+    let shared = Arc::new(ServerShared {
+        slot: RuntimeSlot::Optional(runtime),
+        host_hw,
+        active_profile: Mutex::new(profile),
+        downloader: DownloadManager::new(),
+        generating: AtomicBool::new(false),
+        cached_status_inner: Mutex::new(initial_status),
+        cached_metrics: Mutex::new(initial_metrics),
+    });
+
+    run_accept_loop(listener, shared, config, shutdown)
+}
+
+fn run_accept_loop(
+    listener: TcpListener,
+    shared: Arc<ServerShared>,
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    listener.set_nonblocking(true)?;
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -89,11 +179,125 @@ pub fn serve_on_listener(
     Ok(())
 }
 
+enum RuntimeSlot {
+    Fixed(Arc<Mutex<CipanionRuntime>>),
+    Optional(Arc<Mutex<Option<CipanionRuntime>>>),
+}
+
 struct ServerShared {
-    runtime: Arc<Mutex<CipanionRuntime>>,
+    slot: RuntimeSlot,
+    host_hw: HardwareProfile,
+    active_profile: Mutex<RuntimeProfile>,
+    downloader: DownloadManager,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
+}
+
+impl ServerShared {
+    fn current_profile(&self) -> RuntimeProfile {
+        self.active_profile
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(RuntimeProfile::Balanced)
+    }
+
+    /// Attempts a non-blocking read of the active runtime.
+    /// Returns `Err(())` if the lock is currently held by generation, `Ok(None)` if no model is loaded.
+    fn try_with_runtime<F, R>(&self, f: F) -> std::result::Result<Option<R>, ()>
+    where
+        F: FnOnce(&CipanionRuntime) -> R,
+    {
+        match &self.slot {
+            RuntimeSlot::Fixed(m) => m.try_lock().map(|g| Some(f(&g))).map_err(|_| ()),
+            RuntimeSlot::Optional(m) => m
+                .try_lock()
+                .map(|g| g.as_ref().map(f))
+                .map_err(|_| ()),
+        }
+    }
+
+    /// Acquires a blocking mutable lock on the active runtime.
+    /// Returns `Ok(None)` if in standby mode with no model loaded.
+    fn with_runtime_mut<F, R>(&self, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&mut CipanionRuntime) -> R,
+    {
+        match &self.slot {
+            RuntimeSlot::Fixed(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                Ok(Some(f(&mut g)))
+            }
+            RuntimeSlot::Optional(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                Ok(g.as_mut().map(f))
+            }
+        }
+    }
+
+    fn install_runtime(&self, new_rt: CipanionRuntime) -> Result<()> {
+        let profile = new_rt.profile();
+        let fresh_status = format_status_inner(&new_rt);
+        let fresh_metrics = format_prometheus_metrics(&new_rt, false);
+        match &self.slot {
+            RuntimeSlot::Fixed(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                *g = new_rt;
+            }
+            RuntimeSlot::Optional(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                *g = Some(new_rt);
+            }
+        }
+        if let Ok(mut p) = self.active_profile.lock() {
+            *p = profile;
+        }
+        if let Ok(mut slot) = self.cached_status_inner.lock() {
+            *slot = fresh_status;
+        }
+        if let Ok(mut slot) = self.cached_metrics.lock() {
+            *slot = fresh_metrics;
+        }
+        Ok(())
+    }
+
+    fn unload_runtime(&self) -> Result<bool> {
+        let prof = self.current_profile();
+        let unloaded = match &self.slot {
+            RuntimeSlot::Fixed(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                g.clear_kv_cache();
+                if let Ok(mut slot) = self.cached_status_inner.lock() {
+                    *slot = format_status_inner(&g);
+                }
+                false
+            }
+            RuntimeSlot::Optional(m) => {
+                let mut g = m
+                    .lock()
+                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                *g = None;
+                if let Ok(mut slot) = self.cached_status_inner.lock() {
+                    *slot = format_standby_status_inner(&self.host_hw, prof);
+                }
+                if let Ok(mut slot) = self.cached_metrics.lock() {
+                    *slot = "cipanion_up 1\ncipanion_generating 0\n".to_owned();
+                }
+                true
+            }
+        };
+        Ok(unloaded)
+    }
 }
 
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -156,18 +360,19 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         ("GET", "/metrics") => {
             let is_gen = shared.generating.load(Ordering::Relaxed);
-            let body = if let Ok(guard) = shared.runtime.try_lock() {
-                let fresh = format_prometheus_metrics(&guard, is_gen);
-                if let Ok(mut slot) = shared.cached_metrics.lock() {
-                    *slot = fresh.clone();
+            let body = match shared.try_with_runtime(|rt| format_prometheus_metrics(rt, is_gen)) {
+                Ok(Some(fresh)) => {
+                    if let Ok(mut slot) = shared.cached_metrics.lock() {
+                        *slot = fresh.clone();
+                    }
+                    fresh
                 }
-                fresh
-            } else {
-                shared
+                Ok(None) => format!("cipanion_up 1\ncipanion_generating {}\n", u8::from(is_gen)),
+                Err(()) => shared
                     .cached_metrics
                     .lock()
                     .map(|s| s.clone())
-                    .unwrap_or_else(|_| "cipanion_up 1\n".to_owned())
+                    .unwrap_or_else(|_| "cipanion_up 1\n".to_owned()),
             };
             write_text_response(
                 &mut stream,
@@ -179,57 +384,75 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         ("GET", "/api/status") => {
             let is_gen = shared.generating.load(Ordering::Relaxed);
-            let inner = if let Ok(guard) = shared.runtime.try_lock() {
-                let fresh = format_status_inner(&guard);
-                if let Ok(mut slot) = shared.cached_status_inner.lock() {
-                    *slot = fresh.clone();
+            let prof = shared.current_profile();
+            let inner = match shared.try_with_runtime(format_status_inner) {
+                Ok(Some(fresh)) => {
+                    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                        *slot = fresh.clone();
+                    }
+                    fresh
                 }
-                fresh
-            } else {
-                shared
+                Ok(None) => {
+                    let st = format_standby_status_inner(&shared.host_hw, prof);
+                    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                        *slot = st.clone();
+                    }
+                    st
+                }
+                Err(()) => shared
                     .cached_status_inner
                     .lock()
                     .map(|s| s.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
             };
+            let dl_json = shared.downloader.snapshot_json();
             let body = if inner.is_empty() {
-                format!(r#"{{"generating":{is_gen}}}"#)
+                format!(r#"{{"generating":{is_gen},"download":{dl_json}}}"#)
             } else {
-                format!(r#"{{"generating":{is_gen},{inner}}}"#)
+                format!(r#"{{"generating":{is_gen},{inner},"download":{dl_json}}}"#)
             };
             write_json_response(&mut stream, 200, "OK", &body)?;
         }
+        ("GET", "/api/models/local") => {
+            let body = format_models_hub_json(&shared.host_hw, &shared.downloader);
+            write_json_response(&mut stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/models/load") => {
+            handle_model_load(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/models/unload") => {
+            let _ = shared.unload_runtime()?;
+            write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"loaded":false}"#)?;
+        }
+        ("POST", "/api/models/download") => {
+            handle_model_download(&mut stream, shared, &req.body)?;
+        }
         ("POST", "/api/cache/clear") => {
-            let mut guard = shared
-                .runtime
-                .lock()
-                .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
-            guard.clear_kv_cache();
-            let fresh_status = format_status_inner(&guard);
-            let fresh_metrics = format_prometheus_metrics(&guard, false);
-            drop(guard);
-            if let Ok(mut slot) = shared.cached_status_inner.lock() {
-                *slot = fresh_status;
-            }
-            if let Ok(mut slot) = shared.cached_metrics.lock() {
-                *slot = fresh_metrics;
-            }
+            let _ = shared.with_runtime_mut(|rt| {
+                rt.clear_kv_cache();
+                let fresh_status = format_status_inner(rt);
+                let fresh_metrics = format_prometheus_metrics(rt, false);
+                if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                    *slot = fresh_status;
+                }
+                if let Ok(mut slot) = shared.cached_metrics.lock() {
+                    *slot = fresh_metrics;
+                }
+            })?;
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
         }
         ("GET", "/v1/models") => {
-            let guard = shared
-                .runtime
-                .lock()
-                .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
-            let model_id = guard.model_id().to_owned();
+            let model_opt = shared.with_runtime_mut(|rt| rt.model_id().to_owned())?;
             let created = unix_timestamp();
-            drop(guard);
-
-            let body = format!(
-                r#"{{"object":"list","data":[{{"id":{},"object":"model","created":{},"owned_by":"cipanion"}}]}}"#,
-                json_string(&model_id),
-                created
-            );
+            let body = if let Some(model_id) = model_opt {
+                format!(
+                    r#"{{"object":"list","data":[{{"id":{},"object":"model","created":{},"owned_by":"cipanion"}}]}}"#,
+                    json_string(&model_id),
+                    created
+                )
+            } else {
+                r#"{"object":"list","data":[]}"#.to_owned()
+            };
             write_json_response(&mut stream, 200, "OK", &body)?;
         }
         ("POST", "/v1/completions") => {
@@ -311,53 +534,69 @@ fn handle_completions(
     let req_id = format!("cmpl-cipanion-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
 
-    let mut guard = shared
-        .runtime
-        .lock()
-        .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
-    let model_id = guard.model_id().to_owned();
 
-    if is_stream {
-        write_sse_headers(stream)?;
-        let model_json = json_string(&model_id);
-        let id_json = json_string(&req_id);
+    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        let model_id = guard.model_id().to_owned();
+        if is_stream {
+            write_sse_headers(stream)?;
+            let model_json = json_string(&model_id);
+            let id_json = json_string(&req_id);
 
-        let stats = guard.generate(prompt, &gen_params, |tok| {
-            let chunk = format!(
-                "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":null}}]}}\n\n",
-                json_string(&tok.text)
+            let stats = guard.generate(prompt, &gen_params, |tok| {
+                let chunk = format!(
+                    "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":null}}]}}\n\n",
+                    json_string(&tok.text)
+                );
+                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+            })?;
+
+            let done_chunk = format!(
+                "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
+                json_string(stats.stop_reason.as_openai_reason())
             );
-            stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-        })?;
+            let _ = stream.write_all(done_chunk.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let stats = guard.generate(prompt, &gen_params, |_| true)?;
+            let resp_body = format!(
+                r#"{{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{"text":{},"index":0,"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                json_string(&req_id),
+                created,
+                json_string(&model_id),
+                json_string(&stats.text),
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prompt_tokens + stats.generated_tokens,
+            );
+            write_json_response(stream, 200, "OK", &resp_body)?;
+        }
+        Ok((
+            format_status_inner(guard),
+            format_prometheus_metrics(guard, false),
+        ))
+    })?;
 
-        let done_chunk = format!(
-            "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
-            json_string(stats.stop_reason.as_openai_reason())
-        );
-        let _ = stream.write_all(done_chunk.as_bytes());
-        let _ = stream.flush();
-    } else {
-        let stats = guard.generate(prompt, &gen_params, |_| true)?;
-        let resp_body = format!(
-            r#"{{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{"text":{},"index":0,"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-            json_string(&req_id),
-            created,
-            json_string(&model_id),
-            json_string(&stats.text),
-            json_string(stats.stop_reason.as_openai_reason()),
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-        );
-        write_json_response(stream, 200, "OK", &resp_body)?;
-    }
-
-    let fresh = format_status_inner(&guard);
-    drop(guard);
-    if let Ok(mut slot) = shared.cached_status_inner.lock() {
-        *slot = fresh;
+    match ran {
+        Some(Ok((fresh_st, fresh_m))) => {
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh_st;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_m;
+            }
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+            )?;
+        }
     }
 
     Ok(())
@@ -429,71 +668,240 @@ fn handle_chat_completions(
     );
     let created = unix_timestamp();
 
-    let mut guard = shared
-        .runtime
-        .lock()
-        .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
-    let model_id = guard.model_id().to_owned();
 
-    if is_stream {
-        write_sse_headers(stream)?;
-        let model_json = json_string(&model_id);
-        let id_json = json_string(&req_id);
+    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        let model_id = guard.model_id().to_owned();
 
-        let role_chunk = format!(
-            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
-        );
-        stream.write_all(role_chunk.as_bytes())?;
-        stream.flush()?;
+        if is_stream {
+            write_sse_headers(stream)?;
+            let model_json = json_string(&model_id);
+            let id_json = json_string(&req_id);
 
-        let stats = guard.generate_chat(&messages, &gen_params, |tok| {
-            let chunk = format!(
-                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-                json_string(&tok.text)
+            let role_chunk = format!(
+                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
             );
-            stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-        })?;
+            stream.write_all(role_chunk.as_bytes())?;
+            stream.flush()?;
 
-        let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
-        let decode_tps = safe_f64(stats.decode_tok_per_sec());
-        let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
-        let done_chunk = format!(
-            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
-            json_string(stats.stop_reason.as_openai_reason()),
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-            stats.prompt_tokens,
-            stats.prefix_cache_tokens,
-            stats.generated_tokens,
-            stats.nvme_bytes_read,
-            stats.moe_cache_hits,
-            stats.moe_cache_misses,
-        );
-        let _ = stream.write_all(done_chunk.as_bytes());
-        let _ = stream.flush();
-    } else {
-        let stats = guard.generate_chat(&messages, &gen_params, |_| true)?;
-        let resp_body = format!(
-            r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-            json_string(&req_id),
-            created,
-            json_string(&model_id),
-            json_string(&stats.text),
-            json_string(stats.stop_reason.as_openai_reason()),
-            stats.prompt_tokens,
-            stats.generated_tokens,
-            stats.prompt_tokens + stats.generated_tokens,
-        );
-        write_json_response(stream, 200, "OK", &resp_body)?;
+            let stats = guard.generate_chat(&messages, &gen_params, |tok| {
+                let chunk = format!(
+                    "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    json_string(&tok.text)
+                );
+                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+            })?;
+
+            let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
+            let decode_tps = safe_f64(stats.decode_tok_per_sec());
+            let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
+            let done_chunk = format!(
+                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prompt_tokens + stats.generated_tokens,
+                stats.prompt_tokens,
+                stats.prefix_cache_tokens,
+                stats.generated_tokens,
+                stats.nvme_bytes_read,
+                stats.moe_cache_hits,
+                stats.moe_cache_misses,
+            );
+            let _ = stream.write_all(done_chunk.as_bytes());
+            let _ = stream.flush();
+        } else {
+            let stats = guard.generate_chat(&messages, &gen_params, |_| true)?;
+            let resp_body = format!(
+                r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                json_string(&req_id),
+                created,
+                json_string(&model_id),
+                json_string(&stats.text),
+                json_string(stats.stop_reason.as_openai_reason()),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prompt_tokens + stats.generated_tokens,
+            );
+            write_json_response(stream, 200, "OK", &resp_body)?;
+        }
+        Ok((
+            format_status_inner(guard),
+            format_prometheus_metrics(guard, false),
+        ))
+    })?;
+
+    match ran {
+        Some(Ok((fresh_st, fresh_m))) => {
+            if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                *slot = fresh_st;
+            }
+            if let Ok(mut slot) = shared.cached_metrics.lock() {
+                *slot = fresh_m;
+            }
+        }
+        Some(Err(e)) => return Err(e),
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+            )?;
+        }
     }
 
-    let fresh = format_status_inner(&guard);
-    drop(guard);
-    if let Ok(mut slot) = shared.cached_status_inner.lock() {
-        *slot = fresh;
+    Ok(())
+}
+
+fn handle_model_load(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let profile = json
+        .get("profile")
+        .and_then(JsonValue::as_str)
+        .and_then(RuntimeProfile::parse)
+        .unwrap_or_else(|| shared.current_profile());
+
+    let Some(path_str) = json.get("path").and_then(JsonValue::as_str) else {
+        if let Ok(mut p) = shared.active_profile.lock() {
+            *p = profile;
+        }
+        let body = format!(
+            r#"{{"ok":true,"profile":{}}}"#,
+            json_string(profile.as_str())
+        );
+        write_json_response(stream, 200, "OK", &body)?;
+        return Ok(());
+    };
+
+    let mut cfg = RuntimeConfig::for_profile(profile);
+    if let Some(ctx) = json.get("context_len").and_then(JsonValue::as_u64) {
+        cfg.context_len = Some((ctx as usize).max(128));
+    }
+
+    match CipanionRuntime::open(path_str, cfg) {
+        Ok(new_rt) => {
+            let model_id = new_rt.model_id().to_owned();
+            let strategy = new_rt.execution_plan().strategy.to_string();
+            shared.install_runtime(new_rt)?;
+            let resp = format!(
+                r#"{{"ok":true,"loaded":true,"model_id":{},"profile":{},"strategy":{}}}"#,
+                json_string(&model_id),
+                json_string(profile.as_str()),
+                json_string(&strategy),
+            );
+            write_json_response(stream, 200, "OK", &resp)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_model_download(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let (model_id, filename, url, size_bytes) = if let Some(id) = json
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(cat) = CURATED_MODELS.iter().find(|c| c.id == id) else {
+            write_json_response(
+                stream,
+                404,
+                "Not Found",
+                r#"{"error":{"message":"unknown catalog model id","type":"invalid_request_error"}}"#,
+            )?;
+            return Ok(());
+        };
+        (cat.id, cat.filename, cat.url, cat.size_bytes)
+    } else if let (Some(url), Some(filename)) = (
+        json.get("url").and_then(JsonValue::as_str),
+        json.get("filename").and_then(JsonValue::as_str),
+    ) {
+        ("custom", filename, url, 0)
+    } else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"provide either catalog `id` or (`url` and `filename`)","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    match shared
+        .downloader
+        .start_download(model_id, filename, url, size_bytes)
+    {
+        Ok(dest) => {
+            let resp = format!(
+                r#"{{"ok":true,"model_id":{},"filename":{},"dest_path":{}}}"#,
+                json_string(model_id),
+                json_string(filename),
+                json_string(&dest.to_string_lossy()),
+            );
+            write_json_response(stream, 200, "OK", &resp)?;
+        }
+        Err(msg) => {
+            write_json_response(
+                stream,
+                409,
+                "Conflict",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"download_conflict"}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
     }
 
     Ok(())
@@ -693,10 +1101,12 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .join(",");
 
     format!(
-        r#""engine":"cipanion","version":{},"profile":{},"model":{{"id":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
+        json_string(&models_dir().to_string_lossy()),
         json_string(rt.model_id()),
+        json_string(&rt.model_path().to_string_lossy()),
         json_string(&rt.arch().architecture),
         plan.layers.len(),
         rt.max_seq_len(),
@@ -727,6 +1137,33 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         st.total_bytes_read,
         st.layers_loaded,
         st.warm_hits,
+    )
+}
+
+fn format_standby_status_inner(hw: &HardwareProfile, profile: RuntimeProfile) -> String {
+    let gpu_opt = hw.gpus.first();
+    let cuda_json = if let Some(g) = gpu_opt {
+        format!(
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0}}"#,
+            json_string(&g.name),
+            g.vram_total_bytes
+        )
+    } else {
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0}"#.to_owned()
+    };
+
+    format!(
+        r#""loaded":false,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":null,"plan":{{"strategy":"Standby","vram_layers":0,"ram_layers":0,"nvme_layers":0,"vram_used_bytes":0,"ram_used_bytes":0,"usable_vram_bytes":0,"usable_ram_bytes":{},"nvme_stream_bytes_per_token":0,"vram_ring_slots":0,"moe_cache_budget_bytes":0,"warnings":[]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{{"active":false,"device_name":"","vendor":"","vram_bytes":0,"compute_queue_family":0}}}},"telemetry":{{"matvec_calls":0,"gflops":0.0,"nvme_bytes_read":0,"layers_loaded":0,"warm_hits":0}}"#,
+        json_string(env!("CARGO_PKG_VERSION")),
+        json_string(profile.as_str()),
+        json_string(&models_dir().to_string_lossy()),
+        hw.ram_available_bytes,
+        hw.cpu_cores,
+        hw.cpu_cores,
+        json_string(&SimdIsa::detect().to_string()),
+        hw.ram_total_bytes,
+        hw.ram_available_bytes,
+        cuda_json,
     )
 }
 

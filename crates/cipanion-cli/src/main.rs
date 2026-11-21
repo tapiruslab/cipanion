@@ -12,7 +12,7 @@ use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile,
-    SamplingParams, ServerConfig, serve_http,
+    SamplingParams, ServerConfig, models_dir, serve_http_optional,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -92,23 +92,17 @@ fn main() {
             }
         }
         Some("serve") => {
-            let Some(path) = args.next() else {
-                eprintln!("Usage: cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--open] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
-                process::exit(2);
-            };
             let rest: Vec<String> = args.collect();
-            if let Err(err) = cmd_serve(&path, &rest, false) {
+            let (path_opt, flags) = split_optional_model_arg(&rest);
+            if let Err(err) = cmd_serve(path_opt, flags, false) {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
         }
         Some("ui") => {
-            let Some(path) = args.next() else {
-                eprintln!("Usage: cipanion ui <model.gguf> [--host 127.0.0.1] [--port 11434] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N]");
-                process::exit(2);
-            };
             let rest: Vec<String> = args.collect();
-            if let Err(err) = cmd_serve(&path, &rest, true) {
+            let (path_opt, flags) = split_optional_model_arg(&rest);
+            if let Err(err) = cmd_serve(path_opt, flags, true) {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
@@ -126,14 +120,14 @@ fn main() {
             println!("                                                    Benchmark quantized CPU SIMD matvec & matmul kernels");
             println!("  cipanion bench-model [<model.gguf> | --synthetic dense|moe] [--prompt-tokens N] [--gen-tokens N]");
             println!("                                                    Benchmark end-to-end batched prefill, decode & KV reuse");
-            println!("  cipanion run <model.gguf> --prompt \"...\" [options]");
+            println!("  cipanion run <model.gguf> --prompt \"...\" [--profile eco|balanced|hpc] [options]");
             println!("                                                    Run end-to-end streaming LLM text generation");
-            println!("  cipanion chat <model.gguf> [--system \"...\"] [options]");
+            println!("  cipanion chat <model.gguf> [--profile eco|balanced|hpc] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
-            println!("  cipanion ui <model.gguf> [--host 127.0.0.1] [--port 11434] [options]");
-            println!("                                                    Launch zero-dependency Cipanion Studio Web UI in browser");
-            println!("  cipanion serve <model.gguf> [--host 127.0.0.1] [--port 11434] [--open] [options]");
-            println!("                                                    Start local Web UI + OpenAI-compatible HTTP/SSE server");
+            println!("  cipanion ui [<model.gguf>] [--profile eco|balanced|hpc] [--port 11434] [options]");
+            println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
+            println!("  cipanion serve [<model.gguf>] [--profile eco|balanced|hpc] [--open] [options]");
+            println!("                                                    Start local Web UI + OpenAI HTTP/SSE + Prometheus server");
         }
     }
 }
@@ -1550,7 +1544,21 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     Ok(())
 }
 
-fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime::Result<()> {
+fn split_optional_model_arg(args: &[String]) -> (Option<&str>, &[String]) {
+    if let Some(first) = args.first()
+        && !first.starts_with('-')
+    {
+        (Some(first.as_str()), &args[1..])
+    } else {
+        (None, args)
+    }
+}
+
+fn cmd_serve(
+    path: Option<&str>,
+    flags: &[String],
+    auto_open: bool,
+) -> cipanion_runtime::Result<()> {
     let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut srv_cfg = ServerConfig::default();
     let mut open_ui = auto_open;
@@ -1619,7 +1627,13 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
         i += 1;
     }
 
-    let runtime = CipanionRuntime::open(path, rt_cfg)?;
+    let default_profile = rt_cfg.profile;
+    let runtime_opt = if let Some(p) = path {
+        Some(CipanionRuntime::open(p, rt_cfg)?)
+    } else {
+        None
+    };
+
     let browse_host = if srv_cfg.host == "0.0.0.0" || srv_cfg.host == "::" {
         "127.0.0.1"
     } else {
@@ -1632,21 +1646,28 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
         srv_cfg.host, srv_cfg.port
     );
     println!("  Web UI   : {ui_url}");
-    println!(
-        "  Model    : {} ({}) | Profile: {} | Strategy: {}",
-        runtime.model_id(),
-        runtime.arch().architecture,
-        runtime.profile(),
-        runtime.execution_plan().strategy
-    );
-    println!(
-        "  Compute  : {} ({} threads) | KV-Cache: {:.2} MiB (ctx={})",
-        runtime.compute_engine().simd_isa(),
-        runtime.compute_engine().num_threads(),
-        runtime.kv_cache_bytes() as f64 / MIB,
-        runtime.max_seq_len()
-    );
-    println!("  Endpoints: GET / | GET /api/status | POST /api/cache/clear | GET /metrics | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
+    if let Some(ref runtime) = runtime_opt {
+        println!(
+            "  Model    : {} ({}) | Profile: {} | Strategy: {}",
+            runtime.model_id(),
+            runtime.arch().architecture,
+            runtime.profile(),
+            runtime.execution_plan().strategy
+        );
+        println!(
+            "  Compute  : {} ({} threads) | KV-Cache: {:.2} MiB (ctx={})",
+            runtime.compute_engine().simd_isa(),
+            runtime.compute_engine().num_threads(),
+            runtime.kv_cache_bytes() as f64 / MIB,
+            runtime.max_seq_len()
+        );
+    } else {
+        println!(
+            "  Model    : Standby (Zero-CLI Model Hub active | Profile: {default_profile} | Models dir: {})",
+            models_dir().display()
+        );
+    }
+    println!("  Endpoints: GET / | GET /api/status | GET /api/models/local | POST /api/models/load | POST /api/models/unload | POST /api/models/download | POST /api/cache/clear | GET /metrics | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions");
 
     if open_ui {
         let url_clone = ui_url.clone();
@@ -1656,7 +1677,7 @@ fn cmd_serve(path: &str, flags: &[String], auto_open: bool) -> cipanion_runtime:
         });
     }
 
-    serve_http(runtime, srv_cfg)
+    serve_http_optional(runtime_opt, default_profile, srv_cfg)
 }
 
 fn open_browser(url: &str) {

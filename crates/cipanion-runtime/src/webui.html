@@ -55,13 +55,15 @@ button{cursor:pointer;border:none;background:none}
 .btn:hover{background:var(--bg-hover);border-color:var(--border-strong)}
 .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+.btn-emerald{background:var(--emerald);border-color:var(--emerald);color:#fff}
+.btn-emerald:hover{filter:brightness(1.08)}
 .btn-danger{background:var(--rose-soft);border-color:rgba(244,63,94,.3);color:var(--rose)}
 .btn-danger:hover{background:var(--rose);color:#fff}
 .btn-icon{width:32px;height:32px;padding:0;border-radius:9px}
 .btn-sm{padding:5px 9px;font-size:12px}
 .btn-full{width:100%}
 
-.new-chat-wrap{padding:12px 14px 8px}
+.new-chat-wrap{padding:12px 14px 8px;display:flex;flex-direction:column;gap:6px}
 .chat-list{flex:1;overflow-y:auto;padding:4px 10px 12px;display:flex;flex-direction:column;gap:4px}
 .chat-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:var(--radius-sm);color:var(--text-muted);font-size:13px;border:1px solid transparent;transition:all .15s ease;text-align:left;width:100%}
 .chat-item:hover{background:var(--bg-hover);color:var(--text)}
@@ -82,7 +84,8 @@ button{cursor:pointer;border:none;background:none}
 .main{display:flex;flex-direction:column;min-width:0;height:100vh;background:var(--bg)}
 .topbar{min-height:58px;padding:10px 18px;border-bottom:1px solid var(--border);background:var(--bg-elev);display:flex;align-items:center;justify-content:space-between;gap:12px}
 .top-left,.top-right{display:flex;align-items:center;gap:8px;min-width:0}
-.model-pill{display:flex;align-items:center;gap:8px;padding:6px 11px;border-radius:999px;background:var(--bg-input);border:1px solid var(--border);font-size:12.5px;font-weight:600;max-width:340px;overflow:hidden}
+.model-pill{display:flex;align-items:center;gap:8px;padding:6px 11px;border-radius:999px;background:var(--bg-input);border:1px solid var(--border);font-size:12.5px;font-weight:600;max-width:340px;overflow:hidden;cursor:pointer;transition:border-color .15s}
+.model-pill:hover{border-color:var(--accent)}
 .model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;font-family:var(--font-mono);background:var(--accent-soft);color:var(--accent);flex-shrink:0}
 .badge.green{background:var(--emerald-soft);color:var(--emerald)}
@@ -169,7 +172,7 @@ button{cursor:pointer;border:none;background:none}
 .field label{display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted);font-weight:500}
 .field label strong{font-family:var(--font-mono);color:var(--text)}
 .field input[type="range"]{width:100%;accent-color:var(--accent)}
-.field input[type="number"],.field textarea{width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);font-size:12.5px;outline:none}
+.field input[type="number"],.field input[type="text"],.field textarea{width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);font-size:12.5px;outline:none}
 .field textarea{min-height:66px;resize:vertical}
 .field input:focus,.field textarea:focus{border-color:var(--accent)}
 
@@ -181,6 +184,24 @@ button{cursor:pointer;border:none;background:none}
 
 .warn-box{padding:8px 10px;border-radius:8px;background:var(--amber-soft);color:var(--amber);font-size:11.5px;line-height:1.4}
 
+/* Model Hub & Manager Modal */
+.modal-backdrop{position:fixed;inset:0;z-index:80;background:rgba(5,8,16,.72);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:18px}
+.modal-backdrop.open{display:flex}
+.modal{width:min(860px,100%);max-height:88vh;background:var(--bg-elev);border:1px solid var(--border-strong);border-radius:18px;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden}
+.modal-head{padding:15px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.modal-body{padding:18px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:18px}
+.hub-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.hub-card{background:var(--bg-card);border:1px solid var(--border);border-radius:13px;padding:13px 14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
+.hub-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.hub-card strong{font-size:13.5px;display:block}
+.hub-meta{font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);margin-top:2px}
+.hub-desc{font-size:12px;color:var(--text-muted)}
+.hub-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dl-bar-wrap{padding:10px 13px;border-radius:11px;background:var(--bg-input);border:1px solid var(--border);display:none;flex-direction:column;gap:6px}
+.dl-bar-wrap.active{display:flex}
+.dl-progress{height:8px;border-radius:999px;background:var(--bg-card);overflow:hidden;border:1px solid var(--border)}
+.dl-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--emerald));width:0%;transition:width .25s ease}
+
 @media (max-width:1080px){
   .app{grid-template-columns:0 1fr 0}
   .sidebar,.inspector{position:fixed;top:0;bottom:0;z-index:40;width:280px;box-shadow:var(--shadow);transition:transform .2s ease}
@@ -188,7 +209,7 @@ button{cursor:pointer;border:none;background:none}
   .inspector{right:0;transform:translateX(100%)}
   .app:not(.hide-left) .sidebar{transform:translateX(0)}
   .app:not(.hide-right) .inspector{transform:translateX(0)}
-  .quick-grid{grid-template-columns:1fr}
+  .quick-grid,.hub-grid{grid-template-columns:1fr}
 }
 </style>
 </head>
@@ -208,6 +229,7 @@ button{cursor:pointer;border:none;background:none}
     </div>
     <div class="new-chat-wrap">
       <button class="btn btn-primary btn-full" id="btnNewChat">+ <span data-i18n="newChat">New Chat</span></button>
+      <button class="btn btn-full" id="btnOpenHubSide">📦 <span data-i18n="modelHubBtn">Model Hub &amp; Switcher</span></button>
     </div>
     <div class="chat-list" id="chatList"></div>
     <div class="sidebar-foot">
@@ -227,10 +249,15 @@ button{cursor:pointer;border:none;background:none}
     <header class="topbar">
       <div class="top-left">
         <button class="btn btn-icon" id="btnToggleLeft" title="History">☰</button>
-        <div class="model-pill" title="Active GGUF model">
+        <button class="model-pill" id="btnOpenHubTop" title="Click to switch or download GGUF models">
           <span class="dot" id="modelDot"></span>
           <span class="model-name" id="modelName">Connecting...</span>
           <span class="badge" id="strategyBadge">--</span>
+        </button>
+        <div class="seg" id="profileSeg" title="Hardware Edition Profile">
+          <button data-prof="eco" title="Low-RAM 4-8 GB PCs (Q8_0 KV + 2-slot NVMe ring)">Eco</button>
+          <button data-prof="balanced" class="active" title="Universal Default">Balanced</button>
+          <button data-prof="hpc" title="Workstation &amp; Data Center Max Performance">HPC</button>
         </div>
       </div>
       <div class="top-right">
@@ -243,7 +270,7 @@ button{cursor:pointer;border:none;background:none}
           <button id="modePro" class="active" data-i18n="pro">Pro</button>
         </div>
         <button class="btn btn-icon" id="btnTheme" title="Dark / Light">◐</button>
-        <button class="btn btn-icon" id="btnToggleRight" title="Telemetry & Settings">⚙</button>
+        <button class="btn btn-icon" id="btnToggleRight" title="Telemetry &amp; Settings">⚙</button>
       </div>
     </header>
 
@@ -282,7 +309,6 @@ button{cursor:pointer;border:none;background:none}
       <button class="btn btn-icon" id="btnRefresh" title="Refresh status">↻</button>
     </div>
     <div class="insp-body">
-      <!-- 3-Tier Memory Architecture Card -->
       <div class="card">
         <div class="card-title">
           <span data-i18n="memoryTiers">3-Tier Memory Plan</span>
@@ -298,13 +324,13 @@ button{cursor:pointer;border:none;background:none}
           <span><i style="background:var(--accent)"></i>RAM: 0</span>
           <span><i style="background:var(--amber)"></i>NVMe: 0</span>
         </div>
+        <div class="kv-row"><span>Profile</span><span class="kv-val" id="statProfile">balanced</span></div>
         <div class="kv-row"><span data-i18n="kvUsage">Prefix KV-Cache</span><span class="kv-val" id="statKv">0 / 0</span></div>
         <div class="kv-row"><span data-i18n="kvMem">KV Memory</span><span class="kv-val" id="statKvMem">--</span></div>
         <div class="kv-row"><span data-i18n="nvmeRead">NVMe Streamed</span><span class="kv-val" id="statNvme">0.00 MiB</span></div>
         <div id="warnList"></div>
       </div>
 
-      <!-- Hardware & Accelerators Card -->
       <div class="card">
         <div class="card-title">
           <span data-i18n="hardwareTitle">Hardware Accelerators</span>
@@ -318,7 +344,6 @@ button{cursor:pointer;border:none;background:none}
         <div class="kv-row"><span>Compute</span><span class="kv-val" id="statGflops">--</span></div>
       </div>
 
-      <!-- Sampling & Generation Settings -->
       <div class="card">
         <div class="card-title" data-i18n="controlsTitle">Generation Controls</div>
         <div class="switch-row">
@@ -354,12 +379,65 @@ button{cursor:pointer;border:none;background:none}
   </aside>
 </div>
 
+<!-- Zero-CLI Model Hub & Manager Modal -->
+<div class="modal-backdrop" id="hubModal">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div>
+        <strong style="font-size:15px" data-i18n="hubTitle">Cipanion Model Hub &amp; Manager</strong>
+        <div style="font-size:11.5px;color:var(--text-dim);font-family:var(--font-mono)" id="hubDirLabel">~/.cipanion/models</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn btn-sm btn-danger" id="btnUnloadModel" data-i18n="unloadBtn">Unload Active Model</button>
+        <button class="btn btn-icon" id="btnCloseHub">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <!-- Live Download Progress Bar -->
+      <div class="dl-bar-wrap" id="dlWrap">
+        <div style="display:flex;justify-content:space-between;font-size:12px;font-family:var(--font-mono)">
+          <span id="dlTitle">Downloading...</span>
+          <span id="dlStats">0 / 0 MiB (0%)</span>
+        </div>
+        <div class="dl-progress"><div class="dl-fill" id="dlFill"></div></div>
+      </div>
+
+      <!-- Load Custom Local File Path -->
+      <div class="card">
+        <div class="card-title"><span data-i18n="customPathTitle">Load Any Local .GGUF File Path</span></div>
+        <div style="display:flex;gap:8px">
+          <input type="text" id="inCustomPath" style="flex:1;padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg-input)" placeholder="e.g. C:\models\Qwen2.5-3B-Instruct-Q4_K_M.gguf or /path/to/model.gguf">
+          <button class="btn btn-primary" id="btnLoadPath" data-i18n="loadBtn">Load Model</button>
+        </div>
+        <div id="hubStatusMsg" style="font-size:12px;color:var(--emerald);display:none"></div>
+      </div>
+
+      <!-- Installed Local Models -->
+      <div>
+        <div class="card-title" style="margin-bottom:8px">
+          <span data-i18n="localModelsTitle">Installed Local Models</span>
+          <button class="btn btn-sm" id="btnRescanHub">↻ <span data-i18n="rescan">Rescan</span></button>
+        </div>
+        <div class="hub-grid" id="localModelsGrid"></div>
+      </div>
+
+      <!-- 1-Click Curated HuggingFace Model Hub -->
+      <div>
+        <div class="card-title" style="margin-bottom:8px">
+          <span data-i18n="curatedHubTitle">1-Click Model Hub (Smart Hardware Fit Advisor)</span>
+        </div>
+        <div class="hub-grid" id="catalogModelsGrid"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const I18N = {
     en: {
-      newChat: "New Chat", localPrivate: "100% Local • Private", exportMd: "Export MD", clearKv: "Clear KV",
-      simple: "Simple", pro: "Pro", send: "Send", stop: "Stop",
+      newChat: "New Chat", modelHubBtn: "Model Hub & Switcher", localPrivate: "100% Local • Private",
+      exportMd: "Export MD", clearKv: "Clear KV", simple: "Simple", pro: "Pro", send: "Send", stop: "Stop",
       presetPrecise: "Precise", presetBalanced: "Balanced", presetCreative: "Creative",
       hintLocal: "Running locally on your device via Cipanion zero-dependency engine",
       telemetryTitle: "Engine & Telemetry", memoryTiers: "3-Tier Memory Plan",
@@ -370,6 +448,15 @@ button{cursor:pointer;border:none;background:none}
       placeholder: "Ask anything... (Enter to send, Shift+Enter for newline)",
       emptyTitle: "Welcome to Cipanion Studio",
       emptySub: "Zero-dependency local AI designed for everyday PCs, workstations, and data centers.",
+      standbyTitle: "No Model Loaded Yet — Choose or Download in 1 Click",
+      standbySub: "Select a local .gguf file or download a recommended model tailored to your PC's RAM & GPU.",
+      openHubCta: "Open Model Hub & Select Model",
+      hubTitle: "Cipanion Model Hub & Manager", unloadBtn: "Unload Active Model",
+      customPathTitle: "Load Any Local .GGUF File Path", loadBtn: "Load Model",
+      localModelsTitle: "Installed Local Models", rescan: "Rescan",
+      curatedHubTitle: "1-Click Model Hub (Smart Hardware Fit Advisor)",
+      noLocalModels: "No .gguf files found in your models folder yet. Download one below in 1 click!",
+      downloadBtn: "1-Click Download", activeModelBadge: "Active",
       q1t: "Explain Simply", q1d: "How does NVMe streaming let a normal PC run huge AI models?",
       q1p: "Explain in simple terms how 3-tier VRAM, RAM, and NVMe streaming lets an everyday computer run large AI models.",
       q2t: "Write Clean Code", q2d: "Generate a fast, idiomatic Rust function with unit tests",
@@ -379,11 +466,11 @@ button{cursor:pointer;border:none;background:none}
       q4t: "Summarize & Plan", q4d: "Turn rough ideas into a clear step-by-step checklist",
       q4p: "Create a concise 5-step checklist to deploy a private local LLM server for a small office.",
       copied: "Copied", copy: "Copy", generating: "Generating...", ready: "100% Local • Ready",
-      offline: "Server unreachable", kvCleared: "Prefix KV-cache cleared"
+      standbyReady: "Standby • Pick a Model", offline: "Server unreachable", kvCleared: "Prefix KV-cache cleared"
     },
     bm: {
-      newChat: "Sembang Baharu", localPrivate: "100% Tempatan • Privasi", exportMd: "Eksport MD", clearKv: "Kosongkan KV",
-      simple: "Mudah", pro: "Pro", send: "Hantar", stop: "Henti",
+      newChat: "Sembang Baharu", modelHubBtn: "Hab & Tukar Model", localPrivate: "100% Tempatan • Privasi",
+      exportMd: "Eksport MD", clearKv: "Kosongkan KV", simple: "Mudah", pro: "Pro", send: "Hantar", stop: "Henti",
       presetPrecise: "Tepat", presetBalanced: "Seimbang", presetCreative: "Kreatif",
       hintLocal: "Berjalan terus pada peranti anda melalui enjin Cipanion tanpa kebergantungan luar",
       telemetryTitle: "Enjin & Telemetri", memoryTiers: "Pelan Memori 3-Tier",
@@ -394,6 +481,15 @@ button{cursor:pointer;border:none;background:none}
       placeholder: "Tanya apa sahaja... (Enter untuk hantar, Shift+Enter baris baharu)",
       emptyTitle: "Selamat Datang ke Cipanion Studio",
       emptySub: "AI tempatan tanpa kebergantungan — ringan untuk PC biasa, berkuasa untuk pusat data.",
+      standbyTitle: "Tiada Model Dimuatkan Lagi — Pilih atau Muat Turun 1-Klik",
+      standbySub: "Pilih fail .gguf tempatan atau muat turun model yang disyorkan mengikut saiz RAM & GPU PC anda.",
+      openHubCta: "Buka Hab Model & Pilih Model",
+      hubTitle: "Hab & Pengurus Model Cipanion", unloadBtn: "Nyahmuat Model Aktif",
+      customPathTitle: "Muatkan Sebarang Laluan Fail .GGUF Tempatan", loadBtn: "Muatkan Model",
+      localModelsTitle: "Model Tempatan Tersedia", rescan: "Imbas Semula",
+      curatedHubTitle: "Hab Model 1-Klik (Penasihat Keserasian Perkakasan Pintar)",
+      noLocalModels: "Belum ada fail .gguf dalam folder model anda. Muat turun di bawah dengan 1 klik!",
+      downloadBtn: "Muat Turun 1-Klik", activeModelBadge: "Aktif",
       q1t: "Terangkan Secara Mudah", q1d: "Bagaimana PC biasa boleh jalankan model AI besar?",
       q1p: "Terangkan dengan bahasa mudah bagaimana aliran memori 3-tier (VRAM, RAM, dan NVMe) membolehkan PC biasa menjalankan model AI besar.",
       q2t: "Tulis Kod Pantas", q2d: "Jana fungsi Rust yang kemas lengkap dengan ujian unit",
@@ -403,7 +499,7 @@ button{cursor:pointer;border:none;background:none}
       q4t: "Rancang & Ringkas", q4d: "Tukar idea kepada senarai semak langkah demi langkah",
       q4p: "Sediakan senarai semak 5 langkah ringkas untuk memasang pelayan AI tempatan peribadi di pejabat kecil.",
       copied: "Disalin", copy: "Salin", generating: "Menjana...", ready: "100% Tempatan • Sedia",
-      offline: "Pelayan tidak dapat dihubungi", kvCleared: "Prefix KV-cache dikosongkan"
+      standbyReady: "Tunggu Sedia • Pilih Model", offline: "Pelayan tidak dapat dihubungi", kvCleared: "Prefix KV-cache dikosongkan"
     }
   };
 
@@ -411,19 +507,24 @@ button{cursor:pointer;border:none;background:none}
   const storeKey = "cipanion_studio_v1";
   let state = loadState();
   let statusData = null;
+  let hubData = null;
   let abortCtrl = null;
   let isBusy = false;
 
   function loadState() {
     try {
       const saved = JSON.parse(localStorage.getItem(storeKey) || "null");
-      if (saved && Array.isArray(saved.chats)) return saved;
+      if (saved && Array.isArray(saved.chats)) {
+        if (!saved.profile) saved.profile = "balanced";
+        return saved;
+      }
     } catch (_) {}
     const id = "chat_" + Date.now();
     return {
       lang: "en",
       theme: "dark",
       mode: "pro",
+      profile: "balanced",
       activeId: id,
       chats: [{ id, title: "New Chat", messages: [] }],
       params: { temperature: 0.7, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, max_tokens: 512, json_mode: false, system: "" }
@@ -512,10 +613,14 @@ button{cursor:pointer;border:none;background:none}
     $("modeSimple").classList.toggle("active", state.mode === "simple");
     $("modePro").classList.toggle("active", state.mode === "pro");
     $("app").classList.toggle("hide-right", state.mode === "simple");
+    document.querySelectorAll("#profileSeg button").forEach(b => {
+      b.classList.toggle("active", b.dataset.prof === state.profile);
+    });
     document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
     $("promptInput").placeholder = t("placeholder");
     renderChats();
     renderMessages();
+    if ($("hubModal").classList.contains("open") && hubData) renderHubModal();
   }
 
   function syncControlsFromState() {
@@ -569,19 +674,24 @@ button{cursor:pointer;border:none;background:none}
     const chat = activeChat();
     const el = $("messages");
     if (!chat.messages.length) {
+      const loaded = statusData?.loaded !== false && !!statusData?.model;
       const chips = [];
-      if (statusData?.model) {
+      if (loaded) {
         chips.push(`${statusData.model.architecture} • ${statusData.model.layers} layers`);
+        chips.push(`Profile: ${statusData.profile || state.profile}`);
         chips.push(`Strategy: ${statusData.plan?.strategy || "--"}`);
-        chips.push(`${statusData.hardware?.simd_isa || "CPU"} (${statusData.hardware?.num_threads || "?"}T)`);
-        if (statusData.hardware?.cuda?.active) chips.push(`CUDA PTX: ${statusData.hardware.cuda.device_name}`);
+      } else if (statusData?.hardware) {
+        chips.push(`${statusData.hardware.simd_isa || "CPU"} (${statusData.hardware.cpu_cores || "?"} cores)`);
+        chips.push(`RAM: ${fmtBytes(statusData.hardware.ram_available_bytes)} free`);
+        if (statusData.hardware.cuda?.active) chips.push(`GPU: ${statusData.hardware.cuda.device_name}`);
       }
       el.innerHTML = `
         <div class="empty">
           <div class="empty-icon">C</div>
-          <h1>${esc(t("emptyTitle"))}</h1>
-          <p>${esc(t("emptySub"))}</p>
+          <h1>${esc(loaded ? t("emptyTitle") : t("standbyTitle"))}</h1>
+          <p>${esc(loaded ? t("emptySub") : t("standbySub"))}</p>
           <div class="hw-summary">${chips.map(c => `<span class="hw-chip">${esc(c)}</span>`).join("")}</div>
+          ${!loaded ? `<div style="margin-bottom:22px"><button class="btn btn-primary" id="btnHeroHub" style="padding:10px 18px;font-size:13.5px">📦 ${esc(t("openHubCta"))}</button></div>` : ""}
           <div class="quick-grid">
             <button class="quick-card" data-q="q1p"><strong>${esc(t("q1t"))}</strong><span>${esc(t("q1d"))}</span></button>
             <button class="quick-card" data-q="q2p"><strong>${esc(t("q2t"))}</strong><span>${esc(t("q2d"))}</span></button>
@@ -589,8 +699,14 @@ button{cursor:pointer;border:none;background:none}
             <button class="quick-card" data-q="q4p"><strong>${esc(t("q4t"))}</strong><span>${esc(t("q4d"))}</span></button>
           </div>
         </div>`;
+      const heroBtn = $("btnHeroHub");
+      if (heroBtn) heroBtn.addEventListener("click", openHubModal);
       el.querySelectorAll(".quick-card").forEach(card => {
         card.addEventListener("click", () => {
+          if (statusData?.loaded === false) {
+            openHubModal();
+            return;
+          }
           if (card.dataset.json) {
             state.params.json_mode = true;
             syncControlsFromState();
@@ -641,19 +757,43 @@ button{cursor:pointer;border:none;background:none}
     wrap.scrollTop = wrap.scrollHeight;
   }
 
+  function updateDownloadBar(dl) {
+    const wrap = $("dlWrap");
+    if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "error")) {
+      wrap.classList.remove("active");
+      return;
+    }
+    wrap.classList.add("active");
+    const pct = dl.total_bytes > 0 ? Math.min(100, Math.round(dl.downloaded_bytes / dl.total_bytes * 100)) : 0;
+    $("dlTitle").textContent = dl.status === "error"
+      ? `Download error: ${dl.error || dl.filename}`
+      : `Downloading ${dl.filename}...`;
+    $("dlStats").textContent = `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)} (${pct}%)`;
+    $("dlFill").style.width = pct + "%";
+  }
+
   async function pollStatus() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const d = await res.json();
+      const prevDlActive = statusData?.download?.active;
       statusData = d;
-      $("connDot").className = "dot" + (d.generating ? " busy" : "");
-      $("modelDot").className = "dot" + (d.generating ? " busy" : "");
-      $("connText").textContent = d.generating ? t("generating") : t("ready");
+      if (d.profile) {
+        state.profile = d.profile;
+        document.querySelectorAll("#profileSeg button").forEach(b => {
+          b.classList.toggle("active", b.dataset.prof === state.profile);
+        });
+      }
+      const loaded = d.loaded !== false && !!d.model;
+      $("connDot").className = "dot" + (d.generating ? " busy" : (!loaded ? " busy" : ""));
+      $("modelDot").className = "dot" + (d.generating ? " busy" : (!loaded ? " busy" : ""));
+      $("connText").textContent = d.generating ? t("generating") : (loaded ? t("ready") : t("standbyReady"));
       $("versionTag").textContent = `v${d.version || "0.1.0"} • Zero-Dep`;
-      $("modelName").textContent = d.model?.id || "Cipanion";
-      $("strategyBadge").textContent = d.plan?.strategy || "--";
-      $("modeBadge").textContent = d.model?.keep_layers_warm ? "Resident" : "Streaming";
+      $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
+      $("strategyBadge").textContent = d.plan?.strategy || "Standby";
+      $("modeBadge").textContent = loaded ? (d.model.keep_layers_warm ? "Resident" : "Streaming") : "Standby";
+      $("statProfile").textContent = d.profile || state.profile;
 
       const vL = d.plan?.vram_layers || 0, rL = d.plan?.ram_layers || 0, nL = d.plan?.nvme_layers || 0;
       const tot = Math.max(1, vL + rL + nL);
@@ -686,6 +826,13 @@ button{cursor:pointer;border:none;background:none}
 
       const wl = $("warnList");
       wl.innerHTML = (d.plan?.warnings || []).map(w => `<div class="warn-box">${esc(w)}</div>`).join("");
+
+      if (d.download) {
+        updateDownloadBar(d.download);
+        if (prevDlActive && !d.download.active && d.download.status === "completed") {
+          fetchHubData();
+        }
+      }
       if (!activeChat().messages.length) renderMessages();
     } catch (_) {
       $("connDot").className = "dot off";
@@ -694,8 +841,130 @@ button{cursor:pointer;border:none;background:none}
     }
   }
 
+  async function fetchHubData() {
+    try {
+      const res = await fetch("/api/models/local", { cache: "no-store" });
+      if (!res.ok) return;
+      hubData = await res.json();
+      $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
+      updateDownloadBar(hubData.download);
+      renderHubModal();
+    } catch (_) {}
+  }
+
+  function renderHubModal() {
+    if (!hubData) return;
+    const activePath = statusData?.model?.path || "";
+    const localEl = $("localModelsGrid");
+    if (!hubData.local_models?.length) {
+      localEl.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("noLocalModels"))}</div>`;
+    } else {
+      localEl.innerHTML = hubData.local_models.map(m => {
+        const isCurrent = activePath && activePath === m.path;
+        return `<div class="hub-card">
+          <div>
+            <div class="hub-card-top">
+              <strong>${esc(m.name)}</strong>
+              <span class="badge ${isCurrent ? "green" : ""}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
+            </div>
+            <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L • ${fmtBytes(m.size_bytes)}</div>
+          </div>
+          <div class="hub-actions">
+            <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
+            <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}">${esc(t("loadBtn"))}</button>
+          </div>
+        </div>`;
+      }).join("");
+      localEl.querySelectorAll("[data-load-path]").forEach(btn => {
+        btn.addEventListener("click", () => loadModelByPath(btn.dataset.loadPath));
+      });
+    }
+
+    const catEl = $("catalogModelsGrid");
+    catEl.innerHTML = (hubData.catalog || []).map(c => {
+      const badgeCls = c.fit_level === "optimal" ? "green" : (c.fit_level === "eco_stream" ? "amber" : "");
+      const desc = state.lang === "bm" ? c.tier_bm : c.tier_en;
+      const actionBtn = c.installed
+        ? `<button class="btn btn-sm btn-emerald" data-cat-load="${esc(c.local_path)}">✓ ${esc(t("loadBtn"))}</button>`
+        : `<button class="btn btn-sm btn-primary" data-cat-dl="${esc(c.id)}">⬇ ${esc(t("downloadBtn"))}</button>`;
+      return `<div class="hub-card">
+        <div>
+          <div class="hub-card-top">
+            <strong>${esc(c.name)}</strong>
+            <span class="badge ${badgeCls}">${esc(c.fit_badge)}</span>
+          </div>
+          <div class="hub-meta">${esc(c.params)} • ${esc(c.quant)} • ${fmtBytes(c.size_bytes)}</div>
+          <div class="hub-desc" style="margin-top:6px">${esc(desc)}</div>
+        </div>
+        <div class="hub-actions">
+          <span class="badge">Rec: ${esc(c.recommended_profile)}</span>
+          ${actionBtn}
+        </div>
+      </div>`;
+    }).join("");
+
+    catEl.querySelectorAll("[data-cat-load]").forEach(btn => {
+      btn.addEventListener("click", () => loadModelByPath(btn.dataset.catLoad));
+    });
+    catEl.querySelectorAll("[data-cat-dl]").forEach(btn => {
+      btn.addEventListener("click", () => startCatalogDownload(btn.dataset.catDl));
+    });
+  }
+
+  async function loadModelByPath(path) {
+    if (!path) return;
+    const msg = $("hubStatusMsg");
+    msg.style.display = "block";
+    msg.style.color = "var(--amber)";
+    msg.textContent = `Loading ${path} (profile=${state.profile})...`;
+    try {
+      const res = await fetch("/api/models/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, profile: state.profile })
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      msg.style.color = "var(--emerald)";
+      msg.textContent = `Loaded ${d.model_id} (${d.strategy} • profile=${d.profile})`;
+      await pollStatus();
+      await fetchHubData();
+      setTimeout(() => { $("hubModal").classList.remove("open"); msg.style.display = "none"; }, 650);
+    } catch (e) {
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Error: " + e.message;
+    }
+  }
+
+  async function startCatalogDownload(id) {
+    try {
+      const res = await fetch("/api/models/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id })
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      await fetchHubData();
+    } catch (e) {
+      const msg = $("hubStatusMsg");
+      msg.style.display = "block";
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Download error: " + e.message;
+    }
+  }
+
+  function openHubModal() {
+    $("hubModal").classList.add("open");
+    fetchHubData();
+  }
+
   async function sendMessage() {
     if (isBusy) return;
+    if (statusData?.loaded === false) {
+      openHubModal();
+      return;
+    }
     const text = $("promptInput").value.trim();
     if (!text) return;
 
@@ -820,6 +1089,33 @@ button{cursor:pointer;border:none;background:none}
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
   });
 
+  $("btnOpenHubTop").addEventListener("click", openHubModal);
+  $("btnOpenHubSide").addEventListener("click", openHubModal);
+  $("btnCloseHub").addEventListener("click", () => $("hubModal").classList.remove("open"));
+  $("hubModal").addEventListener("click", e => { if (e.target === $("hubModal")) $("hubModal").classList.remove("open"); });
+  $("btnRescanHub").addEventListener("click", fetchHubData);
+  $("btnLoadPath").addEventListener("click", () => loadModelByPath($("inCustomPath").value.trim()));
+  $("btnUnloadModel").addEventListener("click", async () => {
+    await fetch("/api/models/unload", { method: "POST" });
+    await pollStatus();
+    await fetchHubData();
+  });
+
+  document.querySelectorAll("#profileSeg button").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      state.profile = btn.dataset.prof;
+      saveState();
+      applyThemeAndLang();
+      const activePath = statusData?.model?.path;
+      await fetch("/api/models/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(activePath ? { path: activePath, profile: state.profile } : { profile: state.profile })
+      });
+      pollStatus();
+    });
+  });
+
   $("btnNewChat").addEventListener("click", async () => {
     const id = "chat_" + Date.now();
     state.chats.unshift({ id, title: t("newChat"), messages: [] });
@@ -893,7 +1189,7 @@ button{cursor:pointer;border:none;background:none}
   syncControlsFromState();
   applyThemeAndLang();
   pollStatus();
-  setInterval(pollStatus, 4000);
+  setInterval(pollStatus, 3000);
 })();
 </script>
 </body>

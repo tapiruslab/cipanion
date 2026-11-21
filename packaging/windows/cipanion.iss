@@ -44,10 +44,12 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{group}\Cipanion Studio (Web UI)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui"; WorkingDir: "{app}"
+Name: "{group}\Cipanion Studio (Eco Low-RAM Mode)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui --profile eco"; WorkingDir: "{app}"
 Name: "{group}\Cipanion Hardware Profile"; Filename: "cmd.exe"; Parameters: "/K """"{app}\{#MyAppExeName}"" hw"""; WorkingDir: "{app}"
 Name: "{group}\Cipanion CLI Help"; Filename: "cmd.exe"; Parameters: "/K """"{app}\{#MyAppExeName}"""""; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Cipanion CLI"; Filename: "cmd.exe"; Parameters: "/K """"{app}\{#MyAppExeName}"" hw"""; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Cipanion Studio"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
 Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath(ExpandConstant('{app}'))

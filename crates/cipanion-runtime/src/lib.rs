@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod json;
+pub mod model_hub;
 pub mod sampler;
 pub mod server;
 pub mod session;
@@ -10,8 +11,15 @@ pub mod webui;
 
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
+pub use model_hub::{
+    CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
+    evaluate_hardware_fit, format_models_hub_json, models_dir, recommend_profile,
+    scan_local_models,
+};
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
-pub use server::{ServerConfig, serve_http, serve_on_listener};
+pub use server::{
+    ServerConfig, serve_http, serve_http_optional, serve_on_listener, serve_on_listener_optional,
+};
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig,
     RuntimeProfile, StopReason,
@@ -745,13 +753,40 @@ mod tests {
         assert!(metrics_resp.contains("cipanion_up 1"));
         assert!(metrics_resp.contains("cipanion_kv_cache_tokens 0"));
 
-        // Verify edition profile defaults (Eco / Balanced / HPC)
+        // Verify edition profile defaults (Eco / Balanced / HPC) & Model Hub API
         let eco = RuntimeConfig::for_profile(RuntimeProfile::Eco);
         assert_eq!(eco.kv_precision, KvCachePrecision::Q8_0);
         assert_eq!(eco.ring_slots, Some(2));
         let hpc = RuntimeConfig::for_profile(RuntimeProfile::Hpc);
         assert_eq!(hpc.io_workers, 4);
         assert!(!hpc.evict_os_page_cache);
+
+        let hub_resp = http_exchange(
+            addr,
+            "GET /api/models/local HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(hub_resp.starts_with("HTTP/1.1 200 OK"));
+        let hub_body = hub_resp.split("\r\n\r\n").nth(1).unwrap();
+        let hub_json = parse_json(hub_body).unwrap();
+        assert!(
+            hub_json
+                .get("catalog")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+        );
+
+        let reload_payload = format!(
+            r#"{{"path":{},"profile":"eco"}}"#,
+            json_string(&model_path.to_string_lossy())
+        );
+        let reload_req = format!(
+            "POST /api/models/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            reload_payload.len(),
+            reload_payload
+        );
+        let reload_resp = http_exchange(addr, &reload_req);
+        assert!(reload_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(reload_resp.contains(r#""profile":"eco""#));
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
