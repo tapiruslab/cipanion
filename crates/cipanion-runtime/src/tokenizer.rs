@@ -1,6 +1,7 @@
 //! Pure-Rust GGUF tokenizer supporting SentencePiece (`llama`) and Byte-Level BPE (`gpt2`/`qwen`/`llama3`).
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -495,40 +496,83 @@ impl Tokenizer {
             }
         }
 
-        // Seed symbol list with individual UTF-8 characters.
-        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
-
-        // Iteratively merge the adjacent pair with the highest SentencePiece score in vocab.
-        let mut merged_buf = String::new();
-        while symbols.len() >= 2 {
-            let mut best_idx: Option<usize> = None;
-            let mut best_score = f32::NEG_INFINITY;
-
-            for i in 0..symbols.len() - 1 {
-                merged_buf.clear();
-                merged_buf.push_str(&symbols[i]);
-                merged_buf.push_str(&symbols[i + 1]);
-                if let Some(&id) = self.token_to_id.get(&merged_buf) {
-                    let score = self.scores[id as usize];
-                    if score > best_score {
-                        best_score = score;
-                        best_idx = Some(i);
-                    }
-                }
-            }
-
-            let Some(idx) = best_idx else {
-                break;
-            };
-            let right = symbols.remove(idx + 1);
-            symbols[idx].push_str(&right);
+        // Doubly-linked contiguous byte-slice arena: O(N log N) merges with ZERO per-char String allocations.
+        let mut nodes = build_symbol_arena(&normalized);
+        if nodes.is_empty() {
+            return;
         }
 
-        for sym in symbols {
-            if let Some(&id) = self.token_to_id.get(&sym) {
+        let mut heap: BinaryHeap<SpmCandidate> = BinaryHeap::with_capacity(nodes.len());
+        for i in 0..nodes.len().saturating_sub(1) {
+            let right = nodes[i].next;
+            if right != NO_LINK {
+                let slice = &normalized[nodes[i].start..nodes[right].end];
+                if let Some(&id) = self.token_to_id.get(slice) {
+                    heap.push(SpmCandidate {
+                        score: self.scores[id as usize],
+                        left: i,
+                        right,
+                        left_len: nodes[i].len(),
+                        right_len: nodes[right].len(),
+                    });
+                }
+            }
+        }
+
+        while let Some(cand) = heap.pop() {
+            let l = cand.left;
+            let r = cand.right;
+            if nodes[l].deleted
+                || nodes[r].deleted
+                || nodes[l].next != r
+                || nodes[l].len() != cand.left_len
+                || nodes[r].len() != cand.right_len
+            {
+                continue;
+            }
+
+            // Merge `r` into `l` in O(1) by extending `nodes[l].end`!
+            nodes[l].end = nodes[r].end;
+            nodes[r].deleted = true;
+            let next_r = nodes[r].next;
+            nodes[l].next = next_r;
+            if next_r != NO_LINK {
+                nodes[next_r].prev = l;
+            }
+
+            let prev_l = nodes[l].prev;
+            if prev_l != NO_LINK {
+                let slice = &normalized[nodes[prev_l].start..nodes[l].end];
+                if let Some(&id) = self.token_to_id.get(slice) {
+                    heap.push(SpmCandidate {
+                        score: self.scores[id as usize],
+                        left: prev_l,
+                        right: l,
+                        left_len: nodes[prev_l].len(),
+                        right_len: nodes[l].len(),
+                    });
+                }
+            }
+            if next_r != NO_LINK {
+                let slice = &normalized[nodes[l].start..nodes[next_r].end];
+                if let Some(&id) = self.token_to_id.get(slice) {
+                    heap.push(SpmCandidate {
+                        score: self.scores[id as usize],
+                        left: l,
+                        right: next_r,
+                        left_len: nodes[l].len(),
+                        right_len: nodes[next_r].len(),
+                    });
+                }
+            }
+        }
+
+        let mut cur = 0usize;
+        while cur != NO_LINK {
+            let sym = &normalized[nodes[cur].start..nodes[cur].end];
+            if let Some(&id) = self.token_to_id.get(sym) {
                 out.push(id);
             } else {
-                // Byte-level fallback (`<0xXX>`) or `<unk>`.
                 for b in sym.as_bytes() {
                     if let Some(byte_id) = self.byte_tokens[*b as usize] {
                         out.push(byte_id);
@@ -537,6 +581,7 @@ impl Tokenizer {
                     }
                 }
             }
+            cur = nodes[cur].next;
         }
     }
 
@@ -548,55 +593,252 @@ impl Tokenizer {
                 continue;
             }
 
-            let mut symbols: Vec<String> = encoded_chunk.chars().map(|c| c.to_string()).collect();
-            let mut merged_buf = String::new();
+            let mut nodes = build_symbol_arena(&encoded_chunk);
+            if nodes.is_empty() {
+                continue;
+            }
 
-            while symbols.len() >= 2 {
-                let mut best_idx: Option<usize> = None;
-                if !self.bpe_ranks.is_empty() {
-                    let mut best_rank = usize::MAX;
-                    for i in 0..symbols.len() - 1 {
-                        // Look up pair rank without allocating when possible.
-                        if let Some(&rank) = self
-                            .bpe_ranks
-                            .get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                            && rank < best_rank
-                        {
-                            best_rank = rank;
-                            best_idx = Some(i);
-                        }
+            if !self.bpe_ranks.is_empty() {
+                let mut heap: BinaryHeap<BpeRankCandidate> = BinaryHeap::with_capacity(nodes.len());
+                for i in 0..nodes.len().saturating_sub(1) {
+                    let r = nodes[i].next;
+                    if r != NO_LINK
+                        && let Some(rank) = self.lookup_bpe_rank(&encoded_chunk, &nodes[i], &nodes[r])
+                    {
+                        heap.push(BpeRankCandidate {
+                            rank,
+                            left: i,
+                            right: r,
+                            left_len: nodes[i].len(),
+                            right_len: nodes[r].len(),
+                        });
                     }
-                } else {
-                    let mut best_score = f32::NEG_INFINITY;
-                    for i in 0..symbols.len() - 1 {
-                        merged_buf.clear();
-                        merged_buf.push_str(&symbols[i]);
-                        merged_buf.push_str(&symbols[i + 1]);
-                        if let Some(&id) = self.token_to_id.get(&merged_buf) {
-                            let score = self.scores[id as usize];
-                            if score > best_score {
-                                best_score = score;
-                                best_idx = Some(i);
-                            }
+                }
+
+                while let Some(cand) = heap.pop() {
+                    let l = cand.left;
+                    let r = cand.right;
+                    if nodes[l].deleted
+                        || nodes[r].deleted
+                        || nodes[l].next != r
+                        || nodes[l].len() != cand.left_len
+                        || nodes[r].len() != cand.right_len
+                    {
+                        continue;
+                    }
+
+                    nodes[l].end = nodes[r].end;
+                    nodes[r].deleted = true;
+                    let next_r = nodes[r].next;
+                    nodes[l].next = next_r;
+                    if next_r != NO_LINK {
+                        nodes[next_r].prev = l;
+                    }
+
+                    let prev_l = nodes[l].prev;
+                    if prev_l != NO_LINK
+                        && let Some(rank) =
+                            self.lookup_bpe_rank(&encoded_chunk, &nodes[prev_l], &nodes[l])
+                    {
+                        heap.push(BpeRankCandidate {
+                            rank,
+                            left: prev_l,
+                            right: l,
+                            left_len: nodes[prev_l].len(),
+                            right_len: nodes[l].len(),
+                        });
+                    }
+                    if next_r != NO_LINK
+                        && let Some(rank) =
+                            self.lookup_bpe_rank(&encoded_chunk, &nodes[l], &nodes[next_r])
+                    {
+                        heap.push(BpeRankCandidate {
+                            rank,
+                            left: l,
+                            right: next_r,
+                            left_len: nodes[l].len(),
+                            right_len: nodes[next_r].len(),
+                        });
+                    }
+                }
+            } else {
+                let mut heap: BinaryHeap<SpmCandidate> = BinaryHeap::with_capacity(nodes.len());
+                for i in 0..nodes.len().saturating_sub(1) {
+                    let r = nodes[i].next;
+                    if r != NO_LINK {
+                        let slice = &encoded_chunk[nodes[i].start..nodes[r].end];
+                        if let Some(&id) = self.token_to_id.get(slice) {
+                            heap.push(SpmCandidate {
+                                score: self.scores[id as usize],
+                                left: i,
+                                right: r,
+                                left_len: nodes[i].len(),
+                                right_len: nodes[r].len(),
+                            });
                         }
                     }
                 }
 
-                let Some(idx) = best_idx else {
-                    break;
-                };
-                let right = symbols.remove(idx + 1);
-                symbols[idx].push_str(&right);
+                while let Some(cand) = heap.pop() {
+                    let l = cand.left;
+                    let r = cand.right;
+                    if nodes[l].deleted
+                        || nodes[r].deleted
+                        || nodes[l].next != r
+                        || nodes[l].len() != cand.left_len
+                        || nodes[r].len() != cand.right_len
+                    {
+                        continue;
+                    }
+                    nodes[l].end = nodes[r].end;
+                    nodes[r].deleted = true;
+                    let next_r = nodes[r].next;
+                    nodes[l].next = next_r;
+                    if next_r != NO_LINK {
+                        nodes[next_r].prev = l;
+                    }
+                    let prev_l = nodes[l].prev;
+                    if prev_l != NO_LINK {
+                        let slice = &encoded_chunk[nodes[prev_l].start..nodes[l].end];
+                        if let Some(&id) = self.token_to_id.get(slice) {
+                            heap.push(SpmCandidate {
+                                score: self.scores[id as usize],
+                                left: prev_l,
+                                right: l,
+                                left_len: nodes[prev_l].len(),
+                                right_len: nodes[l].len(),
+                            });
+                        }
+                    }
+                    if next_r != NO_LINK {
+                        let slice = &encoded_chunk[nodes[l].start..nodes[next_r].end];
+                        if let Some(&id) = self.token_to_id.get(slice) {
+                            heap.push(SpmCandidate {
+                                score: self.scores[id as usize],
+                                left: l,
+                                right: next_r,
+                                left_len: nodes[l].len(),
+                                right_len: nodes[next_r].len(),
+                            });
+                        }
+                    }
+                }
             }
 
-            for sym in symbols {
-                if let Some(&id) = self.token_to_id.get(&sym) {
+            let mut cur = 0usize;
+            while cur != NO_LINK {
+                let sym = &encoded_chunk[nodes[cur].start..nodes[cur].end];
+                if let Some(&id) = self.token_to_id.get(sym) {
                     out.push(id);
                 } else if let Some(unk) = self.unk_token_id {
                     out.push(unk);
                 }
+                cur = nodes[cur].next;
             }
         }
+    }
+
+    #[inline]
+    fn lookup_bpe_rank(&self, text: &str, left: &SymbolNode, right: &SymbolNode) -> Option<usize> {
+        let l_str = &text[left.start..left.end];
+        let r_str = &text[right.start..right.end];
+        self.bpe_ranks
+            .get(&(l_str.to_owned(), r_str.to_owned()))
+            .copied()
+    }
+}
+
+const NO_LINK: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
+struct SymbolNode {
+    start: usize,
+    end: usize,
+    prev: usize,
+    next: usize,
+    deleted: bool,
+}
+
+impl SymbolNode {
+    #[inline]
+    const fn len(&self) -> usize {
+        self.end - self.start
+    }
+}
+
+fn build_symbol_arena(text: &str) -> Vec<SymbolNode> {
+    let mut nodes: Vec<SymbolNode> = Vec::new();
+    for (byte_start, ch) in text.char_indices() {
+        let idx = nodes.len();
+        let prev = if idx == 0 { NO_LINK } else { idx - 1 };
+        nodes.push(SymbolNode {
+            start: byte_start,
+            end: byte_start + ch.len_utf8(),
+            prev,
+            next: NO_LINK,
+            deleted: false,
+        });
+        if idx > 0 {
+            nodes[idx - 1].next = idx;
+        }
+    }
+    nodes
+}
+
+#[derive(Clone, Copy)]
+struct SpmCandidate {
+    score: f32,
+    left: usize,
+    right: usize,
+    left_len: usize,
+    right_len: usize,
+}
+
+impl PartialEq for SpmCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.left == other.left
+    }
+}
+
+impl Eq for SpmCandidate {}
+
+impl PartialOrd for SpmCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SpmCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap by score; ties broken by earliest left position (`other.left.cmp(&self.left)`).
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BpeRankCandidate {
+    rank: usize,
+    left: usize,
+    right: usize,
+    left_len: usize,
+    right_len: usize,
+}
+
+impl PartialOrd for BpeRankCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BpeRankCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by rank; ties broken by earliest left position.
+        other
+            .rank
+            .cmp(&self.rank)
+            .then_with(|| other.left.cmp(&self.left))
     }
 }
 

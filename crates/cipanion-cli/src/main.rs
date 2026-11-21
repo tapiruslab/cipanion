@@ -438,10 +438,25 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         ..ComputeConfig::default()
     });
 
+    let gpu_status = match engine.cuda_accelerator() {
+        Some(cuda) => format!(
+            "{} ({:.2} GiB VRAM, PTX JIT Active)",
+            cuda.device_name(),
+            cuda.vram_total_bytes() as f64 / GIB
+        ),
+        None => {
+            let reason = cipanion_compute::CudaAccelerator::try_init_diagnostic()
+                .err()
+                .unwrap_or_else(|| "unavailable".to_owned());
+            format!("none ({reason})")
+        }
+    };
+
     println!(
-        "Cipanion Compute Benchmark | SIMD: {} | Threads: {} | WGSL Kernels: {}",
+        "Cipanion Compute Benchmark | SIMD: {} | Threads: {} | CUDA GPU: {} | WGSL Kernels: {}",
         engine.simd_isa(),
         engine.num_threads(),
+        gpu_status,
         WGSL_KERNEL_CATALOG.len()
     );
     println!("Matrix     : {rows} x {cols} | {iters} iteration(s) per quantization");
@@ -622,6 +637,43 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
         ms_per_batch / (batch_size as f64),
         gflops
     );
+
+    // AVX2 Integer Dot-Product (`_mm256_maddubs_epi16` / `vpmaddubsw`) benchmark on Q8_0 x Q8_0.
+    engine.matvec_int8(&q8_weights, GgmlType::Q8_0, rows, cols, &x, &mut out)?;
+    let start_i8 = Instant::now();
+    for _ in 0..iters {
+        engine.matvec_int8(&q8_weights, GgmlType::Q8_0, rows, cols, &x, &mut out)?;
+    }
+    let secs_i8 = start_i8.elapsed().as_secs_f64().max(1e-9);
+    let gflops_i8 = (2.0 * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs_i8;
+    let gbps_i8 = ((q8_weights.len() as f64) * (iters as f64) / GIB) / secs_i8;
+    println!(
+        "  Q8xQ8i : {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s AVX2 vpmaddubsw int8 (checksum={:.3})",
+        (secs_i8 * 1000.0) / (iters as f64),
+        gbps_i8,
+        gflops_i8,
+        out[0]
+    );
+
+    // Live NVIDIA CUDA Driver + PTX JIT GPU benchmark if an NVIDIA GPU is active.
+    if let Some(cuda) = engine.cuda_accelerator() {
+        engine.matvec_gpu(&q8_weights, GgmlType::Q8_0, rows, cols, &x, &mut out)?;
+        let start_gpu = Instant::now();
+        for _ in 0..iters {
+            engine.matvec_gpu(&q8_weights, GgmlType::Q8_0, rows, cols, &x, &mut out)?;
+        }
+        let secs_gpu = start_gpu.elapsed().as_secs_f64().max(1e-9);
+        let gflops_gpu = (2.0 * (rows as f64) * (cols as f64) * (iters as f64) / 1e9) / secs_gpu;
+        let gbps_gpu = ((q8_weights.len() as f64) * (iters as f64) / GIB) / secs_gpu;
+        println!(
+            "  CUDA-Q8: {:6.2} ms/op | {:6.2} GiB/s eff. weight BW | {:6.2} GFLOP/s PTX GPU [{}] (checksum={:.3})",
+            (secs_gpu * 1000.0) / (iters as f64),
+            gbps_gpu,
+            gflops_gpu,
+            cuda.device_name(),
+            out[0]
+        );
+    }
 
     Ok(())
 }

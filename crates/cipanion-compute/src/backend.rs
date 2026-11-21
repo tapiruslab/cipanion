@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 
 use cipanion_core::GgmlType;
 
+use crate::cuda::CudaAccelerator;
 use crate::error::{ComputeError, Result};
-use crate::quant::{row_byte_size, vec_dot_row_unchecked};
+use crate::quant::{
+    QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
+};
 
 /// Detected CPU SIMD instruction set acceleration path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,7 @@ struct MatvecJob {
     row_stride: usize,
     weight_type: GgmlType,
     x_ptr: usize,
+    x_q8_ptr: usize,
     n_cols: usize,
     out_ptr: usize,
     n_rows: usize,
@@ -98,6 +102,7 @@ impl Default for MatvecJob {
             row_stride: 0,
             weight_type: GgmlType::F32,
             x_ptr: 0,
+            x_q8_ptr: 0,
             n_cols: 0,
             out_ptr: 0,
             n_rows: 0,
@@ -158,7 +163,15 @@ unsafe fn execute_worker_chunk(job: &MatvecJob, worker_id: usize) {
         let x_base = job.x_ptr as *const f32;
         let out_base = job.out_ptr as *mut f32;
 
-        if job.batch_size == 1 {
+        if job.x_q8_ptr != 0 {
+            let x_q8 = &*(job.x_q8_ptr as *const QuantizedActivationQ8);
+            let out_slice = std::slice::from_raw_parts_mut(out_base.add(start_row), chunk_rows);
+            for (r, slot) in out_slice.iter_mut().enumerate() {
+                let row =
+                    std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+                *slot = vec_dot_q8_activated_unchecked(row, job.weight_type, x_q8);
+            }
+        } else if job.batch_size == 1 {
             let x_slice = std::slice::from_raw_parts(x_base, job.n_cols);
             let out_slice = std::slice::from_raw_parts_mut(out_base.add(start_row), chunk_rows);
             for (r, slot) in out_slice.iter_mut().enumerate() {
@@ -272,6 +285,7 @@ impl PersistentWorkerPool {
             job.row_stride = row_stride;
             job.weight_type = weight_type;
             job.x_ptr = x.as_ptr() as usize;
+            job.x_q8_ptr = 0;
             job.n_cols = n_cols;
             job.out_ptr = out.as_mut_ptr() as usize;
             job.n_rows = n_rows;
@@ -288,6 +302,73 @@ impl PersistentWorkerPool {
 
         // Caller thread executes chunk 0 directly with zero context-switch overhead.
         // SAFETY: `local_job` points to valid slices held alive until `remaining_bg == 0` below.
+        unsafe {
+            execute_worker_chunk(&local_job, 0);
+        }
+
+        if bg_active > 0 {
+            let mut job = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while job.remaining_bg > 0 {
+                job = self
+                    .shared
+                    .done_cv
+                    .wait(job)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_matvec_q8(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        row_stride: usize,
+        x_q8: &QuantizedActivationQ8,
+        out: &mut [f32],
+        active_workers: usize,
+    ) {
+        let _dispatch_guard = self
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let rows_per_chunk = n_rows.div_ceil(active_workers);
+        let bg_active = active_workers.saturating_sub(1);
+
+        let local_job = {
+            let mut job = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.generation = job.generation.wrapping_add(1);
+            job.weight_ptr = weight_bytes.as_ptr() as usize;
+            job.row_stride = row_stride;
+            job.weight_type = weight_type;
+            job.x_ptr = 0;
+            job.x_q8_ptr = (x_q8 as *const QuantizedActivationQ8) as usize;
+            job.n_cols = n_cols;
+            job.out_ptr = out.as_mut_ptr() as usize;
+            job.n_rows = n_rows;
+            job.batch_size = 1;
+            job.rows_per_chunk = rows_per_chunk;
+            job.active_workers = active_workers;
+            job.remaining_bg = bg_active;
+            let snap = *job;
+            if bg_active > 0 {
+                self.shared.work_cv.notify_all();
+            }
+            snap
+        };
+
+        // SAFETY: `local_job` points to valid `x_q8`, `weight_bytes`, and `out` held alive until barrier completes.
         unsafe {
             execute_worker_chunk(&local_job, 0);
         }
@@ -326,19 +407,21 @@ impl Drop for PersistentWorkerPool {
     }
 }
 
-/// Multi-threaded CPU SIMD compute engine executing fused quantized matrix-vector projections.
+/// Multi-threaded CPU SIMD & dynamic NVIDIA CUDA PTX compute engine executing fused quantized matrix projections.
 pub struct ComputeEngine {
     num_threads: usize,
     parallel_min_ops: usize,
     simd_isa: SimdIsa,
     pool: Option<PersistentWorkerPool>,
+    cuda: Option<CudaAccelerator>,
     matvec_calls: AtomicU64,
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
 }
 
 impl ComputeEngine {
-    /// Creates a new compute engine using `cfg` and initializes the persistent worker thread pool.
+    /// Creates a new compute engine using `cfg`, initializes the persistent worker thread pool,
+    /// and probes the dynamic NVIDIA CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) PTX JIT backend.
     pub fn new(cfg: ComputeConfig) -> Self {
         let detected_threads = thread::available_parallelism()
             .map(|n| n.get())
@@ -356,11 +439,14 @@ impl ComputeEngine {
             None
         };
 
+        let cuda = CudaAccelerator::try_init();
+
         Self {
             num_threads,
             parallel_min_ops: cfg.parallel_min_ops,
             simd_isa: SimdIsa::detect(),
             pool,
+            cuda,
             matvec_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
@@ -375,6 +461,132 @@ impl ComputeEngine {
     #[inline]
     pub const fn simd_isa(&self) -> SimdIsa {
         self.simd_isa
+    }
+
+    /// Returns a reference to the live NVIDIA CUDA PTX GPU accelerator if available on this host.
+    #[inline]
+    pub fn cuda_accelerator(&self) -> Option<&CudaAccelerator> {
+        self.cuda.as_ref()
+    }
+
+    /// Returns `true` if a live NVIDIA CUDA GPU driver and PTX JIT context are active.
+    #[inline]
+    pub fn has_cuda_gpu(&self) -> bool {
+        self.cuda.is_some()
+    }
+
+    /// Executes `out = W * x` using hardware AVX2 integer dot-product instructions
+    /// (`_mm256_maddubs_epi16` / `vpmaddubsw`) by quantizing `x` to `Q8_0` once per call.
+    ///
+    /// Supported weight types: `GgmlType::Q8_0`, `GgmlType::Q4_0`, `GgmlType::IQ4_NL`
+    /// (automatically falls back to `matvec` for other formats).
+    pub fn matvec_int8(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if !matches!(
+            weight_type,
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4_NL
+        ) || n_cols % 32 != 0
+        {
+            return self.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out);
+        }
+        if x.len() != n_cols {
+            return Err(ComputeError::DimensionMismatch {
+                context: "ComputeEngine::matvec_int8 input x",
+                expected: n_cols,
+                actual: x.len(),
+            });
+        }
+        if out.len() != n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "ComputeEngine::matvec_int8 output",
+                expected: n_rows,
+                actual: out.len(),
+            });
+        }
+
+        let row_stride = row_byte_size(weight_type, n_cols)?;
+        let expected_bytes = n_rows
+            .checked_mul(row_stride)
+            .ok_or(ComputeError::InvalidConfig("matvec_int8 weight byte size overflow"))?;
+        if weight_bytes.len() != expected_bytes {
+            return Err(ComputeError::InvalidBufferSize {
+                context: "ComputeEngine::matvec_int8 weight_bytes",
+                expected: expected_bytes,
+                actual: weight_bytes.len(),
+            });
+        }
+
+        let start = Instant::now();
+        let x_q8 = QuantizedActivationQ8::from_f32_slice(x)?;
+        let ops = n_rows.saturating_mul(n_cols);
+
+        if let Some(pool) = &self.pool
+            && n_rows >= 8
+            && ops >= self.parallel_min_ops
+        {
+            let rows_per_chunk = n_rows.div_ceil(self.num_threads);
+            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.num_threads);
+            pool.execute_matvec_q8(
+                weight_bytes,
+                weight_type,
+                n_rows,
+                n_cols,
+                row_stride,
+                &x_q8,
+                out,
+                active_workers,
+            );
+        } else {
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];
+                *slot = vec_dot_q8_activated_unchecked(row, weight_type, &x_q8);
+            }
+        }
+
+        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add((ops as u64).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+
+        Ok(())
+    }
+
+    /// Executes `out = W * x` directly on the NVIDIA CUDA GPU in physical VRAM using PTX warp-shuffle
+    /// kernels (when `has_cuda_gpu()` is true and `weight_type` is `F32`, `Q8_0`, or `Q4_0`),
+    /// falling back to CPU SIMD otherwise.
+    pub fn matvec_gpu(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if let Some(cuda) = &self.cuda
+            && cuda.supports_type(weight_type)
+        {
+            let start = Instant::now();
+            cuda.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)?;
+            let ops = n_rows.saturating_mul(n_cols);
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+            self.total_flops
+                .fetch_add((ops as u64).saturating_mul(2), Ordering::Relaxed);
+            self.total_matvec_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)
     }
 
     /// Computes `out = W * x` where `W` is stored in GGML row-major quantized format

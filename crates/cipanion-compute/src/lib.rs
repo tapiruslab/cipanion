@@ -7,6 +7,7 @@
 //! [`MoeExpertStore`] buffers from `cipanion-io-streamer`.
 
 pub mod backend;
+pub mod cuda;
 pub mod error;
 pub mod executor;
 pub mod float16;
@@ -18,6 +19,7 @@ pub mod wgsl;
 
 pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
 pub use cipanion_core::GgmlType;
+pub use cuda::{CIPANION_CUDA_PTX, CudaAccelerator};
 pub use error::{ComputeError, Result};
 pub use executor::{
     LayerForwardReport, TransformerScratch, forward_layer, forward_layer_batch, forward_lm_head,
@@ -32,8 +34,9 @@ pub use ops::{
     softmax_inplace, swiglu_inplace,
 };
 pub use quant::{
-    KVALUES_IQ4NL, MXFP4_E2M1_LUT, dequantize_row, dot_f32, is_supported_quant,
-    quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size, vec_dot_row,
+    KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,
+    is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
+    vec_dot_q8_activated, vec_dot_row,
 };
 pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};
 
@@ -371,15 +374,20 @@ mod tests {
 
             // Verify SIMD quantized kernel matches explicit scalar quantized kernel.
             let scalar_quant_dot = match ty {
+                GgmlType::F16 => Some(quant::dot_f16_scalar(&raw, &x)),
                 GgmlType::BF16 => Some(quant::dot_bf16_scalar(&raw, &x)),
                 GgmlType::Q4_0 => Some(quant::dot_q4_0_scalar(&raw, &x)),
                 GgmlType::Q4_1 => Some(quant::dot_q4_1_scalar(&raw, &x)),
                 GgmlType::Q8_0 => Some(quant::dot_q8_0_scalar(&raw, &x)),
                 GgmlType::Q8_1 => Some(quant::dot_q8_1_scalar(&raw, &x)),
+                GgmlType::Q2_K => Some(quant::dot_q2_k_scalar(&raw, &x)),
+                GgmlType::Q3_K => Some(quant::dot_q3_k_scalar(&raw, &x)),
                 GgmlType::Q4_K => Some(quant::dot_q4_k_scalar(&raw, &x)),
                 GgmlType::Q6_K => Some(quant::dot_q6_k_scalar(&raw, &x)),
                 GgmlType::Q8_K => Some(quant::dot_q8_k_scalar(&raw, &x)),
                 GgmlType::IQ4_NL => Some(quant::dot_iq4_nl_scalar(&raw, &x)),
+                GgmlType::IQ4_XS => Some(quant::dot_iq4_xs_scalar(&raw, &x)),
+                GgmlType::MXFP4 => Some(quant::dot_mxfp4_scalar(&raw, &x)),
                 _ => None,
             };
             if let Some(sq) = scalar_quant_dot {
@@ -992,6 +1000,36 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(&out_batch[b * rows..(b + 1) * rows], single_out.as_slice());
+        }
+
+        // Verify hardware integer SIMD (`vpmaddubsw` `Q8_0` activated) and live NVIDIA CUDA PTX GPU execution.
+        let mut out_int8 = vec![0.0f32; rows];
+        let x0 = &x_batch[..cols];
+        let mut out_f32_ref = vec![0.0f32; rows];
+        engine
+            .matvec(&q8_bytes, GgmlType::Q8_0, rows, cols, x0, &mut out_f32_ref)
+            .unwrap();
+        engine
+            .matvec_int8(&q8_bytes, GgmlType::Q8_0, rows, cols, x0, &mut out_int8)
+            .unwrap();
+        for (a, b) in out_f32_ref.iter().zip(out_int8.iter()) {
+            assert!(
+                (a - b).abs() < 2e-2,
+                "int8 vpmaddubsw mismatch: ref={a}, int8={b}"
+            );
+        }
+
+        if engine.has_cuda_gpu() {
+            let mut out_gpu = vec![0.0f32; rows];
+            engine
+                .matvec_gpu(&q8_bytes, GgmlType::Q8_0, rows, cols, x0, &mut out_gpu)
+                .unwrap();
+            for (a, g) in out_f32_ref.iter().zip(out_gpu.iter()) {
+                assert!(
+                    (a - g).abs() < 1e-3,
+                    "CUDA PTX GPU Q8_0 matvec mismatch: cpu={a}, gpu={g}"
+                );
+            }
         }
     }
 }

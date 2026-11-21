@@ -58,10 +58,13 @@ pub fn serve_on_listener(
             Ok((stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(config.read_timeout);
-                let _ = handle_connection(stream, &runtime);
+                let rt_clone = Arc::clone(&runtime);
+                std::thread::spawn(move || {
+                    let _ = handle_connection(stream, &rt_clone);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(RuntimeError::Io(e)),

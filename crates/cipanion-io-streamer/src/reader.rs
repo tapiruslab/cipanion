@@ -411,8 +411,26 @@ fn advise_platform(file: &File, offset: u64, len: u64, hint: IoHint) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn advise_platform(_file: &File, _offset: u64, _len: u64, _hint: IoHint) {
-    // Windows relies on FILE_FLAG_SEQUENTIAL_SCAN / FILE_FLAG_RANDOM_ACCESS at open time;
-    // macOS does not implement posix_fadvise (F_RDAHEAD/F_NOCACHE are optional).
+#[cfg(target_os = "windows")]
+fn advise_platform(_file: &File, _offset: u64, _len: u64, hint: IoHint) {
+    // When evicting cold layer pages (`IoHint::DontNeed`), ask Windows to trim unused pages from
+    // the current process working set (`SetProcessWorkingSetSizeEx` with `(usize::MAX, usize::MAX)`),
+    // preventing multi-GiB model streams from bloating resident working-set RAM.
+    if hint == IoHint::DontNeed {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessWorkingSetSize(
+                h_process: *mut std::ffi::c_void,
+                dw_minimum_working_set_size: usize,
+                dw_maximum_working_set_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn advise_platform(_file: &File, _offset: u64, _len: u64, _hint: IoHint) {}
