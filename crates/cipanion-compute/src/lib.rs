@@ -31,8 +31,8 @@ pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
 pub use moe::{ExpertFfnWeights, ExpertMatrixView, SelectedExpert, resolve_expert_ffn_weights, route_top_k};
 pub use ops::{
     RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace, apply_rope_scaled_inplace,
-    dequantize_embedding_row, geglu_inplace, gelu_tanh, rms_norm, rms_norm_heads_inplace, silu,
-    softcap_logits_inplace, softmax_inplace, swiglu_inplace,
+    dequantize_embedding_row, geglu_inplace, gelu_tanh, layer_norm, rms_norm,
+    rms_norm_heads_inplace, silu, softcap_logits_inplace, softmax_inplace, swiglu_inplace,
 };
 pub use quant::{
     KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,

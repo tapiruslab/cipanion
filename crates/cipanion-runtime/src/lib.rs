@@ -7,24 +7,32 @@ pub mod sampler;
 pub mod server;
 pub mod session;
 pub mod tokenizer;
+pub mod vision;
 pub mod webui;
 
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
-    evaluate_hardware_fit, format_models_hub_json, models_dir, recommend_profile,
-    scan_local_models,
+    evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json, models_dir,
+    recommend_profile, scan_local_models,
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{
-    ServerConfig, serve_http, serve_http_optional, serve_on_listener, serve_on_listener_optional,
+    ServerConfig, StudioMemoryBackend, StudioMemoryItem, serve_http, serve_http_optional,
+    serve_on_listener, serve_on_listener_optional, serve_on_listener_optional_with_memory,
 };
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig,
     RuntimeProfile, StopReason,
 };
-pub use tokenizer::{ChatMessage, ChatRole, Tokenizer, TokenizerKind, Utf8StreamDecoder};
+pub use tokenizer::{
+    ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
+};
+pub use vision::{
+    RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta, decode_image_bytes,
+    decode_image_data_url,
+};
 pub use webui::INDEX_HTML;
 
 #[cfg(test)]
@@ -791,6 +799,298 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
         let _ = fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn vision_image_decoders_png_bmp_ppm_and_base64() {
+        // 1. Minimal valid 2x2 RGBA PNG (uncompressed zlib stored block, filter=0):
+        //    Pixels: (255,0,0,255), (0,255,0,255) / (0,0,255,255), (255,255,0,255)
+        let mut raw_scanlines = Vec::new();
+        raw_scanlines.push(0); // filter None row 0
+        raw_scanlines.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        raw_scanlines.push(0); // filter None row 1
+        raw_scanlines.extend_from_slice(&[0, 0, 255, 255, 255, 255, 0, 255]);
+
+        // Zlib wrapper around a single stored deflate block (BFINAL=1, BTYPE=0).
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        let len = raw_scanlines.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines);
+        zlib.extend_from_slice(&[0, 0, 0, 0]); // adler32 placeholder (not checked)
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&0u32.to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let decoded = decode_image_bytes(&png).expect("decode PNG");
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(&decoded.rgb[0..3], &[255, 0, 0]);
+        assert_eq!(&decoded.rgb[3..6], &[0, 255, 0]);
+        assert_eq!(&decoded.rgb[6..9], &[0, 0, 255]);
+        assert_eq!(&decoded.rgb[9..12], &[255, 255, 0]);
+
+        // 2. Binary PPM (P6)
+        let mut ppm = b"P6\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let ppm_img = decode_image_bytes(&ppm).expect("decode PPM");
+        assert_eq!(ppm_img.width, 2);
+        assert_eq!(ppm_img.height, 1);
+        assert_eq!(ppm_img.rgb, vec![10, 20, 30, 40, 50, 60]);
+
+        // 3. Base64 data URL round-trip on PPM
+        let b64 = encode_base64_for_test(&ppm);
+        let url = format!("data:image/x-portable-pixmap;base64,{b64}");
+        let via_url = decode_image_data_url(&url).expect("decode data URL");
+        assert_eq!(via_url, ppm_img);
+    }
+
+    #[test]
+    fn multimodal_vision_projector_and_end_to_end_chat_generation() {
+        // Build a synthetic LLM (hidden=32) + paired synthetic `idefics3` mmproj (image_size=8, patch=2,
+        // grid=4x4=16 patches, scale_factor=2 -> 2x2=4 visual tokens of dim 32).
+        let llm_path = temp_gguf_path("mm_llm");
+        let mm_path = temp_gguf_path("mm_proj");
+        write_synthetic_model(&llm_path, false, true);
+
+        let d_v = 16usize;
+        let d_ff = 32usize;
+        let proj_dim = 128usize; // matches write_synthetic_model's hidden=128
+        let patch = 2usize;
+        let img_size = 8usize;
+        let grid = img_size / patch;
+        let n_patches = grid * grid;
+        let scale = 2usize;
+        let merged_dim = d_v * scale * scale;
+
+        let ones_v = f32_bytes(&vec![1.0f32; d_v]);
+        let zeros_v = f32_bytes(&vec![0.0f32; d_v]);
+        let zeros_ff = f32_bytes(&vec![0.0f32; d_ff]);
+        let mat = |rows: usize, cols: usize, seed: f32| -> Vec<u8> {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32 * 0.17 + seed).sin()) * 0.15)
+                .collect();
+            f32_bytes(&vals)
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+            (
+                "v.patch_embd.weight".to_owned(),
+                vec![patch as u64, patch as u64, 3, d_v as u64],
+                GgmlType::F32,
+                mat(d_v, 3 * patch * patch, 0.1),
+            ),
+            (
+                "v.patch_embd.bias".to_owned(),
+                vec![d_v as u64],
+                GgmlType::F32,
+                zeros_v.clone(),
+            ),
+            (
+                "v.position_embd.weight".to_owned(),
+                vec![d_v as u64, n_patches as u64],
+                GgmlType::F32,
+                mat(n_patches, d_v, 0.2),
+            ),
+            (
+                "v.blk.0.ln1.weight".to_owned(),
+                vec![d_v as u64],
+                GgmlType::F32,
+                ones_v.clone(),
+            ),
+            (
+                "v.blk.0.ln1.bias".to_owned(),
+                vec![d_v as u64],
+                GgmlType::F32,
+                zeros_v.clone(),
+            ),
+        ];
+        for name in ["attn_q", "attn_k", "attn_v", "attn_out"] {
+            tensors.push((
+                format!("v.blk.0.{name}.weight"),
+                vec![d_v as u64, d_v as u64],
+                GgmlType::F32,
+                mat(d_v, d_v, 0.3),
+            ));
+            tensors.push((
+                format!("v.blk.0.{name}.bias"),
+                vec![d_v as u64],
+                GgmlType::F32,
+                zeros_v.clone(),
+            ));
+        }
+        tensors.push((
+            "v.blk.0.ln2.weight".to_owned(),
+            vec![d_v as u64],
+            GgmlType::F32,
+            ones_v.clone(),
+        ));
+        tensors.push((
+            "v.blk.0.ln2.bias".to_owned(),
+            vec![d_v as u64],
+            GgmlType::F32,
+            zeros_v.clone(),
+        ));
+        // SmolVLM / idefics3 naming: ffn_down expands (d_v -> d_ff), ffn_up contracts (d_ff -> d_v).
+        tensors.push((
+            "v.blk.0.ffn_down.weight".to_owned(),
+            vec![d_v as u64, d_ff as u64],
+            GgmlType::F32,
+            mat(d_ff, d_v, 0.4),
+        ));
+        tensors.push((
+            "v.blk.0.ffn_down.bias".to_owned(),
+            vec![d_ff as u64],
+            GgmlType::F32,
+            zeros_ff,
+        ));
+        tensors.push((
+            "v.blk.0.ffn_up.weight".to_owned(),
+            vec![d_ff as u64, d_v as u64],
+            GgmlType::F32,
+            mat(d_v, d_ff, 0.5),
+        ));
+        tensors.push((
+            "v.blk.0.ffn_up.bias".to_owned(),
+            vec![d_v as u64],
+            GgmlType::F32,
+            zeros_v.clone(),
+        ));
+        tensors.push((
+            "v.post_ln.weight".to_owned(),
+            vec![d_v as u64],
+            GgmlType::F32,
+            ones_v,
+        ));
+        tensors.push((
+            "v.post_ln.bias".to_owned(),
+            vec![d_v as u64],
+            GgmlType::F32,
+            zeros_v,
+        ));
+        tensors.push((
+            "mm.model.fc.weight".to_owned(),
+            vec![merged_dim as u64, proj_dim as u64],
+            GgmlType::F32,
+            mat(proj_dim, merged_dim, 0.6),
+        ));
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&14u64.to_le_bytes());
+        write_kv_str(&mut buf, "general.architecture", "clip");
+        write_kv_str(&mut buf, "general.name", "Synthetic-SigLIP-Test");
+        write_kv_str(&mut buf, "clip.projector_type", "idefics3");
+        write_kv_bool(&mut buf, "clip.has_vision_encoder", true);
+        write_kv_bool(&mut buf, "clip.use_gelu", true);
+        write_kv_u32(&mut buf, "clip.vision.image_size", img_size as u32);
+        write_kv_u32(&mut buf, "clip.vision.patch_size", patch as u32);
+        write_kv_u32(&mut buf, "clip.vision.embedding_length", d_v as u32);
+        write_kv_u32(&mut buf, "clip.vision.feed_forward_length", d_ff as u32);
+        write_kv_u32(&mut buf, "clip.vision.block_count", 1);
+        write_kv_u32(&mut buf, "clip.vision.attention.head_count", 4);
+        write_kv_u32(&mut buf, "clip.vision.projection_dim", proj_dim as u32);
+        write_kv_u32(&mut buf, "clip.vision.projector.scale_factor", scale as u32);
+        write_kv_f32(&mut buf, "clip.vision.attention.layer_norm_epsilon", 1e-6);
+
+        let alignment = 32usize;
+        let mut data_section = Vec::new();
+        let mut rel_offsets = Vec::with_capacity(tensors.len());
+        for (_, _, _, payload) in &tensors {
+            let aligned = data_section.len().next_multiple_of(alignment);
+            data_section.resize(aligned, 0);
+            rel_offsets.push(data_section.len() as u64);
+            data_section.extend_from_slice(payload);
+        }
+        for ((name, dims, ty, _), rel_off) in tensors.iter().zip(rel_offsets.iter()) {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(*ty as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+        }
+        let aligned_hdr = buf.len().next_multiple_of(alignment);
+        buf.resize(aligned_hdr, 0);
+        buf.extend_from_slice(&data_section);
+        fs::write(&mm_path, &buf).unwrap();
+
+        let cfg = RuntimeConfig {
+            mmproj_path: Some(mm_path.clone()),
+            use_gpu: false,
+            ..RuntimeConfig::default()
+        };
+        let mut rt = CipanionRuntime::open(&llm_path, cfg).expect("open multimodal runtime");
+        assert!(rt.has_vision());
+        assert_eq!(rt.vision_meta().unwrap().output_token_count(), 4);
+
+        let mut ppm = b"P6\n4 4\n255\n".to_vec();
+        for i in 0..(4 * 4 * 3) {
+            ppm.push((i * 11 % 256) as u8);
+        }
+        let data_url = format!(
+            "data:image/x-portable-pixmap;base64,{}",
+            encode_base64_for_test(&ppm)
+        );
+        let msgs = vec![MultimodalMessage {
+            role: ChatRole::User,
+            content: "hello".to_owned(),
+            images: vec![data_url],
+        }];
+        let params = GenerationParams {
+            max_tokens: 4,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+        let stats = rt
+            .generate_multimodal_chat(&msgs, &params, |_| true)
+            .expect("multimodal chat generation succeeds");
+        assert!(stats.prompt_tokens >= 5); // 4 visual tokens + text tokens
+        assert!(stats.generated_tokens >= 1);
+
+        let _ = fs::remove_file(&llm_path);
+        let _ = fs::remove_file(&mm_path);
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

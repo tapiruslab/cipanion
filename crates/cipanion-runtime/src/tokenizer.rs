@@ -45,6 +45,18 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Multimodal chat turn carrying text plus optional base64 image data URLs (`data:image/...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultimodalMessage {
+    pub role: ChatRole,
+    pub content: String,
+    pub images: Vec<String>,
+}
+
+/// Internal sentinel injected into formatted multimodal prompts so the runtime knows the exact
+/// sequence position where each encoded image's visual embeddings belong.
+pub const IMAGE_PLACEHOLDER_SENTINEL: &str = "\u{E000}CIPANION_IMG\u{E001}";
+
 /// In-memory GGUF tokenizer with zero external dependencies.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
@@ -447,6 +459,50 @@ impl Tokenizer {
             }
         }
         prompt
+    }
+
+    /// Formats multimodal chat messages into a prompt containing [`IMAGE_PLACEHOLDER_SENTINEL`]
+    /// markers at each image insertion point, returning `(formatted_prompt, ordered_image_urls)`.
+    pub fn format_multimodal_prompt(
+        &self,
+        arch: &str,
+        messages: &[MultimodalMessage],
+    ) -> (String, Vec<String>) {
+        let mut flat_messages = Vec::with_capacity(messages.len());
+        let mut images = Vec::new();
+        let is_gemma = arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_image>");
+        let has_gemma_img_tags = self.token_to_id.contains_key("<start_of_image>")
+            && self.token_to_id.contains_key("<end_of_image>");
+
+        for m in messages {
+            if m.images.is_empty() {
+                flat_messages.push(ChatMessage {
+                    role: m.role,
+                    content: m.content.clone(),
+                });
+            } else {
+                let mut combined = String::new();
+                for img in &m.images {
+                    images.push(img.clone());
+                    if is_gemma && has_gemma_img_tags {
+                        combined.push_str("\n\n<start_of_image>");
+                        combined.push_str(IMAGE_PLACEHOLDER_SENTINEL);
+                        combined.push_str("<end_of_image>\n\n");
+                    } else {
+                        combined.push_str(IMAGE_PLACEHOLDER_SENTINEL);
+                        combined.push('\n');
+                    }
+                }
+                combined.push_str(&m.content);
+                flat_messages.push(ChatMessage {
+                    role: m.role,
+                    content: combined,
+                });
+            }
+        }
+
+        let prompt = self.format_chat_prompt(arch, &flat_messages);
+        (prompt, images)
     }
 
     fn split_special_tokens<'a>(&self, text: &'a str) -> Vec<TextSegment<'a>> {

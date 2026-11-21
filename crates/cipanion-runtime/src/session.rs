@@ -18,8 +18,12 @@ use cipanion_io_streamer::{
 use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
 
 use crate::error::{Result, RuntimeError};
+use crate::model_hub::find_companion_mmproj;
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
-use crate::tokenizer::{ChatMessage, Tokenizer, Utf8StreamDecoder};
+use crate::tokenizer::{
+    ChatMessage, IMAGE_PLACEHOLDER_SENTINEL, MultimodalMessage, Tokenizer, Utf8StreamDecoder,
+};
+use crate::vision::{VisionProjector, VisionProjectorMeta};
 
 /// Edition / hardware tuning profile controlling memory headroom, KV-cache precision,
 /// NVMe streaming aggressiveness, and GPU offload thresholds.
@@ -85,6 +89,9 @@ pub struct RuntimeConfig {
     pub moe_cache_bytes: Option<u64>,
     /// Evict cold OS page cache slices after streaming layers when not keeping layers warm.
     pub evict_os_page_cache: bool,
+    /// Optional path to a companion multimodal vision projector (`mmproj-*.gguf`).
+    /// When `None`, Cipanion automatically discovers a matching sibling `mmproj` file if present.
+    pub mmproj_path: Option<PathBuf>,
     /// Scheduler configuration (optional VRAM/RAM overrides).
     pub scheduler: SchedulerConfig,
 }
@@ -111,6 +118,7 @@ impl RuntimeConfig {
                     io_workers: 2,
                     moe_cache_bytes: None,
                     evict_os_page_cache: true,
+                    mmproj_path: None,
                     scheduler,
                 }
             }
@@ -125,6 +133,7 @@ impl RuntimeConfig {
                 io_workers: 2,
                 moe_cache_bytes: None,
                 evict_os_page_cache: true,
+                mmproj_path: None,
                 scheduler: SchedulerConfig::default(),
             },
             RuntimeProfile::Hpc => {
@@ -145,6 +154,7 @@ impl RuntimeConfig {
                     io_workers: 4,
                     moe_cache_bytes: None,
                     evict_os_page_cache: false,
+                    mmproj_path: None,
                     scheduler,
                 }
             }
@@ -284,6 +294,7 @@ pub struct CipanionRuntime {
     keep_layers_warm: bool,
     prefetcher: LayerPrefetcher,
     moe_store: Option<MoeExpertStore>,
+    vision: Option<VisionProjector>,
     engine: ComputeEngine,
     kv_cache: KvCache,
     cached_tokens: Vec<u32>,
@@ -413,6 +424,11 @@ impl CipanionRuntime {
                     .to_owned()
             });
 
+        let vision = match config.mmproj_path.or_else(|| find_companion_mmproj(&model_path)) {
+            Some(mm_path) => VisionProjector::open(&mm_path).ok(),
+            None => None,
+        };
+
         Ok(Self {
             profile: config.profile,
             model_path,
@@ -427,6 +443,7 @@ impl CipanionRuntime {
             keep_layers_warm,
             prefetcher,
             moe_store,
+            vision,
             engine,
             kv_cache,
             cached_tokens: Vec::with_capacity(max_seq_len),
@@ -435,6 +452,19 @@ impl CipanionRuntime {
             logits: vec![0.0; vocab_size],
             max_seq_len,
         })
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn vision_meta(&self) -> Option<&VisionProjectorMeta> {
+        self.vision.as_ref().map(VisionProjector::meta)
+    }
+
+    pub fn attach_vision_projector<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        self.vision = Some(VisionProjector::open(path)?);
+        Ok(())
     }
 
     pub fn profile(&self) -> RuntimeProfile {
@@ -582,57 +612,27 @@ impl CipanionRuntime {
         Ok(())
     }
 
-    /// Executes a Layer-Major Batched Prefill pass for `tokens` at sequence positions
-    /// `start_pos..start_pos + tokens.len()`.
+    /// Runs the Transformer block stack over a precomputed embedding matrix
+    /// `hidden_batch` (`batch_size * hidden_dim`) at sequence positions `start_pos..start_pos + batch_size`.
     ///
-    /// Streams each Transformer layer from NVMe/RAM **once** across the entire token batch and
-    /// uses [`ComputeEngine::matmul`] to amortize weight memory bandwidth and thread syncs.
-    pub fn forward_tokens_batch(
+    /// Used by both text batched prefill and multimodal vision embedding injection.
+    pub fn forward_embeddings_batch(
         &mut self,
-        tokens: &[u32],
+        hidden_batch: &mut [f32],
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
-        if tokens.is_empty() {
-            return Ok(());
+        let hidden_dim = self.globals.hidden_dim;
+        if hidden_batch.is_empty() || hidden_dim == 0 || hidden_batch.len() % hidden_dim != 0 {
+            return Err(RuntimeError::InvalidConfig(
+                "hidden_batch length must be a positive multiple of hidden_dim",
+            ));
         }
-        if tokens.len() == 1 {
-            return self.forward_token(tokens[0], start_pos, compute_last_logits);
-        }
+        let batch_size = hidden_batch.len() / hidden_dim;
 
         if start_pos < self.cached_tokens.len() {
             self.cached_tokens.truncate(start_pos);
             self.kv_cache.truncate(start_pos);
-        }
-
-        let batch_size = tokens.len();
-        let hidden_dim = self.globals.hidden_dim;
-        let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
-
-        let embd_scale = if self.layout.arch.scales_embeddings() {
-            (hidden_dim as f32).sqrt()
-        } else {
-            1.0
-        };
-        for (b, &token_id) in tokens.iter().enumerate() {
-            let clamped_id = if (token_id as usize) < self.globals.vocab_size {
-                token_id as usize
-            } else {
-                0
-            };
-            let dst = &mut hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
-            dequantize_embedding_row(
-                &self.globals.token_embd_bytes,
-                self.globals.token_embd_type,
-                hidden_dim,
-                clamped_id,
-                dst,
-            )?;
-            if embd_scale != 1.0 {
-                for v in dst {
-                    *v *= embd_scale;
-                }
-            }
         }
 
         if let Some(&first_layer) = self.layer_ids.first() {
@@ -655,7 +655,7 @@ impl CipanionRuntime {
                 &loaded,
                 start_pos,
                 batch_size,
-                &mut hidden_batch,
+                hidden_batch,
                 &mut self.kv_cache,
                 self.moe_store.as_mut(),
                 &mut self.scratch,
@@ -684,10 +684,67 @@ impl CipanionRuntime {
             )?;
         }
 
+        Ok(())
+    }
+
+    /// Executes a Layer-Major Batched Prefill pass for `tokens` at sequence positions
+    /// `start_pos..start_pos + tokens.len()`.
+    ///
+    /// Streams each Transformer layer from NVMe/RAM **once** across the entire token batch and
+    /// uses [`ComputeEngine::matmul`] to amortize weight memory bandwidth and thread syncs.
+    pub fn forward_tokens_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() == 1 {
+            return self.forward_token(tokens[0], start_pos, compute_last_logits);
+        }
+
+        let batch_size = tokens.len();
+        let hidden_dim = self.globals.hidden_dim;
+        let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
+        self.embed_tokens_into(tokens, &mut hidden_batch)?;
+        self.forward_embeddings_batch(&mut hidden_batch, start_pos, compute_last_logits)?;
+
         if start_pos == self.cached_tokens.len() {
             self.cached_tokens.extend_from_slice(tokens);
         }
 
+        Ok(())
+    }
+
+    fn embed_tokens_into(&self, tokens: &[u32], dst_batch: &mut [f32]) -> Result<()> {
+        let hidden_dim = self.globals.hidden_dim;
+        let embd_scale = if self.layout.arch.scales_embeddings() {
+            (hidden_dim as f32).sqrt()
+        } else {
+            1.0
+        };
+        for (b, &token_id) in tokens.iter().enumerate() {
+            let clamped_id = if (token_id as usize) < self.globals.vocab_size {
+                token_id as usize
+            } else {
+                0
+            };
+            let dst = &mut dst_batch[b * hidden_dim..(b + 1) * hidden_dim];
+            dequantize_embedding_row(
+                &self.globals.token_embd_bytes,
+                self.globals.token_embd_type,
+                hidden_dim,
+                clamped_id,
+                dst,
+            )?;
+            if embd_scale != 1.0 {
+                for v in dst {
+                    *v *= embd_scale;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -724,6 +781,135 @@ impl CipanionRuntime {
             .tokenizer
             .format_chat_prompt(&self.layout.arch.architecture, messages);
         self.generate(&prompt, params, on_token)
+    }
+
+    /// Formats multimodal OpenAI-style chat messages (text + base64 images), encodes attached
+    /// images on-demand through the companion `mmproj.gguf` Vision Encoder, injects their visual
+    /// embeddings into the prefill pass, and generates text autoregressively.
+    pub fn generate_multimodal_chat<F>(
+        &mut self,
+        messages: &[MultimodalMessage],
+        params: &GenerationParams,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        if !has_images {
+            let text_only: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage {
+                    role: m.role,
+                    content: m.content.clone(),
+                })
+                .collect();
+            return self.generate_chat(&text_only, params, on_token);
+        }
+
+        let Some(vision) = self.vision.as_ref() else {
+            return Err(RuntimeError::Http(
+                "active model has no vision projector (mmproj.gguf) loaded; switch to a Vision model (e.g. SmolVLM 256M/500M or Gemma 3 4B Vision) in Model Hub"
+                    .to_owned(),
+            ));
+        };
+
+        let total_start = Instant::now();
+        let io_before = self.total_nvme_bytes();
+        let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
+
+        let (formatted, image_urls) = self
+            .tokenizer
+            .format_multimodal_prompt(&self.layout.arch.architecture, messages);
+
+        // 1. Encode all attached images on-demand (streams mmproj weights, then releases RAM/VRAM).
+        let hidden_dim = self.globals.hidden_dim;
+        let mut encoded_images: Vec<(Vec<f32>, usize)> = Vec::with_capacity(image_urls.len());
+        for url in &image_urls {
+            let (emb, n_vis) = vision.encode_data_url(&self.engine, url, hidden_dim)?;
+            encoded_images.push((emb, n_vis));
+        }
+
+        // 2. Interleave text token embeddings and visual embeddings at sentinel boundaries.
+        let mut combined_embds: Vec<f32> = Vec::new();
+        let mut combined_ids: Vec<u32> = Vec::new();
+        let mut segments = formatted.split(IMAGE_PLACEHOLDER_SENTINEL);
+        let mut is_first_seg = true;
+
+        for (img_idx, (vis_emb, n_vis)) in encoded_images.into_iter().enumerate() {
+            if let Some(seg) = segments.next() {
+                let add_bos = if is_first_seg { params.add_bos } else { Some(false) };
+                is_first_seg = false;
+                let toks = self.tokenizer.encode(seg, add_bos);
+                if !toks.is_empty() {
+                    let start = combined_embds.len();
+                    combined_embds.resize(start + toks.len() * hidden_dim, 0.0);
+                    self.embed_tokens_into(&toks, &mut combined_embds[start..])?;
+                    combined_ids.extend_from_slice(&toks);
+                }
+            }
+            combined_embds.extend_from_slice(&vis_emb);
+            // Sentinel ID so repeat-penalty & prefix cache don't collide with real vocab tokens.
+            combined_ids.resize(combined_ids.len() + n_vis, u32::MAX - (img_idx as u32));
+        }
+        for tail_seg in segments {
+            let add_bos = if is_first_seg { params.add_bos } else { Some(false) };
+            is_first_seg = false;
+            let toks = self.tokenizer.encode(tail_seg, add_bos);
+            if !toks.is_empty() {
+                let start = combined_embds.len();
+                combined_embds.resize(start + toks.len() * hidden_dim, 0.0);
+                self.embed_tokens_into(&toks, &mut combined_embds[start..])?;
+                combined_ids.extend_from_slice(&toks);
+            }
+        }
+
+        let mut total_positions = combined_ids.len();
+        if total_positions == 0 {
+            return Err(RuntimeError::InvalidConfig(
+                "multimodal prompt produced zero tokens",
+            ));
+        }
+        if total_positions > self.max_seq_len {
+            let drop_n = total_positions - self.max_seq_len;
+            combined_embds.drain(0..drop_n * hidden_dim);
+            combined_ids.drain(0..drop_n);
+            total_positions = self.max_seq_len;
+        }
+
+        // 3. Clear KV-cache and run chunked Layer-Major Batched Prefill over the multimodal embeddings.
+        self.clear_kv_cache();
+        let prefill_start = Instant::now();
+        const PREFILL_BATCH_CHUNK: usize = 64;
+        let mut chunk_start = 0usize;
+        while chunk_start < total_positions {
+            let chunk_end = (chunk_start + PREFILL_BATCH_CHUNK).min(total_positions);
+            let is_last = chunk_end == total_positions;
+            let slice = &mut combined_embds[chunk_start * hidden_dim..chunk_end * hidden_dim];
+            self.forward_embeddings_batch(slice, chunk_start, is_last)?;
+            self.cached_tokens
+                .extend_from_slice(&combined_ids[chunk_start..chunk_end]);
+            chunk_start = chunk_end;
+        }
+        let prefill_duration = prefill_start.elapsed();
+
+        // 4. Autoregressive text decode from the populated multimodal KV-cache.
+        let text_history: Vec<u32> = combined_ids
+            .into_iter()
+            .filter(|&id| (id as usize) < self.globals.vocab_size)
+            .collect();
+        self.run_decode_loop(
+            text_history,
+            total_positions,
+            0,
+            prefill_duration,
+            total_start,
+            io_before,
+            moe_hits_before,
+            moe_misses_before,
+            params,
+            on_token,
+        )
     }
 
     /// Computes an L2-normalized dense text embedding vector (`Vec<f32>`) and prompt token count
@@ -771,7 +957,7 @@ impl CipanionRuntime {
         &mut self,
         prompt_tokens: &[u32],
         params: &GenerationParams,
-        mut on_token: F,
+        on_token: F,
     ) -> Result<GenerationStats>
     where
         F: FnMut(&GeneratedToken) -> bool,
@@ -821,6 +1007,37 @@ impl CipanionRuntime {
         let prefill_duration = prefill_start.elapsed();
 
         // 2. Autoregressive decode loop.
+        self.run_decode_loop(
+            prompt_slice.to_vec(),
+            prompt_slice.len(),
+            prefix_reuse,
+            prefill_duration,
+            total_start,
+            io_before,
+            moe_hits_before,
+            moe_misses_before,
+            params,
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode_loop<F>(
+        &mut self,
+        mut all_tokens: Vec<u32>,
+        prompt_tokens: usize,
+        prefix_reuse: usize,
+        prefill_duration: Duration,
+        total_start: Instant,
+        io_before: u64,
+        moe_hits_before: u64,
+        moe_misses_before: u64,
+        params: &GenerationParams,
+        mut on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
         let decode_start = Instant::now();
         let mut sampler = Sampler::new(params.sampling);
         let mut json_constraint = if params.json_mode {
@@ -830,10 +1047,9 @@ impl CipanionRuntime {
         };
         let mut masked_logits: Vec<f32> = Vec::new();
         let mut decoder = Utf8StreamDecoder::new();
-        let mut all_tokens: Vec<u32> = prompt_slice.to_vec();
         let mut generated_text = String::new();
         let mut generated_tokens = 0usize;
-        let mut pos = prompt_slice.len();
+        let mut pos = prompt_tokens;
         let mut stop_reason = StopReason::MaxTokens;
 
         while generated_tokens < params.max_tokens {
@@ -958,7 +1174,7 @@ impl CipanionRuntime {
 
         Ok(GenerationStats {
             text: generated_text,
-            prompt_tokens: prompt_slice.len(),
+            prompt_tokens,
             prefix_cache_tokens: prefix_reuse,
             generated_tokens,
             stop_reason,

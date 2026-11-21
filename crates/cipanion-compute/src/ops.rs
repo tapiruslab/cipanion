@@ -48,6 +48,57 @@ pub fn rms_norm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) -> Result<
     Ok(())
 }
 
+/// Computes standard Layer Normalization (used by CLIP / SigLIP / ViT vision encoders):
+/// `out[i] = ((x[i] - mean) / sqrt(var + eps)) * weight[i] + bias[i]`.
+pub fn layer_norm(
+    out: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+) -> Result<()> {
+    let n = x.len();
+    if out.len() != n || weight.len() != n || n == 0 {
+        return Err(ComputeError::DimensionMismatch {
+            context: "layer_norm",
+            expected: n,
+            actual: if out.len() != n {
+                out.len()
+            } else {
+                weight.len()
+            },
+        });
+    }
+    if let Some(b) = bias
+        && b.len() != n
+    {
+        return Err(ComputeError::DimensionMismatch {
+            context: "layer_norm bias",
+            expected: n,
+            actual: b.len(),
+        });
+    }
+
+    let inv_n = 1.0 / n as f32;
+    let mean = x.iter().copied().sum::<f32>() * inv_n;
+    let mut var = 0.0f32;
+    for &v in x {
+        let d = v - mean;
+        var += d * d;
+    }
+    let inv_std = 1.0 / (var * inv_n + eps).sqrt();
+    if let Some(b) = bias {
+        for i in 0..n {
+            out[i] = (x[i] - mean) * inv_std * weight[i] + b[i];
+        }
+    } else {
+        for i in 0..n {
+            out[i] = (x[i] - mean) * inv_std * weight[i];
+        }
+    }
+    Ok(())
+}
+
 /// Applies in-place RMSNorm to `vec` (`n_heads * head_dim`), supporting both per-head norm weights
 /// (`weight.len() == head_dim`, used by Qwen3 / Gemma-3 QK-Norm) and full-vector norm weights
 /// (`weight.len() == n_heads * head_dim`, used by Cohere).

@@ -20,13 +20,34 @@ use crate::model_hub::{
 };
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile};
-use crate::tokenizer::{ChatMessage, ChatRole};
+use crate::tokenizer::{ChatRole, MultimodalMessage};
 use crate::webui::INDEX_HTML;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 24 * 1024 * 1024;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Single persisted memory entry managed by a Studio-only memory backend (e.g., TapirusDB).
+#[derive(Debug, Clone)]
+pub struct StudioMemoryItem {
+    pub id: u64,
+    pub content: String,
+    pub importance: f32,
+    pub score: Option<f32>,
+    pub tags: Vec<String>,
+    pub created_at: u64,
+}
+
+/// Optional Studio-only persistent long-term memory backend (leaves `/v1/*` OpenAI APIs stateless).
+pub trait StudioMemoryBackend: Send + Sync {
+    fn backend_name(&self) -> &str;
+    fn storage_path(&self) -> &str;
+    fn list(&self) -> Result<Vec<StudioMemoryItem>>;
+    fn remember(&self, content: &str, importance: f32, tags: &[String]) -> Result<u64>;
+    fn recall(&self, query: &str, limit: usize) -> Result<Vec<StudioMemoryItem>>;
+    fn forget(&self, id: u64) -> Result<bool>;
+}
 
 /// Configuration for the local OpenAI-compatible HTTP server.
 #[derive(Debug, Clone)]
@@ -99,6 +120,7 @@ pub fn serve_on_listener(
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
+        memory: None,
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
@@ -114,6 +136,26 @@ pub fn serve_on_listener_optional(
     default_profile: RuntimeProfile,
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    serve_on_listener_optional_with_memory(
+        listener,
+        runtime,
+        default_profile,
+        config,
+        shutdown,
+        None,
+    )
+}
+
+/// Runs the HTTP accept loop with an optional [`CipanionRuntime`] slot and an optional
+/// Studio-only persistent memory backend (e.g., TapirusDB AI Brain).
+pub fn serve_on_listener_optional_with_memory(
+    listener: TcpListener,
+    runtime: Arc<Mutex<Option<CipanionRuntime>>>,
+    default_profile: RuntimeProfile,
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    memory: Option<Arc<dyn StudioMemoryBackend>>,
 ) -> Result<()> {
     let (host_hw, profile, initial_status, initial_metrics) = match runtime.lock() {
         Ok(guard) => {
@@ -142,6 +184,7 @@ pub fn serve_on_listener_optional(
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
+        memory,
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
@@ -190,6 +233,7 @@ struct ServerShared {
     host_hw: HardwareProfile,
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
+    memory: Option<Arc<dyn StudioMemoryBackend>>,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
@@ -428,6 +472,18 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         ("POST", "/api/models/download") => {
             handle_model_download(&mut stream, shared, &req.body)?;
         }
+        ("GET", "/api/studio/memory") => {
+            handle_studio_memory_list(&mut stream, shared)?;
+        }
+        ("POST", "/api/studio/memory") => {
+            handle_studio_memory_add(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/memory/recall") => {
+            handle_studio_memory_recall(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/memory/delete") => {
+            handle_studio_memory_delete(&mut stream, shared, &req.body)?;
+        }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
                 rt.clear_kv_cache();
@@ -602,6 +658,17 @@ fn handle_completions(
                 *slot = fresh_m;
             }
         }
+        Some(Err(RuntimeError::Http(msg))) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
         Some(Err(e)) => return Err(e),
         None => {
             write_json_response(
@@ -650,14 +717,11 @@ fn handle_chat_completions(
     let mut messages = Vec::with_capacity(msg_arr.len());
     for item in msg_arr {
         let role_str = item.get("role").and_then(JsonValue::as_str).unwrap_or("user");
-        let content = item
-            .get("content")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        messages.push(ChatMessage {
+        let (content, images) = parse_message_content(item.get("content"));
+        messages.push(MultimodalMessage {
             role: ChatRole::parse(role_str),
             content,
+            images,
         });
     }
     if messages.is_empty() {
@@ -685,7 +749,14 @@ fn handle_chat_completions(
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
+    let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if has_images && !guard.has_vision() {
+            return Err(RuntimeError::Http(
+                "Active model is text-only (no mmproj vision projector). Switch to a Vision model (SmolVLM 256M/500M or Gemma 3 4B Vision) in Model Hub to analyze images."
+                    .to_owned(),
+            ));
+        }
         let model_id = guard.model_id().to_owned();
 
         if is_stream {
@@ -699,7 +770,7 @@ fn handle_chat_completions(
             stream.write_all(role_chunk.as_bytes())?;
             stream.flush()?;
 
-            let stats = guard.generate_chat(&messages, &gen_params, |tok| {
+            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
                 let chunk = format!(
                     "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
                     json_string(&tok.text)
@@ -726,7 +797,7 @@ fn handle_chat_completions(
             let _ = stream.write_all(done_chunk.as_bytes());
             let _ = stream.flush();
         } else {
-            let stats = guard.generate_chat(&messages, &gen_params, |_| true)?;
+            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
             let resp_body = format!(
                 r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
                 json_string(&req_id),
@@ -755,6 +826,17 @@ fn handle_chat_completions(
                 *slot = fresh_m;
             }
         }
+        Some(Err(RuntimeError::Http(msg))) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
         Some(Err(e)) => return Err(e),
         None => {
             write_json_response(
@@ -767,6 +849,48 @@ fn handle_chat_completions(
     }
 
     Ok(())
+}
+
+/// Parses OpenAI chat message `content` whether given as a plain string or as a multimodal
+/// array of `{ "type": "text", "text": "..." }` and `{ "type": "image_url", "image_url": { "url": "..." } }` parts.
+fn parse_message_content(val: Option<&JsonValue>) -> (String, Vec<String>) {
+    match val {
+        Some(JsonValue::String(s)) => (s.clone(), Vec::new()),
+        Some(JsonValue::Array(parts)) => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for part in parts {
+                let kind = part.get("type").and_then(JsonValue::as_str).unwrap_or("");
+                match kind {
+                    "text" | "input_text" => {
+                        if let Some(t) = part.get("text").and_then(JsonValue::as_str) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
+                        }
+                    }
+                    "image_url" | "input_image" => {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|iu| {
+                                iu.as_str()
+                                    .or_else(|| iu.get("url").and_then(JsonValue::as_str))
+                            })
+                            .or_else(|| part.get("url").and_then(JsonValue::as_str));
+                        if let Some(u) = url
+                            && !u.is_empty()
+                        {
+                            images.push(u.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (text, images)
+        }
+        _ => (String::new(), Vec::new()),
+    }
 }
 
 fn handle_embeddings(
@@ -910,14 +1034,22 @@ fn handle_model_load(
     if let Some(ctx) = json.get("context_len").and_then(JsonValue::as_u64) {
         cfg.context_len = Some((ctx as usize).max(128));
     }
+    if let Some(mm) = json
+        .get("mmproj_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.mmproj_path = Some(std::path::PathBuf::from(mm.trim()));
+    }
 
     match CipanionRuntime::open(path_str, cfg) {
         Ok(new_rt) => {
             let model_id = new_rt.model_id().to_owned();
             let strategy = new_rt.execution_plan().strategy.to_string();
+            let vision_ready = new_rt.has_vision();
             shared.install_runtime(new_rt)?;
             let resp = format!(
-                r#"{{"ok":true,"loaded":true,"model_id":{},"profile":{},"strategy":{}}}"#,
+                r#"{{"ok":true,"loaded":true,"model_id":{},"profile":{},"strategy":{},"vision_ready":{vision_ready}}}"#,
                 json_string(&model_id),
                 json_string(profile.as_str()),
                 json_string(&strategy),
@@ -960,7 +1092,7 @@ fn handle_model_download(
         }
     };
 
-    let (model_id, filename, url, size_bytes) = if let Some(id) = json
+    let (model_id, filename, url, size_bytes, companion) = if let Some(id) = json
         .get("id")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
@@ -974,12 +1106,16 @@ fn handle_model_download(
             )?;
             return Ok(());
         };
-        (cat.id, cat.filename, cat.url, cat.size_bytes)
+        let comp = match (cat.mmproj_filename, cat.mmproj_url) {
+            (Some(mm_file), Some(mm_url)) => Some((mm_file, mm_url, cat.mmproj_size_bytes)),
+            _ => None,
+        };
+        (cat.id, cat.filename, cat.url, cat.size_bytes, comp)
     } else if let (Some(url), Some(filename)) = (
         json.get("url").and_then(JsonValue::as_str),
         json.get("filename").and_then(JsonValue::as_str),
     ) {
-        ("custom", filename, url, 0)
+        ("custom", filename, url, 0, None)
     } else {
         write_json_response(
             stream,
@@ -992,7 +1128,7 @@ fn handle_model_download(
 
     match shared
         .downloader
-        .start_download(model_id, filename, url, size_bytes)
+        .start_download_pair(model_id, filename, url, size_bytes, companion)
     {
         Ok(dest) => {
             let resp = format!(
@@ -1016,6 +1152,262 @@ fn handle_model_download(
         }
     }
 
+    Ok(())
+}
+
+fn format_memory_items_json(items: &[StudioMemoryItem]) -> String {
+    items
+        .iter()
+        .map(|m| {
+            let tags_json = m
+                .tags
+                .iter()
+                .map(|t| json_string(t))
+                .collect::<Vec<_>>()
+                .join(",");
+            let score_json = match m.score {
+                Some(s) if s.is_finite() => format!("{s:.4}"),
+                _ => "null".to_owned(),
+            };
+            format!(
+                r#"{{"id":{},"content":{},"importance":{:.2},"score":{score_json},"tags":[{tags_json}],"created_at":{}}}"#,
+                m.id,
+                json_string(&m.content),
+                m.importance,
+                m.created_at,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn handle_studio_memory_list(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"available":false,"backend":"","path":"","count":0,"memories":[]}"#,
+        )?;
+        return Ok(());
+    };
+    match mem.list() {
+        Ok(items) => {
+            let body = format!(
+                r#"{{"available":true,"backend":{},"path":{},"count":{},"memories":[{}]}}"#,
+                json_string(mem.backend_name()),
+                json_string(mem.storage_path()),
+                items.len(),
+                format_memory_items_json(&items),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_memory_add(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio TapirusDB memory is only active in Cipanion Studio Desktop","type":"memory_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(content) = json
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing non-empty `content`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let importance = json
+        .get("importance")
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.75);
+    let tags: Vec<String> = json
+        .get("tags")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    match mem.remember(content, importance, &tags) {
+        Ok(id) => {
+            write_json_response(stream, 200, "OK", &format!(r#"{{"ok":true,"id":{id}}}"#))?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_memory_recall(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(stream, 200, "OK", r#"{"available":false,"results":[]}"#)?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let query = json.get("query").and_then(JsonValue::as_str).unwrap_or("");
+    let limit = json
+        .get("limit")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(5);
+
+    match mem.recall(query, limit) {
+        Ok(hits) => {
+            let body = format!(
+                r#"{{"available":true,"results":[{}]}}"#,
+                format_memory_items_json(&hits)
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_memory_delete(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio TapirusDB memory unavailable","type":"memory_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(id) = json.get("id").and_then(JsonValue::as_u64) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing integer field `id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match mem.forget(id) {
+        Ok(deleted) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"deleted":{deleted}}}"#),
+            )?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1123,7 +1515,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         }
     }
     if content_length > MAX_BODY_BYTES {
-        return Err(RuntimeError::Http("request body exceeds 8 MiB limit".to_owned()));
+        return Err(RuntimeError::Http("request body exceeds 24 MiB limit".to_owned()));
     }
 
     let body_start = header_end + 4;
@@ -1212,8 +1604,14 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .collect::<Vec<_>>()
         .join(",");
 
+    let vision_ready = rt.has_vision();
+    let vision_proj = rt
+        .vision_meta()
+        .map(|v| format!("{} ({} • {}px)", v.name, v.kind.as_str(), v.image_size))
+        .unwrap_or_default();
+
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"vision_projector":{}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -1226,6 +1624,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         rt.kv_cache_bytes(),
         rt.keep_layers_warm(),
         rt.tied_embeddings(),
+        json_string(&vision_proj),
         json_string(&plan.strategy.to_string()),
         vram_layers,
         ram_layers,

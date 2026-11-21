@@ -1139,16 +1139,31 @@ fn parse_kv_precision(raw: &str) -> Option<KvCachePrecision> {
 }
 
 fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
+    let mut cfg = RuntimeConfig::default();
     let mut i = 0;
     while i < flags.len() {
-        if flags[i] == "--profile"
-            && let Some(profile) = flags.get(i + 1).and_then(|s| RuntimeProfile::parse(s))
-        {
-            return RuntimeConfig::for_profile(profile);
+        match flags[i].as_str() {
+            "--profile" => {
+                if let Some(profile) = flags.get(i + 1).and_then(|s| RuntimeProfile::parse(s)) {
+                    let existing_mmproj = cfg.mmproj_path.take();
+                    cfg = RuntimeConfig::for_profile(profile);
+                    cfg.mmproj_path = existing_mmproj;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--mmproj" => {
+                if let Some(val) = flags.get(i + 1) {
+                    cfg.mmproj_path = Some(std::path::PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
-    RuntimeConfig::default()
+    cfg
 }
 
 fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {

@@ -7,6 +7,7 @@
 #define MyAppPublisher "Tapirus Tech Lab (Ahmad Faiz)"
 #define MyAppURL "https://tapirusdb.com/cipanion"
 #define MyAppExeName "cipanion.exe"
+#define MyStudioExeName "cipanion-studio.exe"
 
 [Setup]
 AppId={{8D6B4F9A-1B3C-4C2E-9F51-62A4C19B7E01}
@@ -40,16 +41,18 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for Cipanion CLI"; 
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\crates\cipanion-desktop\target\release\{#MyStudioExeName}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Cipanion Studio (Web UI)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui"; WorkingDir: "{app}"
-Name: "{group}\Cipanion Studio (Eco Low-RAM Mode)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui --profile eco"; WorkingDir: "{app}"
+Name: "{group}\Cipanion Studio (Desktop App)"; Filename: "{app}\{#MyStudioExeName}"; WorkingDir: "{app}"
+Name: "{group}\Cipanion Studio (Eco Low-RAM Mode)"; Filename: "{app}\{#MyStudioExeName}"; Parameters: "--profile eco"; WorkingDir: "{app}"
+Name: "{group}\Cipanion Studio (Web Browser Fallback)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui"; WorkingDir: "{app}"
 Name: "{group}\Cipanion Hardware Profile"; Filename: "cmd.exe"; Parameters: "/K """"{app}\{#MyAppExeName}"" hw"""; WorkingDir: "{app}"
 Name: "{group}\Cipanion CLI Help"; Filename: "cmd.exe"; Parameters: "/K """"{app}\{#MyAppExeName}"""""; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Cipanion Studio"; Filename: "{app}\{#MyAppExeName}"; Parameters: "ui"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Cipanion Studio"; Filename: "{app}\{#MyStudioExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
 Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath(ExpandConstant('{app}'))
