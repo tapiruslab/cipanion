@@ -1,13 +1,29 @@
 # Cipanion
 
-**Zero-Config Rust LLM Inference Engine for Consumer Hardware & Large MoE Models**  
-*Part of Tapirus Lab*
+**Zero-Config Rust LLM Inference Engine & Local AI Studio for Consumer Hardware and Large MoE Models**  
+*Part of [Tapirus Tech Lab](https://tapirusdb.com/cipanion) · Current Release: `v0.1.0` Public Beta (`Apache-2.0`)*
 
-Cipanion is a modular, pure-Rust LLM runtime designed to run massive dense and Mixture-of-Experts (MoE) GGUF models on ordinary laptops and desktops—without Python, PyTorch, or mandatory CUDA toolkits.
+Website & Downloads: **[tapirusdb.com/cipanion](https://tapirusdb.com/cipanion)** · Prebuilt Binaries & Installer: **[GitHub Releases](https://github.com/tapiruslab/cipanion/releases)**
+
+Cipanion is a modular, pure-Rust LLM runtime designed to run dense and Mixture-of-Experts (MoE) GGUF models on ordinary laptops and desktops—without Python, PyTorch, or mandatory CUDA toolkits:
+
+- **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~2.9 MiB):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`).
+- **Cipanion Studio Desktop (`cipanion-studio.exe`, ~8.2 MiB on Windows x64):** Native standalone Win32 WebView2 desktop window bundling the 1-Click Model Hub, Project Folders + PDF/Vision attachment chat, and embedded **TapirusDB** `.tapir` hybrid BM25/Vector memory & RAG. On **macOS and Linux**, `cipanion ui` launches the identical Studio Web UI directly in your default browser.
+
+> **Supported GGUF Model Families (`v0.1.0`):** Llama / Llama 3.x, Qwen 2 / 2.5 / 3 / MoE, Gemma 1 / 2 / 3 (+ Vision `mmproj`), SmolLM2 / SmolVLM2, DeepSeek-R1-Qwen distillations, Phi-3, StarCoder2, and OLMo2 (`31` GGML quantization types including `Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`). CUDA PTX accelerates `F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`; Vulkan provides cross-platform GPU discovery.
+
+## Quick Install
+
+- **Windows x64 (1-Click Studio Desktop + CLI):** Download `Cipanion-Studio-0.1.0-Windows-x64.zip` from [tapirusdb.com/cipanion](https://tapirusdb.com/cipanion) or run the Inno Setup `-setup.exe` installer from [GitHub Releases](https://github.com/tapiruslab/cipanion/releases). See [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md) for SHA-256 verification and SmartScreen instructions on unsigned open-source builds.
+- **macOS (`arm64` / Intel) & Linux (`x86_64` / `aarch64`):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/tapiruslab/cipanion/main/packaging/install.sh | sh
+  cipanion ui
+  ```
 
 ## Architecture
 
-Cipanion is structured as a 6-crate pure-Rust workspace (zero external crate dependencies):
+Cipanion's core inference engine is structured as a 6-crate pure-Rust workspace (zero external crate dependencies), plus the standalone `crates/cipanion-desktop` native shell (`tao`/`wry`/`rfd`/`lopdf`/`tapirus`):
 
 | Crate | Phase | Responsibility | Status |
 | :--- | :---: | :--- | :---: |

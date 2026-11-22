@@ -815,7 +815,18 @@ fn skip_array_payload<R: Read + Seek>(
     }
 }
 
-fn seek_forward<R: Seek>(reader: &mut R, mut bytes: u64) -> Result<()> {
+fn seek_forward<R: Read + Seek>(reader: &mut R, mut bytes: u64) -> Result<()> {
+    // Drain small forward skips via `Read` so `BufReader` keeps its 64 KiB buffer warm
+    // instead of flushing and invoking an OS seek syscall per skipped tokenizer string.
+    if bytes <= 32 * 1024 {
+        let mut scratch = [0u8; 1024];
+        while bytes > 0 {
+            let take = (bytes as usize).min(scratch.len());
+            reader.read_exact(&mut scratch[..take])?;
+            bytes -= take as u64;
+        }
+        return Ok(());
+    }
     while bytes > 0 {
         let chunk = bytes.min(i64::MAX as u64) as i64;
         reader.seek(SeekFrom::Current(chunk))?;

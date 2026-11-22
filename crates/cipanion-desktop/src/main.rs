@@ -28,7 +28,7 @@ use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, ResizeDirection, WindowBuilder};
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
 #[derive(Debug)]
 enum UserEvent {
@@ -128,7 +128,11 @@ fn main() {
         };
     "#;
 
-    let webview_builder = WebViewBuilder::new()
+    let webview_dir = webview_data_dir();
+    let _ = std::fs::create_dir_all(&webview_dir);
+    let mut web_context = WebContext::new(Some(webview_dir));
+
+    let webview_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
         .with_initialization_script(init_script)
         .with_ipc_handler(move |req| {
@@ -179,6 +183,7 @@ fn main() {
     };
 
     let _server_handle = server_handle;
+    let _web_context = web_context;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -285,6 +290,16 @@ fn bind_local_port(preferred: u16) -> (TcpListener, u16) {
     let l = TcpListener::bind(("127.0.0.1", 0)).expect("failed to bind local loopback port");
     let port = l.local_addr().map_or(preferred, |a| a.port());
     (l, port)
+}
+
+fn webview_data_dir() -> PathBuf {
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Cipanion").join("WebView2");
+    }
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        return PathBuf::from(home).join(".cipanion").join("webview2");
+    }
+    env::temp_dir().join("cipanion-webview2")
 }
 
 fn parse_resize_dir(s: &str) -> Option<ResizeDirection> {
