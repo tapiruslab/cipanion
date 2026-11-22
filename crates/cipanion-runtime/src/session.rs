@@ -120,7 +120,7 @@ impl RuntimeConfig {
                     num_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
-                    ring_slots: Some(2),
+                    ring_slots: None,
                     io_workers: 2,
                     moe_cache_bytes: None,
                     evict_os_page_cache: true,
@@ -317,6 +317,7 @@ pub struct CipanionRuntime {
     globals: GlobalWeights,
     layer_ids: Vec<u32>,
     keep_layers_warm: bool,
+    pinned_resident_layers: usize,
     prefetcher: LayerPrefetcher,
     moe_store: Option<MoeExpertStore>,
     vision: Option<VisionProjector>,
@@ -367,10 +368,33 @@ impl CipanionRuntime {
             .unwrap_or_else(|| model_ctx.min(4096))
             .clamp(1, model_ctx.max(1));
 
+        let mut kv_precision = config.kv_precision;
         let mut sched_cfg = config.scheduler.clone();
         sched_cfg.kv_cache_context_len = Some(max_seq_len as u32);
+        sched_cfg.kv_cache_bytes_per_elem = match kv_precision {
+            KvCachePrecision::F32 => 4,
+            KvCachePrecision::F16 => 2,
+            KvCachePrecision::Q8_0 => 1,
+        };
         let hardware = HardwareProfile::detect();
-        let plan = plan_execution(&layout, &hardware, &sched_cfg);
+        let mut plan = plan_execution(&layout, &hardware, &sched_cfg);
+
+        // Smart KV-Cache Auto-Quantization: in `Balanced` profile, if F16 KV-cache causes layers
+        // to spill out of VRAM or into NVMe streaming, test `Q8_0` KV-cache (halves KV footprint,
+        // e.g. saving ~300 MiB on 8B models) and adopt it whenever it keeps more layers resident!
+        if config.profile == RuntimeProfile::Balanced && kv_precision == KvCachePrecision::F16 {
+            let (vram_f16, ram_f16, nvme_f16) = plan.layer_tier_counts();
+            if nvme_f16 > 0 || vram_f16 < layout.layers.len() {
+                let mut q8_sched = sched_cfg.clone();
+                q8_sched.kv_cache_bytes_per_elem = 1;
+                let q8_plan = plan_execution(&layout, &hardware, &q8_sched);
+                let (vram_q8, ram_q8, nvme_q8) = q8_plan.layer_tier_counts();
+                if nvme_q8 < nvme_f16 || vram_q8 > vram_f16 || ram_q8 > ram_f16 {
+                    kv_precision = KvCachePrecision::Q8_0;
+                    plan = q8_plan;
+                }
+            }
+        }
 
         // Load global tensors (`token_embd.weight`, `output_norm.weight`, optional `output.weight`).
         let reader = GgufFileReader::open(&model_path, AccessPattern::Sequential)?;
@@ -385,12 +409,35 @@ impl CipanionRuntime {
         let layer_ids: Vec<u32> = layout.layers.iter().map(|l| l.layer_index).collect();
         let has_moe_layers = layout.layers.iter().any(|l| l.has_moe_experts());
 
-        let effective_ring_slots = match config.ring_slots {
-            Some(s) => s.max(1),
-            None if plan.vram_ring_slots == 0 => layer_ids.len().max(1),
-            None => plan.vram_ring_slots.max(2),
+        // Pin all resident layers (VRAM/RAM) that fit safely in host RAM alongside the 2 double-buffered
+        // NVMe streaming slots so resident layers are NEVER re-read from SSD on every token!
+        let (vram_layers, ram_layers, nvme_layers) = plan.layer_tier_counts();
+        let (effective_ring_slots, pinned_resident_layers) = match config.ring_slots {
+            Some(s) => {
+                let slots = s.max(1);
+                let pinned = if slots >= layer_ids.len() {
+                    layer_ids.len()
+                } else {
+                    0
+                };
+                (slots, pinned)
+            }
+            None if nvme_layers == 0 || plan.vram_ring_slots == 0 => {
+                (layer_ids.len().max(1), layer_ids.len())
+            }
+            None => {
+                let stream_slots = plan.vram_ring_slots.max(2);
+                let max_layer_b = layout.max_layer_bytes.max(1);
+                let host_ram_slots = (plan.usable_ram_bytes / max_layer_b) as usize;
+                let resident_desired = vram_layers.saturating_add(ram_layers);
+                let pinned = resident_desired
+                    .min(host_ram_slots.saturating_sub(stream_slots))
+                    .min(layer_ids.len().saturating_sub(1));
+                let total_slots = (pinned + stream_slots).min(layer_ids.len().max(1));
+                (total_slots, pinned)
+            }
         };
-        let keep_layers_warm = effective_ring_slots >= layer_ids.len();
+        let keep_layers_warm = pinned_resident_layers >= layer_ids.len();
 
         let prefetch_cfg = PrefetchConfig {
             ring_slots: effective_ring_slots,
@@ -434,7 +481,7 @@ impl CipanionRuntime {
             n_kv_heads,
             head_dim,
             max_seq_len,
-            precision: config.kv_precision,
+            precision: kv_precision,
         })?;
 
         let vocab_size = globals.vocab_size;
@@ -481,6 +528,7 @@ impl CipanionRuntime {
             globals,
             layer_ids,
             keep_layers_warm,
+            pinned_resident_layers,
             prefetcher,
             moe_store,
             vision,
@@ -677,7 +725,9 @@ impl CipanionRuntime {
                 self.moe_store.as_mut(),
                 &mut self.scratch,
             );
-            let release_res = self.prefetcher.release_layer(loaded, self.keep_layers_warm);
+            let keep_this_warm =
+                self.keep_layers_warm || step < self.pinned_resident_layers;
+            let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
             res?;
             release_res?;
         }
@@ -753,7 +803,9 @@ impl CipanionRuntime {
                 self.moe_store.as_mut(),
                 &mut self.scratch,
             );
-            let release_res = self.prefetcher.release_layer(loaded, self.keep_layers_warm);
+            let keep_this_warm =
+                self.keep_layers_warm || step < self.pinned_resident_layers;
+            let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
             res?;
             release_res?;
         }

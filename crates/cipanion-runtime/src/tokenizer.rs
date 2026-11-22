@@ -351,7 +351,13 @@ impl Tokenizer {
         let Some(piece) = self.vocab.get(token_id as usize) else {
             return Vec::new();
         };
-        if skip_special && self.is_special_token(token_id) {
+        // Preserve reasoning delimiters (`<think>`, `</think>`, `<|thought|>`, `<|/thought|>`)
+        // even when `skip_special` is true so Studio and API clients can cleanly fold reasoning.
+        let is_reasoning_tag = matches!(
+            piece.as_str(),
+            "<think>" | "</think>" | "<|thought|>" | "<|/thought|>"
+        );
+        if skip_special && self.is_special_token(token_id) && !is_reasoning_tag {
             return Vec::new();
         }
         if let Some(b) = parse_hex_byte_token(piece) {

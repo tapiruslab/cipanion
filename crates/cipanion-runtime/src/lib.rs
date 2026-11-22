@@ -770,7 +770,8 @@ mod tests {
         // Verify edition profile defaults (Eco / Balanced / HPC) & Model Hub API
         let eco = RuntimeConfig::for_profile(RuntimeProfile::Eco);
         assert_eq!(eco.kv_precision, KvCachePrecision::Q8_0);
-        assert_eq!(eco.ring_slots, Some(2));
+        assert_eq!(eco.ring_slots, None);
+        assert_eq!(eco.scheduler.ring_buffer_slots, 2);
         let hpc = RuntimeConfig::for_profile(RuntimeProfile::Hpc);
         assert_eq!(hpc.io_workers, 4);
         assert!(!hpc.evict_os_page_cache);

@@ -540,7 +540,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             write_json_response(&mut stream, 200, "OK", &body)?;
         }
         ("GET", "/api/models/local") => {
-            let body = format_models_hub_json(&shared.host_hw, &shared.downloader);
+            let live_hw = HardwareProfile::detect();
+            let body = format_models_hub_json(&live_hw, &shared.downloader);
             write_json_response(&mut stream, 200, "OK", &body)?;
         }
         ("POST", "/api/models/load") => {
@@ -809,6 +810,9 @@ fn ensure_model_loaded_for_request(
     };
 
     if let Some(path) = target_path {
+        // Release the previous model's VRAM & RAM first so `HardwareProfile::detect()` and CUDA
+        // see the true free memory budget instead of double-counting the outgoing model.
+        let _ = shared.unload_runtime();
         let cfg = RuntimeConfig::for_profile(shared.current_profile());
         let new_rt = CipanionRuntime::open(&path, cfg)?;
         shared.install_runtime(new_rt)?;
@@ -2492,6 +2496,36 @@ fn handle_model_load(
     }
     if let Some(dt) = json.get("draft_tokens").and_then(JsonValue::as_u64) {
         cfg.draft_tokens = (dt as usize).clamp(1, 16);
+    }
+
+    if shared.generating.load(Ordering::Relaxed) {
+        write_json_response(
+            stream,
+            409,
+            "Conflict",
+            r#"{"error":{"message":"cannot load or switch models while token generation is in progress","type":"busy_error"}}"#,
+        )?;
+        return Ok(());
+    }
+
+    if !Path::new(path_str).is_file() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &format!(
+                r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
+                json_string(&format!("model file not found: {path_str}"))
+            ),
+        )?;
+        return Ok(());
+    }
+
+    // Drop any previously loaded model BEFORE opening the new one so all CUDA VRAM weight caches,
+    // primary context allocations, KV-cache, and RAM ring slots are 100% freed before
+    // `HardwareProfile::detect()` plans the 3-tier layout for the new model!
+    if matches!(shared.slot, RuntimeSlot::Optional(_)) {
+        let _ = shared.unload_runtime();
     }
 
     match CipanionRuntime::open(path_str, cfg) {

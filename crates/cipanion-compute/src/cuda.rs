@@ -1811,6 +1811,8 @@ L_fa16_store:
 
 struct CudaDriverFns {
     cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
+    cu_module_unload: Option<unsafe extern "C" fn(CUmodule) -> CUresult>,
+    cu_primary_ctx_release: Option<unsafe extern "C" fn(CUdevice) -> CUresult>,
     cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
     cu_memcpy_htod_async:
@@ -1837,7 +1839,9 @@ struct CudaDriverFns {
 #[derive(Default)]
 struct DeviceWorkspace {
     stream: CUstream,
-    vram_cache: HashMap<(usize, usize, u64), CUdeviceptr>,
+    /// Pointer-independent content-addressed VRAM weight cache: `(byte_len, fingerprint_128)`.
+    /// Survives ring-buffer slot rotations without duplicating VRAM or triggering PCIe re-uploads.
+    vram_cache: HashMap<(usize, u128), CUdeviceptr>,
     vram_cache_bytes: usize,
     vram_cache_budget: usize,
     vram_cache_hits: u64,
@@ -1855,22 +1859,33 @@ struct DeviceWorkspace {
 }
 
 #[inline]
-fn weight_fingerprint(w: &[u8]) -> u64 {
+fn weight_fingerprint_128(w: &[u8]) -> u128 {
     let n = w.len();
     if n < 8 {
-        return n as u64;
+        let mut lo = n as u64;
+        for (i, &b) in w.iter().enumerate() {
+            lo ^= (b as u64) << ((i & 7) * 8);
+        }
+        return lo as u128;
     }
     let read_u64 = |off: usize| -> u64 {
         let mut buf = [0u8; 8];
         buf.copy_from_slice(&w[off..off + 8]);
         u64::from_le_bytes(buf)
     };
-    let a = read_u64(0);
-    let b = read_u64(n / 2 - 4);
-    let c = read_u64(n - 8);
-    a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b.rotate_left(21).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ c.rotate_left(43)
+    let last = n - 8;
+    let mut h1 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut h2 = (n as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x94D0_49BB_1331_11EB;
+    // Sample 16 evenly spaced 8-byte probes across the entire tensor (head, body, tail).
+    for i in 0..16usize {
+        let off = (last * i) / 15;
+        let v = read_u64(off);
+        h1 = (h1 ^ v).rotate_left(19).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h2 = (h2 ^ v.rotate_left(31))
+            .rotate_right(13)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
 }
 
 /// A single matrix projection sharing a common input activation `x_batch` inside [`CudaAccelerator::matmul_group`].
@@ -1886,8 +1901,9 @@ pub struct CudaMatmulTask<'a> {
 pub struct CudaAccelerator {
     device_name: String,
     vram_total_bytes: u64,
+    device: CUdevice,
     context: CUcontext,
-    _module: CUmodule,
+    module: CUmodule,
     fn_matvec_f32: CUfunction,
     fn_matvec_f16: CUfunction,
     fn_matvec_q8_0: CUfunction,
@@ -1944,10 +1960,20 @@ impl CudaAccelerator {
                     get_symbol(lib, b"cuDevicePrimaryCtxRetain\0")
                         .ok_or("missing cuDevicePrimaryCtxRetain")?,
                 );
+            let cu_primary_ctx_release: Option<unsafe extern "C" fn(CUdevice) -> CUresult> =
+                get_symbol(lib, b"cuDevicePrimaryCtxRelease_v2\0")
+                    .or_else(|| get_symbol(lib, b"cuDevicePrimaryCtxRelease\0"))
+                    .map(|p| std::mem::transmute(p));
             let cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult =
                 std::mem::transmute(
                     get_symbol(lib, b"cuCtxSetCurrent\0").ok_or("missing cuCtxSetCurrent")?,
                 );
+            let cu_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult> =
+                get_symbol(lib, b"cuMemGetInfo_v2\0")
+                    .or_else(|| get_symbol(lib, b"cuMemGetInfo\0"))
+                    .map(|p| std::mem::transmute(p));
+            let cu_module_unload: Option<unsafe extern "C" fn(CUmodule) -> CUresult> =
+                get_symbol(lib, b"cuModuleUnload\0").map(|p| std::mem::transmute(p));
             let cu_stream_create: unsafe extern "C" fn(*mut CUstream, u32) -> CUresult =
                 std::mem::transmute(
                     get_symbol(lib, b"cuStreamCreate\0").ok_or("missing cuStreamCreate")?,
@@ -2195,8 +2221,20 @@ impl CudaAccelerator {
                 stream = std::ptr::null_mut();
             }
 
-            // Reserve 25% of VRAM for display, KV-cache, and OS headroom; up to 75% for resident weights.
-            let vram_cache_budget = ((total_mem as f64) * 0.75) as usize;
+            // Query live free VRAM via `cuMemGetInfo` so we NEVER spill over physical GDDR into
+            // slow Windows WDDM shared system RAM (reserve >= 512 MiB headroom on >= 2 GiB GPUs).
+            let mut free_mem = 0usize;
+            let mut live_total_mem = total_mem;
+            let vram_cache_budget = if let Some(get_info) = cu_mem_get_info
+                && get_info(&mut free_mem, &mut live_total_mem) == CUDA_SUCCESS
+                && free_mem > 0
+            {
+                let reserve = (512 * 1024 * 1024usize).min(free_mem / 4);
+                let safe_free = free_mem.saturating_sub(reserve);
+                ((safe_free as f64) * 0.90) as usize
+            } else {
+                ((total_mem as f64) * 0.70) as usize
+            };
             let workspace = DeviceWorkspace {
                 stream,
                 vram_cache_budget,
@@ -2206,8 +2244,9 @@ impl CudaAccelerator {
             Ok(Self {
                 device_name,
                 vram_total_bytes: total_mem as u64,
+                device: dev,
                 context,
-                _module: module,
+                module,
                 fn_matvec_f32,
                 fn_matvec_f16,
                 fn_matvec_q8_0,
@@ -2221,6 +2260,8 @@ impl CudaAccelerator {
                 fn_flash_attn_f16,
                 fns: CudaDriverFns {
                     cu_ctx_set_current,
+                    cu_module_unload,
+                    cu_primary_ctx_release,
                     cu_mem_alloc,
                     cu_mem_free,
                     cu_memcpy_htod_async,
@@ -2429,11 +2470,7 @@ impl CudaAccelerator {
                 let w_bytes = t.weight_bytes.len();
                 let y_task_bytes = std::mem::size_of_val(t.out_batch);
                 let y_one_bytes = (t.n_rows * std::mem::size_of::<f32>()) as u64;
-                let cache_key = (
-                    t.weight_bytes.as_ptr() as usize,
-                    w_bytes,
-                    weight_fingerprint(t.weight_bytes),
-                );
+                let cache_key = (w_bytes, weight_fingerprint_128(t.weight_bytes));
 
                 let d_w = if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
                     ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
@@ -2830,6 +2867,14 @@ impl Drop for CudaAccelerator {
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
                     ws.stream = std::ptr::null_mut();
+                }
+                if !self.module.is_null()
+                    && let Some(unload) = self.fns.cu_module_unload
+                {
+                    let _ = unload(self.module);
+                }
+                if let Some(release) = self.fns.cu_primary_ctx_release {
+                    let _ = release(self.device);
                 }
             }
         }
