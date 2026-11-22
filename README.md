@@ -64,11 +64,14 @@ cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 0.0.0.0 
 
 ## Multi-Edition Packaging & Installers
 
-- **Windows 1-Click Installer (Inno Setup 6):** `packaging/windows/cipanion.iss`
+- **Windows 1-Click Installer (Inno Setup 6) & Portable Studio Bundle:** [packaging/windows/cipanion.iss](packaging/windows/cipanion.iss), `packaging/windows/Start-Cipanion-Studio.cmd`, `packaging/windows/Start-Cipanion-Eco-LowRAM.cmd`
+- **Windows SmartScreen & Code-Signing Guide:** [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md)
+  - Unsigned open-source Windows binaries may trigger Windows SmartScreen (*"Windows protected your PC"*). Verify integrity with `Get-FileHash <archive>.zip -Algorithm SHA256` against `SHA256SUMS.txt`, then click **More info** -> **Run anyway**.
+  - Set repository secrets `WINDOWS_SIGNING_CERT_B64` and `WINDOWS_SIGNING_CERT_PASSWORD` to automatically Authenticode-sign `cipanion.exe`, `cipanion-studio.exe`, and the Inno Setup `-setup.exe` installer in CI.
 - **Linux & macOS Universal Installer:** `packaging/install.sh` (auto-detects `x86_64`/`aarch64` + SHA-256 verification)
 - **Linux Enterprise / HPC `systemd` Unit:** `packaging/systemd/cipanion.service`
 - **Minimal Container Image (`FROM scratch`):** `Dockerfile` (~5 MiB static musl runtime exposing port `11434` and `/metrics`)
-- **Automated Cross-Platform Release CI:** `.github/workflows/release.yml` (Windows, Linux GNU/musl `x86_64` & `aarch64`, macOS `arm64` & `x86_64`)
+- **Automated CI & Multi-Platform Release Workflows:** `.github/workflows/ci.yml` (Clippy + Workspace + Windows Studio Desktop tests on every push/PR) and `.github/workflows/release.yml` (Windows Studio ZIP + Inno Setup installer + Linux GNU/musl + macOS `arm64`/`x86_64` + `SHA256SUMS.txt`)
 
 ## Author & License
 

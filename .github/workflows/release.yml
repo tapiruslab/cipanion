@@ -50,6 +50,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve version from Cargo.toml
+        shell: bash
+        run: |
+          APP_VER="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/' | tr -d '\r')"
+          echo "APP_VERSION=${APP_VER:-0.1.0}" >> "$GITHUB_ENV"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,8 +69,14 @@ jobs:
         if: matrix.target != 'x86_64-unknown-linux-musl'
         run: cargo test --workspace --locked
 
-      - name: Build release binary
+      - name: Build release CLI binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p cipanion-cli
+
+      - name: Run Studio desktop tests and build native release (Windows x64)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          cargo test --manifest-path crates/cipanion-desktop/Cargo.toml --locked
+          cargo build --release --locked --target ${{ matrix.target }} --manifest-path crates/cipanion-desktop/Cargo.toml
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
@@ -75,28 +87,87 @@ jobs:
           cp LICENSE README.md dist/
           tar -C dist -czf cipanion-${{ matrix.target }}.tar.gz ${{ matrix.bin }} LICENSE README.md
 
-      - name: Package Windows archive & Inno Setup installer
+      - name: Package Windows Studio ZIP, CLI archive & Inno Setup installer
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT_B64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} dist\
-          Copy-Item LICENSE, README.md dist\
-          Compress-Archive -Path dist\${{ matrix.bin }}, dist\LICENSE, dist\README.md -DestinationPath cipanion-${{ matrix.target }}.zip -Force
+          $ErrorActionPreference = "Stop"
+          $ver = $env:APP_VERSION
+          New-Item -ItemType Directory -Force -Path dist, target\release, crates\cipanion-desktop\target\release | Out-Null
+
+          $cliBin = "target\${{ matrix.target }}\release\cipanion.exe"
+          $studioBin = "crates\cipanion-desktop\target\${{ matrix.target }}\release\cipanion-studio.exe"
+          Copy-Item $cliBin target\release\cipanion.exe -Force
+          Copy-Item $studioBin crates\cipanion-desktop\target\release\cipanion-studio.exe -Force
+
+          function Invoke-OptionalAuthenticodeSign([string[]]$Files) {
+            if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_B64)) {
+              Write-Host "WINDOWS_SIGNING_CERT_B64 not configured; producing unsigned build with SHA-256 verification."
+              return
+            }
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe not found on Windows runner"
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP "cipanion-signing.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_B64))
+            try {
+              foreach ($file in $Files) {
+                if (Test-Path $file) {
+                  & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $file
+                  if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file" }
+                }
+              }
+            } finally {
+              if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+            }
+          }
+
+          Invoke-OptionalAuthenticodeSign @("target\release\cipanion.exe", "crates\cipanion-desktop\target\release\cipanion-studio.exe")
+
+          # 1. CLI-only zip (automation / backward-compatibility)
+          $cliStage = Join-Path $env:RUNNER_TEMP "cipanion-cli-stage"
+          New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+          Copy-Item target\release\cipanion.exe, LICENSE, README.md $cliStage\ -Force
+          Compress-Archive -Path $cliStage\* -DestinationPath cipanion-${{ matrix.target }}.zip -Force
+
+          # 2. Portable 5-file Cipanion Studio Desktop bundle (.zip)
+          $studioStage = Join-Path $env:RUNNER_TEMP "Cipanion-Studio-$ver-Windows-x64"
+          New-Item -ItemType Directory -Force -Path $studioStage | Out-Null
+          Copy-Item target\release\cipanion.exe, crates\cipanion-desktop\target\release\cipanion-studio.exe, packaging\windows\README.txt, packaging\windows\Start-Cipanion-Studio.cmd, packaging\windows\Start-Cipanion-Eco-LowRAM.cmd $studioStage\ -Force
+          Compress-Archive -Path $studioStage\* -DestinationPath "Cipanion-Studio-$ver-Windows-x64.zip" -Force
+
+          # 3. Inno Setup 6 Windows Installer (bundling both Studio Desktop + CLI + PATH integration)
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue)) {
+            $chocoIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $chocoIscc)) {
+              choco install innosetup -y --no-progress
+            }
+            if (Test-Path $chocoIscc) {
+              $env:PATH = "C:\Program Files (x86)\Inno Setup 6;$env:PATH"
+            }
+          }
           if (Get-Command iscc.exe -ErrorAction SilentlyContinue) {
-            Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} target\release\ -Force -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Force -Path target\release | Out-Null
-            Copy-Item target\${{ matrix.target }}\release\${{ matrix.bin }} target\release\${{ matrix.bin }} -Force
-            iscc.exe packaging\windows\cipanion.iss
+            iscc.exe "/DMyAppVersion=$ver" packaging\windows\cipanion.iss
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
+            $setupExe = Get-ChildItem "dist\Cipanion-*-setup.exe" | Select-Object -First 1 -ExpandProperty FullName
+            if ($setupExe) {
+              Invoke-OptionalAuthenticodeSign @($setupExe)
+            }
           }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cipanion-${{ matrix.target }}
+          if-no-files-found: ignore
           path: |
             cipanion-${{ matrix.target }}.tar.gz
             cipanion-${{ matrix.target }}.zip
+            Cipanion-Studio-*-Windows-x64.zip
             dist/Cipanion-*-setup.exe
 
   publish:

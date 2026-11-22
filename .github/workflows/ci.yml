@@ -1,0 +1,55 @@
+name: CI Quality & Parity Matrix
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  workspace:
+    name: Workspace Clippy & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy across workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run full workspace test suite (GGUF, Scheduler, Quants, RoPE, Chat Templates, Preflight, RAG)
+        run: cargo test --workspace --locked
+
+  studio-desktop-windows:
+    name: Cipanion Studio Desktop (Windows WebView2)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy on Cipanion Studio Desktop
+        run: cargo clippy --manifest-path crates/cipanion-desktop/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Cipanion Studio Desktop & TapirusDB RAG tests
+        run: cargo test --manifest-path crates/cipanion-desktop/Cargo.toml --locked

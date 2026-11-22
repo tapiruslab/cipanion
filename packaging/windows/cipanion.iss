@@ -3,7 +3,9 @@
 ; Builds a 1-click Windows x86_64 installer (supports both per-user and admin installs).
 
 #define MyAppName "Cipanion"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "Tapirus Tech Lab (Ahmad Faiz)"
 #define MyAppURL "https://tapirusdb.com/cipanion"
 #define MyAppExeName "cipanion.exe"
@@ -22,7 +24,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\..\LICENSE
 OutputDir=..\..\dist
-OutputBaseFilename=Cipanion-{#MyAppVersion}-Windows-x86_64-setup
+OutputBaseFilename=Cipanion-Studio-{#MyAppVersion}-Windows-x86_64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -31,17 +33,22 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ChangesEnvironment=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addpath"; Description: "Add Cipanion to PATH (recommended for CLI and Studio)"; GroupDescription: "System Integration:"
-Name: "desktopicon"; Description: "Create a desktop shortcut for Cipanion CLI"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut for Cipanion Studio"; GroupDescription: "Additional icons:"
+Name: "assocgguf"; Description: "Open .gguf model files with Cipanion Studio on double-click"; GroupDescription: "System Integration:"; Flags: unchecked
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\crates\cipanion-desktop\target\release\{#MyStudioExeName}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "Start-Cipanion-Studio.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Start-Cipanion-Eco-LowRAM.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -56,6 +63,10 @@ Name: "{autodesktop}\Cipanion Studio"; Filename: "{app}\{#MyStudioExeName}"; Wor
 
 [Registry]
 Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath(ExpandConstant('{app}'))
+Root: HKA; Subkey: "Software\Classes\.gguf"; ValueType: string; ValueName: ""; ValueData: "Cipanion.GGUFModel"; Flags: uninsdeletevalue; Tasks: assocgguf
+Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel"; ValueType: string; ValueName: ""; ValueData: "GGUF AI Model (Cipanion Studio)"; Flags: uninsdeletekey; Tasks: assocgguf
+Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyStudioExeName},0"; Tasks: assocgguf
+Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyStudioExeName}"" ""%1"""; Tasks: assocgguf
 
 [Code]
 function NeedsAddPath(Param: string): boolean;
