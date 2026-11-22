@@ -156,6 +156,7 @@ jobs:
             $setupExe = Get-ChildItem "dist\Cipanion-*-setup.exe" | Select-Object -First 1 -ExpandProperty FullName
             if ($setupExe) {
               Invoke-OptionalAuthenticodeSign @($setupExe)
+              Move-Item $setupExe . -Force
             }
           }
 
@@ -168,7 +169,7 @@ jobs:
             cipanion-${{ matrix.target }}.tar.gz
             cipanion-${{ matrix.target }}.zip
             Cipanion-Studio-*-Windows-x64.zip
-            dist/Cipanion-*-setup.exe
+            Cipanion-*-setup.exe
 
   publish:
     name: Publish GitHub Release
@@ -182,9 +183,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Flatten & Generate SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          find . -mindepth 2 -type f -exec mv -t . {} +
+          find . -mindepth 1 -type d -empty -delete
+          LC_ALL=C sha256sum cipanion-* Cipanion-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
