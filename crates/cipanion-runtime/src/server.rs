@@ -3934,6 +3934,15 @@ fn handle_studio_rag_query(
         .and_then(JsonValue::as_u64)
         .map(|v| v as usize)
         .unwrap_or(5);
+    let smart_rewrite = json
+        .get("smart_rewrite")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let recent_context = json
+        .get("recent_context")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let doc_ids: Option<Vec<String>> = json
         .get("doc_ids")
         .and_then(JsonValue::as_array)
@@ -3946,9 +3955,97 @@ fn handle_studio_rag_query(
         .filter(|v| !v.is_empty());
 
     match rag.query_project(project_id, query, limit, doc_ids.as_deref()) {
-        Ok(hits) => {
+        Ok(mut hits) => {
+            let best_lex = hits
+                .iter()
+                .map(|h| h.lexical_score)
+                .fold(0.0f32, f32::max);
+            // Corpus-Driven Term-Coverage Trigger (zero hardcoded dictionaries):
+            // Measure how many of the user's query terms actually appear in the top retrieved
+            // passage/filename. Formal queries ("Enakmen Wasiat Negeri Sembilan") hit >= 65%
+            // coverage and strong BM25 -> skip LLM rewrite (0 ms overhead). Slang, shortforms,
+            // typos, dialects, or contextual follow-ups have low term coverage in formal docs
+            // -> automatically trigger the KV-preserving LLM Query Rewriter!
+            let q_terms: Vec<String> = query
+                .split(|c: char| !c.is_alphanumeric())
+                .map(|w| w.to_ascii_lowercase())
+                .filter(|w| w.chars().count() >= 2)
+                .collect();
+            let top_coverage = if let Some(top) = hits.first()
+                && !q_terms.is_empty()
+            {
+                let hay = format!(
+                    "{} {}",
+                    top.filename.to_ascii_lowercase(),
+                    top.content.to_ascii_lowercase()
+                );
+                let matched = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                matched as f32 / q_terms.len() as f32
+            } else {
+                0.0
+            };
+            let is_strong_direct_match =
+                !hits.is_empty() && best_lex >= 12.0 && top_coverage >= 0.65;
+            let needs_rewrite = smart_rewrite
+                && !query.trim().is_empty()
+                && !shared.generating.load(Ordering::Relaxed)
+                && !is_strong_direct_match;
+
+            let mut rewritten_query: Option<String> = None;
+            let mut rewrite_ms: u64 = 0;
+
+            if needs_rewrite {
+                let proj_name = rag
+                    .list_projects()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|p| p.id == project_id))
+                    .map(|p| p.name);
+                let rw_t0 = std::time::Instant::now();
+                let rw_out = shared.with_runtime_mut(|rt| {
+                    rt.rewrite_rag_query_preserving_kv(
+                        query,
+                        proj_name.as_deref(),
+                        recent_context,
+                    )
+                });
+                rewrite_ms = rw_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                if let Ok(Some(Ok(Some(rewritten)))) = rw_out {
+                    if let Ok(rw_hits) =
+                        rag.query_project(project_id, &rewritten, limit, doc_ids.as_deref())
+                    {
+                        // Merge rewritten hits + initial hits, preferring strong lexical matches
+                        // and deduplicating by `(doc_id, chunk_index)`.
+                        let mut merged = rw_hits;
+                        for h in hits {
+                            if !merged
+                                .iter()
+                                .any(|m| m.doc_id == h.doc_id && m.chunk_index == h.chunk_index)
+                            {
+                                merged.push(h);
+                            }
+                        }
+                        merged.sort_by(|a, b| {
+                            let a_lex = a.lexical_score > 0.0;
+                            let b_lex = b.lexical_score > 0.0;
+                            b_lex.cmp(&a_lex).then_with(|| {
+                                b.score
+                                    .partial_cmp(&a.score)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        });
+                        merged.truncate(limit.clamp(1, 20));
+                        hits = merged;
+                    }
+                    rewritten_query = Some(rewritten);
+                }
+            }
+
+            let rw_json = match rewritten_query.as_deref() {
+                Some(rq) => json_string(rq),
+                None => "null".to_owned(),
+            };
             let body = format!(
-                r#"{{"available":true,"project_id":{},"count":{},"hits":[{}]}}"#,
+                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
                 json_string(project_id),
                 hits.len(),
                 format_rag_hits_json(&hits),
@@ -4148,8 +4245,10 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
 
     let cuda_json = if let Some(cuda) = engine.cuda_accelerator() {
         let (hits, misses, cache_bytes) = cuda.vram_cache_stats();
+        let gpu_res = rt.is_gpu_resident();
+        let gpu_kv = cuda.gpu_resident_kv_bytes();
         format!(
-            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{}}}"#,
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv}}}"#,
             json_string(cuda.device_name()),
             cuda.vram_total_bytes(),
             hits,
@@ -4157,7 +4256,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
             cache_bytes
         )
     } else {
-        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0}"#.to_owned()
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0}"#.to_owned()
     };
 
     let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {

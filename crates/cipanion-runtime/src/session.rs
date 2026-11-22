@@ -6,11 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, GgmlType, KvCache, KvCacheConfig, KvCachePrecision,
-    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_layer,
-    forward_layer_batch, forward_lm_head_with_softcap, rms_norm,
+    ComputeConfig, ComputeEngine, GgmlType, GpuLmHeadParams, GpuMatrixRef, GpuVectorRef, KvCache,
+    KvCacheConfig, KvCachePrecision, TransformerScratch, dequantize_embedding_row, dequantize_row,
+    forward_layer, forward_layer_batch, forward_layer_gpu_resident, forward_lm_head_with_softcap,
+    rms_norm,
 };
-use cipanion_core::{GgufIndex, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo};
+use cipanion_core::{
+    GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
+};
 use cipanion_io_streamer::{
     AccessPattern, GgufFileReader, LayerPrefetcher, LayerReadFilter, MoeExpertStore,
     PrefetchConfig, StreamTelemetry,
@@ -21,7 +24,8 @@ use crate::error::{Result, RuntimeError};
 use crate::model_hub::find_companion_mmproj;
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{
-    ChatMessage, IMAGE_PLACEHOLDER_SENTINEL, MultimodalMessage, Tokenizer, Utf8StreamDecoder,
+    ChatMessage, ChatRole, IMAGE_PLACEHOLDER_SENTINEL, MultimodalMessage, Tokenizer,
+    Utf8StreamDecoder,
 };
 use crate::vision::{VisionProjector, VisionProjectorMeta};
 
@@ -324,6 +328,8 @@ pub struct CipanionRuntime {
     draft_runtime: Option<Box<CipanionRuntime>>,
     draft_tokens: usize,
     engine: ComputeEngine,
+    gpu_resident_active: bool,
+    gpu_resident_status: &'static str,
     kv_cache: KvCache,
     cached_tokens: Vec<u32>,
     scratch: TransformerScratch,
@@ -476,11 +482,121 @@ impl CipanionRuntime {
             ..ComputeConfig::default()
         });
 
+        let all_layers_gpu_eligible = engine.has_cuda_gpu()
+            && moe_store.is_none()
+            && !arch.uses_geglu()
+            && arch.attn_logit_softcapping.is_none()
+            && arch.final_logit_softcapping.is_none()
+            && head_dim > 0
+            && head_dim <= 256
+            && (head_dim & 1) == 0
+            && engine.supports_gpu_type(globals.output_type)
+            && layout.layers.iter().enumerate().all(|(idx, l)| {
+                if l.layer_index as usize != idx {
+                    return false;
+                }
+                let mut has_q = false;
+                let mut has_k = false;
+                let mut has_v = false;
+                let mut has_o = false;
+                let mut has_gate = false;
+                let mut has_up = false;
+                let mut has_down = false;
+                let mut has_attn_norm = false;
+                let mut has_ffn_norm = false;
+                for tref in &l.tensors {
+                    let t = &index.tensors[tref.tensor_index];
+                    let is_bias = t.name.ends_with(".bias");
+                    let is_2d = !is_bias && t.shape().len() >= 2;
+                    match tref.role {
+                        LayerTensorRole::FfnGateInp
+                        | LayerTensorRole::FfnExpert
+                        | LayerTensorRole::AttnQkv
+                        | LayerTensorRole::AttnPostNorm
+                        | LayerTensorRole::FfnPostNorm => return false,
+                        LayerTensorRole::AttnNorm if !is_bias => has_attn_norm = true,
+                        LayerTensorRole::FfnNorm if !is_bias => has_ffn_norm = true,
+                        LayerTensorRole::AttnQ if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_q = true;
+                        }
+                        LayerTensorRole::AttnK if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_k = true;
+                        }
+                        LayerTensorRole::AttnV if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_v = true;
+                        }
+                        LayerTensorRole::AttnOutput if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_o = true;
+                        }
+                        LayerTensorRole::FfnGate if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_gate = true;
+                        }
+                        LayerTensorRole::FfnUp if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_up = true;
+                        }
+                        LayerTensorRole::FfnDown if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_down = true;
+                        }
+                        _ => {}
+                    }
+                }
+                has_q
+                    && has_k
+                    && has_v
+                    && has_o
+                    && has_gate
+                    && has_up
+                    && has_down
+                    && has_attn_norm
+                    && has_ffn_norm
+            });
+
+        let (gpu_resident_active, gpu_resident_status) = if !engine.has_cuda_gpu() {
+            (false, "no-cuda")
+        } else if moe_store.is_some() {
+            (false, "moe-model")
+        } else if arch.uses_geglu() {
+            (false, "geglu-arch")
+        } else if arch.attn_logit_softcapping.is_some() || arch.final_logit_softcapping.is_some() {
+            (false, "softcap-arch")
+        } else if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 {
+            (false, "unsupported-head-dim")
+        } else if !engine.supports_gpu_type(globals.output_type) {
+            (false, "unsupported-lm-head-dtype")
+        } else if !all_layers_gpu_eligible {
+            (false, "layer-ineligible")
+        } else if engine.init_gpu_resident_kv(layer_ids.len(), n_kv_heads, head_dim, max_seq_len) {
+            (true, "active")
+        } else {
+            (false, "kv-vram-alloc-failed")
+        };
+
         let kv_cache = KvCache::new(KvCacheConfig {
             n_layers: layer_ids.len(),
             n_kv_heads,
             head_dim,
-            max_seq_len,
+            max_seq_len: if gpu_resident_active { 1 } else { max_seq_len },
             precision: kv_precision,
         })?;
 
@@ -535,6 +651,8 @@ impl CipanionRuntime {
             draft_runtime,
             draft_tokens,
             engine,
+            gpu_resident_active,
+            gpu_resident_status,
             kv_cache,
             cached_tokens: Vec::with_capacity(max_seq_len),
             scratch,
@@ -638,7 +756,21 @@ impl CipanionRuntime {
     }
 
     pub fn kv_cache_bytes(&self) -> usize {
-        self.kv_cache.memory_bytes()
+        if self.gpu_resident_active {
+            self.engine.gpu_resident_kv_bytes()
+        } else {
+            self.kv_cache.memory_bytes()
+        }
+    }
+
+    /// Returns `true` when the zero-sync single-stream GPU-resident CUDA pipeline is active.
+    pub fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident_active
+    }
+
+    /// Diagnostic reason string describing why GPU-resident mode is active or inactive.
+    pub fn gpu_resident_status(&self) -> &'static str {
+        self.gpu_resident_status
     }
 
     pub fn max_seq_len(&self) -> usize {
@@ -669,6 +801,146 @@ impl CipanionRuntime {
         if let Some(ref mut draft) = self.draft_runtime {
             draft.clear_kv_cache();
         }
+    }
+
+    /// Intelligently rewrites a colloquial, abbreviated, dialect, typo-ridden, or context-dependent
+    /// user query into formal document-retrieval keywords using the active LLM **without erasing
+    /// the conversation's Prefix KV-Cache**.
+    ///
+    /// - If the runtime already holds an active conversation in KV-cache (`saved_kv_len > 0`),
+    ///   appends a tiny temporary branch turn at `pos = saved_kv_len` (reusing 100% of cached GPU/CPU
+    ///   KV tokens), generates concise formal search keywords greedily (~10–20 tokens), and immediately
+    ///   truncates `cached_tokens` + `kv_cache` back to `saved_kv_len` (**0% KV-cache loss**).
+    /// - If KV-cache is empty (Turn 1 of a new chat), runs a compact standalone rewrite prompt
+    ///   (optionally seeded with `recent_context`) and resets the temporary KV state afterwards.
+    pub fn rewrite_rag_query_preserving_kv(
+        &mut self,
+        raw_query: &str,
+        project_name: Option<&str>,
+        recent_context: Option<&str>,
+    ) -> Result<Option<String>> {
+        let q = raw_query.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+
+        let saved_kv_len = self.cached_tokens.len();
+        let proj_hint = project_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(" in project \"{p}\""))
+            .unwrap_or_default();
+        let is_qwen3 = self.layout.arch.architecture.eq_ignore_ascii_case("qwen3");
+        let no_think_tag = if is_qwen3 { " /no_think" } else { "" };
+
+        // Never risk evicting a nearly-full conversation KV-cache just for a query rewrite.
+        if saved_kv_len > 0 && saved_kv_len.saturating_add(160) >= self.max_seq_len {
+            return Ok(None);
+        }
+
+        let branch_res: Result<String> = (|| {
+            let mut pos = if saved_kv_len > 0 {
+                // In-place KV-preserving branch: the model sees the entire prior conversation
+                // already resident in GPU/CPU KV-cache with ZERO re-prefill of previous turns!
+                let user_msg = format!(
+                    "Tulis semula mesej bahasa pasar, singkatan, atau susulan pengguna berikut kepada satu ayat soalan formal yang lengkap dan jelas tanpa sebarang singkatan (rujuk perbualan di atas jika berkait, konteks dokumen{proj_hint}). Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
+                );
+                let suffix = self.tokenizer.format_branch_turn(
+                    &self.layout.arch.architecture,
+                    &user_msg,
+                    true,
+                );
+                let branch_tokens = self.tokenizer.encode(&suffix, Some(false));
+                if branch_tokens.is_empty()
+                    || saved_kv_len + branch_tokens.len() + 36 >= self.max_seq_len
+                {
+                    return Ok(String::new());
+                }
+                self.forward_tokens_batch(&branch_tokens, saved_kv_len, true)?;
+                saved_kv_len + branch_tokens.len()
+            } else {
+                // Cold Turn 1: standalone minimal formalizer prompt (plus optional recent_context).
+                let ctx_block = recent_context
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        let clipped: String = c.chars().take(420).collect();
+                        format!("Perbualan sebelum ini:\n{clipped}\n\n")
+                    })
+                    .unwrap_or_default();
+                let msgs = [
+                    ChatMessage {
+                        role: ChatRole::System,
+                        content: format!(
+                            "Tugas anda: tulis semula mesej bahasa pasar, slanga, dialek, atau singkatan SMS pengguna kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan (topik dokumen{proj_hint}). Jawab satu ayat sahaja tanpa penjelasan."
+                        ),
+                    },
+                    ChatMessage {
+                        role: ChatRole::User,
+                        content: format!("{ctx_block}Tulis semula dalam bahasa formal: {q}{no_think_tag}"),
+                    },
+                ];
+                let prompt = self
+                    .tokenizer
+                    .format_chat_prompt(&self.layout.arch.architecture, &msgs);
+                let mut prompt_tokens = self.tokenizer.encode(&prompt, None);
+                if prompt_tokens.is_empty() {
+                    return Ok(String::new());
+                }
+                let max_p = self.max_seq_len.saturating_sub(40).max(1);
+                if prompt_tokens.len() > max_p {
+                    prompt_tokens.truncate(max_p);
+                }
+                self.forward_tokens_batch(&prompt_tokens, 0, true)?;
+                prompt_tokens.len()
+            };
+
+            let mut sampler = Sampler::new(SamplingParams {
+                temperature: 0.0,
+                top_k: 1,
+                top_p: 1.0,
+                repeat_penalty: 1.05,
+                repeat_last_n: 32,
+                seed: 42,
+                ..SamplingParams::default()
+            });
+            let mut decoder = Utf8StreamDecoder::new();
+            let mut history: Vec<u32> = Vec::with_capacity(36);
+            let mut raw_out = String::new();
+            const MAX_REWRITE_TOKENS: usize = 32;
+
+            for step in 0..MAX_REWRITE_TOKENS {
+                let tok = sampler.sample(&self.logits, &history);
+                if self.tokenizer.is_stop_token(tok) {
+                    break;
+                }
+                let piece = decoder.push_bytes(&self.tokenizer.token_to_bytes(tok, true));
+                raw_out.push_str(&piece);
+                history.push(tok);
+
+                // Stop cleanly once we have a complete first non-empty line of keywords.
+                if raw_out.trim_start().contains('\n') {
+                    break;
+                }
+                if step + 1 < MAX_REWRITE_TOKENS && pos < self.max_seq_len {
+                    self.forward_token(tok, pos, true)?;
+                    pos += 1;
+                }
+            }
+            raw_out.push_str(&decoder.flush());
+            Ok(raw_out)
+        })();
+
+        // Always restore the exact pre-branch KV-cache boundary (0% KV-cache loss!).
+        if saved_kv_len == 0 {
+            self.clear_kv_cache();
+        } else {
+            self.cached_tokens.truncate(saved_kv_len);
+            self.kv_cache.truncate(saved_kv_len);
+        }
+
+        let raw_text = branch_res?;
+        Ok(sanitize_rewritten_rag_query(&raw_text, q))
     }
 
     /// Runs one forward pass for `token_id` at sequence position `pos`.
@@ -708,44 +980,91 @@ impl CipanionRuntime {
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
 
-        for (step, &layer_id) in self.layer_ids.iter().enumerate() {
-            let loaded = self.prefetcher.take_layer(layer_id)?;
-            if let Some(&next_id) = self.layer_ids.get(step + 1) {
-                let _ = self.prefetcher.prefetch_layer(next_id)?;
+        if self.gpu_resident_active {
+            let hidden_dim = self.globals.hidden_dim;
+            self.engine.gpu_begin_forward(&self.hidden, 1, hidden_dim)?;
+
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+                let res = forward_layer_gpu_resident(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    pos,
+                    1,
+                );
+                let keep_this_warm =
+                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
             }
 
-            let res = forward_layer(
-                &self.engine,
-                &self.index,
-                arch,
-                &loaded,
-                pos,
-                &mut self.hidden,
-                &mut self.kv_cache,
-                self.moe_store.as_mut(),
-                &mut self.scratch,
-            );
-            let keep_this_warm =
-                self.keep_layers_warm || step < self.pinned_resident_layers;
-            let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
-            res?;
-            release_res?;
-        }
+            let lm_head = if compute_logits {
+                Some(GpuLmHeadParams {
+                    output_norm: GpuVectorRef {
+                        bytes: &self.globals.output_norm_bytes,
+                        ggml_type: self.globals.output_norm_type,
+                        len: hidden_dim,
+                    },
+                    lm_head: GpuMatrixRef {
+                        bytes: self.globals.lm_head_bytes(),
+                        ggml_type: self.globals.output_type,
+                        n_rows: self.globals.vocab_size,
+                        n_cols: hidden_dim,
+                    },
+                    eps,
+                    logits_out: &mut self.logits,
+                })
+            } else {
+                None
+            };
+            self.engine
+                .gpu_finish_forward(1, hidden_dim, &mut self.hidden, lm_head)?;
+        } else {
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
 
-        if compute_logits {
-            forward_lm_head_with_softcap(
-                &self.engine,
-                &self.hidden,
-                &self.globals.output_norm_bytes,
-                self.globals.output_norm_type,
-                self.globals.lm_head_bytes(),
-                self.globals.output_type,
-                self.globals.vocab_size,
-                eps,
-                arch.final_logit_softcapping,
-                &mut self.scratch,
-                &mut self.logits,
-            )?;
+                let res = forward_layer(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    pos,
+                    &mut self.hidden,
+                    &mut self.kv_cache,
+                    self.moe_store.as_mut(),
+                    &mut self.scratch,
+                );
+                let keep_this_warm =
+                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
+            }
+
+            if compute_logits {
+                forward_lm_head_with_softcap(
+                    &self.engine,
+                    &self.hidden,
+                    &self.globals.output_norm_bytes,
+                    self.globals.output_norm_type,
+                    self.globals.lm_head_bytes(),
+                    self.globals.output_type,
+                    self.globals.vocab_size,
+                    eps,
+                    arch.final_logit_softcapping,
+                    &mut self.scratch,
+                    &mut self.logits,
+                )?;
+            }
         }
 
         if pos == self.cached_tokens.len() {
@@ -785,48 +1104,106 @@ impl CipanionRuntime {
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
 
-        for (step, &layer_id) in self.layer_ids.iter().enumerate() {
-            let loaded = self.prefetcher.take_layer(layer_id)?;
-            if let Some(&next_id) = self.layer_ids.get(step + 1) {
-                let _ = self.prefetcher.prefetch_layer(next_id)?;
+        if self.gpu_resident_active {
+            self.engine
+                .gpu_begin_forward(hidden_batch, batch_size, hidden_dim)?;
+
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+
+                let res = forward_layer_gpu_resident(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    start_pos,
+                    batch_size,
+                );
+                let keep_this_warm =
+                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
             }
 
-            let res = forward_layer_batch(
-                &self.engine,
-                &self.index,
-                arch,
-                &loaded,
-                start_pos,
-                batch_size,
-                hidden_batch,
-                &mut self.kv_cache,
-                self.moe_store.as_mut(),
-                &mut self.scratch,
-            );
-            let keep_this_warm =
-                self.keep_layers_warm || step < self.pinned_resident_layers;
-            let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
-            res?;
-            release_res?;
-        }
+            if compute_last_logits {
+                let lm_head = GpuLmHeadParams {
+                    output_norm: GpuVectorRef {
+                        bytes: &self.globals.output_norm_bytes,
+                        ggml_type: self.globals.output_norm_type,
+                        len: hidden_dim,
+                    },
+                    lm_head: GpuMatrixRef {
+                        bytes: self.globals.lm_head_bytes(),
+                        ggml_type: self.globals.output_type,
+                        n_rows: self.globals.vocab_size,
+                        n_cols: hidden_dim,
+                    },
+                    eps,
+                    logits_out: &mut self.logits,
+                };
+                self.engine.gpu_finish_forward(
+                    batch_size,
+                    hidden_dim,
+                    &mut self.hidden,
+                    Some(lm_head),
+                )?;
+            } else {
+                // Copy all rows back so speculative verification (`forward_tokens_batch_all_logits`)
+                // and embedding extraction observe every token's final hidden state identically to CPU.
+                self.engine
+                    .gpu_finish_forward(batch_size, hidden_dim, hidden_batch, None)?;
+                let last_hidden =
+                    &hidden_batch[(batch_size - 1) * hidden_dim..batch_size * hidden_dim];
+                self.hidden.copy_from_slice(last_hidden);
+            }
+        } else {
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
 
-        let last_hidden = &hidden_batch[(batch_size - 1) * hidden_dim..batch_size * hidden_dim];
-        self.hidden.copy_from_slice(last_hidden);
+                let res = forward_layer_batch(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    start_pos,
+                    batch_size,
+                    hidden_batch,
+                    &mut self.kv_cache,
+                    self.moe_store.as_mut(),
+                    &mut self.scratch,
+                );
+                let keep_this_warm =
+                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
+            }
 
-        if compute_last_logits {
-            forward_lm_head_with_softcap(
-                &self.engine,
-                &self.hidden,
-                &self.globals.output_norm_bytes,
-                self.globals.output_norm_type,
-                self.globals.lm_head_bytes(),
-                self.globals.output_type,
-                self.globals.vocab_size,
-                eps,
-                arch.final_logit_softcapping,
-                &mut self.scratch,
-                &mut self.logits,
-            )?;
+            let last_hidden = &hidden_batch[(batch_size - 1) * hidden_dim..batch_size * hidden_dim];
+            self.hidden.copy_from_slice(last_hidden);
+
+            if compute_last_logits {
+                forward_lm_head_with_softcap(
+                    &self.engine,
+                    &self.hidden,
+                    &self.globals.output_norm_bytes,
+                    self.globals.output_norm_type,
+                    self.globals.lm_head_bytes(),
+                    self.globals.output_type,
+                    self.globals.vocab_size,
+                    eps,
+                    arch.final_logit_softcapping,
+                    &mut self.scratch,
+                    &mut self.logits,
+                )?;
+            }
         }
 
         Ok(())
@@ -1198,6 +1575,7 @@ impl CipanionRuntime {
         // KV-cache slots so generation never starves at `cached_tokens == max_seq_len`.
         let reserve_gen = params
             .max_tokens
+            .min(512)
             .min(self.max_seq_len / 2)
             .clamp(32, self.max_seq_len.saturating_sub(1).max(1));
         let max_prompt_tokens = self.max_seq_len.saturating_sub(reserve_gen).max(1);
@@ -1865,4 +2243,59 @@ fn read_tensor_vec(reader: &GgufFileReader, tensor: &TensorInfo) -> Result<Vec<u
     let mut buf = vec![0u8; len];
     reader.read_tensor(tensor, &mut buf)?;
     Ok(buf)
+}
+
+fn sanitize_rewritten_rag_query(raw: &str, original: &str) -> Option<String> {
+    // Strip any accidental `<think>...</think>` block first.
+    let mut text = raw.to_owned();
+    while let Some(s) = text.find("<think>") {
+        if let Some(e_rel) = text[s..].find("</think>") {
+            text.replace_range(s..s + e_rel + "</think>".len(), " ");
+        } else {
+            text.truncate(s);
+            break;
+        }
+    }
+
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return None;
+    }
+
+    let mut cleaned = first_line
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '>' | '1'..='9' | '.' | ')'))
+        .trim();
+    for prefix in [
+        "keywords:",
+        "search keywords:",
+        "search query:",
+        "query:",
+        "kata kunci:",
+        "carian:",
+    ] {
+        if cleaned.len() >= prefix.len()
+            && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            cleaned = cleaned[prefix.len()..].trim();
+        }
+    }
+    let cleaned = cleaned
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '?' | '!'))
+        .replace([',', ';', '"', '`'], " ");
+
+    let words: Vec<&str> = cleaned.split_whitespace().take(12).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let joined = words.join(" ");
+    let clipped: String = joined.chars().take(140).collect();
+    let final_q = clipped.trim();
+    if final_q.chars().count() < 3 || final_q.eq_ignore_ascii_case(original.trim()) {
+        return None;
+    }
+    Some(final_q.to_owned())
 }

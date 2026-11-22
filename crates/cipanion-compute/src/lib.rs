@@ -20,10 +20,14 @@ pub mod wgsl;
 
 pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
 pub use cipanion_core::GgmlType;
-pub use cuda::{CIPANION_CUDA_PTX, CudaAccelerator};
+pub use cuda::{
+    CIPANION_CUDA_PTX, CudaAccelerator, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
+    GpuVectorRef,
+};
 pub use error::{ComputeError, Result};
 pub use executor::{
-    LayerForwardReport, TransformerScratch, forward_layer, forward_layer_batch, forward_lm_head,
+    LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer, forward_layer,
+    forward_layer_batch, forward_layer_gpu_resident, forward_lm_head,
     forward_lm_head_with_softcap,
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
@@ -1338,5 +1342,272 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cuda_gpu_resident_dense_layer_matches_cpu_reference() {
+        let gpu_engine = ComputeEngine::new(ComputeConfig {
+            num_threads: 2,
+            use_gpu: true,
+            gpu_min_ops: 1,
+            ..ComputeConfig::default()
+        });
+        if !gpu_engine.has_cuda_gpu() {
+            if let Err(ref msg) = CudaAccelerator::try_init_diagnostic()
+                && !msg.contains("load_cuda_library")
+                && !msg.contains("cuDeviceGetCount")
+            {
+                panic!("CUDA driver present but PTX JIT init failed: {msg}");
+            }
+            return;
+        }
+        let cpu_engine = ComputeEngine::new(ComputeConfig {
+            num_threads: 2,
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+
+        // Build a realistic synthetic Qwen3-like dense layer:
+        // hidden=256 (multiple of 256 for Q4_K/Q6_K), n_heads=4, n_kv_heads=2, head_dim=64,
+        // ffn_dim=256, vocab=64, NeoX RoPE, QK-Norm, QKV biases, Q4_K + Q6_K weights.
+        let hidden = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let ffn_dim = 256usize;
+        let vocab = 64usize;
+        let max_seq = 32usize;
+
+        let make_q4k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let stride = row_byte_size(GgmlType::Q4_K, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                let row = &mut out[r * stride..(r + 1) * stride];
+                for (b, blk) in row.chunks_exact_mut(144).enumerate() {
+                    blk[0..2].copy_from_slice(&f32_to_f16(0.001 + 0.00005 * ((r + seed) % 13) as f32).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f32_to_f16(0.0008 + 0.00004 * ((b + seed) % 7) as f32).to_le_bytes());
+                    for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                        *byte = ((i * 11 + r * 5 + b * 3 + seed * 7) & 0x3F) as u8;
+                    }
+                    for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                        *byte = ((i * 23 + r * 7 + b * 11 + seed * 13) & 0xFF) as u8;
+                    }
+                }
+            }
+            out
+        };
+        let make_q6k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let stride = row_byte_size(GgmlType::Q6_K, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                let row = &mut out[r * stride..(r + 1) * stride];
+                for (b, blk) in row.chunks_exact_mut(210).enumerate() {
+                    for (i, byte) in blk[0..128].iter_mut().enumerate() {
+                        *byte = ((i * 17 + r * 9 + b * 5 + seed * 11) & 0xFF) as u8;
+                    }
+                    for (i, byte) in blk[128..192].iter_mut().enumerate() {
+                        *byte = ((i * 19 + r * 5 + b * 7 + seed * 3) & 0xFF) as u8;
+                    }
+                    for (i, byte) in blk[192..208].iter_mut().enumerate() {
+                        *byte = (((i as i8) - 8) ^ ((r + seed) as i8 & 3)) as u8;
+                    }
+                    blk[208..210].copy_from_slice(&f32_to_f16(0.0008 + 0.00004 * ((r + seed) % 9) as f32).to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let attn_norm: Vec<f32> = (0..hidden).map(|i| 0.8 + 0.001 * i as f32).collect();
+        let ffn_norm: Vec<f32> = (0..hidden).map(|i| 0.9 + 0.0008 * i as f32).collect();
+        let q_norm: Vec<f32> = (0..head_dim).map(|i| 1.0 + 0.005 * i as f32).collect();
+        let k_norm: Vec<f32> = (0..head_dim).map(|i| 0.95 + 0.004 * i as f32).collect();
+        let bq: Vec<f32> = (0..q_dim).map(|i| ((i as f32) * 0.11).sin() * 0.05).collect();
+        let bk: Vec<f32> = (0..kv_dim).map(|i| ((i as f32) * 0.17).cos() * 0.05).collect();
+        let bv: Vec<f32> = (0..kv_dim).map(|i| ((i as f32) * 0.23).sin() * 0.05).collect();
+        let bo: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.07).cos() * 0.03).collect();
+        let out_norm: Vec<f32> = (0..hidden).map(|i| 1.05 - 0.0005 * i as f32).collect();
+        let lm_head_bytes = make_q6k(vocab, hidden, 99);
+
+        let gguf_bytes = build_gguf_bytes(
+            "qwen3",
+            &[
+                ("qwen3.block_count", 1),
+                ("qwen3.context_length", max_seq as u32),
+                ("qwen3.embedding_length", hidden as u32),
+                ("qwen3.attention.head_count", n_heads as u32),
+                ("qwen3.attention.head_count_kv", n_kv_heads as u32),
+                ("qwen3.feed_forward_length", ffn_dim as u32),
+            ],
+            &[
+                ("qwen3.rope.freq_base", 1_000_000.0),
+                ("qwen3.attention.layer_norm_rms_epsilon", 1e-6),
+            ],
+            &[
+                ("blk.0.attn_norm.weight", &[hidden as u64], GgmlType::F32, f32_slice_to_bytes(&attn_norm)),
+                ("blk.0.attn_q.weight", &[hidden as u64, q_dim as u64], GgmlType::Q4_K, make_q4k(q_dim, hidden, 1)),
+                ("blk.0.attn_k.weight", &[hidden as u64, kv_dim as u64], GgmlType::Q4_K, make_q4k(kv_dim, hidden, 2)),
+                ("blk.0.attn_v.weight", &[hidden as u64, kv_dim as u64], GgmlType::Q6_K, make_q6k(kv_dim, hidden, 3)),
+                ("blk.0.attn_q.bias", &[q_dim as u64], GgmlType::F32, f32_slice_to_bytes(&bq)),
+                ("blk.0.attn_k.bias", &[kv_dim as u64], GgmlType::F32, f32_slice_to_bytes(&bk)),
+                ("blk.0.attn_v.bias", &[kv_dim as u64], GgmlType::F32, f32_slice_to_bytes(&bv)),
+                ("blk.0.attn_q_norm.weight", &[head_dim as u64], GgmlType::F32, f32_slice_to_bytes(&q_norm)),
+                ("blk.0.attn_k_norm.weight", &[head_dim as u64], GgmlType::F32, f32_slice_to_bytes(&k_norm)),
+                ("blk.0.attn_output.weight", &[q_dim as u64, hidden as u64], GgmlType::Q4_K, make_q4k(hidden, q_dim, 4)),
+                ("blk.0.attn_output.bias", &[hidden as u64], GgmlType::F32, f32_slice_to_bytes(&bo)),
+                ("blk.0.ffn_norm.weight", &[hidden as u64], GgmlType::F32, f32_slice_to_bytes(&ffn_norm)),
+                ("blk.0.ffn_gate.weight", &[hidden as u64, ffn_dim as u64], GgmlType::Q4_K, make_q4k(ffn_dim, hidden, 5)),
+                ("blk.0.ffn_up.weight", &[hidden as u64, ffn_dim as u64], GgmlType::Q4_K, make_q4k(ffn_dim, hidden, 6)),
+                ("blk.0.ffn_down.weight", &[ffn_dim as u64, hidden as u64], GgmlType::Q6_K, make_q6k(hidden, ffn_dim, 7)),
+            ],
+        );
+
+        let path = temp_gguf_path("gpu_resident_dense");
+        fs::write(&path, &gguf_bytes).unwrap();
+        let index = Arc::new(GgufIndex::from_file(&path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+        let mut prefetcher = LayerPrefetcher::open(
+            &path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 1,
+                io_workers: 1,
+                read_filter: LayerReadFilter::All,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+        prefetcher.prefetch_layer(0).unwrap();
+        let loaded = prefetcher.take_layer(0).unwrap();
+
+        assert!(can_use_gpu_resident_layer(&gpu_engine, &index, &layout.arch, &loaded));
+        assert!(gpu_engine.init_gpu_resident_kv(1, n_kv_heads, head_dim, max_seq));
+        assert!(gpu_engine.has_gpu_resident_kv());
+
+        // 1. Batched prefill (batch_size = 10 -> exercises both b8 and tail kernels + causal FlashAttn)
+        let prefill_b = 10usize;
+        let prefill_in = deterministic_f32_matrix(prefill_b, hidden, 42);
+        let mut cpu_prefill = prefill_in.clone();
+        let mut cpu_kv = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: max_seq,
+            precision: KvCachePrecision::F16,
+        })
+        .unwrap();
+        let mut cpu_scratch = TransformerScratch::for_arch(&layout.arch, max_seq);
+        forward_layer_batch(
+            &cpu_engine,
+            &index,
+            &layout.arch,
+            &loaded,
+            0,
+            prefill_b,
+            &mut cpu_prefill,
+            &mut cpu_kv,
+            None,
+            &mut cpu_scratch,
+        )
+        .unwrap();
+
+        let mut gpu_prefill_all = vec![0.0f32; prefill_b * hidden];
+        gpu_engine.gpu_begin_forward(&prefill_in, prefill_b, hidden).unwrap();
+        forward_layer_gpu_resident(&gpu_engine, &index, &layout.arch, &loaded, 0, prefill_b).unwrap();
+        gpu_engine
+            .gpu_finish_forward(prefill_b, hidden, &mut gpu_prefill_all, None)
+            .unwrap();
+
+        let max_prefill_rel = cpu_prefill
+            .iter()
+            .zip(gpu_prefill_all.iter())
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_prefill_rel < 5e-4,
+            "GPU-resident prefill hidden mismatch vs CPU: max_rel_err={max_prefill_rel}"
+        );
+
+        // 2. Subsequent single-token decode (pos = 10) attending to all 11 FP16 KV positions + on-GPU LM head!
+        let decode_in = deterministic_f32_matrix(1, hidden, 777);
+        let mut cpu_decode = decode_in.clone();
+        forward_layer(
+            &cpu_engine,
+            &index,
+            &layout.arch,
+            &loaded,
+            prefill_b,
+            &mut cpu_decode,
+            &mut cpu_kv,
+            None,
+            &mut cpu_scratch,
+        )
+        .unwrap();
+        let mut cpu_logits = vec![0.0f32; vocab];
+        let out_norm_bytes = f32_slice_to_bytes(&out_norm);
+        forward_lm_head(
+            &cpu_engine,
+            &cpu_decode,
+            &out_norm_bytes,
+            GgmlType::F32,
+            &lm_head_bytes,
+            GgmlType::Q6_K,
+            vocab,
+            1e-6,
+            &mut cpu_scratch,
+            &mut cpu_logits,
+        )
+        .unwrap();
+
+        let mut gpu_decode = vec![0.0f32; hidden];
+        let mut gpu_logits = vec![0.0f32; vocab];
+        gpu_engine.gpu_begin_forward(&decode_in, 1, hidden).unwrap();
+        forward_layer_gpu_resident(&gpu_engine, &index, &layout.arch, &loaded, prefill_b, 1).unwrap();
+        gpu_engine
+            .gpu_finish_forward(
+                1,
+                hidden,
+                &mut gpu_decode,
+                Some(GpuLmHeadParams {
+                    output_norm: GpuVectorRef {
+                        bytes: &out_norm_bytes,
+                        ggml_type: GgmlType::F32,
+                        len: hidden,
+                    },
+                    lm_head: GpuMatrixRef {
+                        bytes: &lm_head_bytes,
+                        ggml_type: GgmlType::Q6_K,
+                        n_rows: vocab,
+                        n_cols: hidden,
+                    },
+                    eps: 1e-6,
+                    logits_out: &mut gpu_logits,
+                }),
+            )
+            .unwrap();
+
+        let max_decode_rel = cpu_decode
+            .iter()
+            .zip(gpu_decode.iter())
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+            .fold(0.0f32, f32::max);
+        let max_logits_rel = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_decode_rel < 2e-3,
+            "GPU-resident decode hidden mismatch vs CPU: max_rel_err={max_decode_rel}"
+        );
+        assert!(
+            max_logits_rel < 2e-3,
+            "GPU-resident LM head logits mismatch vs CPU: max_rel_err={max_logits_rel}"
+        );
+
+        let _ = prefetcher.release_layer(loaded, false);
+        let _ = fs::remove_file(&path);
     }
 }

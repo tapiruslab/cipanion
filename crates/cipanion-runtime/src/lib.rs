@@ -24,9 +24,9 @@ pub use rag::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderScanOutcome, FolderSyncReport,
     IngestReport, LocalJsonProjectRagStore, RagChunkInput, RagHit, ScannedGroundingFile,
     StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document, generate_studio_id,
-    is_overview_or_author_query, is_readable_grounding_text, is_supported_grounding_path,
-    scan_folder_grounding_files, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
-    unix_timestamp_secs,
+    is_cross_script_hash_mismatch, is_overview_or_author_query, is_readable_grounding_text,
+    is_supported_grounding_path, scan_folder_grounding_files,
+    scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{

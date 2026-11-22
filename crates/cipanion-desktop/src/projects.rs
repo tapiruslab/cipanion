@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use cipanion_runtime::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderSyncReport, IngestReport, RagHit,
     Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document,
-    generate_studio_id, is_overview_or_author_query, is_readable_grounding_text,
-    scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
+    generate_studio_id, is_cross_script_hash_mismatch, is_overview_or_author_query,
+    is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
+    unix_timestamp_secs,
 };
 use tapirus::{
     Connection, DeterministicHashEmbedder, EmbeddingEngine, MemoryDeleteScope, MemoryDocument,
@@ -532,9 +533,27 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
 
         let mut hits = Vec::with_capacity(results.len());
         for r in results {
-            // Drop pure-noise RRF hits with zero BM25 lexical overlap and weak hash-vector cosine
-            // similarity (256-dim feature hashing has ~0.20 baseline noise on unrelated queries).
-            if r.lexical_score <= 0.0 && r.semantic_score < 0.38 {
+            // Filter out corrupted legacy non-Unicode PDF glyph-soup chunks even if already stored
+            // in an older TapirusDB index before re-syncing.
+            if !is_readable_grounding_text(&r.entry.content) {
+                continue;
+            }
+            // Reject cross-script false positives (e.g. a pure Latin-script query accidentally
+            // matching an Arabic PDF chunk only via a shared digit like "9" or "2", or via
+            // 256-dim feature-hash collision).
+            if is_cross_script_hash_mismatch(q, &r.entry.content) {
+                let q_lower = q.to_ascii_lowercase();
+                let c_lower = r.entry.content.to_ascii_lowercase();
+                let has_real_latin_word_match = q_lower
+                    .split(|c: char| !c.is_alphabetic())
+                    .filter(|w| w.chars().count() >= 3)
+                    .any(|w| c_lower.contains(w));
+                if !has_real_latin_word_match {
+                    continue;
+                }
+            }
+            // Drop pure-noise RRF hits with zero BM25 lexical overlap and weak hash cosine.
+            if r.lexical_score <= 0.0 && r.semantic_score < 0.55 {
                 continue;
             }
             let mut doc_id = r.entry.session_id.clone().unwrap_or_default();
@@ -862,6 +881,22 @@ mod tests {
         assert!(
             greeting_hits.is_empty(),
             "expected zero noise RAG hits for casual greeting, got: {greeting_hits:?}"
+        );
+
+        // Unrelated cross-script Arabic chunk must NEVER be returned for a Latin query with zero lexical overlap.
+        reopened
+            .ingest_document(
+                &proj.id,
+                "arabic_doc.md",
+                "arabic_doc.md",
+                None,
+                "## Page 147\n\nالمواريث في الشريعة الإسلامية وأحكام التركات والوصايا والفرائض للورثة.",
+            )
+            .unwrap();
+        let cross_hits = reopened.query_project(&proj.id, "n9 cmne", 3, None).unwrap();
+        assert!(
+            !cross_hits.iter().any(|h| h.filename == "arabic_doc.md"),
+            "expected cross-script Arabic noise chunk to be rejected for Latin query, got: {cross_hits:?}"
         );
 
         assert!(reopened.delete_project(&proj.id).unwrap());

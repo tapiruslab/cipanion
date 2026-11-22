@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cipanion_core::GgmlType;
 
-use crate::cuda::{CudaAccelerator, CudaMatmulTask};
+use crate::cuda::{CudaAccelerator, CudaMatmulTask, GpuDenseLayerParams, GpuLmHeadParams};
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::{KvCache, KvCachePrecision};
 use crate::quant::{
@@ -828,11 +828,15 @@ impl ComputeEngine {
         };
         let active_len = attend_len.saturating_sub(start_t);
 
+        // Host-resident KV-cache: copying K+V over PCIe (~10 GiB/s) + WDDM sync for a single query
+        // vector is slower than multi-threaded AVX2+FMA CPU FlashAttention (~40 GiB/s RAM, zero PCIe)
+        // for normal context lengths (< 8192). Keep GPU FlashAttention for ultra-long contexts where
+        // arithmetic intensity outweighs PCIe transfer overhead.
         if self.use_gpu
             && logit_softcap.is_none()
             && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
             && cfg.head_dim <= 256
-            && active_len >= 128
+            && active_len >= 8192
             && let Some(cuda) = &self.cuda
             && let (Some(k_bytes), Some(v_bytes)) = (
                 kv_cache.layer_k_bytes(layer_idx, attend_len),
@@ -881,6 +885,111 @@ impl ComputeEngine {
             out,
         )?;
         self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Returns `true` if `ty` has a native CUDA PTX kernel available on this engine.
+    #[inline]
+    pub fn supports_gpu_type(&self, ty: GgmlType) -> bool {
+        self.use_gpu
+            && self
+                .cuda
+                .as_ref()
+                .is_some_and(|c| c.supports_type(ty))
+    }
+
+    /// Allocates GPU-resident FP16 KV-cache buffers in physical VRAM for zero-sync Transformer execution.
+    pub fn init_gpu_resident_kv(
+        &self,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> bool {
+        if !self.use_gpu {
+            return false;
+        }
+        self.cuda
+            .as_ref()
+            .is_some_and(|c| c.init_gpu_resident_kv(n_layers, n_kv_heads, head_dim, max_seq_len))
+    }
+
+    /// Returns `true` if GPU-resident FP16 KV-cache is active on this engine.
+    pub fn has_gpu_resident_kv(&self) -> bool {
+        self.use_gpu && self.cuda.as_ref().is_some_and(|c| c.has_gpu_resident_kv())
+    }
+
+    /// Total bytes allocated in VRAM for the GPU-resident FP16 KV-cache.
+    pub fn gpu_resident_kv_bytes(&self) -> usize {
+        self.cuda
+            .as_ref()
+            .map_or(0, |c| c.gpu_resident_kv_bytes())
+    }
+
+    /// Starts a zero-sync GPU-resident forward pass by uploading `hidden_batch` asynchronously to VRAM.
+    pub fn gpu_begin_forward(
+        &self,
+        hidden_batch: &[f32],
+        batch_size: usize,
+        hidden_dim: usize,
+    ) -> Result<()> {
+        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident forward requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_begin_forward(hidden_batch, batch_size, hidden_dim)
+    }
+
+    /// Queues a full dense Transformer decoder layer directly in GPU VRAM with zero stream syncs.
+    pub fn gpu_forward_dense_layer(&self, params: &GpuDenseLayerParams<'_>) -> Result<()> {
+        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident forward requires active CUDA accelerator",
+        ))?;
+        let start = Instant::now();
+        cuda.gpu_forward_dense_layer(params)?;
+        let b = params.batch_size as u64;
+        let layer_ops = ((params.wq.n_rows * params.wq.n_cols)
+            + (params.wk.n_rows * params.wk.n_cols)
+            + (params.wv.n_rows * params.wv.n_cols)
+            + (params.wo.n_rows * params.wo.n_cols)
+            + (params.w_gate.n_rows * params.w_gate.n_cols)
+            + (params.w_up.n_rows * params.w_up.n_cols)
+            + (params.w_down.n_rows * params.w_down.n_cols)) as u64;
+        self.matvec_calls.fetch_add(7, Ordering::Relaxed);
+        self.flash_attn_calls.fetch_add(b, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add(layer_ops.saturating_mul(b).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Completes a GPU-resident forward pass with optional on-GPU LM head and a single stream sync.
+    pub fn gpu_finish_forward(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        hidden_out: &mut [f32],
+        lm_head: Option<GpuLmHeadParams<'_>>,
+    ) -> Result<()> {
+        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident forward requires active CUDA accelerator",
+        ))?;
+        let lm_ops = lm_head
+            .as_ref()
+            .map(|lm| (lm.lm_head.n_rows * lm.lm_head.n_cols) as u64);
+        let start = Instant::now();
+        cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, lm_head)?;
+        if let Some(ops) = lm_ops {
+            self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+            self.total_flops
+                .fetch_add(ops.saturating_mul(2), Ordering::Relaxed);
+        }
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 

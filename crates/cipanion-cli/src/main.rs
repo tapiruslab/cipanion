@@ -842,7 +842,7 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
         runtime.arch().architecture
     );
     println!(
-        "  Startup    : {:.2} ms | Strategy: {} | SIMD: {} ({} threads) | Mode: {}",
+        "  Startup    : {:.2} ms | Strategy: {} | SIMD: {} ({} threads) | Mode: {} | GPU-Resident: {}",
         open_ms,
         runtime.execution_plan().strategy,
         runtime.compute_engine().simd_isa(),
@@ -851,7 +851,8 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
             "resident-warm"
         } else {
             "nvme-streaming"
-        }
+        },
+        runtime.gpu_resident_status()
     );
 
     let vocab_limit = runtime.tokenizer().vocab_size().max(4) as u32;

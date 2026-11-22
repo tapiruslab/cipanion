@@ -654,16 +654,24 @@ fn walk_grounding_dir<F>(
     }
 }
 
-/// Guards the RAG index against corrupted binary streams or Latin-1 PDF mojibake (`Ã‚Â—...`).
+/// Guards the RAG index against corrupted binary streams, Latin-1 PDF mojibake (`Ã‚Â—...`),
+/// or legacy non-Unicode PDF font-encoding glyph soup (`b3%!&B3V%K4F %%-O/$%%`).
 pub fn is_readable_grounding_text(text: &str) -> bool {
     let mut total = 0usize;
     let mut readable = 0usize;
     let mut mojibake = 0usize;
+    let mut noise_sym = 0usize;
     for ch in text.chars().take(8000) {
         if ch.is_whitespace() {
             continue;
         }
         total += 1;
+        if matches!(
+            ch,
+            '%' | '$' | '#' | '@' | '\\' | '^' | '|' | '~' | '[' | ']' | '<' | '>' | '&' | '*' | '+' | '='
+        ) {
+            noise_sym += 1;
+        }
         if matches!(ch, 'Ã' | 'Â' | 'ƒ' | '\u{FFFD}')
             || ((ch as u32) >= 0x80 && (ch as u32) <= 0x9f)
         {
@@ -684,7 +692,68 @@ pub fn is_readable_grounding_text(text: &str) -> bool {
     }
     let readable_ratio = readable as f32 / total as f32;
     let mojibake_ratio = mojibake as f32 / total as f32;
-    readable_ratio >= 0.72 && mojibake_ratio <= 0.08
+    if readable_ratio < 0.72 || mojibake_ratio > 0.08 {
+        return false;
+    }
+
+    // Reject legacy non-Unicode PDF font-encoding glyph soup (e.g. `b3%!&B3V%K4F %%-O/$%%`):
+    // printable ASCII characters that fail real-language symbol density and word-structure checks.
+    let sym_ratio = noise_sym as f32 / total as f32;
+    if total >= 40 && sym_ratio > 0.14 {
+        let tokens: Vec<&str> = text.split_whitespace().take(400).collect();
+        if tokens.len() >= 10 {
+            let real_words = tokens
+                .iter()
+                .filter(|tok| {
+                    let clean = tok.trim_matches(|c: char| c.is_ascii_punctuation());
+                    clean.chars().count() >= 3 && clean.chars().all(char::is_alphabetic)
+                })
+                .count();
+            let word_ratio = real_words as f32 / tokens.len() as f32;
+            if word_ratio < 0.30 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `query` and `chunk` use disjoint scripts (e.g. a pure Latin-script query
+/// matching an Arabic-script chunk), which cannot be a genuine match for a feature-hashing embedder
+/// when BM25 lexical overlap is zero.
+pub fn is_cross_script_hash_mismatch(query: &str, chunk: &str) -> bool {
+    let is_arabic = |c: char| {
+        matches!(
+            c as u32,
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+        )
+    };
+    let mut q_alpha = 0usize;
+    let mut q_arabic = 0usize;
+    for c in query.chars() {
+        if c.is_alphabetic() {
+            q_alpha += 1;
+            if is_arabic(c) {
+                q_arabic += 1;
+            }
+        }
+    }
+    let mut c_alpha = 0usize;
+    let mut c_arabic = 0usize;
+    for c in chunk.chars() {
+        if c.is_alphabetic() {
+            c_alpha += 1;
+            if is_arabic(c) {
+                c_arabic += 1;
+            }
+        }
+    }
+    if q_alpha == 0 || c_alpha == 0 {
+        return false;
+    }
+    let q_is_arabic = (q_arabic * 100 / q_alpha) >= 35;
+    let c_is_arabic = (c_arabic * 100 / c_alpha) >= 35;
+    q_is_arabic != c_is_arabic
 }
 
 /// Detects document-level cover/author/title/summary questions (BM & EN) where Page 1 / chunk 0

@@ -413,6 +413,8 @@ impl Tokenizer {
             if !messages.iter().any(|m| m.role == ChatRole::System) {
                 prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
             }
+            let is_qwen3 = arch.eq_ignore_ascii_case("qwen3");
+            let mut prev_user_no_think = false;
             for msg in messages {
                 let role = match msg.role {
                     ChatRole::System => "system",
@@ -422,10 +424,30 @@ impl Tokenizer {
                 prompt.push_str("<|im_start|>");
                 prompt.push_str(role);
                 prompt.push('\n');
-                prompt.push_str(&msg.content);
+                if is_qwen3
+                    && msg.role == ChatRole::Assistant
+                    && prev_user_no_think
+                    && !msg.content.trim_start().starts_with("<think>")
+                {
+                    prompt.push_str("<think>\n\n</think>\n\n");
+                }
+                if is_qwen3 && msg.role == ChatRole::User {
+                    let has_no_think = msg.content.contains("/no_think");
+                    prev_user_no_think = has_no_think;
+                    if has_no_think {
+                        prompt.push_str(msg.content.replace("/no_think", "").trim_end());
+                    } else {
+                        prompt.push_str(&msg.content);
+                    }
+                } else {
+                    prompt.push_str(&msg.content);
+                }
                 prompt.push_str("<|im_end|>\n");
             }
             prompt.push_str("<|im_start|>assistant\n");
+            if is_qwen3 && prev_user_no_think {
+                prompt.push_str("<think>\n\n</think>\n\n");
+            }
         } else if has_gemma {
             for msg in messages {
                 let role = match msg.role {
@@ -470,6 +492,38 @@ impl Tokenizer {
             }
         }
         prompt
+    }
+
+    /// Formats a single continuation user+assistant turn suffix to branch directly off an active
+    /// KV-cached conversation (preserving 100% of prior prefix KV tokens).
+    pub fn format_branch_turn(&self, arch: &str, user_msg: &str, disable_thinking: bool) -> String {
+        let template_hint = self.chat_template.as_deref().unwrap_or("");
+        let has_llama3 = template_hint.contains("<|start_header_id|>")
+            || self.token_to_id.contains_key("<|start_header_id|>");
+        let has_chatml = template_hint.contains("<|im_start|>")
+            || self.token_to_id.contains_key("<|im_start|>")
+            || arch.starts_with("qwen");
+        let has_gemma = template_hint.contains("<start_of_turn>")
+            || self.token_to_id.contains_key("<start_of_turn>")
+            || arch.starts_with("gemma");
+
+        if has_llama3 {
+            format!(
+                "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            )
+        } else if has_chatml {
+            let mut s = format!(
+                "<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n"
+            );
+            if disable_thinking && arch.eq_ignore_ascii_case("qwen3") {
+                s.push_str("<think>\n\n</think>\n\n");
+            }
+            s
+        } else if has_gemma {
+            format!("<end_of_turn>\n<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n")
+        } else {
+            format!(" </s>[INST] {user_msg} [/INST]")
+        }
     }
 
     /// Formats multimodal chat messages into a prompt containing [`IMAGE_PLACEHOLDER_SENTINEL`]

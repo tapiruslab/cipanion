@@ -901,7 +901,11 @@ body.is-desktop .main{height:100%;min-height:0}
     };
   }
   function saveState() {
-    try { localStorage.setItem(storeKey, JSON.stringify(state)); } catch (_) {}
+    try {
+      // Omit volatile in-memory `_sentContent` blobs from localStorage to stay well under quota.
+      const json = JSON.stringify(state, (k, v) => (k === "_sentContent" ? undefined : v));
+      localStorage.setItem(storeKey, json);
+    } catch (_) {}
   }
   function activeChat() {
     let c = state.chats.find(x => x.id === state.activeId);
@@ -980,10 +984,12 @@ body.is-desktop .main{height:100%;min-height:0}
     }
     closeLists();
 
+    const hasNonThinkText = out.replace(/<p>\u0000THINK\d+\u0000<\/p>|\u0000THINK\d+\u0000/g, "").replace(/<[^>]+>/g, "").trim().length > 0;
     out = out.replace(/<p>\u0000THINK(\d+)\u0000<\/p>|\u0000THINK(\d+)\u0000/g, (_, a, b) => {
       const body = thinks[Number(a ?? b)] || "";
       if (!body) return "";
-      return `<details class="think-box"><summary>💭 Reasoning (${body.length} chars)</summary><div class="think-body">${esc(body)}</div></details>`;
+      const openAttr = hasNonThinkText ? "" : " open";
+      return `<details class="think-box"${openAttr}><summary>💭 Reasoning (${body.length} chars)</summary><div class="think-body">${esc(body)}</div></details>`;
     });
     out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => {
       const b = blocks[Number(idx)];
@@ -1848,41 +1854,92 @@ body.is-desktop .main{height:100%;min-height:0}
       sysText = sysText ? `${sysText}\n\n${pSys}` : pSys;
     }
 
+    // Keep `sysText` stable across turns so Cipanion's Prefix KV-Cache reuses 100% of prior turns!
+    // Per-turn RAG excerpts and dynamic memory recalls are attached ONLY on the latest user turn,
+    // deduplicated against chunks/memories already present in earlier turns of this chat.
+    const priorMsgs = chat.messages.filter(m => m !== assistantMsg);
+    const alreadySentChunks = new Set();
+    const alreadySentMemIds = new Set();
+    for (let i = 0; i < priorMsgs.length - 1; i++) {
+      const pm = priorMsgs[i];
+      if (Array.isArray(pm.ragChunkKeys)) pm.ragChunkKeys.forEach(k => alreadySentChunks.add(k));
+      if (Array.isArray(pm.memIds)) pm.memIds.forEach(id => alreadySentMemIds.add(id));
+    }
+
+    let turnContextBlocks = [];
+    let newChunkKeys = [];
+    let newMemIds = [];
     let ragSavedNote = "";
     if (proj && state.ragEnabled && text && shouldRunRagQuery(text)) {
       try {
+        // Provide last 2 turns of concise conversation context so the KV-preserving LLM Query
+        // Rewriter can resolve slang, dialects, shortforms, and follow-up pronouns intelligently.
+        const recentTurns = priorMsgs.slice(-5, -1).map(m => {
+          const role = m.role === "user" ? "User" : "Assistant";
+          const plain = (m.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+          return `${role}: ${plain.slice(0, 140)}`;
+        }).filter(Boolean).join("\n");
         const ragRes = await fetch("/api/studio/rag/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ project_id: proj.id, query: text, limit: 3 })
+          body: JSON.stringify({
+            project_id: proj.id,
+            query: text,
+            limit: 3,
+            smart_rewrite: true,
+            recent_context: recentTurns
+          })
         });
         if (ragRes.ok) {
           const ragData = await ragRes.json();
+          const rwQuery = typeof ragData.rewritten_query === "string" && ragData.rewritten_query.trim()
+            ? ragData.rewritten_query.trim()
+            : "";
           if (Array.isArray(ragData.hits) && ragData.hits.length) {
-            const MAX_RAG_CHARS = 1600;
+            const MAX_RAG_CHARS = 1350;
             const keptHits = [];
+            const freshHits = [];
             let usedChars = 0;
             for (const h of ragData.hits) {
+              const ckey = `${h.doc_id}:${h.chunk_index}`;
+              if (alreadySentChunks.has(ckey)) {
+                // Already in earlier conversation KV-cache — keep clickable citation chip without re-prefilling!
+                keptHits.push(h);
+                continue;
+              }
               const remain = MAX_RAG_CHARS - usedChars;
               if (remain < 180) break;
               const body = (h.content || "").length > remain
                 ? h.content.slice(0, remain) + "…"
                 : (h.content || "");
-              keptHits.push({ ...h, content: body });
+              const trimmedHit = { ...h, content: body };
+              keptHits.push(trimmedHit);
+              freshHits.push(trimmedHit);
+              newChunkKeys.push(ckey);
               usedChars += body.length;
             }
             if (keptHits.length) {
               assistantMsg.citations = keptHits;
-              const ctxLines = keptHits.map((h, i) => {
+            }
+            if (freshHits.length) {
+              const ctxLines = freshHits.map((h, i) => {
                 const sec = h.section_title ? ` — ${h.section_title}` : "";
                 return `[${i + 1}] Source: ${h.rel_path || h.filename}${sec}\n${h.content}`;
               }).join("\n\n");
-              const ragBlock =
-                `Grounded project knowledge excerpts from "${proj.name}" (cite sources inline like [1], [2]; rely strictly on these excerpts for project-specific facts and state clearly if a detail is not in the files):\n\n` +
-                ctxLines;
-              sysText = sysText ? `${sysText}\n\n${ragBlock}` : ragBlock;
-              ragSavedNote = `📚 Grounded with ${keptHits.length} passage${keptHits.length === 1 ? "" : "s"} from "${proj.name}"`;
+              turnContextBlocks.push(
+                `[Grounded excerpts from project "${proj.name}" — cite sources inline like [1], [2]; rely strictly on these excerpts for project facts and state clearly if not found]\n\n` +
+                ctxLines
+              );
+              ragSavedNote = rwQuery
+                ? `🧠 Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • 📚 ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
+                : `📚 Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
+            } else if (keptHits.length) {
+              ragSavedNote = rwQuery
+                ? `🧠 Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ⚡ Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
+                : `⚡ Reused ${keptHits.length} cached source${keptHits.length === 1 ? "" : "s"} from KV-cache`;
             }
+          } else if (rwQuery) {
+            ragSavedNote = `🧠 Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms)`;
           }
         }
       } catch (_) {}
@@ -1912,7 +1969,7 @@ body.is-desktop .main{height:100%;min-height:0}
         const rec = await fetch("/api/studio/memory/recall", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: text, limit: 5 })
+          body: JSON.stringify({ query: text, limit: 3 })
         });
         const recalled = [];
         const seenIds = new Set();
@@ -1920,20 +1977,23 @@ body.is-desktop .main{height:100%;min-height:0}
           const rd = await rec.json();
           if (Array.isArray(rd.results)) {
             for (const r of rd.results) {
+              if (alreadySentMemIds.has(r.id)) continue;
               recalled.push(r.content);
               seenIds.add(r.id);
+              newMemIds.push(r.id);
             }
           }
         }
-        // Always include the user's learned style/pattern profile if present in TapirusDB.
         const patternEntry = (memoryState.memories || []).find(m => Array.isArray(m.tags) && m.tags.includes("pattern"));
-        if (patternEntry && !seenIds.has(patternEntry.id)) {
+        if (patternEntry && !seenIds.has(patternEntry.id) && !alreadySentMemIds.has(patternEntry.id)) {
           recalled.unshift(patternEntry.content);
+          newMemIds.push(patternEntry.id);
         }
         if (recalled.length) {
-          const memBlock = "Relevant long-term user memories & communication patterns (from local TapirusDB):\n" +
-            recalled.map((c, i) => `${i + 1}. ${c}`).join("\n");
-          sysText = sysText ? `${sysText}\n\n${memBlock}` : memBlock;
+          turnContextBlocks.push(
+            "[Relevant user memories from local TapirusDB]\n" +
+            recalled.map((c, i) => `${i + 1}. ${c}`).join("\n")
+          );
         }
       } catch (_) {}
     }
@@ -1948,16 +2008,35 @@ body.is-desktop .main{height:100%;min-height:0}
     const activeArch = (statusData?.model?.architecture || "").toLowerCase();
     const activeId = (statusData?.model?.id || "").toLowerCase();
     const isQwen3 = activeArch === "qwen3" || activeId.includes("qwen3");
-    const nonAssistantMsgs = chat.messages.filter(m => m !== assistantMsg);
+    const nonAssistantMsgs = priorMsgs;
     for (let i = 0; i < nonAssistantMsgs.length; i++) {
       const m = nonAssistantMsgs[i];
+      const isLastUser = m.role === "user" && i === nonAssistantMsgs.length - 1;
+      if (!isLastUser && m.role === "user" && typeof m._sentContent !== "undefined") {
+        // Reuse bit-exact content sent in the earlier turn so Prefix KV-Cache hits ~99%!
+        apiMessages.push({ role: m.role, content: m._sentContent });
+        continue;
+      }
       let content = buildApiMessageContent(m);
+      if (isLastUser && turnContextBlocks.length) {
+        const prefix = turnContextBlocks.join("\n\n") + "\n\nUser question:\n";
+        if (typeof content === "string") {
+          content = prefix + content;
+        } else if (Array.isArray(content)) {
+          content = [{ type: "text", text: prefix }, ...content];
+        }
+      }
       // Fast Direct mode on Qwen3: apply Qwen3's official `/no_think` switch on the latest user turn
       // unless the user enabled `💭 Think` or explicitly wrote `/think`.
-      if (isQwen3 && !state.params.think_mode && m.role === "user" && i === nonAssistantMsgs.length - 1) {
+      if (isQwen3 && !state.params.think_mode && isLastUser) {
         if (typeof content === "string" && !/\/(?:no_)?think\b/i.test(content)) {
           content = content + " /no_think";
         }
+      }
+      if (isLastUser) {
+        m._sentContent = content;
+        m.ragChunkKeys = newChunkKeys;
+        m.memIds = newMemIds;
       }
       apiMessages.push({ role: m.role, content });
     }

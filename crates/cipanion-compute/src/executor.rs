@@ -6,7 +6,7 @@ use cipanion_core::{GgmlType, GgufIndex, LayerTensorRole, ModelArchMeta};
 use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 
 use crate::backend::ComputeEngine;
-use crate::cuda::CudaMatmulTask;
+use crate::cuda::{CudaMatmulTask, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef};
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k};
@@ -991,6 +991,214 @@ pub fn forward_lm_head_with_softcap(
         softcap_logits_inplace(logits_out, cap);
     }
     Ok(())
+}
+
+/// Returns `true` if `layer` is eligible for zero-sync single-stream GPU-resident execution on `engine`.
+pub fn can_use_gpu_resident_layer(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+) -> bool {
+    if !engine.has_cuda_gpu()
+        || arch.attn_logit_softcapping.is_some()
+        || arch.uses_geglu()
+    {
+        return false;
+    }
+    let Some(head_dim) = arch.effective_head_dim() else {
+        return false;
+    };
+    if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 {
+        return false;
+    }
+    if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
+        || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some()
+        || find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false).is_some()
+        || find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false).is_some()
+    {
+        return false;
+    }
+    if find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).is_none()
+        || find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).is_none()
+    {
+        return false;
+    }
+    let required_2d = [
+        LayerTensorRole::AttnQ,
+        LayerTensorRole::AttnK,
+        LayerTensorRole::AttnV,
+        LayerTensorRole::AttnOutput,
+        LayerTensorRole::FfnGate,
+        LayerTensorRole::FfnUp,
+        LayerTensorRole::FfnDown,
+    ];
+    for role in required_2d {
+        let Some(m) = find_2d_tensor(index, layer, role) else {
+            return false;
+        };
+        if !engine.supports_gpu_type(m.ggml_type) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Executes a complete dense Pre-Norm Transformer decoder block entirely inside GPU VRAM on a
+/// single non-blocking CUDA stream (**zero CPU↔GPU transfers and zero intermediate syncs**).
+///
+/// Caller must bracket a stack of layers with [`ComputeEngine::gpu_begin_forward`] and
+/// [`ComputeEngine::gpu_finish_forward`].
+#[allow(clippy::too_many_arguments)]
+pub fn forward_layer_gpu_resident(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+) -> Result<LayerForwardReport> {
+    let hidden_dim = arch
+        .embedding_length
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing embedding_length",
+        ))? as usize;
+    let n_heads = arch
+        .head_count
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing head_count",
+        ))? as usize;
+    let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
+    let head_dim = arch.effective_head_dim().ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let layer_idx = layer.layer_index;
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
+    let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
+    let rope_dim = arch
+        .rope_dimension_count
+        .map(|d| (d as usize).clamp(2, head_dim))
+        .unwrap_or(head_dim);
+    let is_neox = matches!(
+        RopeStyle::for_architecture(&arch.architecture),
+        RopeStyle::NeoX
+    );
+
+    fn to_mat(m: LayerMatrix<'_>) -> GpuMatrixRef<'_> {
+        GpuMatrixRef {
+            bytes: m.bytes,
+            ggml_type: m.ggml_type,
+            n_rows: m.n_rows,
+            n_cols: m.n_cols,
+        }
+    }
+    fn to_vec(v: LayerVector<'_>) -> GpuVectorRef<'_> {
+        GpuVectorRef {
+            bytes: v.bytes,
+            ggml_type: v.ggml_type,
+            len: v.len,
+        }
+    }
+
+    let attn_norm = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnNorm,
+        },
+    )?;
+    let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnQ,
+        },
+    )?;
+    let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnK,
+        },
+    )?;
+    let wv = find_2d_tensor(index, layer, LayerTensorRole::AttnV).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnV,
+        },
+    )?;
+    let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnOutput,
+        },
+    )?;
+    let ffn_norm = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnNorm,
+        },
+    )?;
+    let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnGate,
+        },
+    )?;
+    let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnUp,
+        },
+    )?;
+    let w_down = find_2d_tensor(index, layer, LayerTensorRole::FfnDown).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnDown,
+        },
+    )?;
+
+    let params = GpuDenseLayerParams {
+        layer_idx: layer_idx as usize,
+        start_pos,
+        batch_size,
+        hidden_dim,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dim,
+        freq_base,
+        freq_scale,
+        is_neox,
+        eps,
+        attn_norm: to_vec(attn_norm),
+        wq: to_mat(wq),
+        wk: to_mat(wk),
+        wv: to_mat(wv),
+        bq: find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true).map(to_vec),
+        bk: find_1d_tensor(index, layer, LayerTensorRole::AttnK, true).map(to_vec),
+        bv: find_1d_tensor(index, layer, LayerTensorRole::AttnV, true).map(to_vec),
+        q_norm: find_1d_tensor(index, layer, LayerTensorRole::AttnQNorm, false).map(to_vec),
+        k_norm: find_1d_tensor(index, layer, LayerTensorRole::AttnKNorm, false).map(to_vec),
+        wo: to_mat(wo),
+        bo: find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true).map(to_vec),
+        ffn_norm: to_vec(ffn_norm),
+        w_gate: to_mat(w_gate),
+        w_up: to_mat(w_up),
+        w_down: to_mat(w_down),
+    };
+
+    let t0 = Instant::now();
+    engine.gpu_forward_dense_layer(&params)?;
+    let elapsed = t0.elapsed();
+
+    Ok(LayerForwardReport {
+        layer_index: layer_idx,
+        used_moe: false,
+        selected_experts: Vec::new(),
+        moe_cache_hits: 0,
+        moe_cache_misses: 0,
+        attn_duration: elapsed,
+        ffn_duration: Duration::ZERO,
+    })
 }
 
 fn find_2d_tensor<'a>(
