@@ -36,7 +36,7 @@ pub use server::{
 };
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RagRewriteOutcome,
-    RuntimeConfig, RuntimeProfile, StopReason,
+    RuntimeConfig, RuntimeProfile, StopReason, preflight_validate_gguf,
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
@@ -496,6 +496,110 @@ mod tests {
         assert_eq!(dec.push_bytes(&emoji_bytes[1..2]), "");
         assert_eq!(dec.push_bytes(&emoji_bytes[2..3]), "");
         assert_eq!(dec.push_bytes(&emoji_bytes[3..4]), "🚀");
+
+        // 4. Universal chat template detection + double-BOS deduplication + extended stop tokens.
+        assert_eq!(spm.encode("<s>hello", None).iter().filter(|&&t| t == 1).count(), 1);
+
+        let phi4_tok = Tokenizer::from_parts(
+            TokenizerKind::Bpe,
+            vec![
+                "<|im_start|>".to_owned(),
+                "<|im_sep|>".to_owned(),
+                "<|im_end|>".to_owned(),
+                "hi".to_owned(),
+            ],
+            vec![0.0; 4],
+            vec![3, 3, 3, 1],
+            Vec::new(),
+            None,
+            Some(2),
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let phi4_prompt = phi4_tok.format_chat_prompt(
+            "phi3",
+            &[
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: "Sys".to_owned(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "Hi".to_owned(),
+                },
+            ],
+        );
+        assert_eq!(
+            phi4_prompt,
+            "<|im_start|>system<|im_sep|>Sys<|im_end|><|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>"
+        );
+        assert!(phi4_tok.format_branch_turn("phi3", "Next", false).contains("<|im_sep|>Next"));
+
+        let ds_tok = Tokenizer::from_parts(
+            TokenizerKind::Bpe,
+            vec![
+                "<\u{ff5c}User\u{ff5c}>".to_owned(),
+                "<\u{ff5c}Assistant\u{ff5c}>".to_owned(),
+                "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>".to_owned(),
+                "hi".to_owned(),
+            ],
+            vec![0.0; 4],
+            vec![3, 3, 3, 1],
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(ds_tok.is_stop_token(2));
+        let ds_prompt = ds_tok.format_chat_prompt(
+            "deepseek2",
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Kira 1+1".to_owned(),
+            }],
+        );
+        assert_eq!(
+            ds_prompt,
+            "<\u{ff5c}User\u{ff5c}>Kira 1+1<\u{ff5c}Assistant\u{ff5c}>"
+        );
+
+        let phi3_tok = Tokenizer::from_parts(
+            TokenizerKind::SentencePiece,
+            vec![
+                "<|user|>".to_owned(),
+                "<|assistant|>".to_owned(),
+                "<|end|>".to_owned(),
+                "hi".to_owned(),
+            ],
+            vec![0.0; 4],
+            vec![3, 3, 3, 1],
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let phi3_prompt = phi3_tok.format_chat_prompt(
+            "phi3",
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "Hello".to_owned(),
+            }],
+        );
+        assert_eq!(phi3_prompt, "<|user|>\nHello<|end|>\n<|assistant|>\n");
     }
 
     #[test]
@@ -1693,6 +1797,91 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
     }
 
+    #[test]
+    fn preflight_validator_rejects_unsupported_arch_quant_and_missing_tensors() {
+        // 1. Valid synthetic dense model passes preflight cleanly.
+        let valid_path = temp_gguf_path("preflight_valid");
+        write_synthetic_model(&valid_path, false, true);
+        assert!(preflight_validate_gguf(&valid_path).is_ok());
+        let _ = fs::remove_file(&valid_path);
+
+        // 2. Non-transformer architecture (e.g. mamba) fails upfront with clear message.
+        let mamba_path = temp_gguf_path("preflight_mamba");
+        let mut mamba_buf = Vec::new();
+        mamba_buf.extend_from_slice(b"GGUF");
+        mamba_buf.extend_from_slice(&3u32.to_le_bytes());
+        mamba_buf.extend_from_slice(&0u64.to_le_bytes());
+        mamba_buf.extend_from_slice(&1u64.to_le_bytes());
+        write_kv_str(&mut mamba_buf, "general.architecture", "mamba");
+        fs::write(&mamba_path, &mamba_buf).unwrap();
+        let err = preflight_validate_gguf(&mamba_path).unwrap_err();
+        assert!(matches!(err, RuntimeError::UnsupportedModel(_)));
+        assert!(err.to_string().contains("mamba"), "got: {err}");
+        let _ = fs::remove_file(&mamba_path);
+
+        // 3. Previously unsupported IQ3_S (21) is now accepted; unsupported raw tensor types (e.g. I64 = 27) fail preflight before allocation.
+        let build_dense_test_gguf = |path: &std::path::Path, attn_q_dtype: u32, attn_q_bytes: u64| {
+            let mut buf = Vec::new();
+            let n_tensors = 11u64;
+            let q_kv = 6u64;
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&n_tensors.to_le_bytes());
+            buf.extend_from_slice(&q_kv.to_le_bytes());
+            write_kv_str(&mut buf, "general.architecture", "llama");
+            write_kv_u32(&mut buf, "llama.block_count", 1);
+            write_kv_u32(&mut buf, "llama.context_length", 128);
+            write_kv_u32(&mut buf, "llama.embedding_length", 256);
+            write_kv_u32(&mut buf, "llama.attention.head_count", 4);
+            write_kv_u32(&mut buf, "llama.attention.head_count_kv", 4);
+            let mut offset = 0u64;
+            let tensor_specs: [(&str, [u64; 2], u32, u64); 11] = [
+                ("token_embd.weight", [256, 4], 8, 256 * 4 / 32 * 34),
+                ("output_norm.weight", [256, 0], 0, 256 * 4),
+                ("blk.0.attn_norm.weight", [256, 0], 0, 256 * 4),
+                ("blk.0.attn_q.weight", [256, 256], attn_q_dtype, attn_q_bytes),
+                ("blk.0.attn_k.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+                ("blk.0.attn_v.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+                ("blk.0.attn_output.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+                ("blk.0.ffn_norm.weight", [256, 0], 0, 256 * 4),
+                ("blk.0.ffn_gate.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+                ("blk.0.ffn_up.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+                ("blk.0.ffn_down.weight", [256, 256], 8, 256 * 256 / 32 * 34),
+            ];
+            for (name, dims, dtype, size) in &tensor_specs {
+                write_gguf_str(&mut buf, name);
+                if dims[1] == 0 {
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&dims[0].to_le_bytes());
+                } else {
+                    buf.extend_from_slice(&2u32.to_le_bytes());
+                    buf.extend_from_slice(&dims[0].to_le_bytes());
+                    buf.extend_from_slice(&dims[1].to_le_bytes());
+                }
+                buf.extend_from_slice(&dtype.to_le_bytes());
+                buf.extend_from_slice(&offset.to_le_bytes());
+                offset = (offset + *size).next_multiple_of(32);
+            }
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            buf.resize(buf.len() + offset as usize, 0);
+            fs::write(path, &buf).unwrap();
+        };
+
+        let quant_path = temp_gguf_path("preflight_iq3s");
+        build_dense_test_gguf(&quant_path, 21, 110 * 256); // IQ3_S (110B / 256 elems)
+        assert!(preflight_validate_gguf(&quant_path).is_ok());
+        let _ = fs::remove_file(&quant_path);
+
+        let unsup_path = temp_gguf_path("preflight_i64");
+        build_dense_test_gguf(&unsup_path, 27, 256 * 256 * 8); // I64
+        let qerr = preflight_validate_gguf(&unsup_path).unwrap_err();
+        assert!(matches!(qerr, RuntimeError::UnsupportedModel(_)));
+        assert!(qerr.to_string().contains("I64"), "got: {qerr}");
+        let _ = fs::remove_file(&unsup_path);
+    }
+
     fn encode_base64_for_test(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1723,7 +1912,12 @@ mod tests {
         stream.write_all(raw_request.as_bytes()).unwrap();
         stream.flush().unwrap();
         let mut resp = String::new();
-        stream.read_to_string(&mut resp).unwrap();
+        stream.read_to_string(&mut resp).unwrap_or_else(|e| {
+            panic!(
+                "http_exchange read failed for `{}`: {e}",
+                raw_request.lines().next().unwrap_or("")
+            )
+        });
         resp
     }
 }

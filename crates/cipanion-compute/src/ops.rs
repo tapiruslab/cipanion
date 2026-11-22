@@ -14,6 +14,47 @@ pub enum RopeStyle {
     NeoX,
 }
 
+/// Frequency scaling configuration for Rotary Position Embeddings (Linear or YaRN NTK-by-parts).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeScalingCfg {
+    /// Context length scaling factor (`>= 1.0`, e.g., `4.0` for 4x context extension).
+    pub freq_scale: f32,
+    /// When `true`, enables YaRN NTK-by-parts frequency ramping and magnitude scaling (`mscale`).
+    pub is_yarn: bool,
+    /// Original training context length before extension (default `8192`).
+    pub orig_ctx_len: usize,
+    /// YaRN extrapolation mix factor (`1.0` for standard YaRN, `0.0` for pure interpolation).
+    pub ext_factor: f32,
+    /// YaRN attention magnitude multiplier (default `1.0`).
+    pub attn_factor: f32,
+    /// High-frequency beta parameter (`beta_fast`, default `32.0`).
+    pub beta_fast: f32,
+    /// Low-frequency beta parameter (`beta_slow`, default `1.0`).
+    pub beta_slow: f32,
+}
+
+impl Default for RopeScalingCfg {
+    fn default() -> Self {
+        Self::linear(1.0)
+    }
+}
+
+impl RopeScalingCfg {
+    /// Standard unscaled or linear-scaled RoPE configuration.
+    #[inline]
+    pub const fn linear(freq_scale: f32) -> Self {
+        Self {
+            freq_scale,
+            is_yarn: false,
+            orig_ctx_len: 8192,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        }
+    }
+}
+
 impl RopeStyle {
     /// Selects the standard RoPE convention for a GGUF `general.architecture` string.
     pub fn for_architecture(arch: &str) -> Self {
@@ -246,10 +287,42 @@ pub fn apply_rope_scaled_inplace(
     freq_scale: f32,
     style: RopeStyle,
 ) -> Result<()> {
+    apply_rope_yarn_inplace(
+        vec,
+        n_heads,
+        head_dim,
+        rope_dim,
+        pos,
+        freq_base,
+        RopeScalingCfg::linear(freq_scale),
+        style,
+    )
+}
+
+#[inline]
+fn rope_yarn_corr_dim(n_dims: usize, n_ctx_orig: usize, n_rot: f32, freq_base: f32) -> f32 {
+    let denom = 2.0 * freq_base.max(1.0001).ln();
+    let ratio = (n_ctx_orig.max(1) as f32) / (n_rot.max(1e-6) * 2.0 * std::f32::consts::PI);
+    (n_dims as f32) * ratio.max(1e-12).ln() / denom
+}
+
+/// Applies Rotary Position Embeddings (RoPE) in-place with full Linear or GGML YaRN NTK-by-parts
+/// frequency scaling, partial rotary dimensions, and magnitude scaling (`mscale`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_rope_yarn_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    scaling: RopeScalingCfg,
+    style: RopeStyle,
+) -> Result<()> {
     let expected = n_heads.saturating_mul(head_dim);
     if vec.len() != expected {
         return Err(ComputeError::DimensionMismatch {
-            context: "apply_rope_scaled_inplace",
+            context: "apply_rope_yarn_inplace",
             expected,
             actual: vec.len(),
         });
@@ -262,28 +335,65 @@ pub fn apply_rope_scaled_inplace(
     }
 
     let half = active_dim / 2;
-    let scale = if freq_scale > 0.0 { freq_scale } else { 1.0 };
-    let pos_f = (pos as f32) / scale;
+    let scale = if scaling.freq_scale.is_finite() && scaling.freq_scale > 0.0 {
+        scaling.freq_scale
+    } else {
+        1.0
+    };
+    let pos_f = pos as f32;
     let inv_dim = -2.0 / active_dim as f32;
     let ln_base = freq_base.ln();
 
+    let use_yarn = scaling.is_yarn && (scale - 1.0).abs() > 1e-6;
+    let (corr_low, corr_high, ext_factor, mscale) = if use_yarn {
+        let orig_ctx = scaling.orig_ctx_len.max(1);
+        let low = rope_yarn_corr_dim(active_dim, orig_ctx, scaling.beta_fast, freq_base)
+            .floor()
+            .clamp(0.0, (active_dim - 1) as f32);
+        let high = rope_yarn_corr_dim(active_dim, orig_ctx, scaling.beta_slow, freq_base)
+            .ceil()
+            .clamp(0.0, (active_dim - 1) as f32);
+        let ext = scaling.ext_factor.max(0.0);
+        let attn = if scaling.attn_factor.is_finite() && scaling.attn_factor > 0.0 {
+            scaling.attn_factor
+        } else {
+            1.0
+        };
+        let mag = if ext != 0.0 && scale > 1.0 {
+            attn * (1.0 + 0.1 * scale.ln())
+        } else {
+            attn
+        };
+        (low, high, ext, mag)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+
     for h in 0..n_heads {
         let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-        match style {
-            RopeStyle::Interleaved => {
-                for i in 0..half {
-                    let freq = (i as f32 * inv_dim * ln_base).exp();
-                    let (sin_t, cos_t) = (pos_f * freq).sin_cos();
+        for i in 0..half {
+            let inv_freq = (i as f32 * inv_dim * ln_base).exp();
+            let theta_extrap = pos_f * inv_freq;
+            let theta_interp = theta_extrap / scale;
+            let theta = if use_yarn && ext_factor != 0.0 {
+                let y = ((i as f32) - corr_low) / (corr_high - corr_low).max(0.001);
+                let ramp = 1.0 - y.clamp(0.0, 1.0);
+                let ramp_mix = ramp * ext_factor;
+                theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix
+            } else {
+                theta_interp
+            };
+            let (sin_raw, cos_raw) = theta.sin_cos();
+            let sin_t = sin_raw * mscale;
+            let cos_t = cos_raw * mscale;
+            match style {
+                RopeStyle::Interleaved => {
                     let x0 = head[2 * i];
                     let x1 = head[2 * i + 1];
                     head[2 * i] = x0 * cos_t - x1 * sin_t;
                     head[2 * i + 1] = x0 * sin_t + x1 * cos_t;
                 }
-            }
-            RopeStyle::NeoX => {
-                for i in 0..half {
-                    let freq = (i as f32 * inv_dim * ln_base).exp();
-                    let (sin_t, cos_t) = (pos_f * freq).sin_cos();
+                RopeStyle::NeoX => {
                     let x0 = head[i];
                     let x1 = head[i + half];
                     head[i] = x0 * cos_t - x1 * sin_t;

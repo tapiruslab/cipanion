@@ -9,7 +9,7 @@ use cipanion_compute::{
     ComputeConfig, ComputeEngine, GgmlType, GpuLmHeadParams, GpuMatrixRef, GpuVectorRef, KvCache,
     KvCacheConfig, KvCachePrecision, TransformerScratch, dequantize_embedding_row, dequantize_row,
     forward_layer, forward_layer_batch, forward_layer_gpu_resident, forward_lm_head_with_softcap,
-    rms_norm,
+    is_supported_quant, rms_norm,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -358,11 +358,7 @@ impl CipanionRuntime {
         let index = Arc::new(GgufIndex::from_file(&model_path, &ParseOptions::default())?);
         let layout = Arc::new(ModelLayout::from_gguf(&index));
 
-        if layout.layers.is_empty() {
-            return Err(RuntimeError::InvalidConfig(
-                "GGUF file contains no Transformer blocks (`blk.{i}.*`)",
-            ));
-        }
+        validate_model_compatibility(&index, &layout)?;
 
         let arch = &layout.arch;
         let hidden_dim = arch
@@ -499,6 +495,8 @@ impl CipanionRuntime {
             && !arch.uses_geglu()
             && arch.attn_logit_softcapping.is_none()
             && arch.final_logit_softcapping.is_none()
+            && arch.attn_scale.is_none()
+            && !arch.has_yarn_rope()
             && head_dim > 0
             && head_dim <= 256
             && (head_dim & 1) == 0
@@ -2236,6 +2234,184 @@ impl CipanionRuntime {
     }
 }
 
+/// Performs fast header-only GGUF compatibility validation (without allocating weights or VRAM)
+/// so unsupported architectures, missing block tensors, or unimplemented quantizations fail clearly.
+pub fn preflight_validate_gguf<P: AsRef<Path>>(path: P) -> Result<()> {
+    let index = GgufIndex::from_file(path.as_ref(), &ParseOptions::default())?;
+    let layout = ModelLayout::from_gguf(&index);
+    validate_model_compatibility(&index, &layout)
+}
+
+pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayout) -> Result<()> {
+    let arch_raw = layout.arch.architecture.trim();
+    let arch_lower = arch_raw.to_ascii_lowercase();
+
+    if index.get_str("clip.projector_type").is_some()
+        || (arch_lower == "clip" && index.tensor("token_embd.weight").is_none())
+    {
+        return Err(RuntimeError::UnsupportedModel(
+            "file appears to be a multimodal vision projector (mmproj), not a standalone text LLM; attach it alongside a Vision model".to_owned(),
+        ));
+    }
+
+    if matches!(
+        arch_lower.as_str(),
+        "mamba"
+            | "mamba2"
+            | "rwkv"
+            | "rwkv6"
+            | "jamba"
+            | "gpt2"
+            | "gptj"
+            | "bloom"
+            | "bert"
+            | "nomic-bert"
+            | "t5"
+            | "falcon"
+            | "command-r"
+            | "cohere2"
+            | "clip"
+            | "qwen35"
+            | "qwen3next"
+            | "nemotron_h"
+    ) {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "architecture `{arch_raw}` is not supported yet; Cipanion supports Llama/Mistral/SmolLM, Qwen2/2.5/3/MoE, Gemma 1/2/3, DeepSeek-R1-Qwen, Phi-3, StarCoder2, and OLMo2 GGUFs"
+        )));
+    }
+
+    if layout.layers.is_empty() {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "`{arch_raw}` GGUF contains no Transformer decoder blocks (`blk.{{i}}.*`)"
+        )));
+    }
+
+    let Some(embd) = layout.arch.embedding_length else {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "missing `{arch_raw}.embedding_length` metadata"
+        )));
+    };
+    let Some(heads) = layout.arch.head_count else {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "missing `{arch_raw}.attention.head_count` metadata"
+        )));
+    };
+    if embd == 0 || heads == 0 {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "invalid `{arch_raw}` attention dimensions (embedding_length={embd}, head_count={heads})"
+        )));
+    }
+    let Some(head_dim) = layout.arch.effective_head_dim() else {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "`{arch_raw}` embedding_length ({embd}) is not divisible by head_count ({heads}) and key_length is missing"
+        )));
+    };
+    if head_dim == 0 || head_dim % 2 != 0 {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "`{arch_raw}` head_dim ({head_dim}) must be a positive even integer for RoPE"
+        )));
+    }
+
+    let embd_t = index
+        .tensor("token_embd.weight")
+        .ok_or(RuntimeError::MissingTensor("token_embd.weight"))?;
+    if embd_t.shape().len() < 2 {
+        return Err(RuntimeError::UnsupportedModel(
+            "`token_embd.weight` must be a 2D tensor".to_owned(),
+        ));
+    }
+    if index.tensor("output_norm.weight").is_none() {
+        return Err(RuntimeError::MissingTensor("output_norm.weight"));
+    }
+
+    let mut unsupported_quants: Vec<&'static str> = Vec::new();
+    for t in &index.tensors {
+        if !is_supported_quant(t.dtype) {
+            let name = t.dtype.as_str();
+            if !unsupported_quants.contains(&name) {
+                unsupported_quants.push(name);
+            }
+        }
+    }
+    if !unsupported_quants.is_empty() {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "quantization type(s) [{}] are not supported; please use a standard GGUF quant (Q2_K..Q8_0, IQ1..IQ4, TQ1_0/TQ2_0, MXFP4, F16/BF16/F32)",
+            unsupported_quants.join(", ")
+        )));
+    }
+
+    for layer in &layout.layers {
+        let mut has_attn_norm = false;
+        let mut has_qkv = false;
+        let mut has_q = false;
+        let mut has_k = false;
+        let mut has_v = false;
+        let mut has_o = false;
+        let mut has_ffn_norm = false;
+        let mut has_router = false;
+        let mut has_expert = false;
+        let mut has_gate = false;
+        let mut has_up = false;
+        let mut has_down = false;
+
+        for tref in &layer.tensors {
+            let t = &index.tensors[tref.tensor_index];
+            let is_bias = t.name.ends_with(".bias");
+            let is_2d = !is_bias && t.shape().len() >= 2;
+            match tref.role {
+                LayerTensorRole::AttnNorm if !is_bias => has_attn_norm = true,
+                LayerTensorRole::AttnQkv if is_2d => has_qkv = true,
+                LayerTensorRole::AttnQ if is_2d => has_q = true,
+                LayerTensorRole::AttnK if is_2d => has_k = true,
+                LayerTensorRole::AttnV if is_2d => has_v = true,
+                LayerTensorRole::AttnOutput if is_2d => has_o = true,
+                LayerTensorRole::FfnNorm if !is_bias => has_ffn_norm = true,
+                LayerTensorRole::FfnGateInp if is_2d => has_router = true,
+                LayerTensorRole::FfnExpert if !is_bias => has_expert = true,
+                LayerTensorRole::FfnGate if is_2d => has_gate = true,
+                LayerTensorRole::FfnUp if is_2d => has_up = true,
+                LayerTensorRole::FfnDown if is_2d => has_down = true,
+                _ => {}
+            }
+        }
+
+        let li = layer.layer_index;
+        if !has_attn_norm {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{arch_raw}` layer blk.{li} is missing required `attn_norm.weight`"
+            )));
+        }
+        if !has_qkv && !(has_q && has_k && has_v) {
+            let hint = if arch_lower == "deepseek2" {
+                " (DeepSeek MLA latent KV tensors are not supported yet; use DeepSeek-R1-Distill-Qwen/Llama GGUFs)"
+            } else {
+                ""
+            };
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{arch_raw}` layer blk.{li} lacks standard Q/K/V attention projections{hint}"
+            )));
+        }
+        if !has_o {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{arch_raw}` layer blk.{li} is missing required `attn_output.weight`"
+            )));
+        }
+        if !has_ffn_norm {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{arch_raw}` layer blk.{li} is missing required `ffn_norm.weight`"
+            )));
+        }
+        let ffn_ok = (has_router && has_expert) || (has_gate && has_up && has_down);
+        if !ffn_ok {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{arch_raw}` layer blk.{li} is missing standard SwiGLU/GeGLU FFN or MoE expert tensors"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn load_global_weights(
     reader: &GgufFileReader,
     index: &GgufIndex,
@@ -2330,8 +2506,8 @@ fn classify_or_sanitize_rag_rewrite(raw: &str, original: &str) -> RagRewriteOutc
         "soalan formal:",
         "jawapan:",
     ] {
-        if cleaned.len() >= prefix.len()
-            && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix)
+        if let Some(head) = cleaned.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
         {
             cleaned = cleaned[prefix.len()..].trim();
         }
@@ -2409,6 +2585,12 @@ mod tests {
             RagRewriteOutcome::Rewritten(
                 "Apakah hak isteri kedua dalam pembahagian harta pusaka faraid".to_owned()
             )
+        );
+        // Must never panic when a multi-byte UTF-8 character straddles prefix lengths (e.g. byte index 6).
+        let multibyte = "abcde\u{B51B}xyz";
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite(multibyte, "apa kabar"),
+            RagRewriteOutcome::Rewritten(multibyte.to_owned())
         );
     }
 }

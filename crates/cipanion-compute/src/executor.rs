@@ -11,9 +11,29 @@ use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k};
 use crate::ops::{
-    RopeStyle, add_assign, add_scaled_assign, apply_rope_scaled_inplace, geglu_inplace, rms_norm,
-    rms_norm_heads_inplace, softcap_logits_inplace, swiglu_inplace,
+    RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_yarn_inplace,
+    geglu_inplace, rms_norm, rms_norm_heads_inplace, softcap_logits_inplace, swiglu_inplace,
 };
+
+#[inline]
+fn rope_scaling_for_arch(arch: &ModelArchMeta) -> RopeScalingCfg {
+    let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
+    let is_yarn = arch.has_yarn_rope();
+    RopeScalingCfg {
+        freq_scale,
+        is_yarn,
+        orig_ctx_len: arch
+            .rope_orig_ctx_len
+            .or(arch.context_length)
+            .unwrap_or(8192) as usize,
+        ext_factor: arch
+            .rope_yarn_ext_factor
+            .unwrap_or(if is_yarn { 1.0 } else { 0.0 }),
+        attn_factor: arch.rope_yarn_attn_factor.unwrap_or(1.0),
+        beta_fast: arch.rope_yarn_beta_fast.unwrap_or(32.0),
+        beta_slow: arch.rope_yarn_beta_slow.unwrap_or(1.0),
+    }
+}
 use crate::quant::dequantize_row;
 
 /// Reusable scratchpad buffers for zero-allocation Transformer forward passes.
@@ -139,7 +159,7 @@ pub fn forward_layer(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
     let layer_idx = layer.layer_index;
     let freq_base = arch.layer_rope_freq_base(layer_idx);
-    let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
+    let rope_scaling = rope_scaling_for_arch(arch);
     let rope_dim = arch
         .rope_dimension_count
         .map(|d| (d as usize).clamp(2, head_dim))
@@ -260,38 +280,39 @@ pub fn forward_layer(
         rms_norm_heads_inplace(&mut scratch.k, n_kv_heads, head_dim, &scratch.tmp_1d, eps)?;
     }
 
-    apply_rope_scaled_inplace(
+    apply_rope_yarn_inplace(
         &mut scratch.q,
         n_heads,
         head_dim,
         rope_dim,
         pos,
         freq_base,
-        freq_scale,
+        rope_scaling,
         rope_style,
     )?;
-    apply_rope_scaled_inplace(
+    apply_rope_yarn_inplace(
         &mut scratch.k,
         n_kv_heads,
         head_dim,
         rope_dim,
         pos,
         freq_base,
-        freq_scale,
+        rope_scaling,
         rope_style,
     )?;
 
     kv_cache.append(layer_idx as usize, pos, &scratch.k, &scratch.v)?;
 
     scratch.attn_out.resize(q_dim, 0.0);
-    engine.flash_attention_gqa(
+    engine.flash_attention_gqa_with_scale(
         kv_cache,
         layer_idx as usize,
         pos,
         &scratch.q,
         n_heads,
         arch.attn_logit_softcapping,
-        None,
+        arch.layer_sliding_window(layer_idx),
+        arch.attn_scale,
         &mut scratch.attn_out,
     )?;
 
@@ -639,7 +660,7 @@ pub fn forward_layer_batch(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
     let layer_idx = layer.layer_index;
     let freq_base = arch.layer_rope_freq_base(layer_idx);
-    let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
+    let rope_scaling = rope_scaling_for_arch(arch);
     let rope_dim = arch
         .rope_dimension_count
         .map(|d| (d as usize).clamp(2, head_dim))
@@ -764,21 +785,36 @@ pub fn forward_layer_batch(
         let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
         let v_b = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
 
-        apply_rope_scaled_inplace(
-            q_b, n_heads, head_dim, rope_dim, pos, freq_base, freq_scale, rope_style,
+        apply_rope_yarn_inplace(
+            q_b,
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            freq_base,
+            rope_scaling,
+            rope_style,
         )?;
-        apply_rope_scaled_inplace(
-            k_b, n_kv_heads, head_dim, rope_dim, pos, freq_base, freq_scale, rope_style,
+        apply_rope_yarn_inplace(
+            k_b,
+            n_kv_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            freq_base,
+            rope_scaling,
+            rope_style,
         )?;
         kv_cache.append(layer_idx as usize, pos, k_b, v_b)?;
-        engine.flash_attention_gqa(
+        engine.flash_attention_gqa_with_scale(
             kv_cache,
             layer_idx as usize,
             pos,
             q_b,
             n_heads,
             arch.attn_logit_softcapping,
-            None,
+            arch.layer_sliding_window(layer_idx),
+            arch.attn_scale,
             &mut scratch.attn_out[b * q_dim..(b + 1) * q_dim],
         )?;
     }
@@ -1002,6 +1038,8 @@ pub fn can_use_gpu_resident_layer(
 ) -> bool {
     if !engine.has_cuda_gpu()
         || arch.attn_logit_softcapping.is_some()
+        || arch.attn_scale.is_some()
+        || arch.has_yarn_rope()
         || arch.uses_geglu()
     {
         return false;
@@ -1075,7 +1113,7 @@ pub fn forward_layer_gpu_resident(
     let layer_idx = layer.layer_index;
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
     let freq_base = arch.layer_rope_freq_base(layer_idx);
-    let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
+    let rope_scaling = rope_scaling_for_arch(arch);
     let rope_dim = arch
         .rope_dimension_count
         .map(|d| (d as usize).clamp(2, head_dim))
@@ -1166,7 +1204,7 @@ pub fn forward_layer_gpu_resident(
         head_dim,
         rope_dim,
         freq_base,
-        freq_scale,
+        freq_scale: rope_scaling.freq_scale,
         is_neox,
         eps,
         attn_norm: to_vec(attn_norm),

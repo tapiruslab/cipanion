@@ -308,4 +308,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gemma3_classifies_four_block_norms_and_alternating_sliding_window() {
+        assert_eq!(
+            LayerTensorRole::classify("attn_norm.weight"),
+            LayerTensorRole::AttnNorm
+        );
+        assert_eq!(
+            LayerTensorRole::classify("post_attention_norm.weight"),
+            LayerTensorRole::AttnPostNorm
+        );
+        assert_eq!(
+            LayerTensorRole::classify("attn_post_norm.weight"),
+            LayerTensorRole::AttnPostNorm
+        );
+        assert_eq!(
+            LayerTensorRole::classify("ffn_norm.weight"),
+            LayerTensorRole::FfnNorm
+        );
+        assert_eq!(
+            LayerTensorRole::classify("post_ffw_norm.weight"),
+            LayerTensorRole::FfnPostNorm
+        );
+
+        let arch = ModelArchMeta {
+            architecture: "gemma3".to_owned(),
+            sliding_window: Some(512),
+            rope_freq_base: Some(1_000_000.0),
+            ..ModelArchMeta::default()
+        };
+        assert_eq!(arch.layer_sliding_window(0), Some(512));
+        assert_eq!(arch.layer_sliding_window(4), Some(512));
+        assert_eq!(arch.layer_sliding_window(5), None);
+        assert_eq!(arch.layer_sliding_window(11), None);
+        assert_eq!(arch.layer_sliding_window(16), Some(512));
+        assert_eq!(arch.layer_sliding_window(17), None);
+        assert_eq!(arch.layer_rope_freq_base(0), 10_000.0);
+        assert_eq!(arch.layer_rope_freq_base(5), 1_000_000.0);
+
+        let yarn_arch = ModelArchMeta {
+            architecture: "qwen2".to_owned(),
+            context_length: Some(32_768),
+            rope_freq_scale: Some(4.0),
+            rope_scaling_type: Some("yarn".to_owned()),
+            rope_orig_ctx_len: Some(8192),
+            rope_yarn_ext_factor: Some(1.0),
+            rope_yarn_attn_factor: Some(1.0),
+            rope_yarn_beta_fast: Some(32.0),
+            rope_yarn_beta_slow: Some(1.0),
+            attn_scale: Some(0.0625),
+            ..ModelArchMeta::default()
+        };
+        assert!(yarn_arch.has_yarn_rope());
+        assert!((yarn_arch.effective_attn_scale(128) - 0.0625).abs() < 1e-6);
+
+        let default_scale_arch = ModelArchMeta::default();
+        assert!(!default_scale_arch.has_yarn_rope());
+        assert!((default_scale_arch.effective_attn_scale(64) - 0.125).abs() < 1e-6);
+    }
 }

@@ -820,6 +820,34 @@ impl ComputeEngine {
         sliding_window: Option<usize>,
         out: &mut [f32],
     ) -> Result<()> {
+        self.flash_attention_gqa_with_scale(
+            kv_cache,
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            logit_softcap,
+            sliding_window,
+            None,
+            out,
+        )
+    }
+
+    /// Executes exact GQA FlashAttention with an optional custom attention scale override
+    /// (`{arch}.attention.scale`, e.g., Gemma-2 27B).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_gqa_with_scale(
+        &self,
+        kv_cache: &KvCache,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
         let cfg = kv_cache.config();
         let attend_len = pos + 1;
         let start_t = match sliding_window {
@@ -834,6 +862,7 @@ impl ComputeEngine {
         // arithmetic intensity outweighs PCIe transfer overhead.
         if self.use_gpu
             && logit_softcap.is_none()
+            && attn_scale.is_none()
             && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
             && cfg.head_dim <= 256
             && active_len >= 8192
@@ -874,13 +903,14 @@ impl ComputeEngine {
             }
         }
 
-        kv_cache.compute_flash_attention_gqa(
+        kv_cache.compute_flash_attention_gqa_with_scale(
             layer_idx,
             pos,
             q,
             n_heads,
             logit_softcap,
             sliding_window,
+            attn_scale,
             self.num_threads,
             out,
         )?;

@@ -163,6 +163,33 @@ impl KvCache {
         num_threads: usize,
         out: &mut [f32],
     ) -> Result<()> {
+        self.compute_flash_attention_gqa_with_scale(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            logit_softcap,
+            sliding_window,
+            None,
+            num_threads,
+            out,
+        )
+    }
+
+    /// Executes exact GQA FlashAttention with an optional custom attention scale (`{arch}.attention.scale`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_flash_attention_gqa_with_scale(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        num_threads: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
         if layer_idx >= self.cfg.n_layers {
             return Err(ComputeError::InvalidConfig(
                 "KV-cache layer_idx out of bounds",
@@ -197,7 +224,10 @@ impl KvCache {
         };
         let active_len = attend_len - start_t;
         let kv_group_size = n_heads / self.cfg.n_kv_heads;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = match attn_scale {
+            Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0 / (hd as f32).sqrt(),
+        };
 
         // Parallelize across query heads for long contexts where attention compute outweighs sync.
         let use_parallel = num_threads > 1 && n_heads >= 4 && active_len * n_heads * hd >= 131_072;

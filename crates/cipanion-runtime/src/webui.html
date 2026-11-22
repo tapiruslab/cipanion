@@ -1859,10 +1859,31 @@ body.is-desktop .main{height:100%;min-height:0}
       sysText = sysText ? `${sysText}\n\n${pSys}` : pSys;
     }
 
-    // Keep `sysText` stable across turns so Cipanion's Prefix KV-Cache reuses 100% of prior turns!
-    // Per-turn RAG excerpts and dynamic memory recalls are attached ONLY on the latest user turn,
-    // deduplicated against chunks/memories already present in earlier turns of this chat.
-    const priorMsgs = chat.messages.filter(m => m !== assistantMsg);
+    function isErrorAssistantMessage(m) {
+      if (!m || m.role !== "assistant") return false;
+      if (m.isError) return true;
+      const c = typeof m.content === "string" ? m.content.trim() : "";
+      return /^\[Error(?::|\])/i.test(c);
+    }
+
+    // Filter out prior failed/error turn pairs so error banners never leak into the LLM prompt
+    // and strict alternating user/assistant turn templates remain intact.
+    const rawPriorMsgs = chat.messages.filter(m => m !== assistantMsg);
+    const priorMsgs = [];
+    for (let i = 0; i < rawPriorMsgs.length; i++) {
+      const m = rawPriorMsgs[i];
+      if (isErrorAssistantMessage(m)) {
+        if (priorMsgs.length && priorMsgs[priorMsgs.length - 1].role === "user") {
+          priorMsgs.pop();
+        }
+        continue;
+      }
+      if (m.role === "assistant" && typeof m.content === "string" && m.content.includes("\n\n[Error:")) {
+        priorMsgs.push({ ...m, content: m.content.slice(0, m.content.indexOf("\n\n[Error:")).trimEnd() });
+      } else {
+        priorMsgs.push(m);
+      }
+    }
     const alreadySentChunks = new Set();
     const alreadySentMemIds = new Set();
     for (let i = 0; i < priorMsgs.length - 1; i++) {
@@ -2128,6 +2149,7 @@ body.is-desktop .main{height:100%;min-height:0}
       }
     } catch (err) {
       if (err.name !== "AbortError") {
+        assistantMsg.isError = true;
         assistantMsg.content += `\n\n[Error: ${err.message}]`;
       }
     } finally {

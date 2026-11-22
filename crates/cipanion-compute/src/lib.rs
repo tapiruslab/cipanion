@@ -11,6 +11,8 @@ pub mod cuda;
 pub mod error;
 pub mod executor;
 pub mod float16;
+mod iq_quants;
+mod iq_tables;
 pub mod kv_cache;
 pub mod moe;
 pub mod ops;
@@ -34,9 +36,10 @@ pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
 pub use moe::{ExpertFfnWeights, ExpertMatrixView, SelectedExpert, resolve_expert_ffn_weights, route_top_k};
 pub use ops::{
-    RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace, apply_rope_scaled_inplace,
-    dequantize_embedding_row, geglu_inplace, gelu_tanh, layer_norm, rms_norm,
-    rms_norm_heads_inplace, silu, softcap_logits_inplace, softmax_inplace, swiglu_inplace,
+    RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace,
+    apply_rope_scaled_inplace, apply_rope_yarn_inplace, dequantize_embedding_row, geglu_inplace,
+    gelu_tanh, layer_norm, rms_norm, rms_norm_heads_inplace, silu, softcap_logits_inplace,
+    softmax_inplace, swiglu_inplace,
 };
 pub use quant::{
     KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,
@@ -216,6 +219,15 @@ mod tests {
             GgmlType::Q8_K,
             GgmlType::IQ4_NL,
             GgmlType::IQ4_XS,
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
             GgmlType::MXFP4,
         ];
 
@@ -365,6 +377,31 @@ mod tests {
                         }
                     }
                 }
+                GgmlType::TQ1_0 | GgmlType::TQ2_0 => {
+                    for (i, b) in raw.iter_mut().enumerate() {
+                        *b = (((i * 73 + 19) ^ (5 * 37)) & 0xFF) as u8;
+                    }
+                    let tail = raw.len() - 2;
+                    raw[tail..].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+                }
+                GgmlType::IQ2_XXS
+                | GgmlType::IQ2_XS
+                | GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ1_S => {
+                    let name_len = ty.as_str().len();
+                    for (i, b) in raw.iter_mut().enumerate() {
+                        *b = (((i * 73 + 19) ^ (name_len * 37)) & 0xFF) as u8;
+                    }
+                    raw[0..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+                }
+                GgmlType::IQ1_M => {
+                    for (i, b) in raw.iter_mut().enumerate() {
+                        *b = (((i * 73 + 19) ^ (5 * 37)) & 0xFF) as u8;
+                    }
+                    raw[48..56].copy_from_slice(&[73, 2, 90, 3, 107, 68, 124, 53]);
+                }
                 _ => unreachable!(),
             }
 
@@ -415,6 +452,57 @@ mod tests {
     }
 
     #[test]
+    fn iq_and_ternary_quants_match_ggml_reference_vectors() {
+        let n = 256usize;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let cases: [(GgmlType, [f32; 4], f32); 9] = [
+            (GgmlType::TQ1_0, [0.0, 0.5, -0.5, 0.0], -1.6363587),
+            (GgmlType::TQ2_0, [0.5, 0.0, -0.5, 1.0], 3.636746),
+            (GgmlType::IQ2_XXS, [5.25, -5.25, 5.25, -16.40625], -229.75206),
+            (GgmlType::IQ2_XS, [5.75, 17.96875, 5.75, -5.75], 8.494106),
+            (GgmlType::IQ2_S, [2.25, 12.09375, -2.25, -12.09375], -146.67984),
+            (GgmlType::IQ3_XXS, [81.25, -6.25, -68.75, 43.75], 89.867775),
+            (GgmlType::IQ3_S, [20.25, 2.25, -6.75, 2.25], 85.52793),
+            (GgmlType::IQ1_S, [-1.96875, 1.53125, -0.21875, 1.53125], -19.584774),
+            (GgmlType::IQ1_M, [0.65625, -0.09375, -0.09375, -0.84375], 9.736426),
+        ];
+
+        for (ty, expected_first4, expected_dot) in cases {
+            let byte_len = row_byte_size(ty, n).unwrap();
+            let name_len = ty.as_str().len();
+            let mut raw: Vec<u8> = (0..byte_len)
+                .map(|i| (((i * 73 + 19) ^ (name_len * 37)) & 0xFF) as u8)
+                .collect();
+            match ty {
+                GgmlType::TQ1_0 | GgmlType::TQ2_0 => {
+                    let tail = raw.len() - 2;
+                    raw[tail..].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+                }
+                GgmlType::IQ1_M => {
+                    raw[48..56].copy_from_slice(&[73, 2, 90, 3, 107, 68, 124, 53]);
+                }
+                _ => raw[0..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes()),
+            }
+
+            let mut deq = vec![0.0f32; n];
+            dequantize_row(&raw, ty, &mut deq).unwrap();
+            for j in 0..4 {
+                assert!(
+                    (deq[j] - expected_first4[j]).abs() < 1e-4,
+                    "{ty} deq[{j}] mismatch: expected={}, got={}",
+                    expected_first4[j],
+                    deq[j]
+                );
+            }
+            let dot = vec_dot_row(&raw, ty, &x).unwrap();
+            assert!(
+                (dot - expected_dot).abs() < 1e-3,
+                "{ty} dot mismatch vs ggml reference: expected={expected_dot}, got={dot}"
+            );
+        }
+    }
+
+    #[test]
     fn transformer_ops_and_rope_preserve_mathematical_invariants() {
         // RMSNorm: unit weights -> output RMS should be ~1.0.
         let x = [3.0f32, -4.0, 0.0, 5.0];
@@ -444,6 +532,35 @@ mod tests {
             );
             assert_ne!(orig, rotated);
         }
+
+        // YaRN NTK-by-parts RoPE scales vector norm by exact `mscale = attn_factor * (1 + 0.1 * ln(scale))`
+        // when `ext_factor = 1.0`, while keeping rotated values finite and distinct from linear scaling.
+        let yarn_cfg = RopeScalingCfg {
+            freq_scale: 4.0,
+            is_yarn: true,
+            orig_ctx_len: 8192,
+            ext_factor: 1.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        };
+        let orig_yarn = vec![0.4f32, -0.9, 1.1, -0.3, 0.7, 0.2, -0.8, 0.5];
+        let norm_orig = dot_f32(&orig_yarn, &orig_yarn);
+        let mut yarn_rot = orig_yarn.clone();
+        apply_rope_yarn_inplace(&mut yarn_rot, 2, 4, 4, 25, 10_000.0, yarn_cfg, RopeStyle::NeoX)
+            .unwrap();
+        let expected_mscale = 1.0 + 0.1 * 4.0f32.ln();
+        let norm_yarn = dot_f32(&yarn_rot, &yarn_rot);
+        assert!(
+            (norm_yarn - norm_orig * expected_mscale * expected_mscale).abs() < 1e-4,
+            "YaRN mscale norm mismatch: expected={}, got={norm_yarn}",
+            norm_orig * expected_mscale * expected_mscale
+        );
+
+        let mut linear_rot = orig_yarn;
+        apply_rope_scaled_inplace(&mut linear_rot, 2, 4, 4, 25, 10_000.0, 4.0, RopeStyle::NeoX)
+            .unwrap();
+        assert_ne!(yarn_rot, linear_rot);
     }
 
     #[test]
@@ -1278,6 +1395,47 @@ mod tests {
             assert!(
                 (a - b).abs() < 5e-3,
                 "Engine/CUDA FlashAttention F16 mismatch: expected={a}, got={b}"
+            );
+        }
+
+        // 5. Verify custom `{arch}.attention.scale` override (e.g., Gemma-2 27B scalar).
+        let custom_scale = 0.08838835f32;
+        let mut expected_custom = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let kv_h = h / (n_heads / n_kv_heads);
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut scores = vec![0.0f32; seq_len];
+            for t in 0..seq_len {
+                let kh = &all_k[t][kv_h * hd..(kv_h + 1) * hd];
+                scores[t] = dot_f32(qh, kh) * custom_scale;
+            }
+            softmax_inplace(&mut scores);
+            let out_h = &mut expected_custom[h * hd..(h + 1) * hd];
+            for t in 0..seq_len {
+                let vh = &all_v[t][kv_h * hd..(kv_h + 1) * hd];
+                for d in 0..hd {
+                    out_h[d] += scores[t] * vh[d];
+                }
+            }
+        }
+        let mut out_custom = vec![0.0f32; n_heads * hd];
+        engine
+            .flash_attention_gqa_with_scale(
+                &kv,
+                0,
+                pos,
+                &q,
+                n_heads,
+                None,
+                None,
+                Some(custom_scale),
+                &mut out_custom,
+            )
+            .unwrap();
+        for (a, b) in expected_custom.iter().zip(out_custom.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "Custom attn_scale FlashAttention mismatch: expected={a}, got={b}"
             );
         }
     }

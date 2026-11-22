@@ -72,6 +72,24 @@ fn main() {
             .ok()
             .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
 
+    // Pre-warm TapirusDB hybrid BM25/Vector indices asynchronously at startup so the user's
+    // very first RAG or Memory query runs instantaneously without cold-load latency.
+    if rag_backend.is_some() || memory_backend.is_some() {
+        let warm_rag = rag_backend.clone();
+        let warm_mem = memory_backend.clone();
+        thread::spawn(move || {
+            if let Some(ref mem) = warm_mem {
+                let _ = mem.recall("warmup", 1);
+            }
+            if let Some(ref rag) = warm_rag
+                && let Ok(projects) = rag.list_projects()
+                && let Some(first) = projects.first()
+            {
+                let _ = rag.query_project(&first.id, "warmup", 1, None);
+            }
+        });
+    }
+
     let server_handle = thread::spawn(move || {
         let _ = serve_on_listener_optional_with_backends(
             listener,

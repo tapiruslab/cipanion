@@ -22,8 +22,24 @@ pub struct ModelArchMeta {
     pub rope_freq_base_local: Option<f32>,
     /// Sliding window global-attention layer stride (`{arch}.attention.sliding_window_pattern`, default 6 for Gemma 3).
     pub sliding_window_pattern: Option<u32>,
+    /// Sliding window span (`{arch}.attention.sliding_window`) for local-attention layers.
+    pub sliding_window: Option<u32>,
     pub rope_dimension_count: Option<u32>,
     pub rope_freq_scale: Option<f32>,
+    /// RoPE scaling strategy (`{arch}.rope.scaling.type`, e.g., `"linear"`, `"yarn"`).
+    pub rope_scaling_type: Option<String>,
+    /// Original training context length for YaRN (`{arch}.rope.scaling.original_context_length`).
+    pub rope_orig_ctx_len: Option<u32>,
+    /// YaRN extrapolation mix factor (`{arch}.rope.scaling.ext_factor`, default 1.0 for YaRN).
+    pub rope_yarn_ext_factor: Option<f32>,
+    /// YaRN attention magnitude scale (`{arch}.rope.scaling.attn_factor`, default 1.0).
+    pub rope_yarn_attn_factor: Option<f32>,
+    /// YaRN high-frequency beta parameter (`{arch}.rope.scaling.beta_fast`, default 32.0).
+    pub rope_yarn_beta_fast: Option<f32>,
+    /// YaRN low-frequency beta parameter (`{arch}.rope.scaling.beta_slow`, default 1.0).
+    pub rope_yarn_beta_slow: Option<f32>,
+    /// Custom query attention scale override (`{arch}.attention.scale`, e.g., Gemma-2 27B).
+    pub attn_scale: Option<f32>,
     pub rms_norm_eps: Option<f32>,
     pub attn_logit_softcapping: Option<f32>,
     pub final_logit_softcapping: Option<f32>,
@@ -55,8 +71,16 @@ impl ModelArchMeta {
             rope_freq_base: gguf.get_f32(&key("rope.freq_base")),
             rope_freq_base_local: gguf.get_f32(&key("rope.local_freq_base")),
             sliding_window_pattern: gguf.get_u32(&key("attention.sliding_window_pattern")),
+            sliding_window: gguf.get_u32(&key("attention.sliding_window")),
             rope_dimension_count: gguf.get_u32(&key("rope.dimension_count")),
             rope_freq_scale,
+            rope_scaling_type: gguf.get_str(&key("rope.scaling.type")).map(str::to_owned),
+            rope_orig_ctx_len: gguf.get_u32(&key("rope.scaling.original_context_length")),
+            rope_yarn_ext_factor: gguf.get_f32(&key("rope.scaling.ext_factor")),
+            rope_yarn_attn_factor: gguf.get_f32(&key("rope.scaling.attn_factor")),
+            rope_yarn_beta_fast: gguf.get_f32(&key("rope.scaling.beta_fast")),
+            rope_yarn_beta_slow: gguf.get_f32(&key("rope.scaling.beta_slow")),
+            attn_scale: gguf.get_f32(&key("attention.scale")),
             rms_norm_eps: gguf.get_f32(&key("attention.layer_norm_rms_epsilon")),
             attn_logit_softcapping: gguf.get_f32(&key("attention.logit_softcapping")),
             final_logit_softcapping: gguf.get_f32(&key("final_logit_softcapping")),
@@ -68,6 +92,23 @@ impl ModelArchMeta {
     #[inline]
     pub fn is_moe(&self) -> bool {
         self.expert_count.is_some_and(|n| n > 1)
+    }
+
+    /// Returns explicit `{arch}.attention.scale` when valid, or `1.0 / sqrt(head_dim)`.
+    #[inline]
+    pub fn effective_attn_scale(&self, head_dim: usize) -> f32 {
+        match self.attn_scale {
+            Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0 / (head_dim.max(1) as f32).sqrt(),
+        }
+    }
+
+    /// Returns `true` when `{arch}.rope.scaling.type` selects YaRN NTK-by-parts scaling.
+    #[inline]
+    pub fn has_yarn_rope(&self) -> bool {
+        self.rope_scaling_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("yarn"))
     }
 
     /// Returns the effective attention `head_dim`, honoring explicit `{arch}.attention.key_length`
@@ -121,6 +162,29 @@ impl ModelArchMeta {
             global_base
         }
     }
+
+    /// Returns the causal attention sliding window for `layer_idx` (`None` = full global attention).
+    ///
+    /// - `gemma3`: every `sliding_window_pattern`-th layer (1-based, default 6: layers 5, 11, 17, …)
+    ///   uses full global attention; all other layers attend within `sliding_window`.
+    /// - `gemma2`: alternating local (even) / global (odd) layers.
+    #[inline]
+    pub fn layer_sliding_window(&self, layer_idx: u32) -> Option<usize> {
+        let sw = self.sliding_window.filter(|&w| w > 0)? as usize;
+        if self.architecture == "gemma3" {
+            let pattern = self.sliding_window_pattern.unwrap_or(6).max(1);
+            let is_global = (layer_idx + 1) % pattern == 0;
+            if is_global { None } else { Some(sw) }
+        } else if self.architecture == "gemma2" {
+            if layer_idx % 2 == 0 {
+                Some(sw)
+            } else {
+                None
+            }
+        } else {
+            Some(sw)
+        }
+    }
 }
 
 /// Semantic role of a tensor within a Transformer block (`blk.{i}.*`).
@@ -169,8 +233,8 @@ impl LayerTensorRole {
             "attn_q_norm" => Self::AttnQNorm,
             "attn_k_norm" => Self::AttnKNorm,
             "attn_output" => Self::AttnOutput,
-            "attn_post_norm" => Self::AttnPostNorm,
-            "ffn_norm" | "post_attention_norm" => Self::FfnNorm,
+            "attn_post_norm" | "post_attention_norm" => Self::AttnPostNorm,
+            "ffn_norm" => Self::FfnNorm,
             "ffn_post_norm" | "post_ffw_norm" => Self::FfnPostNorm,
             "ffn_gate" => Self::FfnGate,
             "ffn_up" => Self::FfnUp,

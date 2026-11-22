@@ -7,6 +7,11 @@ use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::float16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::iq_quants::{
+    dequantize_iq1_m, dequantize_iq1_s, dequantize_iq2_s, dequantize_iq2_xs, dequantize_iq2_xxs,
+    dequantize_iq3_s, dequantize_iq3_xxs, dequantize_tq1_0, dequantize_tq2_0, dot_iq1_m,
+    dot_iq1_s, dot_iq2_s, dot_iq2_xs, dot_iq2_xxs, dot_iq3_s, dot_iq3_xxs, dot_tq1_0, dot_tq2_0,
+};
 
 /// Returns `true` if `ty` is currently supported by Cipanion's dequantization & dot-product kernels.
 #[inline]
@@ -32,8 +37,17 @@ pub const fn is_supported_quant(ty: GgmlType) -> bool {
             | GgmlType::Q5_K
             | GgmlType::Q6_K
             | GgmlType::Q8_K
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ1_S
             | GgmlType::IQ4_NL
+            | GgmlType::IQ3_S
+            | GgmlType::IQ2_S
             | GgmlType::IQ4_XS
+            | GgmlType::IQ1_M
+            | GgmlType::TQ1_0
+            | GgmlType::TQ2_0
             | GgmlType::MXFP4
     )
 }
@@ -115,8 +129,17 @@ pub fn dequantize_row(src: &[u8], ty: GgmlType, dst: &mut [f32]) -> Result<()> {
         GgmlType::Q5_K => dequantize_q5_k(src, dst),
         GgmlType::Q6_K => dequantize_q6_k(src, dst),
         GgmlType::Q8_K => dequantize_q8_K(src, dst),
+        GgmlType::IQ2_XXS => dequantize_iq2_xxs(src, dst),
+        GgmlType::IQ2_XS => dequantize_iq2_xs(src, dst),
+        GgmlType::IQ3_XXS => dequantize_iq3_xxs(src, dst),
+        GgmlType::IQ1_S => dequantize_iq1_s(src, dst),
         GgmlType::IQ4_NL => dequantize_iq4_nl(src, dst),
+        GgmlType::IQ3_S => dequantize_iq3_s(src, dst),
+        GgmlType::IQ2_S => dequantize_iq2_s(src, dst),
         GgmlType::IQ4_XS => dequantize_iq4_xs(src, dst),
+        GgmlType::IQ1_M => dequantize_iq1_m(src, dst),
+        GgmlType::TQ1_0 => dequantize_tq1_0(src, dst),
+        GgmlType::TQ2_0 => dequantize_tq2_0(src, dst),
         GgmlType::MXFP4 => dequantize_mxfp4(src, dst),
         other => return Err(ComputeError::UnsupportedQuantType(other)),
     }
@@ -160,8 +183,17 @@ pub(crate) fn vec_dot_row_unchecked(row_bytes: &[u8], ty: GgmlType, x: &[f32]) -
         GgmlType::Q5_K => dot_q5_k(row_bytes, x),
         GgmlType::Q6_K => dot_q6_k(row_bytes, x),
         GgmlType::Q8_K => dot_q8_k(row_bytes, x),
+        GgmlType::IQ2_XXS => dot_iq2_xxs(row_bytes, x),
+        GgmlType::IQ2_XS => dot_iq2_xs(row_bytes, x),
+        GgmlType::IQ3_XXS => dot_iq3_xxs(row_bytes, x),
+        GgmlType::IQ1_S => dot_iq1_s(row_bytes, x),
         GgmlType::IQ4_NL => dot_iq4_nl(row_bytes, x),
+        GgmlType::IQ3_S => dot_iq3_s(row_bytes, x),
+        GgmlType::IQ2_S => dot_iq2_s(row_bytes, x),
         GgmlType::IQ4_XS => dot_iq4_xs(row_bytes, x),
+        GgmlType::IQ1_M => dot_iq1_m(row_bytes, x),
+        GgmlType::TQ1_0 => dot_tq1_0(row_bytes, x),
+        GgmlType::TQ2_0 => dot_tq2_0(row_bytes, x),
         GgmlType::MXFP4 => dot_mxfp4(row_bytes, x),
         _ => 0.0,
     }

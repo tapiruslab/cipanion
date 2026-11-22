@@ -260,13 +260,26 @@ fn run_accept_loop(
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(config.read_timeout);
                 let shared_clone = Arc::clone(&shared);
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &shared_clone);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Err(err) = handle_connection(&mut stream, &shared_clone) {
+                            eprintln!("[cipanion server] connection error: {err}");
+                        }
+                    }));
+                    if res.is_err() {
+                        shared_clone.generating.store(false, Ordering::Relaxed);
+                        let _ = write_json_response(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            r#"{"error":{"message":"internal request handler recovered from an unexpected panic; runtime cache reset cleanly","type":"server_error"}}"#,
+                        );
+                    }
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -306,22 +319,69 @@ impl ServerShared {
             .unwrap_or(RuntimeProfile::Balanced)
     }
 
+    fn lock_fixed_recover(m: &Mutex<CipanionRuntime>) -> std::sync::MutexGuard<'_, CipanionRuntime> {
+        match m.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let mut g = poisoned.into_inner();
+                g.clear_kv_cache();
+                m.clear_poison();
+                g
+            }
+        }
+    }
+
+    fn lock_optional_recover(
+        m: &Mutex<Option<CipanionRuntime>>,
+    ) -> std::sync::MutexGuard<'_, Option<CipanionRuntime>> {
+        match m.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let mut g = poisoned.into_inner();
+                if let Some(rt) = g.as_mut() {
+                    rt.clear_kv_cache();
+                }
+                m.clear_poison();
+                g
+            }
+        }
+    }
+
     /// Attempts a non-blocking read of the active runtime.
     /// Returns `Err(())` if the lock is currently held by generation, `Ok(None)` if no model is loaded.
     fn try_with_runtime<F, R>(&self, f: F) -> std::result::Result<Option<R>, ()>
     where
         F: FnOnce(&CipanionRuntime) -> R,
     {
+        use std::sync::TryLockError;
         match &self.slot {
-            RuntimeSlot::Fixed(m) => m.try_lock().map(|g| Some(f(&g))).map_err(|_| ()),
-            RuntimeSlot::Optional(m) => m
-                .try_lock()
-                .map(|g| g.as_ref().map(f))
-                .map_err(|_| ()),
+            RuntimeSlot::Fixed(m) => match m.try_lock() {
+                Ok(g) => Ok(Some(f(&g))),
+                Err(TryLockError::Poisoned(p)) => {
+                    let mut g = p.into_inner();
+                    g.clear_kv_cache();
+                    m.clear_poison();
+                    Ok(Some(f(&g)))
+                }
+                Err(TryLockError::WouldBlock) => Err(()),
+            },
+            RuntimeSlot::Optional(m) => match m.try_lock() {
+                Ok(g) => Ok(g.as_ref().map(f)),
+                Err(TryLockError::Poisoned(p)) => {
+                    let mut g = p.into_inner();
+                    if let Some(rt) = g.as_mut() {
+                        rt.clear_kv_cache();
+                    }
+                    m.clear_poison();
+                    Ok(g.as_ref().map(f))
+                }
+                Err(TryLockError::WouldBlock) => Err(()),
+            },
         }
     }
 
-    /// Acquires a blocking mutable lock on the active runtime.
+    /// Acquires a blocking mutable lock on the active runtime, recovering cleanly with a reset
+    /// KV-cache if an earlier request panicked while holding the lock.
     /// Returns `Ok(None)` if in standby mode with no model loaded.
     fn with_runtime_mut<F, R>(&self, f: F) -> Result<Option<R>>
     where
@@ -329,15 +389,11 @@ impl ServerShared {
     {
         match &self.slot {
             RuntimeSlot::Fixed(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_fixed_recover(m);
                 Ok(Some(f(&mut g)))
             }
             RuntimeSlot::Optional(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_optional_recover(m);
                 Ok(g.as_mut().map(f))
             }
         }
@@ -349,15 +405,11 @@ impl ServerShared {
         let fresh_metrics = format_prometheus_metrics(&new_rt, false);
         match &self.slot {
             RuntimeSlot::Fixed(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_fixed_recover(m);
                 *g = new_rt;
             }
             RuntimeSlot::Optional(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_optional_recover(m);
                 *g = Some(new_rt);
             }
         }
@@ -377,9 +429,7 @@ impl ServerShared {
         let prof = self.current_profile();
         let unloaded = match &self.slot {
             RuntimeSlot::Fixed(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_fixed_recover(m);
                 g.clear_kv_cache();
                 if let Ok(mut slot) = self.cached_status_inner.lock() {
                     *slot = format_status_inner(&g);
@@ -387,9 +437,7 @@ impl ServerShared {
                 false
             }
             RuntimeSlot::Optional(m) => {
-                let mut g = m
-                    .lock()
-                    .map_err(|_| RuntimeError::Http("runtime lock poisoned".to_owned()))?;
+                let mut g = Self::lock_optional_recover(m);
                 *g = None;
                 if let Ok(mut slot) = self.cached_status_inner.lock() {
                     *slot = format_standby_status_inner(&self.host_hw, prof);
@@ -453,12 +501,12 @@ fn requires_api_auth(path: &str) -> bool {
         )
 }
 
-fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
-    let req = match read_http_request(&mut stream) {
+fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let req = match read_http_request(stream) {
         Ok(r) => r,
         Err(RuntimeError::Http(msg)) => {
             write_json_response(
-                &mut stream,
+                stream,
                 400,
                 "Bad Request",
                 &format!(
@@ -498,14 +546,14 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             } else {
                 r#"{"error":{"message":"invalid or missing API key (provide Authorization: Bearer or x-api-key)","type":"authentication_error","code":"invalid_api_key"}}"#
             };
-            write_json_response(&mut stream, 401, "Unauthorized", err_body)?;
+            write_json_response(stream, 401, "Unauthorized", err_body)?;
             return Ok(());
         }
     }
 
     match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            write_html_response(&mut stream, 200, "OK", INDEX_HTML)?;
+            write_html_response(stream, 200, "OK", INDEX_HTML)?;
         }
         ("HEAD", "/") => {
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -514,7 +562,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         ("GET", "/health") => {
             write_json_response(
-                &mut stream,
+                stream,
                 200,
                 "OK",
                 r#"{"status":"ok","engine":"cipanion"}"#,
@@ -537,7 +585,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                     .unwrap_or_else(|_| "cipanion_up 1\n".to_owned()),
             };
             write_text_response(
-                &mut stream,
+                stream,
                 200,
                 "OK",
                 "text/plain; version=0.0.4; charset=utf-8",
@@ -573,70 +621,70 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             } else {
                 format!(r#"{{"generating":{is_gen},{inner},"download":{dl_json}}}"#)
             };
-            write_json_response(&mut stream, 200, "OK", &body)?;
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("GET", "/api/models/local") => {
             let live_hw = HardwareProfile::detect();
             let body = format_models_hub_json(&live_hw, &shared.downloader);
-            write_json_response(&mut stream, 200, "OK", &body)?;
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("POST", "/api/models/load") => {
-            handle_model_load(&mut stream, shared, &req.body)?;
+            handle_model_load(stream, shared, &req.body)?;
         }
         ("POST", "/api/models/unload") => {
             let _ = shared.unload_runtime()?;
-            write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"loaded":false}"#)?;
+            write_json_response(stream, 200, "OK", r#"{"ok":true,"loaded":false}"#)?;
         }
         ("POST", "/api/models/offload") => {
-            handle_model_offload(&mut stream, shared, &req.body)?;
+            handle_model_offload(stream, shared, &req.body)?;
         }
         ("POST", "/api/models/download") => {
-            handle_model_download(&mut stream, shared, &req.body)?;
+            handle_model_download(stream, shared, &req.body)?;
         }
         ("POST", "/api/models/download/cancel") => {
-            handle_model_download_cancel(&mut stream, shared)?;
+            handle_model_download_cancel(stream, shared)?;
         }
         ("DELETE", "/api/delete") => {
-            handle_ollama_delete(&mut stream, shared, &req.body)?;
+            handle_ollama_delete(stream, shared, &req.body)?;
         }
         ("GET", "/api/studio/memory") => {
-            handle_studio_memory_list(&mut stream, shared)?;
+            handle_studio_memory_list(stream, shared)?;
         }
         ("POST", "/api/studio/memory") => {
-            handle_studio_memory_add(&mut stream, shared, &req.body)?;
+            handle_studio_memory_add(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/memory/recall") => {
-            handle_studio_memory_recall(&mut stream, shared, &req.body)?;
+            handle_studio_memory_recall(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/memory/delete") => {
-            handle_studio_memory_delete(&mut stream, shared, &req.body)?;
+            handle_studio_memory_delete(stream, shared, &req.body)?;
         }
         ("GET", "/api/studio/projects") => {
-            handle_studio_projects_list(&mut stream, shared)?;
+            handle_studio_projects_list(stream, shared)?;
         }
         ("POST", "/api/studio/projects") => {
-            handle_studio_projects_create(&mut stream, shared, &req.body)?;
+            handle_studio_projects_create(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/projects/update") => {
-            handle_studio_projects_update(&mut stream, shared, &req.body)?;
+            handle_studio_projects_update(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/projects/delete") => {
-            handle_studio_projects_delete(&mut stream, shared, &req.body)?;
+            handle_studio_projects_delete(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/projects/sync") => {
-            handle_studio_projects_sync(&mut stream, shared, &req.body)?;
+            handle_studio_projects_sync(stream, shared, &req.body)?;
         }
         ("GET", "/api/studio/rag/docs") => {
-            handle_studio_rag_docs(&mut stream, shared, &req.path)?;
+            handle_studio_rag_docs(stream, shared, &req.path)?;
         }
         ("POST", "/api/studio/rag/ingest") => {
-            handle_studio_rag_ingest(&mut stream, shared, &req.body)?;
+            handle_studio_rag_ingest(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/rag/delete") => {
-            handle_studio_rag_delete(&mut stream, shared, &req.body)?;
+            handle_studio_rag_delete(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/rag/query") => {
-            handle_studio_rag_query(&mut stream, shared, &req.body)?;
+            handle_studio_rag_query(stream, shared, &req.body)?;
         }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
@@ -650,15 +698,15 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
                     *slot = fresh_metrics;
                 }
             })?;
-            write_json_response(&mut stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
+            write_json_response(stream, 200, "OK", r#"{"ok":true,"cached_tokens":0}"#)?;
         }
         ("GET", "/v1/models") => {
-            handle_openai_models(&mut stream, shared)?;
+            handle_openai_models(stream, shared)?;
         }
         ("POST", "/v1/completions") => {
-            if let Err(err) = handle_completions(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_completions(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(
@@ -669,9 +717,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/v1/chat/completions") => {
-            if let Err(err) = handle_chat_completions(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_chat_completions(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(
@@ -682,9 +730,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/v1/embeddings") => {
-            if let Err(err) = handle_embeddings(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_embeddings(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(
@@ -696,9 +744,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         // Anthropic Messages API (Claude Code & Anthropic SDK plug-and-play)
         ("POST", "/v1/messages") => {
-            if let Err(err) = handle_anthropic_messages(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_anthropic_messages(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(
@@ -709,9 +757,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/v1/messages/count_tokens") => {
-            if let Err(err) = handle_anthropic_count_tokens(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_anthropic_count_tokens(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(
@@ -724,25 +772,25 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         // Ollama Native API (VS Code, OpenCode, Open WebUI, Continue, Cline, n8n, Dify)
         ("GET", "/api/version") => {
             write_json_response(
-                &mut stream,
+                stream,
                 200,
                 "OK",
                 &format!(r#"{{"version":"{}-cipanion"}}"#, env!("CARGO_PKG_VERSION")),
             )?;
         }
         ("GET", "/api/tags") => {
-            handle_ollama_tags(&mut stream, shared)?;
+            handle_ollama_tags(stream, shared)?;
         }
         ("GET", "/api/ps") => {
-            handle_ollama_ps(&mut stream, shared)?;
+            handle_ollama_ps(stream, shared)?;
         }
         ("POST", "/api/show") => {
-            handle_ollama_show(&mut stream, shared, &req.body)?;
+            handle_ollama_show(stream, shared, &req.body)?;
         }
         ("POST", "/api/chat") => {
-            if let Err(err) = handle_ollama_chat(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_ollama_chat(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
@@ -750,9 +798,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/api/generate") => {
-            if let Err(err) = handle_ollama_generate(&mut stream, shared, &req.body) {
+            if let Err(err) = handle_ollama_generate(stream, shared, &req.body) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
@@ -760,9 +808,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/api/embed") => {
-            if let Err(err) = handle_ollama_embed(&mut stream, shared, &req.body, false) {
+            if let Err(err) = handle_ollama_embed(stream, shared, &req.body, false) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
@@ -770,9 +818,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
             }
         }
         ("POST", "/api/embeddings") => {
-            if let Err(err) = handle_ollama_embed(&mut stream, shared, &req.body, true) {
+            if let Err(err) = handle_ollama_embed(stream, shared, &req.body, true) {
                 let _ = write_json_response(
-                    &mut stream,
+                    stream,
                     500,
                     "Internal Server Error",
                     &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
@@ -781,7 +829,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         _ => {
             write_json_response(
-                &mut stream,
+                stream,
                 404,
                 "Not Found",
                 r#"{"error":{"message":"endpoint not found","type":"invalid_request_error"}}"#,
@@ -2584,6 +2632,19 @@ fn handle_model_load(
             &format!(
                 r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
                 json_string(&format!("model file not found: {path_str}"))
+            ),
+        )?;
+        return Ok(());
+    }
+
+    if let Err(e) = crate::session::preflight_validate_gguf(path_str) {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &format!(
+                r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
+                json_string(&e.to_string())
             ),
         )?;
         return Ok(());
@@ -4770,4 +4831,27 @@ fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_slot_recovers_after_panic_poison() {
+        let arc: Arc<Mutex<Option<CipanionRuntime>>> = Arc::new(Mutex::new(None));
+        let clone = Arc::clone(&arc);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("simulated request handler panic");
+        })
+        .join();
+        assert!(arc.lock().is_err(), "mutex must initially be poisoned");
+
+        // `lock_optional_recover` must recover, clear poison, and allow normal subsequent access.
+        {
+            let _recovered = ServerShared::lock_optional_recover(&arc);
+        }
+        assert!(arc.lock().is_ok(), "poison flag must be cleared cleanly");
+    }
 }

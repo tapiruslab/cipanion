@@ -53,6 +53,18 @@ pub struct MultimodalMessage {
     pub images: Vec<String>,
 }
 
+/// Chat prompt template format detected from GGUF tokenizer metadata and special tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatTemplateFormat {
+    Llama3,
+    Phi4,
+    Phi3,
+    DeepSeek,
+    ChatMl,
+    Gemma,
+    Llama2Inst,
+}
+
 /// Internal sentinel injected into formatted multimodal prompts so the runtime knows the exact
 /// sequence position where each encoded image's visual embeddings belong.
 pub const IMAGE_PLACEHOLDER_SENTINEL: &str = "\u{E000}CIPANION_IMG\u{E001}";
@@ -190,9 +202,12 @@ impl Tokenizer {
                 "</s>"
                     | "<|endoftext|>"
                     | "<|eot_id|>"
+                    | "<|eom_id|>"
+                    | "<|end_of_text|>"
                     | "<|im_end|>"
                     | "<end_of_turn>"
                     | "<|end|>"
+                    | "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
             ) {
                 stop_token_ids.insert(id);
             }
@@ -309,17 +324,30 @@ impl Tokenizer {
     /// Encodes `text` into GGUF token IDs.
     pub fn encode(&self, text: &str, add_bos: Option<bool>) -> Vec<u32> {
         let mut out = Vec::new();
+        let segments = if text.is_empty() {
+            Vec::new()
+        } else {
+            self.split_special_tokens(text)
+        };
         let should_add_bos = add_bos.unwrap_or(self.add_bos_token);
         if should_add_bos
             && let Some(bos) = self.bos_token_id
         {
-            out.push(bos);
+            let already_has_bos = matches!(
+                segments.first(),
+                Some(TextSegment::Special(id)) if *id == bos
+            ) || self
+                .vocab
+                .get(bos as usize)
+                .is_some_and(|bos_str| !bos_str.is_empty() && text.starts_with(bos_str.as_str()));
+            if !already_has_bos {
+                out.push(bos);
+            }
         }
         if text.is_empty() {
             return out;
         }
 
-        let segments = self.split_special_tokens(text);
         let mut is_first_normal = true;
         for seg in segments {
             match seg {
@@ -382,111 +410,224 @@ impl Tokenizer {
         out
     }
 
+    fn detect_chat_format(&self, arch: &str) -> ChatTemplateFormat {
+        let hint = self.chat_template.as_deref().unwrap_or("");
+        if hint.contains("<|start_header_id|>")
+            || self.token_to_id.contains_key("<|start_header_id|>")
+        {
+            return ChatTemplateFormat::Llama3;
+        }
+        if hint.contains("<|im_sep|>") || self.token_to_id.contains_key("<|im_sep|>") {
+            return ChatTemplateFormat::Phi4;
+        }
+        let has_chatml_tokens =
+            hint.contains("<|im_start|>") || self.token_to_id.contains_key("<|im_start|>");
+        if (hint.contains("<|user|>") && hint.contains("<|end|>"))
+            || (self.token_to_id.contains_key("<|user|>")
+                && self.token_to_id.contains_key("<|end|>"))
+            || (arch.eq_ignore_ascii_case("phi3") && !has_chatml_tokens)
+        {
+            return ChatTemplateFormat::Phi3;
+        }
+        if hint.contains("<\u{ff5c}User\u{ff5c}>")
+            || hint.contains("<\u{ff5c}Assistant\u{ff5c}>")
+            || self.token_to_id.contains_key("<\u{ff5c}User\u{ff5c}>")
+            || (arch.starts_with("deepseek") && !has_chatml_tokens)
+        {
+            return ChatTemplateFormat::DeepSeek;
+        }
+        if has_chatml_tokens
+            || arch.starts_with("qwen")
+            || arch.starts_with("yi")
+            || arch.starts_with("internlm2")
+        {
+            return ChatTemplateFormat::ChatMl;
+        }
+        if hint.contains("<start_of_turn>")
+            || self.token_to_id.contains_key("<start_of_turn>")
+            || arch.starts_with("gemma")
+        {
+            return ChatTemplateFormat::Gemma;
+        }
+        ChatTemplateFormat::Llama2Inst
+    }
+
     /// Formats OpenAI-style chat messages into a model-appropriate prompt string.
     pub fn format_chat_prompt(&self, arch: &str, messages: &[ChatMessage]) -> String {
-        let template_hint = self.chat_template.as_deref().unwrap_or("");
-        let has_llama3 = template_hint.contains("<|start_header_id|>")
-            || self.token_to_id.contains_key("<|start_header_id|>");
-        let has_chatml = template_hint.contains("<|im_start|>")
-            || self.token_to_id.contains_key("<|im_start|>")
-            || arch.starts_with("qwen");
-        let has_gemma = template_hint.contains("<start_of_turn>")
-            || self.token_to_id.contains_key("<start_of_turn>")
-            || arch.starts_with("gemma");
-
         let mut prompt = String::new();
-        if has_llama3 {
-            for msg in messages {
-                let role = match msg.role {
-                    ChatRole::System => "system",
-                    ChatRole::User => "user",
-                    ChatRole::Assistant => "assistant",
-                };
-                prompt.push_str("<|start_header_id|>");
-                prompt.push_str(role);
-                prompt.push_str("<|end_header_id|>\n\n");
-                prompt.push_str(&msg.content);
-                prompt.push_str("<|eot_id|>");
-            }
-            prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-        } else if has_chatml {
-            if !messages.iter().any(|m| m.role == ChatRole::System) {
-                prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
-            }
-            let is_qwen3 = arch.eq_ignore_ascii_case("qwen3");
-            let mut prev_user_no_think = false;
-            for msg in messages {
-                let role = match msg.role {
-                    ChatRole::System => "system",
-                    ChatRole::User => "user",
-                    ChatRole::Assistant => "assistant",
-                };
-                prompt.push_str("<|im_start|>");
-                prompt.push_str(role);
-                prompt.push('\n');
-                if is_qwen3
-                    && msg.role == ChatRole::Assistant
-                    && prev_user_no_think
-                    && !msg.content.trim_start().starts_with("<think>")
-                {
-                    prompt.push_str("<think>\n\n</think>\n\n");
+        match self.detect_chat_format(arch) {
+            ChatTemplateFormat::Llama3 => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|start_header_id|>");
+                    prompt.push_str(role);
+                    prompt.push_str("<|end_header_id|>\n\n");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|eot_id|>");
                 }
-                if is_qwen3 && msg.role == ChatRole::User {
-                    let has_no_think = msg.content.contains("/no_think");
-                    prev_user_no_think = has_no_think;
-                    if has_no_think {
-                        prompt.push_str(msg.content.replace("/no_think", "").trim_end());
+                prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+            ChatTemplateFormat::Phi4 => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|im_start|>");
+                    prompt.push_str(role);
+                    prompt.push_str("<|im_sep|>");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|im_end|>");
+                }
+                prompt.push_str("<|im_start|>assistant<|im_sep|>");
+            }
+            ChatTemplateFormat::Phi3 => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|");
+                    prompt.push_str(role);
+                    prompt.push_str("|>\n");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|end|>\n");
+                }
+                prompt.push_str("<|assistant|>\n");
+            }
+            ChatTemplateFormat::DeepSeek => {
+                let mut first_sys = true;
+                for msg in messages {
+                    match msg.role {
+                        ChatRole::System => {
+                            if !first_sys {
+                                prompt.push_str("\n\n");
+                            }
+                            prompt.push_str(&msg.content);
+                            first_sys = false;
+                        }
+                        ChatRole::User => {
+                            prompt.push_str("<\u{ff5c}User\u{ff5c}>");
+                            prompt.push_str(&msg.content);
+                        }
+                        ChatRole::Assistant => {
+                            prompt.push_str("<\u{ff5c}Assistant\u{ff5c}>");
+                            prompt.push_str(&msg.content);
+                            prompt.push_str("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>");
+                        }
+                    }
+                }
+                prompt.push_str("<\u{ff5c}Assistant\u{ff5c}>");
+            }
+            ChatTemplateFormat::ChatMl => {
+                if !messages.iter().any(|m| m.role == ChatRole::System) {
+                    prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
+                }
+                let is_qwen3 = arch.eq_ignore_ascii_case("qwen3");
+                let mut prev_user_no_think = false;
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|im_start|>");
+                    prompt.push_str(role);
+                    prompt.push('\n');
+                    if is_qwen3
+                        && msg.role == ChatRole::Assistant
+                        && prev_user_no_think
+                        && !msg.content.trim_start().starts_with("<think>")
+                    {
+                        prompt.push_str("<think>\n\n</think>\n\n");
+                    }
+                    if is_qwen3 && msg.role == ChatRole::User {
+                        let has_no_think = msg.content.contains("/no_think");
+                        prev_user_no_think = has_no_think;
+                        if has_no_think {
+                            prompt.push_str(msg.content.replace("/no_think", "").trim_end());
+                        } else {
+                            prompt.push_str(&msg.content);
+                        }
                     } else {
                         prompt.push_str(&msg.content);
                     }
-                } else {
-                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|im_end|>\n");
                 }
-                prompt.push_str("<|im_end|>\n");
+                prompt.push_str("<|im_start|>assistant\n");
+                if is_qwen3 && prev_user_no_think {
+                    prompt.push_str("<think>\n\n</think>\n\n");
+                }
             }
-            prompt.push_str("<|im_start|>assistant\n");
-            if is_qwen3 && prev_user_no_think {
-                prompt.push_str("<think>\n\n</think>\n\n");
-            }
-        } else if has_gemma {
-            for msg in messages {
-                let role = match msg.role {
-                    ChatRole::System | ChatRole::User => "user",
-                    ChatRole::Assistant => "model",
-                };
-                prompt.push_str("<start_of_turn>");
-                prompt.push_str(role);
-                prompt.push('\n');
-                prompt.push_str(&msg.content);
-                prompt.push_str("<end_of_turn>\n");
-            }
-            prompt.push_str("<start_of_turn>model\n");
-        } else {
-            // Classic Llama-2 / Mistral `[INST]` style fallback.
-            let mut system_buf = String::new();
-            for msg in messages {
-                match msg.role {
-                    ChatRole::System => {
-                        if !system_buf.is_empty() {
-                            system_buf.push('\n');
-                        }
-                        system_buf.push_str(&msg.content);
+            ChatTemplateFormat::Gemma => {
+                let mut system_parts: Vec<&str> = Vec::new();
+                let mut rest_start = 0usize;
+                while rest_start < messages.len() && messages[rest_start].role == ChatRole::System {
+                    let s = messages[rest_start].content.trim();
+                    if !s.is_empty() {
+                        system_parts.push(s);
                     }
-                    ChatRole::User => {
-                        prompt.push_str("[INST] ");
-                        if !system_buf.is_empty() {
-                            prompt.push_str("<<SYS>>\n");
-                            prompt.push_str(&system_buf);
-                            prompt.push_str("\n<</SYS>>\n\n");
-                            system_buf.clear();
+                    rest_start += 1;
+                }
+                let mut pending_system = system_parts.join("\n\n");
+                let loop_msgs = &messages[rest_start..];
+                if loop_msgs.is_empty() && !pending_system.is_empty() {
+                    prompt.push_str("<start_of_turn>user\n");
+                    prompt.push_str(&pending_system);
+                    prompt.push_str("<end_of_turn>\n");
+                } else {
+                    for (idx, msg) in loop_msgs.iter().enumerate() {
+                        let role = match msg.role {
+                            ChatRole::System | ChatRole::User => "user",
+                            ChatRole::Assistant => "model",
+                        };
+                        prompt.push_str("<start_of_turn>");
+                        prompt.push_str(role);
+                        prompt.push('\n');
+                        if idx == 0 && !pending_system.is_empty() {
+                            prompt.push_str(&pending_system);
+                            prompt.push_str("\n\n");
+                            pending_system.clear();
                         }
                         prompt.push_str(&msg.content);
-                        prompt.push_str(" [/INST]");
+                        prompt.push_str("<end_of_turn>\n");
                     }
-                    ChatRole::Assistant => {
-                        prompt.push(' ');
-                        prompt.push_str(&msg.content);
-                        prompt.push_str(" </s>");
+                }
+                prompt.push_str("<start_of_turn>model\n");
+            }
+            ChatTemplateFormat::Llama2Inst => {
+                // Classic Llama-2 / Mistral `[INST]` style fallback.
+                let mut system_buf = String::new();
+                for msg in messages {
+                    match msg.role {
+                        ChatRole::System => {
+                            if !system_buf.is_empty() {
+                                system_buf.push('\n');
+                            }
+                            system_buf.push_str(&msg.content);
+                        }
+                        ChatRole::User => {
+                            prompt.push_str("[INST] ");
+                            if !system_buf.is_empty() {
+                                prompt.push_str("<<SYS>>\n");
+                                prompt.push_str(&system_buf);
+                                prompt.push_str("\n<</SYS>>\n\n");
+                                system_buf.clear();
+                            }
+                            prompt.push_str(&msg.content);
+                            prompt.push_str(" [/INST]");
+                        }
+                        ChatRole::Assistant => {
+                            prompt.push(' ');
+                            prompt.push_str(&msg.content);
+                            prompt.push_str(" </s>");
+                        }
                     }
                 }
             }
@@ -497,32 +638,32 @@ impl Tokenizer {
     /// Formats a single continuation user+assistant turn suffix to branch directly off an active
     /// KV-cached conversation (preserving 100% of prior prefix KV tokens).
     pub fn format_branch_turn(&self, arch: &str, user_msg: &str, disable_thinking: bool) -> String {
-        let template_hint = self.chat_template.as_deref().unwrap_or("");
-        let has_llama3 = template_hint.contains("<|start_header_id|>")
-            || self.token_to_id.contains_key("<|start_header_id|>");
-        let has_chatml = template_hint.contains("<|im_start|>")
-            || self.token_to_id.contains_key("<|im_start|>")
-            || arch.starts_with("qwen");
-        let has_gemma = template_hint.contains("<start_of_turn>")
-            || self.token_to_id.contains_key("<start_of_turn>")
-            || arch.starts_with("gemma");
-
-        if has_llama3 {
-            format!(
+        match self.detect_chat_format(arch) {
+            ChatTemplateFormat::Llama3 => format!(
                 "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-            )
-        } else if has_chatml {
-            let mut s = format!(
-                "<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n"
-            );
-            if disable_thinking && arch.eq_ignore_ascii_case("qwen3") {
-                s.push_str("<think>\n\n</think>\n\n");
+            ),
+            ChatTemplateFormat::Phi4 => format!(
+                "<|im_end|><|im_start|>user<|im_sep|>{user_msg}<|im_end|><|im_start|>assistant<|im_sep|>"
+            ),
+            ChatTemplateFormat::Phi3 => {
+                format!("<|end|>\n<|user|>\n{user_msg}<|end|>\n<|assistant|>\n")
             }
-            s
-        } else if has_gemma {
-            format!("<end_of_turn>\n<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n")
-        } else {
-            format!(" </s>[INST] {user_msg} [/INST]")
+            ChatTemplateFormat::DeepSeek => format!(
+                "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>{user_msg}<\u{ff5c}Assistant\u{ff5c}>"
+            ),
+            ChatTemplateFormat::ChatMl => {
+                let mut s = format!(
+                    "<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n"
+                );
+                if disable_thinking && arch.eq_ignore_ascii_case("qwen3") {
+                    s.push_str("<think>\n\n</think>\n\n");
+                }
+                s
+            }
+            ChatTemplateFormat::Gemma => format!(
+                "<end_of_turn>\n<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n"
+            ),
+            ChatTemplateFormat::Llama2Inst => format!(" </s>[INST] {user_msg} [/INST]"),
         }
     }
 
