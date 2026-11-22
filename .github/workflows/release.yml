@@ -87,12 +87,15 @@ jobs:
           cp LICENSE README.md dist/
           tar -C dist -czf cipanion-${{ matrix.target }}.tar.gz ${{ matrix.bin }} LICENSE README.md
 
-      - name: Package Windows Studio ZIP, CLI archive & Inno Setup installer
+      - name: Package Windows Studio ZIP, CLI archive, MSIX & Inno Setup installer
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
           WINDOWS_SIGNING_CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT_B64 }}
           WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER_ID: ${{ secrets.MS_STORE_PUBLISHER_ID }}
+          MS_STORE_PUBLISHER_DISPLAY: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY }}
         run: |
           $ErrorActionPreference = "Stop"
           $ver = $env:APP_VERSION
@@ -160,6 +163,22 @@ jobs:
             }
           }
 
+          # 4. MSIX Package (Microsoft Store Store-submission ready or LocalDev validation)
+          $hasStoreIds = (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_IDENTITY_NAME)) -and (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_ID))
+          if ($hasStoreIds) {
+            $pubDisp = if ([string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_DISPLAY)) { "Ahmad Faiz (Tapirus Tech Lab)" } else { $env:MS_STORE_PUBLISHER_DISPLAY }
+            & powershell -ExecutionPolicy Bypass -File packaging\windows\msix\build-msix.ps1 `
+              -Mode Store `
+              -Version $ver `
+              -IdentityName $env:MS_STORE_IDENTITY_NAME `
+              -Publisher $env:MS_STORE_PUBLISHER_ID `
+              -PublisherDisplayName $pubDisp
+            if ($LASTEXITCODE -ne 0) { throw "Store MSIX build failed" }
+          } else {
+            & powershell -ExecutionPolicy Bypass -File packaging\windows\msix\build-msix.ps1 -Mode LocalDev -Version $ver
+            if ($LASTEXITCODE -ne 0) { throw "LocalDev MSIX validation build failed" }
+          }
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -170,6 +189,14 @@ jobs:
             cipanion-${{ matrix.target }}.zip
             Cipanion-Studio-*-Windows-x64.zip
             Cipanion-*-setup.exe
+
+      - name: Upload Windows MSIX artifact (Microsoft Store & Local Test)
+        if: matrix.archive == 'zip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cipanion-windows-msix
+          if-no-files-found: ignore
+          path: dist/Cipanion-Studio-*.msix
 
   publish:
     name: Publish GitHub Release

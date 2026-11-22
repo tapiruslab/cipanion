@@ -81,9 +81,10 @@ cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 0.0.0.0 
 ## Multi-Edition Packaging & Installers
 
 - **Windows 1-Click Installer (Inno Setup 6) & Portable Studio Bundle:** [packaging/windows/cipanion.iss](packaging/windows/cipanion.iss), `packaging/windows/Start-Cipanion-Studio.cmd`, `packaging/windows/Start-Cipanion-Eco-LowRAM.cmd`
+- **Microsoft Store (`MSIX`) Packaging Template ($0 SmartScreen-Free Route):** [packaging/windows/msix/build-msix.ps1](packaging/windows/msix/build-msix.ps1) & [packaging/windows/MSIX_AND_SIGNING_GUIDE.md](packaging/windows/MSIX_AND_SIGNING_GUIDE.md)
 - **Windows SmartScreen & Code-Signing Guide:** [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md)
   - Unsigned open-source Windows binaries may trigger Windows SmartScreen (*"Windows protected your PC"*). Verify integrity with `Get-FileHash <archive>.zip -Algorithm SHA256` against `SHA256SUMS.txt`, then click **More info** -> **Run anyway**.
-  - Set repository secrets `WINDOWS_SIGNING_CERT_B64` and `WINDOWS_SIGNING_CERT_PASSWORD` to automatically Authenticode-sign `cipanion.exe`, `cipanion-studio.exe`, and the Inno Setup `-setup.exe` installer in CI.
+  - Set repository secrets `WINDOWS_SIGNING_CERT_B64` and `WINDOWS_SIGNING_CERT_PASSWORD` to automatically Authenticode-sign `cipanion.exe`, `cipanion-studio.exe`, and the Inno Setup `-setup.exe` installer in CI, or `MS_STORE_IDENTITY_NAME` + `MS_STORE_PUBLISHER_ID` to generate a Microsoft Store `.msix`.
 - **Linux & macOS Universal Installer:** `packaging/install.sh` (auto-detects `x86_64`/`aarch64` + SHA-256 verification)
 - **Linux Enterprise / HPC `systemd` Unit:** `packaging/systemd/cipanion.service`
 - **Minimal Container Image (`FROM scratch`):** `Dockerfile` (~5 MiB static musl runtime exposing port `11434` and `/metrics`)

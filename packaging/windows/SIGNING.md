@@ -37,4 +37,6 @@ To verify integrity and run safely:
 
 When neither secret is configured, release workflows complete cleanly without signing and publish verifiable `SHA256SUMS.txt` digests for every artifact.
 
-For modern smart-screen reputation without hardware tokens, consider **Microsoft Azure Trusted Signing** (`TrustedSigning` action) or an OV/EV certificate stored in HSM/KMS and bridged into `.github/workflows/release.yml`.
+For **$0 / free Malaysia-compatible signing & SmartScreen removal**, see [MSIX_AND_SIGNING_GUIDE.md](MSIX_AND_SIGNING_GUIDE.md) covering:
+- **Microsoft Store (`MSIX`):** Free ($0) Individual Developer registration (Malaysia supported) with automatic Microsoft signing via `packaging/windows/msix/build-msix.ps1`.
+- **SignPath Foundation:** Free open-source code signing for `Apache-2.0` executables and `-setup.exe` installers.

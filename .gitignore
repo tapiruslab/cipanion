@@ -1,5 +1,7 @@
 target/
 **/target/
+dist/
+*.msix
 **/*.rs.bk
 *.gguf
 *.bin
