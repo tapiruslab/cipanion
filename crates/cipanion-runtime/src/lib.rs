@@ -35,8 +35,8 @@ pub use server::{
     serve_on_listener_optional_with_memory,
 };
 pub use session::{
-    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig,
-    RuntimeProfile, StopReason,
+    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RagRewriteOutcome,
+    RuntimeConfig, RuntimeProfile, StopReason,
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
@@ -1615,6 +1615,23 @@ mod tests {
         assert!(q_resp.contains("Kota Bharu"), "got: {q_resp}");
         assert!(q_resp.contains("README.md"), "got: {q_resp}");
 
+        // 4b. Unrelated 1-word chitchat with zero lexical overlap skips RAG grounding immediately (`0 ms`).
+        let chat_body = format!(
+            r#"{{"project_id":{},"query":"malas","limit":3}}"#,
+            json_string(&proj_id)
+        );
+        let chat_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/rag/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                chat_body.len(),
+                chat_body
+            ),
+        );
+        assert!(chat_resp.starts_with("HTTP/1.1 200"), "got: {chat_resp}");
+        assert!(chat_resp.contains(r#""skipped_chitchat":true"#), "got: {chat_resp}");
+        assert!(chat_resp.contains(r#""count":0"#), "got: {chat_resp}");
+
         // 5. Manual grounding note ingest + list docs + delete project cleanly.
         let ing_body = format!(
             r##"{{"project_id":{},"filename":"nota_manual.md","content":"# Kod Projek\n\nKod rahsia projek ialah TAPIR-2026."}}"##,
@@ -1640,6 +1657,25 @@ mod tests {
         );
         assert!(docs_resp.contains("nota_manual.md"), "got: {docs_resp}");
         assert!(docs_resp.contains("docs/polisi_cuti.md"), "got: {docs_resp}");
+
+        // 6. Out-of-scope partial-word collision gate: "polisi makan zirafah" hits generic
+        //    word "polisi" in polisi_cuti.md, but "makan" and "zirafah" are absent from the
+        //    corpus so the corpus-grounding gate rejects the noise rather than citing polisi_cuti.md.
+        let oos_body = format!(
+            r#"{{"project_id":{},"query":"polisi makan zirafah","limit":3}}"#,
+            json_string(&proj_id)
+        );
+        let oos_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/rag/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                oos_body.len(),
+                oos_body
+            ),
+        );
+        assert!(oos_resp.starts_with("HTTP/1.1 200"), "got: {oos_resp}");
+        assert!(oos_resp.contains(r#""out_of_scope":true"#), "got: {oos_resp}");
+        assert!(oos_resp.contains(r#""count":0"#), "got: {oos_resp}");
 
         let del_body = format!(r#"{{"id":{}}}"#, json_string(&proj_id));
         let del_resp = http_exchange(

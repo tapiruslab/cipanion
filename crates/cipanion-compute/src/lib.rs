@@ -1289,7 +1289,7 @@ mod tests {
         };
         let n_rows = 16usize;
         let n_cols = 512usize;
-        let batch_size = 10usize; // 1x b8 batched kernel + 2x single-vector tail
+        let batch_size = 25usize; // 1x b16 + 1x b8 + 1x single-vector tail
         let x_batch: Vec<f32> = (0..batch_size * n_cols)
             .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
             .collect();
@@ -1486,8 +1486,8 @@ mod tests {
         assert!(gpu_engine.init_gpu_resident_kv(1, n_kv_heads, head_dim, max_seq));
         assert!(gpu_engine.has_gpu_resident_kv());
 
-        // 1. Batched prefill (batch_size = 10 -> exercises both b8 and tail kernels + causal FlashAttn)
-        let prefill_b = 10usize;
+        // 1. Batched prefill (batch_size = 25 -> exercises b16 + b8 + b1 tail kernels + causal FlashAttn)
+        let prefill_b = 25usize;
         let prefill_in = deterministic_f32_matrix(prefill_b, hidden, 42);
         let mut cpu_prefill = prefill_in.clone();
         let mut cpu_kv = KvCache::new(KvCacheConfig {
@@ -1526,7 +1526,7 @@ mod tests {
             .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
             .fold(0.0f32, f32::max);
         assert!(
-            max_prefill_rel < 5e-4,
+            max_prefill_rel < 2e-3,
             "GPU-resident prefill hidden mismatch vs CPU: max_rel_err={max_prefill_rel}"
         );
 

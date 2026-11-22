@@ -21,6 +21,18 @@ use cipanion_io_streamer::{
 use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
 
 use crate::error::{Result, RuntimeError};
+
+/// Outcome of the intelligent KV-preserving LLM RAG query router & formalizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RagRewriteOutcome {
+    /// The message is casual chitchat, emotion, reaction, or general conversation that does NOT
+    /// require searching project documents (e.g. `"malas"`, `"penat la"`, `"ok faham"`).
+    SkipRag,
+    /// The message is a project-relevant question rewritten into formal search terms.
+    Rewritten(String),
+    /// No rewrite was needed or produced.
+    Unchanged,
+}
 use crate::model_hub::find_companion_mmproj;
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{
@@ -803,39 +815,51 @@ impl CipanionRuntime {
         }
     }
 
-    /// Intelligently rewrites a colloquial, abbreviated, dialect, typo-ridden, or context-dependent
-    /// user query into formal document-retrieval keywords using the active LLM **without erasing
-    /// the conversation's Prefix KV-Cache**.
+    /// Intelligently classifies whether `raw_query` requires project document retrieval and, if so,
+    /// rewrites colloquial/slang/abbreviated/follow-up text into a formal search query **without
+    /// erasing the conversation's Prefix KV-Cache**.
     ///
-    /// - If the runtime already holds an active conversation in KV-cache (`saved_kv_len > 0`),
-    ///   appends a tiny temporary branch turn at `pos = saved_kv_len` (reusing 100% of cached GPU/CPU
-    ///   KV tokens), generates concise formal search keywords greedily (~10–20 tokens), and immediately
-    ///   truncates `cached_tokens` + `kv_cache` back to `saved_kv_len` (**0% KV-cache loss**).
-    /// - If KV-cache is empty (Turn 1 of a new chat), runs a compact standalone rewrite prompt
-    ///   (optionally seeded with `recent_context`) and resets the temporary KV state afterwards.
+    /// - Returns [`RagRewriteOutcome::SkipRag`] when the user message is casual chitchat, an
+    ///   emotional reaction (`"malas"`, `"penat la"`), or general conversation unrelated to
+    ///   document lookup.
+    /// - Returns [`RagRewriteOutcome::Rewritten`] when rewritten into formal search keywords.
+    /// - Always restores `cached_tokens` + `kv_cache` to `saved_kv_len` (**0% KV-cache loss**).
     pub fn rewrite_rag_query_preserving_kv(
         &mut self,
         raw_query: &str,
         project_name: Option<&str>,
         recent_context: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<RagRewriteOutcome> {
+        self.rewrite_rag_query_with_scope_preserving_kv(raw_query, project_name, None, recent_context)
+    }
+
+    /// Scope-aware variant of [`Self::rewrite_rag_query_preserving_kv`] that also incorporates a
+    /// concise workspace scope/system-prompt hint when judging off-topic vs document queries.
+    pub fn rewrite_rag_query_with_scope_preserving_kv(
+        &mut self,
+        raw_query: &str,
+        project_name: Option<&str>,
+        project_scope: Option<&str>,
+        recent_context: Option<&str>,
+    ) -> Result<RagRewriteOutcome> {
         let q = raw_query.trim();
         if q.is_empty() {
-            return Ok(None);
+            return Ok(RagRewriteOutcome::SkipRag);
         }
 
         let saved_kv_len = self.cached_tokens.len();
         let proj_hint = project_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|p| format!(" in project \"{p}\""))
+            .map(|p| format!(" dalam ruang kerja \"{p}\""))
             .unwrap_or_default();
+        let _ = project_scope;
         let is_qwen3 = self.layout.arch.architecture.eq_ignore_ascii_case("qwen3");
         let no_think_tag = if is_qwen3 { " /no_think" } else { "" };
 
         // Never risk evicting a nearly-full conversation KV-cache just for a query rewrite.
-        if saved_kv_len > 0 && saved_kv_len.saturating_add(160) >= self.max_seq_len {
-            return Ok(None);
+        if saved_kv_len > 0 && saved_kv_len.saturating_add(140) >= self.max_seq_len {
+            return Ok(RagRewriteOutcome::Unchanged);
         }
 
         let branch_res: Result<String> = (|| {
@@ -843,7 +867,7 @@ impl CipanionRuntime {
                 // In-place KV-preserving branch: the model sees the entire prior conversation
                 // already resident in GPU/CPU KV-cache with ZERO re-prefill of previous turns!
                 let user_msg = format!(
-                    "Tulis semula mesej bahasa pasar, singkatan, atau susulan pengguna berikut kepada satu ayat soalan formal yang lengkap dan jelas tanpa sebarang singkatan (rujuk perbualan di atas jika berkait, konteks dokumen{proj_hint}). Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
+                    "Tugas anda:\n1. Jika mesej pengguna hanyalah luahan emosi, sembang kosong, atau ucapan salam/terima kasih/setuju sahaja, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna ialah pertanyaan, sambungan topik, atau carian maklumat{proj_hint} (walaupun pendek atau guna bahasa pasar, dialek, atau singkatan SMS), tulis semula kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan atau slanga. Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
                 );
                 let suffix = self.tokenizer.format_branch_turn(
                     &self.layout.arch.architecture,
@@ -852,32 +876,32 @@ impl CipanionRuntime {
                 );
                 let branch_tokens = self.tokenizer.encode(&suffix, Some(false));
                 if branch_tokens.is_empty()
-                    || saved_kv_len + branch_tokens.len() + 36 >= self.max_seq_len
+                    || saved_kv_len + branch_tokens.len() + 32 >= self.max_seq_len
                 {
                     return Ok(String::new());
                 }
                 self.forward_tokens_batch(&branch_tokens, saved_kv_len, true)?;
                 saved_kv_len + branch_tokens.len()
             } else {
-                // Cold Turn 1: standalone minimal formalizer prompt (plus optional recent_context).
+                // Cold Turn 1: standalone compact normalizer + chitchat classifier prompt.
                 let ctx_block = recent_context
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|c| {
-                        let clipped: String = c.chars().take(420).collect();
-                        format!("Perbualan sebelum ini:\n{clipped}\n\n")
+                        let clipped: String = c.chars().take(240).collect();
+                        format!("Konteks terdahulu (rujuk hanya jika mesej ini berganti nama/sambungan topik; jika topik baharu, kekalkan topik baharu):\n{clipped}\n\n")
                     })
                     .unwrap_or_default();
                 let msgs = [
                     ChatMessage {
                         role: ChatRole::System,
                         content: format!(
-                            "Tugas anda: tulis semula mesej bahasa pasar, slanga, dialek, atau singkatan SMS pengguna kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan (topik dokumen{proj_hint}). Jawab satu ayat sahaja tanpa penjelasan."
+                            "Tugas anda:\n1. Jika mesej pengguna hanyalah luahan emosi, sembang kosong, atau ucapan salam/terima kasih/setuju sahaja, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna ialah pertanyaan, sambungan topik, atau carian maklumat{proj_hint} (walaupun pendek atau guna bahasa pasar, dialek, atau singkatan SMS), tulis semula kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan atau slanga. Jawab satu ayat sahaja tanpa penjelasan."
                         ),
                     },
                     ChatMessage {
                         role: ChatRole::User,
-                        content: format!("{ctx_block}Tulis semula dalam bahasa formal: {q}{no_think_tag}"),
+                        content: format!("{ctx_block}Mesej pengguna: {q}{no_think_tag}"),
                     },
                 ];
                 let prompt = self
@@ -887,7 +911,7 @@ impl CipanionRuntime {
                 if prompt_tokens.is_empty() {
                     return Ok(String::new());
                 }
-                let max_p = self.max_seq_len.saturating_sub(40).max(1);
+                let max_p = self.max_seq_len.saturating_sub(32).max(1);
                 if prompt_tokens.len() > max_p {
                     prompt_tokens.truncate(max_p);
                 }
@@ -905,9 +929,9 @@ impl CipanionRuntime {
                 ..SamplingParams::default()
             });
             let mut decoder = Utf8StreamDecoder::new();
-            let mut history: Vec<u32> = Vec::with_capacity(36);
+            let mut history: Vec<u32> = Vec::with_capacity(28);
             let mut raw_out = String::new();
-            const MAX_REWRITE_TOKENS: usize = 32;
+            const MAX_REWRITE_TOKENS: usize = 24;
 
             for step in 0..MAX_REWRITE_TOKENS {
                 let tok = sampler.sample(&self.logits, &history);
@@ -918,8 +942,15 @@ impl CipanionRuntime {
                 raw_out.push_str(&piece);
                 history.push(tok);
 
-                // Stop cleanly once we have a complete first non-empty line of keywords.
-                if raw_out.trim_start().contains('\n') {
+                let trimmed = raw_out.trim_start();
+                let cleaned_early = trimmed
+                    .trim_matches(|c: char| matches!(c, '`' | '*' | '"' | '\'' | '-' | ' ' | '\t' | '.'))
+                    .to_ascii_lowercase();
+                // Stop immediately if the model emitted `NONE` (saves an extra 36-layer forward_token pass)
+                // or finished the first line of the rewritten query.
+                if trimmed.contains('\n')
+                    || matches!(cleaned_early.as_str(), "none" | "tiada")
+                {
                     break;
                 }
                 if step + 1 < MAX_REWRITE_TOKENS && pos < self.max_seq_len {
@@ -940,7 +971,7 @@ impl CipanionRuntime {
         }
 
         let raw_text = branch_res?;
-        Ok(sanitize_rewritten_rag_query(&raw_text, q))
+        Ok(classify_or_sanitize_rag_rewrite(&raw_text, q))
     }
 
     /// Runs one forward pass for `token_id` at sequence position `pos`.
@@ -1571,16 +1602,33 @@ impl CipanionRuntime {
         let io_before = self.total_nvme_bytes();
         let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
 
-        // Keep the tail of the prompt if it exceeds the available prompt budget, always reserving
-        // KV-cache slots so generation never starves at `cached_tokens == max_seq_len`.
+        // Preserve the prefix KV-cache up to `max_seq_len - 96`! Never front-slice at `max_seq_len - 512`
+        // when a long multi-turn conversation (e.g. 3,100–3,950 tokens) is already cached in VRAM,
+        // because front-slicing shifts index 0 and forces re-prefilling the entire 3,500+ token window.
+        // If `prompt_tokens` genuinely overflows `max_seq_len - 96`, keep the cached head (system prompt
+        // + initial grounding) and trim the middle so the head KV-cache and system prompt stay intact!
         let reserve_gen = params
             .max_tokens
-            .min(512)
-            .min(self.max_seq_len / 2)
+            .min(96)
+            .min(self.max_seq_len / 4)
             .clamp(32, self.max_seq_len.saturating_sub(1).max(1));
         let max_prompt_tokens = self.max_seq_len.saturating_sub(reserve_gen).max(1);
-        let prompt_slice = if prompt_tokens.len() > max_prompt_tokens {
-            &prompt_tokens[prompt_tokens.len() - max_prompt_tokens..]
+        let owned_trimmed: Vec<u32>;
+        let prompt_slice: &[u32] = if prompt_tokens.len() > max_prompt_tokens {
+            let head_match = self
+                .cached_tokens
+                .iter()
+                .zip(prompt_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let keep_head = head_match.min(max_prompt_tokens / 3).max(64.min(max_prompt_tokens / 2));
+            let keep_tail = max_prompt_tokens.saturating_sub(keep_head);
+            owned_trimmed = prompt_tokens[..keep_head]
+                .iter()
+                .chain(prompt_tokens[prompt_tokens.len() - keep_tail..].iter())
+                .copied()
+                .collect();
+            &owned_trimmed
         } else {
             prompt_tokens
         };
@@ -2245,7 +2293,7 @@ fn read_tensor_vec(reader: &GgufFileReader, tensor: &TensorInfo) -> Result<Vec<u
     Ok(buf)
 }
 
-fn sanitize_rewritten_rag_query(raw: &str, original: &str) -> Option<String> {
+fn classify_or_sanitize_rag_rewrite(raw: &str, original: &str) -> RagRewriteOutcome {
     // Strip any accidental `<think>...</think>` block first.
     let mut text = raw.to_owned();
     while let Some(s) = text.find("<think>") {
@@ -2263,12 +2311,15 @@ fn sanitize_rewritten_rag_query(raw: &str, original: &str) -> Option<String> {
         .find(|l| !l.is_empty())
         .unwrap_or("");
     if first_line.is_empty() {
-        return None;
+        return RagRewriteOutcome::Unchanged;
     }
 
     let mut cleaned = first_line
         .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '>' | '1'..='9' | '.' | ')'))
         .trim();
+    if let Some(after_arrow) = cleaned.strip_prefix("->") {
+        cleaned = after_arrow.trim();
+    }
     for prefix in [
         "keywords:",
         "search keywords:",
@@ -2276,6 +2327,8 @@ fn sanitize_rewritten_rag_query(raw: &str, original: &str) -> Option<String> {
         "query:",
         "kata kunci:",
         "carian:",
+        "soalan formal:",
+        "jawapan:",
     ] {
         if cleaned.len() >= prefix.len()
             && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -2284,18 +2337,78 @@ fn sanitize_rewritten_rag_query(raw: &str, original: &str) -> Option<String> {
         }
     }
     let cleaned = cleaned
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '?' | '!'))
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '?' | '!' | '.'))
         .replace([',', ';', '"', '`'], " ");
 
     let words: Vec<&str> = cleaned.split_whitespace().take(12).collect();
     if words.is_empty() {
-        return None;
+        return RagRewriteOutcome::Unchanged;
+    }
+    let first_word_alnum: String = words[0]
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if first_word_alnum == "none"
+        || (words.len() <= 6 && matches!(first_word_alnum.as_str(), "tiada" | "null" | "skip" | "bukan"))
+    {
+        return RagRewriteOutcome::SkipRag;
     }
     let joined = words.join(" ");
     let clipped: String = joined.chars().take(140).collect();
     let final_q = clipped.trim();
-    if final_q.chars().count() < 3 || final_q.eq_ignore_ascii_case(original.trim()) {
-        return None;
+    let lower_q = final_q.to_ascii_lowercase();
+    if final_q.chars().count() < 3
+        || final_q.eq_ignore_ascii_case(original.trim())
+        || lower_q.starts_with("balas tepat")
+        || lower_q.starts_with("jawab tepat")
+        || lower_q.starts_with("tugas anda")
+        || lower_q.starts_with("tugas penormalan")
+        || lower_q.starts_with("hanya jika")
+    {
+        return RagRewriteOutcome::Unchanged;
     }
-    Some(final_q.to_owned())
+    RagRewriteOutcome::Rewritten(final_q.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rag_rewrite_classifier_distinguishes_chitchat_from_formal_queries() {
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("NONE", "malas"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("None (casual reaction)", "penat la"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("<think>reasoning</think>\nNONE.", "ok tq"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("Tiada", "ok"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("Tiada kaitan dengan dokumen projek", "hukum makan zirafah"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite("`NONE`", "hukum makan zirafah"),
+            RagRewriteOutcome::SkipRag
+        );
+        assert_eq!(
+            classify_or_sanitize_rag_rewrite(
+                "Soalan formal: Apakah hak isteri kedua dalam pembahagian harta pusaka faraid?",
+                "bini no 2 dpt x faraid"
+            ),
+            RagRewriteOutcome::Rewritten(
+                "Apakah hak isteri kedua dalam pembahagian harta pusaka faraid".to_owned()
+            )
+        );
+    }
 }

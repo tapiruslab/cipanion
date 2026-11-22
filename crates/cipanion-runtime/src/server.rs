@@ -823,12 +823,17 @@ fn ensure_model_loaded_for_request(
             || r.eq_ignore_ascii_case("auto")
     });
 
-    if let (Some((active_id, active_stem)), Some(r)) = (&active_info, req)
-        && (is_generic
+    if let (Some((active_id, active_stem)), Some(r)) = (&active_info, req) {
+        let r_lower = r.to_ascii_lowercase();
+        let active_matches = is_generic
             || active_id.eq_ignore_ascii_case(r)
-            || active_stem.eq_ignore_ascii_case(r))
-    {
-        return Ok(());
+            || active_stem.eq_ignore_ascii_case(r)
+            || (!r_lower.is_empty()
+                && (active_id.to_ascii_lowercase().contains(&r_lower)
+                    || active_stem.to_ascii_lowercase().contains(&r_lower)));
+        if active_matches {
+            return Ok(());
+        }
     }
     if active_info.is_some() && is_generic {
         return Ok(());
@@ -3891,6 +3896,160 @@ fn handle_studio_rag_delete(
     Ok(())
 }
 
+/// Normalizes Latin diacritics/macrons (e.g. `farāid` -> `faraid`) and lowercases text for
+/// uniform corpus matching.
+fn fold_latin_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'ā' | 'Ā' | 'á' | 'Á' | 'à' | 'À' | 'â' | 'Â' | 'ä' | 'Ä' | 'ã' | 'Ã' => 'a',
+            'ē' | 'Ē' | 'é' | 'É' | 'è' | 'È' | 'ê' | 'Ê' | 'ë' | 'Ë' => 'e',
+            'ī' | 'Ī' | 'í' | 'Í' | 'ì' | 'Ì' | 'î' | 'Î' | 'ï' | 'Ï' => 'i',
+            'ō' | 'Ō' | 'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'ö' | 'Ö' | 'õ' | 'Õ' => 'o',
+            'ū' | 'Ū' | 'ú' | 'Ú' | 'ù' | 'Ù' | 'û' | 'Û' | 'ü' | 'Ü' => 'u',
+            '\u{0300}'..='\u{036f}' => continue,
+            other => other,
+        };
+        for lc in mapped.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// Extracts content subject terms (`>= 4` chars, excluding pure grammatical particles and
+/// generic interrogative framing words across Bahasa Melayu and English — zero domain hardcoding).
+fn extract_rag_subject_terms(query: &str) -> Vec<String> {
+    const GRAMMAR_GLUE: &[&str] = &[
+        "apa", "ada", "mana", "bila", "siapa", "mengapa", "kenapa", "bagaimana", "berapa",
+        "macam", "boleh", "dapat", "tidak", "bukan", "jangan", "akan", "telah", "sudah",
+        "sedang", "masih", "lagi", "juga", "sahaja", "hanya", "sangat", "lebih", "kurang",
+        "dalam", "untuk", "dengan", "pada", "oleh", "dari", "daripada", "kepada", "terhadap",
+        "antara", "tentang", "mengenai", "seperti", "sebagai", "adalah", "ialah", "merupakan",
+        "kerana", "sebab", "kalau", "jika", "sekiranya", "supaya", "agar", "atau", "serta",
+        "yang", "sila", "mahu", "hendak", "cara", "bagi", "buat", "tahu", "mengetahui",
+        "what", "when", "where", "which", "whom", "whose", "that", "this", "these", "those",
+        "with", "from", "into", "onto", "about", "around", "does", "have", "has", "had",
+        "been", "will", "would", "could", "should", "shall", "explain", "check", "find",
+    ];
+    let folded = fold_latin_lower(query);
+    let mut terms: Vec<String> = Vec::new();
+    for raw in folded.split(|c: char| !c.is_alphanumeric()) {
+        if raw.chars().count() < 4 {
+            continue;
+        }
+        let stem = raw.strip_suffix("kah").unwrap_or(raw);
+        if GRAMMAR_GLUE.contains(&raw) || GRAMMAR_GLUE.contains(&stem) {
+            continue;
+        }
+        if !terms.iter().any(|t| t == raw) {
+            terms.push(raw.to_owned());
+        }
+    }
+    terms
+}
+
+/// Verifies that retrieved RAG hits genuinely cover the user's subject terms rather than
+/// accidentally colliding on a generic word while the actual entity is absent from the corpus,
+/// and prunes trailing low-signal noise hits.
+///
+/// Returns `true` if grounded hits remain, or `false` if all hits were rejected as out-of-scope.
+fn verify_and_prune_rag_hits(
+    raw_query: &str,
+    rewritten_query: Option<&str>,
+    hits: &mut Vec<RagHit>,
+) -> bool {
+    if hits.is_empty() {
+        return false;
+    }
+    let effective_query = rewritten_query.unwrap_or(raw_query);
+    let subject_terms = extract_rag_subject_terms(effective_query);
+    let raw_terms = extract_rag_subject_terms(raw_query);
+    let check_terms = if subject_terms.is_empty() {
+        &raw_terms
+    } else {
+        &subject_terms
+    };
+    if check_terms.is_empty() {
+        return true;
+    }
+
+    let hays: Vec<String> = hits
+        .iter()
+        .map(|h| fold_latin_lower(&format!("{} {}", h.filename, h.content)))
+        .collect();
+
+    let coverages: Vec<f32> = hays
+        .iter()
+        .map(|hay| {
+            let matched = check_terms
+                .iter()
+                .filter(|t| hay.contains(t.as_str()))
+                .count();
+            matched as f32 / check_terms.len() as f32
+        })
+        .collect();
+
+    let best_cov = coverages.iter().copied().fold(0.0f32, f32::max);
+    let best_lex = hits
+        .iter()
+        .map(|h| h.lexical_score)
+        .fold(0.0f32, f32::max);
+    let best_sem = hits
+        .iter()
+        .map(|h| h.semantic_score)
+        .fold(0.0f32, f32::max);
+
+    // Check distinctive long entities (>= 5 chars) preferentially from raw user query terms when
+    // the raw query has >= 2 terms so boilerplate verbs injected by an LLM rewriter don't mask
+    // real matches, while genuinely missing entities from the user's question ("zirafah") trigger!
+    let anchor_source = if raw_terms.len() >= 2 { &raw_terms } else { check_terms };
+    let has_unmatched_long_subject = anchor_source
+        .iter()
+        .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| hay.contains(t.as_str())));
+
+    let raw_best_cov = if raw_terms.is_empty() {
+        best_cov
+    } else {
+        hays.iter()
+            .map(|hay| {
+                let matched = raw_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                matched as f32 / raw_terms.len() as f32
+            })
+            .fold(0.0f32, f32::max)
+    };
+
+    let raw_missing_long = raw_terms.len() >= 2
+        && raw_terms
+            .iter()
+            .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| hay.contains(t.as_str())));
+
+    if check_terms.len() >= 2
+        && best_sem < 0.48
+        && ((raw_missing_long && raw_best_cov < 0.55)
+            || (has_unmatched_long_subject && best_lex < 18.0 && best_cov <= 0.67)
+            || (!has_unmatched_long_subject && best_lex < 6.0 && best_cov < 0.50))
+    {
+        hits.clear();
+        return false;
+    }
+
+    let has_strong = hits
+        .iter()
+        .zip(coverages.iter())
+        .any(|(h, &cov)| cov >= 0.65 || h.lexical_score >= 14.0 || h.semantic_score >= 0.45);
+    if has_strong && hits.len() > 1 {
+        let mut idx = 0usize;
+        hits.retain(|h| {
+            let cov = coverages[idx];
+            idx += 1;
+            cov >= 0.40 || h.lexical_score >= 8.0 || h.semantic_score >= 0.40
+        });
+    }
+
+    !hits.is_empty()
+}
+
 fn handle_studio_rag_query(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -3971,7 +4130,22 @@ fn handle_studio_rag_query(
                 .map(|w| w.to_ascii_lowercase())
                 .filter(|w| w.chars().count() >= 2)
                 .collect();
-            let top_coverage = if let Some(top) = hits.first()
+            let has_question_mark = query.contains('?');
+
+            // Stage 1 Fast Corpus Gate (0 ms): if a 1-word non-question utterance (e.g. "malas",
+            // "penat", "ok", "faham", "baik", "entah") has ZERO BM25 lexical overlap with any
+            // document in the project, it is casual chitchat/reaction — skip RAG and skip the
+            // LLM rewriter immediately so the conversation responds in < 1s with 100% KV-cache!
+            if q_terms.len() <= 1 && !has_question_mark && best_lex <= 0.0 {
+                let body = format!(
+                    r#"{{"available":true,"project_id":{},"rewritten_query":null,"skipped_chitchat":true,"out_of_scope":false,"rewrite_ms":0,"count":0,"hits":[]}}"#,
+                    json_string(project_id),
+                );
+                write_json_response(stream, 200, "OK", &body)?;
+                return Ok(());
+            }
+
+            let (top_coverage, has_long_match) = if let Some(top) = hits.first()
                 && !q_terms.is_empty()
             {
                 let hay = format!(
@@ -3980,63 +4154,117 @@ fn handle_studio_rag_query(
                     top.content.to_ascii_lowercase()
                 );
                 let matched = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                matched as f32 / q_terms.len() as f32
+                let long_hit = q_terms
+                    .iter()
+                    .any(|t| t.chars().count() >= 5 && hay.contains(t.as_str()));
+                (matched as f32 / q_terms.len() as f32, long_hit)
             } else {
-                0.0
+                (0.0, false)
             };
-            let is_strong_direct_match =
-                !hits.is_empty() && best_lex >= 12.0 && top_coverage >= 0.65;
+            let is_strong_direct_match = !hits.is_empty()
+                && has_long_match
+                && ((has_question_mark && best_lex >= 14.0 && top_coverage >= 0.65)
+                    || (best_lex >= 22.0 && top_coverage >= 0.75));
             let needs_rewrite = smart_rewrite
                 && !query.trim().is_empty()
                 && !shared.generating.load(Ordering::Relaxed)
                 && !is_strong_direct_match;
 
+            let mut raw_hits_backup = hits.clone();
             let mut rewritten_query: Option<String> = None;
+            let mut skipped_chitchat = false;
+            let mut out_of_scope = false;
             let mut rewrite_ms: u64 = 0;
 
             if needs_rewrite {
-                let proj_name = rag
+                let proj_meta = rag
                     .list_projects()
                     .ok()
-                    .and_then(|list| list.into_iter().find(|p| p.id == project_id))
-                    .map(|p| p.name);
+                    .and_then(|list| list.into_iter().find(|p| p.id == project_id));
+                let proj_name = proj_meta.as_ref().map(|p| p.name.clone());
+                let proj_scope = proj_meta.as_ref().and_then(|p| {
+                    let desc = p.description.trim();
+                    let sys = p.system_prompt.trim();
+                    let combined = match (desc.is_empty(), sys.is_empty()) {
+                        (false, false) => format!("{desc} — {sys}"),
+                        (false, true) => desc.to_owned(),
+                        (true, false) => sys.to_owned(),
+                        (true, true) => String::new(),
+                    };
+                    if combined.is_empty() { None } else { Some(combined) }
+                });
                 let rw_t0 = std::time::Instant::now();
                 let rw_out = shared.with_runtime_mut(|rt| {
-                    rt.rewrite_rag_query_preserving_kv(
+                    rt.rewrite_rag_query_with_scope_preserving_kv(
                         query,
                         proj_name.as_deref(),
+                        proj_scope.as_deref(),
                         recent_context,
                     )
                 });
                 rewrite_ms = rw_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                if let Ok(Some(Ok(Some(rewritten)))) = rw_out {
-                    if let Ok(rw_hits) =
-                        rag.query_project(project_id, &rewritten, limit, doc_ids.as_deref())
-                    {
-                        // Merge rewritten hits + initial hits, preferring strong lexical matches
-                        // and deduplicating by `(doc_id, chunk_index)`.
-                        let mut merged = rw_hits;
-                        for h in hits {
-                            if !merged
-                                .iter()
-                                .any(|m| m.doc_id == h.doc_id && m.chunk_index == h.chunk_index)
-                            {
-                                merged.push(h);
+                match rw_out {
+                    Ok(Some(Ok(crate::session::RagRewriteOutcome::SkipRag))) => {
+                        // LLM classified the utterance as casual chitchat/emotion unrelated to docs!
+                        hits.clear();
+                        raw_hits_backup.clear();
+                        skipped_chitchat = true;
+                    }
+                    Ok(Some(Ok(crate::session::RagRewriteOutcome::Rewritten(rewritten)))) => {
+                        if let Ok(rw_hits) =
+                            rag.query_project(project_id, &rewritten, limit, doc_ids.as_deref())
+                        {
+                            if !rw_hits.is_empty() {
+                                // Prefer rewritten hits first; only backfill from initial hits if strong.
+                                let mut merged = rw_hits;
+                                for h in hits {
+                                    if h.lexical_score >= 12.0
+                                        && !merged.iter().any(|m| {
+                                            m.doc_id == h.doc_id && m.chunk_index == h.chunk_index
+                                        })
+                                    {
+                                        merged.push(h);
+                                    }
+                                }
+                                merged.sort_by(|a, b| {
+                                    let a_lex = a.lexical_score > 0.0;
+                                    let b_lex = b.lexical_score > 0.0;
+                                    b_lex.cmp(&a_lex).then_with(|| {
+                                        b.score
+                                            .partial_cmp(&a.score)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                    })
+                                });
+                                merged.truncate(limit.clamp(1, 20));
+                                hits = merged;
                             }
                         }
-                        merged.sort_by(|a, b| {
-                            let a_lex = a.lexical_score > 0.0;
-                            let b_lex = b.lexical_score > 0.0;
-                            b_lex.cmp(&a_lex).then_with(|| {
-                                b.score
-                                    .partial_cmp(&a.score)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                        });
-                        merged.truncate(limit.clamp(1, 20));
-                        hits = merged;
+                        rewritten_query = Some(rewritten);
                     }
-                    rewritten_query = Some(rewritten);
+                    _ => {
+                        if best_lex <= 0.0 {
+                            hits.retain(|h| h.lexical_score > 0.0);
+                        }
+                    }
+                }
+            }
+
+            // Corpus-Grounded Subject Verification (Zero-Hardcoding Defense-in-Depth):
+            // Prevents generic high-frequency word collisions (e.g. matching only "hukum" or
+            // "makan" across unrelated PDFs when the key entity like "zirafah" is absent) from
+            // injecting bogus passages and causing false [1], [2] citations.
+            if !hits.is_empty()
+                && !verify_and_prune_rag_hits(query, rewritten_query.as_deref(), &mut hits)
+            {
+                // If a rewritten phrasing added unrelated framing words or dropped a domain word,
+                // rescue verified raw corpus hits ONLY when raw query has strong BM25 evidence (`>= 8.0`).
+                if rewritten_query.is_some()
+                    && best_lex >= 7.0
+                    && verify_and_prune_rag_hits(query, None, &mut raw_hits_backup)
+                {
+                    hits = raw_hits_backup;
+                } else {
+                    out_of_scope = true;
                 }
             }
 
@@ -4045,7 +4273,7 @@ fn handle_studio_rag_query(
                 None => "null".to_owned(),
             };
             let body = format!(
-                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
+                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"skipped_chitchat":{skipped_chitchat},"out_of_scope":{out_of_scope},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
                 json_string(project_id),
                 hits.len(),
                 format_rag_hits_json(&hits),

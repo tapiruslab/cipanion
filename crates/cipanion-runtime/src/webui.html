@@ -1845,6 +1845,11 @@ body.is-desktop .main{height:100%;min-height:0}
     renderMessages();
 
     const apiMessages = [];
+    // Ensure workspace project metadata (including custom system_prompt) is loaded before
+    // building Turn 1 `sysText` so Turn 1 and Turn 2 never diverge on the system prompt prefix.
+    if (state.activeProjectId && (!projectsState.available || !(projectsState.projects || []).some(p => p.id === state.activeProjectId))) {
+      await fetchStudioProjects();
+    }
     let sysText = (state.params.system || "").trim();
 
     // Studio-only Project Folder custom system prompt & Local Hybrid RAG Grounding
@@ -1872,6 +1877,13 @@ body.is-desktop .main{height:100%;min-height:0}
     let ragSavedNote = "";
     if (proj && state.ragEnabled && text && shouldRunRagQuery(text)) {
       try {
+        // Dynamically scale RAG excerpt budget when KV-cache is already >75% full so new chunks
+        // never push the prompt past the context boundary.
+        const kvCur = Number(statusData?.model?.cached_tokens || 0);
+        const kvMax = Number(statusData?.model?.max_seq_len || 4096);
+        const kvRemain = Math.max(200, kvMax - kvCur);
+        const dynamicMaxRagChars = kvRemain < 900 ? 600 : 1350;
+
         // Provide last 2 turns of concise conversation context so the KV-preserving LLM Query
         // Rewriter can resolve slang, dialects, shortforms, and follow-up pronouns intelligently.
         const recentTurns = priorMsgs.slice(-5, -1).map(m => {
@@ -1895,8 +1907,17 @@ body.is-desktop .main{height:100%;min-height:0}
           const rwQuery = typeof ragData.rewritten_query === "string" && ragData.rewritten_query.trim()
             ? ragData.rewritten_query.trim()
             : "";
-          if (Array.isArray(ragData.hits) && ragData.hits.length) {
-            const MAX_RAG_CHARS = 1350;
+          if (ragData.out_of_scope && (!Array.isArray(ragData.hits) || !ragData.hits.length)) {
+            turnContextBlocks.push(
+              `[Project "${proj.name}" search: 0 matching passages found in uploaded files. Follow the system instructions and do not cite document numbers.]`
+            );
+            ragSavedNote = ragData.skipped_chitchat
+              ? `⚡ Skipped RAG (${ragData.rewrite_ms || 0} ms) — outside "${proj.name}" scope`
+              : `⚡ Off-topic (${ragData.rewrite_ms || 0} ms) — skipped "${proj.name}" excerpts`;
+          } else if (ragData.skipped_chitchat) {
+            ragSavedNote = `⚡ Casual chat detected — skipped RAG grounding`;
+          } else if (Array.isArray(ragData.hits) && ragData.hits.length) {
+            const MAX_RAG_CHARS = dynamicMaxRagChars;
             const keptHits = [];
             const freshHits = [];
             let usedChars = 0;
@@ -1927,7 +1948,7 @@ body.is-desktop .main{height:100%;min-height:0}
                 return `[${i + 1}] Source: ${h.rel_path || h.filename}${sec}\n${h.content}`;
               }).join("\n\n");
               turnContextBlocks.push(
-                `[Grounded excerpts from project "${proj.name}" — cite sources inline like [1], [2]; rely strictly on these excerpts for project facts and state clearly if not found]\n\n` +
+                `[Retrieved excerpts from project "${proj.name}" — ONLY use and cite [1], [2] if an excerpt directly answers the user's exact question. If the excerpts do not cover the question or topic, IGNORE them completely, do NOT cite [1]/[2], and strictly obey the system instructions.]\n\n` +
                 ctxLines
               );
               ragSavedNote = rwQuery
