@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 cipanion-runtime = { path = "../cipanion-runtime" }
 tapirus = { version = "1.2.1", default-features = false, features = ["edition-ai-brain"] }
+lopdf = "0.47"
 tao = "0.30"
 wry = "0.47"
 rfd = "0.15"

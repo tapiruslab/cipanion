@@ -1,0 +1,1608 @@
+//! Pure-Rust, zero-dependency **Project Folder Manager & Local RAG Knowledge Base** subsystem.
+//!
+//! Provides:
+//! - Domain types (`StudioProject`, `StudioDocument`, `RagChunkInput`, `RagHit`, `IngestReport`,
+//!   `FolderSyncReport`) and the [`StudioProjectRagBackend`] trait.
+//! - Standard SHA-256 content hashing (`sha256_hex`) for exact deduplication and incremental
+//!   folder sync.
+//! - Heading- & paragraph-aware semantic text chunking (`chunk_document`) with UTF-8-safe overlap.
+//! - Safe recursive project folder scanner (`scan_folder_grounding_files`) skipping build/VCS
+//!   directories (`.git`, `node_modules`, `target`, etc.) and binary files.
+//! - [`LocalJsonProjectRagStore`]: pure-Rust BM25 + bigram hybrid fallback store persisted in
+//!   `~/.cipanion/studio_projects.json` for zero-dep CLI `cipanion ui` and unit tests (while
+//!   `cipanion-desktop` supplies the embedded TapirusDB `.tapir` SQL + Vector RRF backend).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{Result, RuntimeError};
+use crate::json::{JsonValue, json_string, parse_json};
+
+/// Default chunk size in characters (~220 tokens — crisp RAG precision + fast local prefill).
+pub const DEFAULT_CHUNK_MAX_CHARS: usize = 900;
+/// Default overlap between adjacent chunks in characters (~40 tokens).
+pub const DEFAULT_CHUNK_OVERLAP_CHARS: usize = 150;
+/// Maximum file size scanned during folder sync (10 MiB — allows real PDFs with embedded images).
+pub const MAX_FOLDER_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum number of grounding files scanned in a single project folder sync.
+pub const MAX_FOLDER_SCAN_FILES: usize = 500;
+/// Maximum directory recursion depth when syncing a project folder.
+pub const MAX_FOLDER_SCAN_DEPTH: usize = 10;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// A Studio Project workspace folder grouping custom instructions and grounding files.
+#[derive(Debug, Clone)]
+pub struct StudioProject {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub folder_path: Option<String>,
+    pub doc_count: usize,
+    pub chunk_count: usize,
+    pub total_bytes: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Metadata for a single grounding file or note indexed inside a [`StudioProject`].
+#[derive(Debug, Clone)]
+pub struct StudioDocument {
+    pub id: String,
+    pub project_id: String,
+    pub filename: String,
+    pub rel_path: String,
+    pub source_path: Option<String>,
+    pub size_bytes: u64,
+    pub content_hash: String,
+    pub chunk_count: usize,
+    pub char_count: usize,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// A semantic chunk produced from a grounding document.
+#[derive(Debug, Clone)]
+pub struct RagChunkInput {
+    pub index: usize,
+    pub section_title: String,
+    pub text: String,
+}
+
+/// A retrieved grounding passage with citation metadata and hybrid relevance scores.
+#[derive(Debug, Clone)]
+pub struct RagHit {
+    pub doc_id: String,
+    pub project_id: String,
+    pub filename: String,
+    pub rel_path: String,
+    pub section_title: String,
+    pub chunk_index: usize,
+    pub content: String,
+    pub score: f32,
+    pub lexical_score: f32,
+    pub semantic_score: f32,
+}
+
+/// Outcome of ingesting a grounding file or note into a project.
+#[derive(Debug, Clone)]
+pub struct IngestReport {
+    pub document: StudioDocument,
+    pub deduplicated: bool,
+}
+
+/// Outcome of synchronizing a project's linked local folder on disk.
+#[derive(Debug, Clone)]
+pub struct FolderSyncReport {
+    pub project_id: String,
+    pub folder_path: String,
+    pub scanned_files: usize,
+    pub ingested_files: usize,
+    pub skipped_unchanged: usize,
+    pub removed_missing: usize,
+    pub skipped_unsupported: usize,
+    pub errors: Vec<String>,
+}
+
+/// Optional Studio-only Project Folder Manager & Local RAG backend.
+///
+/// Only accessed by Studio UI routes (`/api/studio/projects*`, `/api/studio/rag/*`);
+/// the core OpenAI `/v1/*`, Anthropic `/v1/messages`, and Ollama `/api/*` APIs remain 100% stateless.
+pub trait StudioProjectRagBackend: Send + Sync {
+    fn backend_name(&self) -> &str;
+    fn storage_path(&self) -> &str;
+    fn list_projects(&self) -> Result<Vec<StudioProject>>;
+    fn create_project(
+        &self,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        folder_path: Option<&str>,
+    ) -> Result<StudioProject>;
+    fn update_project(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        folder_path: Option<&str>,
+    ) -> Result<StudioProject>;
+    fn delete_project(&self, id: &str) -> Result<bool>;
+    fn list_documents(&self, project_id: &str) -> Result<Vec<StudioDocument>>;
+    fn ingest_document(
+        &self,
+        project_id: &str,
+        filename: &str,
+        rel_path: &str,
+        source_path: Option<&str>,
+        content: &str,
+    ) -> Result<IngestReport>;
+    fn delete_document(&self, project_id: &str, doc_id: &str) -> Result<bool>;
+    fn sync_project_folder(&self, project_id: &str) -> Result<FolderSyncReport>;
+    fn query_project(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+        doc_ids: Option<&[String]>,
+    ) -> Result<Vec<RagHit>>;
+
+    /// Extracts UTF-8 text from raw PDF bytes (overridden by Desktop `lopdf` extractor for full
+    /// `/FlateDecode` + `/ObjStm` + `/ToUnicode` CMap support).
+    fn extract_pdf_bytes(&self, bytes: &[u8]) -> Result<String> {
+        let text = extract_basic_pdf_text(bytes);
+        if text.trim().is_empty() {
+            return Err(RuntimeError::Http(
+                "PDF uses compressed streams or contains no selectable text; use Cipanion Studio Desktop or upload Markdown/TXT".to_owned(),
+            ));
+        }
+        Ok(text)
+    }
+}
+
+/// Returns current Unix timestamp in seconds.
+pub fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Generates a compact, collision-resistant Studio identifier (`<prefix>_<ts>_<seq>`).
+pub fn generate_studio_id(prefix: &str) -> String {
+    let ts = unix_timestamp_secs();
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{ts:x}_{seq:x}")
+}
+
+/// Standard FIPS 180-4 SHA-256 hex digest (zero external dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for block in msg.chunks_exact(64) {
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+/// Splits a UTF-8 document into overlapping, heading- and paragraph-aware chunks.
+///
+/// Tracks Markdown headings (`#`..`####`) as `section_title` and guarantees every slice falls on
+/// valid UTF-8 character boundaries (preferring paragraph or word breaks).
+pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<RagChunkInput> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let max_c = max_chars.max(200);
+    let overlap_c = overlap_chars.min(max_c / 2);
+
+    // First split into (section_title, paragraph_text) units.
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut current_section = String::new();
+    let mut para = String::new();
+
+    let flush_para = |para: &mut String, section: &str, out: &mut Vec<(String, String)>| {
+        let p = para.trim();
+        if !p.is_empty() {
+            out.push((section.to_owned(), p.to_owned()));
+        }
+        para.clear();
+    };
+
+    for line in trimmed.lines() {
+        let ltrim = line.trim();
+        if let Some(heading) = parse_markdown_heading(ltrim) {
+            flush_para(&mut para, &current_section, &mut blocks);
+            current_section = heading;
+            para.push_str(ltrim);
+            para.push('\n');
+            continue;
+        }
+        if ltrim.is_empty() {
+            flush_para(&mut para, &current_section, &mut blocks);
+        } else {
+            if !para.is_empty() {
+                para.push('\n');
+            }
+            para.push_str(line.trim_end());
+        }
+    }
+    flush_para(&mut para, &current_section, &mut blocks);
+
+    // Split any oversized single paragraph on sentence/word boundaries first.
+    let mut units: Vec<(String, String)> = Vec::new();
+    for (sec, blk) in blocks {
+        if blk.chars().count() <= max_c {
+            units.push((sec, blk));
+        } else {
+            for piece in split_long_block(&blk, max_c, overlap_c) {
+                units.push((sec.clone(), piece));
+            }
+        }
+    }
+
+    // Greedily merge adjacent units up to `max_c`, carrying trailing overlap into the next chunk.
+    let mut chunks: Vec<RagChunkInput> = Vec::new();
+    let mut buf = String::new();
+    let mut buf_section = String::new();
+
+    for (sec, unit) in units {
+        let unit_chars = unit.chars().count();
+        let buf_chars = buf.chars().count();
+        let sep_chars = if buf.is_empty() { 0 } else { 2 };
+
+        if !buf.is_empty() && buf_chars + sep_chars + unit_chars > max_c {
+            let emitted = buf.trim().to_owned();
+            if !emitted.is_empty() {
+                chunks.push(RagChunkInput {
+                    index: chunks.len(),
+                    section_title: buf_section.clone(),
+                    text: emitted.clone(),
+                });
+            }
+            let tail = tail_overlap(&emitted, overlap_c);
+            buf.clear();
+            if !tail.is_empty() && tail.chars().count() + 2 + unit_chars <= max_c {
+                buf.push_str(&tail);
+            }
+            buf_section = sec.clone();
+        } else if buf.is_empty() || (buf_section.is_empty() && !sec.is_empty()) {
+            buf_section = sec.clone();
+        }
+
+        if !buf.is_empty() {
+            buf.push_str("\n\n");
+        }
+        buf.push_str(&unit);
+    }
+
+    let final_text = buf.trim().to_owned();
+    if !final_text.is_empty() {
+        chunks.push(RagChunkInput {
+            index: chunks.len(),
+            section_title: buf_section,
+            text: final_text,
+        });
+    }
+
+    chunks
+}
+
+fn parse_markdown_heading(line: &str) -> Option<String> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=4).contains(&hashes) {
+        return None;
+    }
+    let rest = line.get(hashes..)?.trim();
+    if rest.is_empty() || !line.as_bytes().get(hashes).is_some_and(|&b| b == b' ') {
+        return None;
+    }
+    Some(rest.trim_end_matches('#').trim().chars().take(120).collect())
+}
+
+fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<String> {
+    let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+    let total = char_indices.len();
+    if total <= max_chars {
+        return vec![text.to_owned()];
+    }
+
+    let mut out = Vec::new();
+    let mut start_ci = 0usize;
+    let step_floor = (max_chars / 3).max(1);
+
+    while start_ci < total {
+        let mut end_ci = (start_ci + max_chars).min(total);
+        if end_ci < total {
+            // Walk back up to 25% of the window to find a clean newline, sentence, or space break.
+            let min_break = start_ci + (max_chars * 3) / 4;
+            let mut best = None;
+            for i in (min_break..end_ci).rev() {
+                let ch = char_indices[i].1;
+                if ch == '\n' {
+                    best = Some(i + 1);
+                    break;
+                }
+                if best.is_none() && (ch == '.' || ch == '!' || ch == '?' || ch == ' ') {
+                    best = Some(i + 1);
+                }
+            }
+            if let Some(b) = best {
+                end_ci = b;
+            }
+        }
+        let byte_start = char_indices[start_ci].0;
+        let byte_end = if end_ci < total {
+            char_indices[end_ci].0
+        } else {
+            text.len()
+        };
+        let piece = text[byte_start..byte_end].trim();
+        if !piece.is_empty() {
+            out.push(piece.to_owned());
+        }
+        if end_ci >= total {
+            break;
+        }
+        let next_start = end_ci.saturating_sub(overlap_chars);
+        start_ci = next_start.max(start_ci + step_floor);
+    }
+    out
+}
+
+fn tail_overlap(text: &str, overlap_chars: usize) -> String {
+    if overlap_chars == 0 {
+        return String::new();
+    }
+    let indices: Vec<(usize, char)> = text.char_indices().collect();
+    if indices.len() <= overlap_chars {
+        return text.trim().to_owned();
+    }
+    let mut start_ci = indices.len() - overlap_chars;
+    // Advance to the next word boundary so overlap doesn't start mid-word.
+    while start_ci < indices.len() && !indices[start_ci].1.is_whitespace() {
+        start_ci += 1;
+    }
+    while start_ci < indices.len() && indices[start_ci].1.is_whitespace() {
+        start_ci += 1;
+    }
+    if start_ci >= indices.len() {
+        return String::new();
+    }
+    text[indices[start_ci].0..].trim().to_owned()
+}
+
+/// A grounding file discovered when scanning a linked project folder on disk.
+#[derive(Debug, Clone)]
+pub struct ScannedGroundingFile {
+    pub filename: String,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub content: String,
+}
+
+/// Result of recursively scanning a project folder for supported grounding files.
+#[derive(Debug, Clone, Default)]
+pub struct FolderScanOutcome {
+    pub files: Vec<ScannedGroundingFile>,
+    pub skipped_unsupported: usize,
+    pub errors: Vec<String>,
+}
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".idea",
+    ".vscode",
+    ".vs",
+    ".cipanion",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "coverage",
+];
+
+const SUPPORTED_TEXT_EXTS: &[&str] = &[
+    "md", "markdown", "txt", "rst", "adoc", "org", "csv", "tsv", "json", "jsonl", "yaml", "yml",
+    "toml", "xml", "ini", "cfg", "conf", "env", "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx",
+    "html", "htm", "css", "scss", "less", "sql", "go", "java", "kt", "kts", "c", "cpp", "cc",
+    "cxx", "h", "hpp", "cs", "php", "rb", "swift", "scala", "lua", "r", "sh", "bash", "zsh",
+    "ps1", "bat", "cmd", "dockerfile", "makefile", "gradle", "log", "tex",
+];
+
+/// Returns `true` if `path` has a supported text/code/markdown/PDF grounding extension.
+pub fn is_supported_grounding_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if lower == "pdf" || SUPPORTED_TEXT_EXTS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        return matches!(lower.as_str(), "readme" | "license" | "dockerfile" | "makefile");
+    }
+    false
+}
+
+/// Recursively scans `root` for supported grounding files (up to [`MAX_FOLDER_SCAN_FILES`] and
+/// [`MAX_FOLDER_FILE_BYTES`] per file), skipping hidden VCS/build folders and binary files.
+pub fn scan_folder_grounding_files(root: &Path) -> Result<FolderScanOutcome> {
+    scan_folder_grounding_files_with_pdf_extractor(root, |path| {
+        let bytes = fs::read(path).ok()?;
+        let txt = extract_basic_pdf_text(&bytes);
+        if txt.trim().is_empty() { None } else { Some(txt) }
+    })
+}
+
+/// Recursively scans `root` for supported grounding files using a custom PDF text extractor
+/// (e.g., `lopdf` in Cipanion Studio Desktop for `/FlateDecode` + `/ObjStm` + `/ToUnicode` PDFs).
+pub fn scan_folder_grounding_files_with_pdf_extractor<F>(
+    root: &Path,
+    mut pdf_extractor: F,
+) -> Result<FolderScanOutcome>
+where
+    F: FnMut(&Path) -> Option<String>,
+{
+    if !root.exists() {
+        return Err(RuntimeError::Http(format!(
+            "project folder does not exist: {}",
+            root.display()
+        )));
+    }
+    if !root.is_dir() {
+        return Err(RuntimeError::Http(format!(
+            "project folder path is not a directory: {}",
+            root.display()
+        )));
+    }
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut outcome = FolderScanOutcome::default();
+    walk_grounding_dir(&canon_root, &canon_root, 0, &mut pdf_extractor, &mut outcome);
+    outcome.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(outcome)
+}
+
+fn walk_grounding_dir<F>(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    pdf_extractor: &mut F,
+    out: &mut FolderScanOutcome,
+) where
+    F: FnMut(&Path) -> Option<String>,
+{
+    if depth > MAX_FOLDER_SCAN_DEPTH || out.files.len() >= MAX_FOLDER_SCAN_FILES {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            out.errors.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if out.files.len() >= MAX_FOLDER_SCAN_FILES {
+            break;
+        }
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let lower = name_str.to_ascii_lowercase();
+            if IGNORED_DIRS.contains(&lower.as_str()) {
+                continue;
+            }
+            walk_grounding_dir(root, &path, depth + 1, pdf_extractor, out);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if !is_supported_grounding_path(&path) {
+            out.skipped_unsupported += 1;
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_FOLDER_FILE_BYTES {
+            out.skipped_unsupported += 1;
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+
+        let extracted = if is_pdf {
+            match pdf_extractor(&path) {
+                Some(txt) if is_readable_grounding_text(&txt) => txt,
+                _ => {
+                    out.skipped_unsupported += 1;
+                    continue;
+                }
+            }
+        } else {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    // Reject binary files containing NUL bytes.
+                    if bytes.iter().take(4096).any(|&b| b == 0) {
+                        out.skipped_unsupported += 1;
+                        continue;
+                    }
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                Err(e) => {
+                    out.errors.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            }
+        };
+
+        if extracted.trim().is_empty() || !is_readable_grounding_text(&extracted) {
+            out.skipped_unsupported += 1;
+            continue;
+        }
+        out.files.push(ScannedGroundingFile {
+            filename: name_str.into_owned(),
+            rel_path: rel,
+            abs_path: path,
+            content: extracted,
+        });
+    }
+}
+
+/// Guards the RAG index against corrupted binary streams or Latin-1 PDF mojibake (`Ã‚Â—...`).
+pub fn is_readable_grounding_text(text: &str) -> bool {
+    let mut total = 0usize;
+    let mut readable = 0usize;
+    let mut mojibake = 0usize;
+    for ch in text.chars().take(8000) {
+        if ch.is_whitespace() {
+            continue;
+        }
+        total += 1;
+        if matches!(ch, 'Ã' | 'Â' | 'ƒ' | '\u{FFFD}')
+            || ((ch as u32) >= 0x80 && (ch as u32) <= 0x9f)
+        {
+            mojibake += 1;
+        } else if ch.is_alphanumeric()
+            || ch.is_ascii_punctuation()
+            || matches!(
+                ch,
+                '–' | '—' | '‘' | '’' | '“' | '”' | '•' | '·' | '…' | '€' | '£' | '¥' | '°' | '§'
+                    | '×' | '÷' | '±' | '≤' | '≥' | '≠' | '→' | '←' | '✓' | '✗'
+            )
+        {
+            readable += 1;
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let readable_ratio = readable as f32 / total as f32;
+    let mojibake_ratio = mojibake as f32 / total as f32;
+    readable_ratio >= 0.72 && mojibake_ratio <= 0.08
+}
+
+/// Detects document-level cover/author/title/summary questions (BM & EN) where Page 1 / chunk 0
+/// should always be considered alongside hybrid BM25/Vector hits.
+pub fn is_overview_or_author_query(query: &str) -> bool {
+    let q = query.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "siapa tulis",
+        "siapa penulis",
+        "siapa buat",
+        "siapa sedia",
+        "penulis",
+        "disediakan oleh",
+        "pengarang",
+        "author",
+        "who wrote",
+        "written by",
+        "prepared by",
+        "tajuk",
+        "title",
+        "ringkasan",
+        "rumusan",
+        "summary",
+        "summarize",
+        "overview",
+        "tentang apa",
+        "pasal apa",
+        "mengenai apa",
+        "what is this",
+        "what is the document",
+        "paperwork",
+        "kertas kerja",
+        "muka surat 1",
+        "page 1",
+    ];
+    PATTERNS.iter().any(|p| q.contains(p))
+}
+
+/// Extracts uncompressed PDF `BT ... ET` text operators safely, strictly rejecting compressed
+/// `/FlateDecode` or `/ObjStm` binary streams so raw zlib bytes can never pollute the RAG index.
+fn extract_basic_pdf_text(bytes: &[u8]) -> String {
+    let latin: String = bytes.iter().map(|&b| b as char).collect();
+    if latin.contains("/FlateDecode") || latin.contains("/ObjStm") {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut rest = latin.as_str();
+    while let Some(bt) = rest.find("BT") {
+        let after_bt = &rest[bt + 2..];
+        let Some(et) = after_bt.find("ET") else {
+            break;
+        };
+        let block = &after_bt[..et];
+        let mut line = String::new();
+        let b = block.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'(' {
+                i += 1;
+                let mut depth = 1usize;
+                while i < b.len() && depth > 0 {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        match b[i + 1] {
+                            b'n' => line.push('\n'),
+                            b'r' => line.push('\r'),
+                            b't' => line.push('\t'),
+                            c if (0x20..=0x7e).contains(&c) => line.push(c as char),
+                            _ => {}
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'(' {
+                        depth += 1;
+                        line.push('(');
+                    } else if b[i] == b')' {
+                        depth -= 1;
+                        if depth > 0 {
+                            line.push(')');
+                        }
+                    } else if (0x20..=0x7e).contains(&b[i]) || b[i] == b'\t' || b[i] == b'\n' {
+                        line.push(b[i] as char);
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let cleaned = line.trim();
+        if !cleaned.is_empty() && is_readable_grounding_text(cleaned) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(cleaned);
+        }
+        rest = &after_bt[et + 2..];
+    }
+    if is_readable_grounding_text(&out) {
+        out
+    } else {
+        String::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Zero-Dep Fallback Store (`LocalJsonProjectRagStore`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct StoredChunk {
+    doc_id: String,
+    project_id: String,
+    filename: String,
+    rel_path: String,
+    section_title: String,
+    index: usize,
+    text: String,
+}
+
+#[derive(Debug, Default)]
+struct JsonRagState {
+    projects: Vec<StudioProject>,
+    documents: Vec<StudioDocument>,
+    chunks: Vec<StoredChunk>,
+}
+
+/// Zero-dependency pure-Rust Project Folder & Local RAG store persisted as JSON with BM25 +
+/// character-trigram hybrid scoring. Used by CLI `cipanion ui` and unit tests; `cipanion-desktop`
+/// plugs in the embedded TapirusDB `.tapir` SQL + HNSW Vector RRF backend instead.
+pub struct LocalJsonProjectRagStore {
+    path: PathBuf,
+    path_str: String,
+    state: Mutex<JsonRagState>,
+}
+
+impl LocalJsonProjectRagStore {
+    /// Opens or creates `~/.cipanion/studio_projects.json`.
+    pub fn open_default() -> Result<Self> {
+        let home = env::var("USERPROFILE")
+            .or_else(|_| env::var("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env::temp_dir());
+        let dir = home.join(".cipanion");
+        let _ = fs::create_dir_all(&dir);
+        Self::open(dir.join("studio_projects.json"))
+    }
+
+    /// Opens or creates a JSON RAG store at `path`.
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let state = if path.is_file() {
+            match fs::read_to_string(&path) {
+                Ok(raw) => deserialize_json_state(&raw).unwrap_or_default(),
+                Err(_) => JsonRagState::default(),
+            }
+        } else {
+            JsonRagState::default()
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        Ok(Self {
+            path,
+            path_str,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn persist_locked(&self, st: &JsonRagState) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = serialize_json_state(st);
+        fs::write(&self.path, payload).map_err(RuntimeError::Io)
+    }
+
+    fn recompute_project_stats(st: &mut JsonRagState, project_id: &str) {
+        let mut doc_count = 0usize;
+        let mut chunk_count = 0usize;
+        let mut total_bytes = 0u64;
+        for d in &st.documents {
+            if d.project_id == project_id {
+                doc_count += 1;
+                chunk_count += d.chunk_count;
+                total_bytes = total_bytes.saturating_add(d.size_bytes);
+            }
+        }
+        if let Some(p) = st.projects.iter_mut().find(|p| p.id == project_id) {
+            p.doc_count = doc_count;
+            p.chunk_count = chunk_count;
+            p.total_bytes = total_bytes;
+        }
+    }
+}
+
+impl StudioProjectRagBackend for LocalJsonProjectRagStore {
+    fn backend_name(&self) -> &str {
+        "Cipanion Local BM25 + Trigram RAG (Zero-Dep)"
+    }
+
+    fn storage_path(&self) -> &str {
+        &self.path_str
+    }
+
+    fn list_projects(&self) -> Result<Vec<StudioProject>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let mut out = st.projects.clone();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    fn create_project(
+        &self,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        folder_path: Option<&str>,
+    ) -> Result<StudioProject> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(RuntimeError::Http("project name cannot be empty".to_owned()));
+        }
+        let now = unix_timestamp_secs();
+        let proj = StudioProject {
+            id: generate_studio_id("proj"),
+            name: clean_name.to_owned(),
+            description: description.trim().to_owned(),
+            system_prompt: system_prompt.trim().to_owned(),
+            folder_path: folder_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            doc_count: 0,
+            chunk_count: 0,
+            total_bytes: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        st.projects.push(proj.clone());
+        self.persist_locked(&st)?;
+        Ok(proj)
+    }
+
+    fn update_project(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        folder_path: Option<&str>,
+    ) -> Result<StudioProject> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(RuntimeError::Http("project name cannot be empty".to_owned()));
+        }
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let Some(p) = st.projects.iter_mut().find(|p| p.id == id) else {
+            return Err(RuntimeError::Http(format!("project not found: {id}")));
+        };
+        p.name = clean_name.to_owned();
+        p.description = description.trim().to_owned();
+        p.system_prompt = system_prompt.trim().to_owned();
+        p.folder_path = folder_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        p.updated_at = unix_timestamp_secs();
+        let updated = p.clone();
+        self.persist_locked(&st)?;
+        Ok(updated)
+    }
+
+    fn delete_project(&self, id: &str) -> Result<bool> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let before = st.projects.len();
+        st.projects.retain(|p| p.id != id);
+        if st.projects.len() == before {
+            return Ok(false);
+        }
+        st.documents.retain(|d| d.project_id != id);
+        st.chunks.retain(|c| c.project_id != id);
+        self.persist_locked(&st)?;
+        Ok(true)
+    }
+
+    fn list_documents(&self, project_id: &str) -> Result<Vec<StudioDocument>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let mut docs: Vec<StudioDocument> = st
+            .documents
+            .iter()
+            .filter(|d| d.project_id == project_id)
+            .cloned()
+            .collect();
+        docs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(docs)
+    }
+
+    fn ingest_document(
+        &self,
+        project_id: &str,
+        filename: &str,
+        rel_path: &str,
+        source_path: Option<&str>,
+        content: &str,
+    ) -> Result<IngestReport> {
+        let clean_name = filename.trim();
+        if clean_name.is_empty() {
+            return Err(RuntimeError::Http("filename cannot be empty".to_owned()));
+        }
+        let clean_rel = if rel_path.trim().is_empty() {
+            clean_name
+        } else {
+            rel_path.trim()
+        };
+        let hash = sha256_hex(content.as_bytes());
+        if !is_readable_grounding_text(content) {
+            return Err(RuntimeError::Http(
+                "document appears to contain unreadable binary or corrupted text".to_owned(),
+            ));
+        }
+        let chunks = chunk_document(content, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS);
+        if chunks.is_empty() {
+            return Err(RuntimeError::Http(
+                "document contains no indexable text content".to_owned(),
+            ));
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        if !st.projects.iter().any(|p| p.id == project_id) {
+            return Err(RuntimeError::Http(format!("project not found: {project_id}")));
+        }
+
+        // Exact deduplication if the same relative path and SHA-256 already exist in this project.
+        if let Some(existing) = st
+            .documents
+            .iter()
+            .find(|d| d.project_id == project_id && d.rel_path == clean_rel && d.content_hash == hash)
+            .cloned()
+        {
+            return Ok(IngestReport {
+                document: existing,
+                deduplicated: true,
+            });
+        }
+
+        // Replace any prior version of this relative path in the same project.
+        let replaced_ids: HashSet<String> = st
+            .documents
+            .iter()
+            .filter(|d| d.project_id == project_id && d.rel_path == clean_rel)
+            .map(|d| d.id.clone())
+            .collect();
+        if !replaced_ids.is_empty() {
+            st.documents.retain(|d| !replaced_ids.contains(&d.id));
+            st.chunks.retain(|c| !replaced_ids.contains(&c.doc_id));
+        }
+
+        let now = unix_timestamp_secs();
+        let doc_id = generate_studio_id("doc");
+        let doc = StudioDocument {
+            id: doc_id.clone(),
+            project_id: project_id.to_owned(),
+            filename: clean_name.to_owned(),
+            rel_path: clean_rel.to_owned(),
+            source_path: source_path.map(str::to_owned),
+            size_bytes: content.len() as u64,
+            content_hash: hash,
+            chunk_count: chunks.len(),
+            char_count: content.chars().count(),
+            created_at: now,
+            updated_at: now,
+        };
+        for ch in chunks {
+            st.chunks.push(StoredChunk {
+                doc_id: doc_id.clone(),
+                project_id: project_id.to_owned(),
+                filename: doc.filename.clone(),
+                rel_path: doc.rel_path.clone(),
+                section_title: ch.section_title,
+                index: ch.index,
+                text: ch.text,
+            });
+        }
+        st.documents.push(doc.clone());
+        Self::recompute_project_stats(&mut st, project_id);
+        if let Some(p) = st.projects.iter_mut().find(|p| p.id == project_id) {
+            p.updated_at = now;
+        }
+        self.persist_locked(&st)?;
+        Ok(IngestReport {
+            document: doc,
+            deduplicated: false,
+        })
+    }
+
+    fn delete_document(&self, project_id: &str, doc_id: &str) -> Result<bool> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let before = st.documents.len();
+        st.documents
+            .retain(|d| !(d.project_id == project_id && d.id == doc_id));
+        if st.documents.len() == before {
+            return Ok(false);
+        }
+        st.chunks
+            .retain(|c| !(c.project_id == project_id && c.doc_id == doc_id));
+        Self::recompute_project_stats(&mut st, project_id);
+        self.persist_locked(&st)?;
+        Ok(true)
+    }
+
+    fn sync_project_folder(&self, project_id: &str) -> Result<FolderSyncReport> {
+        let folder_path = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+            st.projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .and_then(|p| p.folder_path.clone())
+                .ok_or_else(|| {
+                    RuntimeError::Http("project has no linked local folder_path".to_owned())
+                })?
+        };
+
+        let scan = scan_folder_grounding_files(Path::new(&folder_path))?;
+        let scanned_files = scan.files.len();
+        let mut ingested_files = 0usize;
+        let mut skipped_unchanged = 0usize;
+        let mut errors = scan.errors;
+        let mut seen_rel: HashSet<String> = HashSet::new();
+
+        for file in scan.files {
+            seen_rel.insert(file.rel_path.clone());
+            let abs_str = file.abs_path.to_string_lossy().into_owned();
+            match self.ingest_document(
+                project_id,
+                &file.filename,
+                &file.rel_path,
+                Some(&abs_str),
+                &file.content,
+            ) {
+                Ok(rep) => {
+                    if rep.deduplicated {
+                        skipped_unchanged += 1;
+                    } else {
+                        ingested_files += 1;
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", file.rel_path)),
+            }
+        }
+
+        // Remove folder-sourced docs whose files were deleted from disk.
+        let existing_docs = self.list_documents(project_id)?;
+        let mut removed_missing = 0usize;
+        for doc in existing_docs {
+            if doc.source_path.is_some()
+                && !seen_rel.contains(&doc.rel_path)
+                && self.delete_document(project_id, &doc.id)?
+            {
+                removed_missing += 1;
+            }
+        }
+
+        Ok(FolderSyncReport {
+            project_id: project_id.to_owned(),
+            folder_path,
+            scanned_files,
+            ingested_files,
+            skipped_unchanged,
+            removed_missing,
+            skipped_unsupported: scan.skipped_unsupported,
+            errors,
+        })
+    }
+
+    fn query_project(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+        doc_ids: Option<&[String]>,
+    ) -> Result<Vec<RagHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let k = limit.clamp(1, 20);
+        let st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let allowed_docs: Option<HashSet<&str>> =
+            doc_ids.map(|ids| ids.iter().map(String::as_str).collect());
+        let pool: Vec<&StoredChunk> = st
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.project_id == project_id
+                    && allowed_docs
+                        .as_ref()
+                        .is_none_or(|set| set.contains(c.doc_id.as_str()))
+            })
+            .collect();
+        if pool.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hits = rank_chunks_bm25_trigram(&pool, q, k);
+        if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
+            let mut covers: Vec<RagHit> = pool
+                .iter()
+                .filter(|c| c.index == 0)
+                .take(2)
+                .map(|c| RagHit {
+                    doc_id: c.doc_id.clone(),
+                    project_id: c.project_id.clone(),
+                    filename: c.filename.clone(),
+                    rel_path: c.rel_path.clone(),
+                    section_title: if c.section_title.is_empty() {
+                        "Page 1 / Cover".to_owned()
+                    } else {
+                        c.section_title.clone()
+                    },
+                    chunk_index: 0,
+                    content: c.text.clone(),
+                    score: 0.95,
+                    lexical_score: 0.0,
+                    semantic_score: 0.95,
+                })
+                .collect();
+            if !covers.is_empty() {
+                for h in hits {
+                    if !covers
+                        .iter()
+                        .any(|c| c.doc_id == h.doc_id && c.chunk_index == h.chunk_index)
+                    {
+                        covers.push(h);
+                    }
+                }
+                covers.truncate(k);
+                hits = covers;
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn tokenize_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            if cur.chars().count() >= 2 {
+                terms.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.chars().count() >= 2 {
+        terms.push(cur);
+    }
+    terms
+}
+
+fn char_trigrams(text: &str) -> HashSet<String> {
+    let chars: Vec<char> = text
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect();
+    let mut set = HashSet::new();
+    for w in chars.windows(3) {
+        if w.iter().any(|c| c.is_alphanumeric()) {
+            set.insert(w.iter().collect());
+        }
+    }
+    set
+}
+
+fn rank_chunks_bm25_trigram(pool: &[&StoredChunk], query: &str, limit: usize) -> Vec<RagHit> {
+    let q_terms = tokenize_terms(query);
+    let q_trigrams = char_trigrams(query);
+    let n_docs = pool.len() as f32;
+
+    let mut doc_terms: Vec<HashMap<String, usize>> = Vec::with_capacity(pool.len());
+    let mut doc_lens: Vec<usize> = Vec::with_capacity(pool.len());
+    let mut df: HashMap<String, usize> = HashMap::new();
+
+    for ch in pool {
+        let mut combined = String::with_capacity(ch.text.len() + ch.filename.len() + ch.section_title.len() + 4);
+        combined.push_str(&ch.filename);
+        combined.push(' ');
+        combined.push_str(&ch.section_title);
+        combined.push(' ');
+        combined.push_str(&ch.text);
+        let terms = tokenize_terms(&combined);
+        doc_lens.push(terms.len().max(1));
+        let mut tf: HashMap<String, usize> = HashMap::new();
+        for t in terms {
+            *tf.entry(t).or_insert(0) += 1;
+        }
+        for k in tf.keys() {
+            *df.entry(k.clone()).or_insert(0) += 1;
+        }
+        doc_terms.push(tf);
+    }
+
+    let avg_dl = (doc_lens.iter().sum::<usize>() as f32 / n_docs).max(1.0);
+    let k1 = 1.5f32;
+    let b = 0.75f32;
+
+    let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(pool.len());
+    for (idx, ch) in pool.iter().enumerate() {
+        let tf_map = &doc_terms[idx];
+        let dl = doc_lens[idx] as f32;
+        let mut bm25 = 0.0f32;
+        for qt in &q_terms {
+            if let Some(&tf) = tf_map.get(qt) {
+                let d_freq = *df.get(qt).unwrap_or(&1) as f32;
+                let idf = ((n_docs - d_freq + 0.5) / (d_freq + 0.5) + 1.0).ln().max(0.05);
+                let tf_f = tf as f32;
+                bm25 += idf * (tf_f * (k1 + 1.0)) / (tf_f + k1 * (1.0 - b + b * (dl / avg_dl)));
+            }
+        }
+        let sem = if q_trigrams.is_empty() {
+            0.0
+        } else {
+            let d_tri = char_trigrams(&ch.text);
+            let overlap = q_trigrams.iter().filter(|g| d_tri.contains(*g)).count();
+            overlap as f32 / q_trigrams.len() as f32
+        };
+        let norm_bm25 = bm25 / (bm25 + 2.0);
+        let combined = 0.72 * norm_bm25 + 0.28 * sem;
+        if combined > 0.02 {
+            scored.push((idx, combined, bm25, sem));
+        }
+    }
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(limit);
+
+    scored
+        .into_iter()
+        .map(|(idx, score, lexical, semantic)| {
+            let ch = pool[idx];
+            RagHit {
+                doc_id: ch.doc_id.clone(),
+                project_id: ch.project_id.clone(),
+                filename: ch.filename.clone(),
+                rel_path: ch.rel_path.clone(),
+                section_title: ch.section_title.clone(),
+                chunk_index: ch.index,
+                content: ch.text.clone(),
+                score,
+                lexical_score: lexical,
+                semantic_score: semantic,
+            }
+        })
+        .collect()
+}
+
+fn serialize_json_state(st: &JsonRagState) -> String {
+    let projects_json = st
+        .projects
+        .iter()
+        .map(|p| {
+            let fp = p
+                .folder_path
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            format!(
+                r#"{{"id":{},"name":{},"description":{},"system_prompt":{},"folder_path":{fp},"doc_count":{},"chunk_count":{},"total_bytes":{},"created_at":{},"updated_at":{}}}"#,
+                json_string(&p.id),
+                json_string(&p.name),
+                json_string(&p.description),
+                json_string(&p.system_prompt),
+                p.doc_count,
+                p.chunk_count,
+                p.total_bytes,
+                p.created_at,
+                p.updated_at,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let docs_json = st
+        .documents
+        .iter()
+        .map(|d| {
+            let sp = d
+                .source_path
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            format!(
+                r#"{{"id":{},"project_id":{},"filename":{},"rel_path":{},"source_path":{sp},"size_bytes":{},"content_hash":{},"chunk_count":{},"char_count":{},"created_at":{},"updated_at":{}}}"#,
+                json_string(&d.id),
+                json_string(&d.project_id),
+                json_string(&d.filename),
+                json_string(&d.rel_path),
+                d.size_bytes,
+                json_string(&d.content_hash),
+                d.chunk_count,
+                d.char_count,
+                d.created_at,
+                d.updated_at,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let chunks_json = st
+        .chunks
+        .iter()
+        .map(|c| {
+            format!(
+                r#"{{"doc_id":{},"project_id":{},"filename":{},"rel_path":{},"section_title":{},"index":{},"text":{}}}"#,
+                json_string(&c.doc_id),
+                json_string(&c.project_id),
+                json_string(&c.filename),
+                json_string(&c.rel_path),
+                json_string(&c.section_title),
+                c.index,
+                json_string(&c.text),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    format!(
+        r#"{{"projects":[{projects_json}],"documents":[{docs_json}],"chunks":[{chunks_json}]}}"#
+    )
+}
+
+fn deserialize_json_state(raw: &str) -> Result<JsonRagState> {
+    let val = parse_json(raw)?;
+    let mut st = JsonRagState::default();
+    if let Some(arr) = val.get("projects").and_then(JsonValue::as_array) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            st.projects.push(StudioProject {
+                id: id.to_owned(),
+                name: item
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("Project")
+                    .to_owned(),
+                description: item
+                    .get("description")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                system_prompt: item
+                    .get("system_prompt")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                folder_path: item
+                    .get("folder_path")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                doc_count: item
+                    .get("doc_count")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize,
+                chunk_count: item
+                    .get("chunk_count")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize,
+                total_bytes: item
+                    .get("total_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                created_at: item
+                    .get("created_at")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                updated_at: item
+                    .get("updated_at")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    if let Some(arr) = val.get("documents").and_then(JsonValue::as_array) {
+        for item in arr {
+            let (Some(id), Some(project_id)) = (
+                item.get("id").and_then(JsonValue::as_str),
+                item.get("project_id").and_then(JsonValue::as_str),
+            ) else {
+                continue;
+            };
+            st.documents.push(StudioDocument {
+                id: id.to_owned(),
+                project_id: project_id.to_owned(),
+                filename: item
+                    .get("filename")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                rel_path: item
+                    .get("rel_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                source_path: item
+                    .get("source_path")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                size_bytes: item
+                    .get("size_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                content_hash: item
+                    .get("content_hash")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                chunk_count: item
+                    .get("chunk_count")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize,
+                char_count: item
+                    .get("char_count")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize,
+                created_at: item
+                    .get("created_at")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                updated_at: item
+                    .get("updated_at")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    if let Some(arr) = val.get("chunks").and_then(JsonValue::as_array) {
+        for item in arr {
+            let (Some(doc_id), Some(project_id)) = (
+                item.get("doc_id").and_then(JsonValue::as_str),
+                item.get("project_id").and_then(JsonValue::as_str),
+            ) else {
+                continue;
+            };
+            st.chunks.push(StoredChunk {
+                doc_id: doc_id.to_owned(),
+                project_id: project_id.to_owned(),
+                filename: item
+                    .get("filename")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                rel_path: item
+                    .get("rel_path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                section_title: item
+                    .get("section_title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                index: item.get("index").and_then(JsonValue::as_u64).unwrap_or(0) as usize,
+                text: item
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            });
+        }
+    }
+
+    // Reconcile project stats on load.
+    let mut stats: BTreeMap<String, (usize, usize, u64)> = BTreeMap::new();
+    for d in &st.documents {
+        let e = stats.entry(d.project_id.clone()).or_insert((0, 0, 0));
+        e.0 += 1;
+        e.1 += d.chunk_count;
+        e.2 = e.2.saturating_add(d.size_bytes);
+    }
+    for p in &mut st.projects {
+        if let Some(&(dc, cc, tb)) = stats.get(&p.id) {
+            p.doc_count = dc;
+            p.chunk_count = cc;
+            p.total_bytes = tb;
+        }
+    }
+    Ok(st)
+}

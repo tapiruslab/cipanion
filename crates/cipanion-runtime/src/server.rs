@@ -26,6 +26,10 @@ use crate::model_hub::{
     CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, offload_local_model,
     resolve_managed_model_files, scan_local_models,
 };
+use crate::rag::{
+    FolderSyncReport, LocalJsonProjectRagStore, RagHit, StudioDocument, StudioProject,
+    StudioProjectRagBackend,
+};
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
 use crate::tokenizer::{ChatRole, MultimodalMessage};
@@ -103,12 +107,18 @@ pub fn serve_http_optional(
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    serve_on_listener_optional(
+    let default_rag: Option<Arc<dyn StudioProjectRagBackend>> =
+        LocalJsonProjectRagStore::open_default()
+            .ok()
+            .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
+    serve_on_listener_optional_with_backends(
         listener,
         Arc::new(Mutex::new(runtime)),
         default_profile,
         config,
         shutdown,
+        None,
+        default_rag,
     )
 }
 
@@ -141,6 +151,7 @@ pub fn serve_on_listener(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         memory: None,
+        rag: None,
         api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
@@ -158,12 +169,13 @@ pub fn serve_on_listener_optional(
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    serve_on_listener_optional_with_memory(
+    serve_on_listener_optional_with_backends(
         listener,
         runtime,
         default_profile,
         config,
         shutdown,
+        None,
         None,
     )
 }
@@ -177,6 +189,28 @@ pub fn serve_on_listener_optional_with_memory(
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
+) -> Result<()> {
+    serve_on_listener_optional_with_backends(
+        listener,
+        runtime,
+        default_profile,
+        config,
+        shutdown,
+        memory,
+        None,
+    )
+}
+
+/// Runs the HTTP accept loop with an optional [`CipanionRuntime`] slot plus optional Studio-only
+/// persistent memory and Project/RAG knowledge backends (e.g., embedded TapirusDB).
+pub fn serve_on_listener_optional_with_backends(
+    listener: TcpListener,
+    runtime: Arc<Mutex<Option<CipanionRuntime>>>,
+    default_profile: RuntimeProfile,
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    memory: Option<Arc<dyn StudioMemoryBackend>>,
+    rag: Option<Arc<dyn StudioProjectRagBackend>>,
 ) -> Result<()> {
     let (host_hw, profile, initial_status, initial_metrics) = match runtime.lock() {
         Ok(guard) => {
@@ -206,6 +240,7 @@ pub fn serve_on_listener_optional_with_memory(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         memory,
+        rag,
         api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
@@ -256,6 +291,7 @@ struct ServerShared {
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
+    rag: Option<Arc<dyn StudioProjectRagBackend>>,
     api_key: Option<String>,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
@@ -574,6 +610,33 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<ServerShared>) -> Resul
         }
         ("POST", "/api/studio/memory/delete") => {
             handle_studio_memory_delete(&mut stream, shared, &req.body)?;
+        }
+        ("GET", "/api/studio/projects") => {
+            handle_studio_projects_list(&mut stream, shared)?;
+        }
+        ("POST", "/api/studio/projects") => {
+            handle_studio_projects_create(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/projects/update") => {
+            handle_studio_projects_update(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/projects/delete") => {
+            handle_studio_projects_delete(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/projects/sync") => {
+            handle_studio_projects_sync(&mut stream, shared, &req.body)?;
+        }
+        ("GET", "/api/studio/rag/docs") => {
+            handle_studio_rag_docs(&mut stream, shared, &req.path)?;
+        }
+        ("POST", "/api/studio/rag/ingest") => {
+            handle_studio_rag_ingest(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/rag/delete") => {
+            handle_studio_rag_delete(&mut stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/rag/query") => {
+            handle_studio_rag_query(&mut stream, shared, &req.body)?;
         }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
@@ -3104,6 +3167,801 @@ fn handle_studio_memory_delete(
                 "Internal Server Error",
                 &format!(
                     r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Studio-Only Project Folder Manager & Local RAG Endpoints (`/api/studio/*`)
+// ---------------------------------------------------------------------------
+
+fn query_param_from_path(full_path: &str, key: &str) -> Option<String> {
+    let query = full_path.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode_simple(v));
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64_simple(input: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character".to_owned()),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0usize;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn format_project_json(p: &StudioProject) -> String {
+    let fp = p
+        .folder_path
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    format!(
+        r#"{{"id":{},"name":{},"description":{},"system_prompt":{},"folder_path":{fp},"doc_count":{},"chunk_count":{},"total_bytes":{},"created_at":{},"updated_at":{}}}"#,
+        json_string(&p.id),
+        json_string(&p.name),
+        json_string(&p.description),
+        json_string(&p.system_prompt),
+        p.doc_count,
+        p.chunk_count,
+        p.total_bytes,
+        p.created_at,
+        p.updated_at,
+    )
+}
+
+fn format_doc_json(d: &StudioDocument) -> String {
+    let sp = d
+        .source_path
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    format!(
+        r#"{{"id":{},"project_id":{},"filename":{},"rel_path":{},"source_path":{sp},"size_bytes":{},"content_hash":{},"chunk_count":{},"char_count":{},"created_at":{},"updated_at":{}}}"#,
+        json_string(&d.id),
+        json_string(&d.project_id),
+        json_string(&d.filename),
+        json_string(&d.rel_path),
+        d.size_bytes,
+        json_string(&d.content_hash),
+        d.chunk_count,
+        d.char_count,
+        d.created_at,
+        d.updated_at,
+    )
+}
+
+fn format_rag_hits_json(hits: &[RagHit]) -> String {
+    hits.iter()
+        .map(|h| {
+            let score = if h.score.is_finite() { h.score } else { 0.0 };
+            let lex = if h.lexical_score.is_finite() {
+                h.lexical_score
+            } else {
+                0.0
+            };
+            let sem = if h.semantic_score.is_finite() {
+                h.semantic_score
+            } else {
+                0.0
+            };
+            format!(
+                r#"{{"doc_id":{},"project_id":{},"filename":{},"rel_path":{},"section_title":{},"chunk_index":{},"content":{},"score":{score:.4},"lexical_score":{lex:.4},"semantic_score":{sem:.4}}}"#,
+                json_string(&h.doc_id),
+                json_string(&h.project_id),
+                json_string(&h.filename),
+                json_string(&h.rel_path),
+                json_string(&h.section_title),
+                h.chunk_index,
+                json_string(&h.content),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_sync_report_json(rep: &FolderSyncReport) -> String {
+    let errs = rep
+        .errors
+        .iter()
+        .map(|e| json_string(e))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"ok":true,"project_id":{},"folder_path":{},"scanned_files":{},"ingested_files":{},"skipped_unchanged":{},"removed_missing":{},"skipped_unsupported":{},"errors":[{errs}]}}"#,
+        json_string(&rep.project_id),
+        json_string(&rep.folder_path),
+        rep.scanned_files,
+        rep.ingested_files,
+        rep.skipped_unchanged,
+        rep.removed_missing,
+        rep.skipped_unsupported,
+    )
+}
+
+fn handle_studio_projects_list(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"available":false,"backend":"","path":"","count":0,"projects":[]}"#,
+        )?;
+        return Ok(());
+    };
+    match rag.list_projects() {
+        Ok(projects) => {
+            let items = projects
+                .iter()
+                .map(format_project_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(
+                r#"{{"available":true,"backend":{},"path":{},"count":{},"projects":[{items}]}}"#,
+                json_string(rag.backend_name()),
+                json_string(rag.storage_path()),
+                projects.len(),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_projects_create(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let name = json.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let description = json
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let system_prompt = json
+        .get("system_prompt")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let folder_path = json.get("folder_path").and_then(JsonValue::as_str);
+
+    match rag.create_project(name, description, system_prompt, folder_path) {
+        Ok(proj) => {
+            let body = format!(r#"{{"ok":true,"project":{}}}"#, format_project_json(&proj));
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_projects_update(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(id) = json
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let name = json.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let description = json
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let system_prompt = json
+        .get("system_prompt")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let folder_path = json.get("folder_path").and_then(JsonValue::as_str);
+
+    match rag.update_project(id, name, description, system_prompt, folder_path) {
+        Ok(proj) => {
+            let body = format!(r#"{{"ok":true,"project":{}}}"#, format_project_json(&proj));
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_projects_delete(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(id) = json
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .or_else(|| json.get("project_id").and_then(JsonValue::as_str))
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match rag.delete_project(id) {
+        Ok(deleted) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"deleted":{deleted}}}"#),
+            )?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_projects_sync(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .or_else(|| json.get("id").and_then(JsonValue::as_str))
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match rag.sync_project_folder(project_id) {
+        Ok(rep) => {
+            write_json_response(stream, 200, "OK", &format_sync_report_json(&rep))?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_docs(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    full_path: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(stream, 200, "OK", r#"{"available":false,"documents":[]}"#)?;
+        return Ok(());
+    };
+    let Some(project_id) = query_param_from_path(full_path, "project_id")
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match rag.list_documents(&project_id) {
+        Ok(docs) => {
+            let items = docs
+                .iter()
+                .map(format_doc_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(
+                r#"{{"available":true,"project_id":{},"count":{},"documents":[{items}]}}"#,
+                json_string(&project_id),
+                docs.len(),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_ingest(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let filename = json
+        .get("filename")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("note.md");
+    let rel_path = json
+        .get("rel_path")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(filename);
+    let source_path = json.get("source_path").and_then(JsonValue::as_str);
+    let content_owned: String;
+    let content: &str = if let Some(pdf_b64) = json
+        .get("pdf_base64")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let raw_bytes = match decode_base64_simple(pdf_b64) {
+            Ok(b) => b,
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&e)
+                    ),
+                )?;
+                return Ok(());
+            }
+        };
+        match rag.extract_pdf_bytes(&raw_bytes) {
+            Ok(extracted) => {
+                content_owned = extracted;
+                &content_owned
+            }
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                        json_string(&e.to_string())
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
+    } else {
+        json.get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+    };
+
+    match rag.ingest_document(project_id, filename, rel_path, source_path, content) {
+        Ok(rep) => {
+            let body = format!(
+                r#"{{"ok":true,"deduplicated":{},"document":{}}}"#,
+                rep.deduplicated,
+                format_doc_json(&rep.document),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_delete(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let (Some(project_id), Some(doc_id)) = (
+        json.get("project_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty()),
+        json.get("doc_id")
+            .and_then(JsonValue::as_str)
+            .or_else(|| json.get("id").and_then(JsonValue::as_str))
+            .filter(|s| !s.is_empty()),
+    ) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing `project_id` or `doc_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match rag.delete_document(project_id, doc_id) {
+        Ok(deleted) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"deleted":{deleted}}}"#),
+            )?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_query(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(stream, 200, "OK", r#"{"available":false,"hits":[]}"#)?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let query = json.get("query").and_then(JsonValue::as_str).unwrap_or("");
+    let limit = json
+        .get("limit")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(5);
+    let doc_ids: Option<Vec<String>> = json
+        .get("doc_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    match rag.query_project(project_id, query, limit, doc_ids.as_deref()) {
+        Ok(hits) => {
+            let body = format!(
+                r#"{{"available":true,"project_id":{},"count":{},"hits":[{}]}}"#,
+                json_string(project_id),
+                hits.len(),
+                format_rag_hits_json(&hits),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
                     json_string(&e.to_string())
                 ),
             )?;

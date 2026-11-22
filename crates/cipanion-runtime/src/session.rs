@@ -1194,9 +1194,15 @@ impl CipanionRuntime {
         let io_before = self.total_nvme_bytes();
         let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
 
-        // Keep the tail of the prompt if it exceeds max_seq_len.
-        let prompt_slice = if prompt_tokens.len() > self.max_seq_len {
-            &prompt_tokens[prompt_tokens.len() - self.max_seq_len..]
+        // Keep the tail of the prompt if it exceeds the available prompt budget, always reserving
+        // KV-cache slots so generation never starves at `cached_tokens == max_seq_len`.
+        let reserve_gen = params
+            .max_tokens
+            .min(self.max_seq_len / 2)
+            .clamp(32, self.max_seq_len.saturating_sub(1).max(1));
+        let max_prompt_tokens = self.max_seq_len.saturating_sub(reserve_gen).max(1);
+        let prompt_slice = if prompt_tokens.len() > max_prompt_tokens {
+            &prompt_tokens[prompt_tokens.len() - max_prompt_tokens..]
         } else {
             prompt_tokens
         };
@@ -1220,7 +1226,7 @@ impl CipanionRuntime {
         // 1. Layer-Major Batched Prompt Prefill for uncached suffix tokens.
         let prefill_start = Instant::now();
         let uncached = &prompt_slice[prefix_reuse..];
-        const PREFILL_BATCH_CHUNK: usize = 64;
+        const PREFILL_BATCH_CHUNK: usize = 128;
         let mut chunk_start = 0usize;
         while chunk_start < uncached.len() {
             let chunk_end = (chunk_start + PREFILL_BATCH_CHUNK).min(uncached.len());

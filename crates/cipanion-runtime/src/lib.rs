@@ -3,6 +3,7 @@
 pub mod error;
 pub mod json;
 pub mod model_hub;
+pub mod rag;
 pub mod sampler;
 pub mod server;
 pub mod session;
@@ -19,10 +20,19 @@ pub use model_hub::{
     models_dir, offload_local_model, recommend_profile, resolve_managed_model_files,
     scan_local_models,
 };
+pub use rag::{
+    DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderScanOutcome, FolderSyncReport,
+    IngestReport, LocalJsonProjectRagStore, RagChunkInput, RagHit, ScannedGroundingFile,
+    StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document, generate_studio_id,
+    is_overview_or_author_query, is_readable_grounding_text, is_supported_grounding_path,
+    scan_folder_grounding_files, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
+    unix_timestamp_secs,
+};
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{
     ServerConfig, StudioMemoryBackend, StudioMemoryItem, serve_http, serve_http_optional,
-    serve_on_listener, serve_on_listener_optional, serve_on_listener_optional_with_memory,
+    serve_on_listener, serve_on_listener_optional, serve_on_listener_optional_with_backends,
+    serve_on_listener_optional_with_memory,
 };
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RuntimeConfig,
@@ -1486,6 +1496,165 @@ mod tests {
         }
         let _ = fs::remove_file(&outside_file);
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn studio_project_folder_manager_and_local_rag_end_to_end() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "cipanion_rag_test_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let proj_dir = base_dir.join("sample_project");
+        let docs_sub = proj_dir.join("docs");
+        let ignored_git = proj_dir.join(".git");
+        fs::create_dir_all(&docs_sub).unwrap();
+        fs::create_dir_all(&ignored_git).unwrap();
+
+        fs::write(
+            proj_dir.join("README.md"),
+            "# Geografi Malaysia\n\nKelantan terletak di timur laut Semenanjung Malaysia, bersempadan dengan Thailand di utara dan Terengganu di tenggara. Ibu negeri Kelantan ialah Kota Bharu.\n\n## Ekonomi\n\nEkonomi Kelantan meliputi pertanian, kraftangan batik, dan pelancongan budaya.",
+        )
+        .unwrap();
+        fs::write(
+            docs_sub.join("polisi_cuti.md"),
+            "# Polisi Cuti Tahunan\n\nPekerja tetap layak mendapat 18 hari cuti tahunan berbayar dan 14 hari cuti sakit setiap tahun.",
+        )
+        .unwrap();
+        fs::write(ignored_git.join("config"), "should_never_be_indexed").unwrap();
+
+        // Verify pure-Rust SHA-256 against official NIST test vector ("abc").
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let store_path = base_dir.join("studio_projects.json");
+        let rag = Arc::new(LocalJsonProjectRagStore::open(store_path.clone()).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let rag_backend: Arc<dyn StudioProjectRagBackend> = rag;
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                ServerConfig::default(),
+                shutdown_srv,
+                None,
+                Some(rag_backend),
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(25));
+
+        // 1. Create project linked to local folder.
+        let create_body = format!(
+            r#"{{"name":"Projek Malaysia","description":"Nota fakta & polisi","system_prompt":"Jawab berdasarkan dokumen projek sahaja.","folder_path":{}}}"#,
+            json_string(&proj_dir.to_string_lossy())
+        );
+        let create_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/projects HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_body.len(),
+                create_body
+            ),
+        );
+        assert!(create_resp.starts_with("HTTP/1.1 200"), "got: {create_resp}");
+        let create_json = parse_json(create_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let proj_id = create_json
+            .get("project")
+            .and_then(|p| p.get("id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        // 2. Sync linked OS folder (should index 2 files, skip .git).
+        let sync_body = format!(r#"{{"project_id":{}}}"#, json_string(&proj_id));
+        let sync_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/projects/sync HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sync_body.len(),
+                sync_body
+            ),
+        );
+        assert!(sync_resp.starts_with("HTTP/1.1 200"), "got: {sync_resp}");
+        assert!(sync_resp.contains(r#""ingested_files":2"#), "got: {sync_resp}");
+        assert!(!sync_resp.contains("should_never_be_indexed"), "got: {sync_resp}");
+
+        // 3. Re-sync unchanged folder -> deduplicated (0 newly ingested, 2 skipped_unchanged).
+        let sync2_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/projects/sync HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sync_body.len(),
+                sync_body
+            ),
+        );
+        assert!(sync2_resp.contains(r#""ingested_files":0"#), "got: {sync2_resp}");
+        assert!(sync2_resp.contains(r#""skipped_unchanged":2"#), "got: {sync2_resp}");
+
+        // 4. Query RAG for Kelantan geography -> hits README.md with Kota Bharu.
+        let q_body = format!(
+            r#"{{"project_id":{},"query":"Di mana letaknya Kelantan dan apa ibu negerinya?","limit":3}}"#,
+            json_string(&proj_id)
+        );
+        let q_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/rag/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                q_body.len(),
+                q_body
+            ),
+        );
+        assert!(q_resp.starts_with("HTTP/1.1 200"), "got: {q_resp}");
+        assert!(q_resp.contains("Kota Bharu"), "got: {q_resp}");
+        assert!(q_resp.contains("README.md"), "got: {q_resp}");
+
+        // 5. Manual grounding note ingest + list docs + delete project cleanly.
+        let ing_body = format!(
+            r##"{{"project_id":{},"filename":"nota_manual.md","content":"# Kod Projek\n\nKod rahsia projek ialah TAPIR-2026."}}"##,
+            json_string(&proj_id)
+        );
+        let ing_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/rag/ingest HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ing_body.len(),
+                ing_body
+            ),
+        );
+        assert!(ing_resp.starts_with("HTTP/1.1 200"), "got: {ing_resp}");
+        assert!(ing_resp.contains(r#""deduplicated":false"#), "got: {ing_resp}");
+
+        let docs_resp = http_exchange(
+            addr,
+            &format!(
+                "GET /api/studio/rag/docs?project_id={} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                proj_id
+            ),
+        );
+        assert!(docs_resp.contains("nota_manual.md"), "got: {docs_resp}");
+        assert!(docs_resp.contains("docs/polisi_cuti.md"), "got: {docs_resp}");
+
+        let del_body = format!(r#"{{"id":{}}}"#, json_string(&proj_id));
+        let del_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/projects/delete HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                del_body.len(),
+                del_body
+            ),
+        );
+        assert!(del_resp.contains(r#""deleted":true"#), "got: {del_resp}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

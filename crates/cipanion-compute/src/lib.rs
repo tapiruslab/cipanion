@@ -1277,4 +1277,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cuda_batched_matmul_q4_k_and_q6_k_match_cpu_reference() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+        let n_rows = 16usize;
+        let n_cols = 512usize;
+        let batch_size = 10usize; // 1x b8 batched kernel + 2x single-vector tail
+        let x_batch: Vec<f32> = (0..batch_size * n_cols)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+
+        for ty in [GgmlType::Q4_K, GgmlType::Q6_K] {
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let mut weights = vec![0u8; n_rows * stride];
+            let block_bytes = if ty == GgmlType::Q4_K { 144 } else { 210 };
+            for r in 0..n_rows {
+                let row = &mut weights[r * stride..(r + 1) * stride];
+                for (b, blk) in row.chunks_exact_mut(block_bytes).enumerate() {
+                    if ty == GgmlType::Q4_K {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.03 + 0.002 * r as f32).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(0.01 + 0.001 * b as f32).to_le_bytes());
+                        for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                            *byte = ((i * 17 + r * 9 + b * 5 + 11) & 0xFF) as u8;
+                        }
+                        for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                            *byte = ((i * 29 + r * 13 + b * 7) & 0xFF) as u8;
+                        }
+                    } else {
+                        for (i, byte) in blk[0..128].iter_mut().enumerate() {
+                            *byte = ((i * 19 + r * 11 + b * 3) & 0xFF) as u8;
+                        }
+                        for (i, byte) in blk[128..192].iter_mut().enumerate() {
+                            *byte = ((i * 23 + r * 7 + b * 5) & 0xFF) as u8;
+                        }
+                        for (i, byte) in blk[192..208].iter_mut().enumerate() {
+                            *byte = (((i as i8) - 8) ^ (r as i8 & 3)) as u8;
+                        }
+                        blk[208..210].copy_from_slice(&f32_to_f16(0.025 + 0.001 * r as f32).to_le_bytes());
+                    }
+                }
+            }
+
+            let mut gpu_out = vec![0.0f32; batch_size * n_rows];
+            cuda.matmul(&weights, ty, n_rows, n_cols, &x_batch, batch_size, &mut gpu_out)
+                .unwrap();
+
+            for b in 0..batch_size {
+                let x = &x_batch[b * n_cols..(b + 1) * n_cols];
+                for r in 0..n_rows {
+                    let w_row = &weights[r * stride..(r + 1) * stride];
+                    let cpu_val = vec_dot_row(w_row, ty, x).unwrap();
+                    let gpu_val = gpu_out[b * n_rows + r];
+                    assert!(
+                        (cpu_val - gpu_val).abs() < 2e-3,
+                        "CUDA batched b8 mismatch for {ty} at b={b}, r={r}: cpu={cpu_val}, gpu={gpu_val}"
+                    );
+                }
+            }
+        }
+    }
 }

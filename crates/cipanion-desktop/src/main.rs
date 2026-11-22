@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod memory;
+mod projects;
 
 use std::env;
 use std::net::TcpListener;
@@ -18,10 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cipanion_runtime::{
-    CipanionRuntime, RuntimeConfig, RuntimeProfile, ServerConfig, StudioMemoryBackend, json_string,
-    serve_on_listener_optional_with_memory,
+    CipanionRuntime, RuntimeConfig, RuntimeProfile, ServerConfig, StudioMemoryBackend,
+    StudioProjectRagBackend, json_string, serve_on_listener_optional_with_backends,
 };
 use memory::TapirusStudioMemory;
+use projects::TapirusProjectRagStore;
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -37,6 +39,8 @@ enum UserEvent {
     ResizeWindow(ResizeDirection),
     PickGgufFile,
     PickedGgufFile(String),
+    PickProjectFolder,
+    PickedProjectFolder(String),
 }
 
 fn main() {
@@ -63,15 +67,20 @@ fn main() {
     let memory_backend: Option<Arc<dyn StudioMemoryBackend>> = TapirusStudioMemory::open_default()
         .ok()
         .map(|m| Arc::new(m) as Arc<dyn StudioMemoryBackend>);
+    let rag_backend: Option<Arc<dyn StudioProjectRagBackend>> =
+        TapirusProjectRagStore::open_default()
+            .ok()
+            .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
 
     let server_handle = thread::spawn(move || {
-        let _ = serve_on_listener_optional_with_memory(
+        let _ = serve_on_listener_optional_with_backends(
             listener,
             runtime_slot,
             profile,
             srv_cfg,
             shutdown_srv,
             memory_backend,
+            rag_backend,
         );
     });
 
@@ -121,6 +130,9 @@ fn main() {
                 }
                 "pick_gguf" => {
                     let _ = ipc_proxy.send_event(UserEvent::PickGgufFile);
+                }
+                "pick_project_folder" => {
+                    let _ = ipc_proxy.send_event(UserEvent::PickProjectFolder);
                 }
                 s if s.starts_with("resize:") => {
                     if let Some(dir) = parse_resize_dir(&s[7..]) {
@@ -194,6 +206,26 @@ fn main() {
                 UserEvent::PickedGgufFile(path_str) => {
                     let js = format!(
                         "window.__onDesktopPickedGguf && window.__onDesktopPickedGguf({});",
+                        json_string(&path_str)
+                    );
+                    let _ = webview.evaluate_script(&js);
+                }
+                UserEvent::PickProjectFolder => {
+                    let p = proxy.clone();
+                    thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Select Project Grounding Folder")
+                            .pick_folder();
+                        if let Some(path) = picked {
+                            let _ = p.send_event(UserEvent::PickedProjectFolder(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    });
+                }
+                UserEvent::PickedProjectFolder(path_str) => {
+                    let js = format!(
+                        "window.__onDesktopPickedProjectFolder && window.__onDesktopPickedProjectFolder({});",
                         json_string(&path_str)
                     );
                     let _ = webview.evaluate_script(&js);
