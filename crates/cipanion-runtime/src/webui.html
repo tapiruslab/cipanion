@@ -503,12 +503,20 @@ body.is-desktop .main{height:100%;min-height:0}
           <input type="range" id="inRep" min="1" max="1.6" step="0.05" value="1.1">
         </div>
         <div class="field">
-          <label><span data-i18n="maxTokens">Max Tokens</span><strong id="valMaxTok">512</strong></label>
-          <input type="number" id="inMaxTok" min="16" max="8192" step="32" value="512">
+          <label><span data-i18n="answerDepth">Answer Length</span><strong id="valDepth">Standard</strong></label>
+          <div class="seg" id="depthSeg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr)">
+            <button type="button" data-depth="brief" data-i18n="depthBrief">Brief</button>
+            <button type="button" data-depth="standard" data-i18n="depthStandard" class="active">Standard</button>
+            <button type="button" data-depth="detailed" data-i18n="depthDetailed">Detailed</button>
+          </div>
+        </div>
+        <div class="field">
+          <label><span data-i18n="maxTokens">Max Tokens</span><strong id="valMaxTok">1024</strong></label>
+          <input type="number" id="inMaxTok" min="16" max="8192" step="32" value="1024">
         </div>
         <div class="field">
           <label><span data-i18n="systemPrompt">System Prompt</span></label>
-          <textarea id="inSystem" placeholder="You are a helpful, concise assistant."></textarea>
+          <textarea id="inSystem" placeholder="e.g. Give detailed, step-by-step explanations with clear examples."></textarea>
         </div>
       </div>
     </div>
@@ -773,7 +781,8 @@ body.is-desktop .main{height:100%;min-height:0}
       kvUsage: "Prefix KV-Cache", kvMem: "KV Memory", nvmeRead: "NVMe Streamed",
       hardwareTitle: "Hardware Accelerators", controlsTitle: "Generation Controls",
       jsonOutput: "Structured JSON Output", temperature: "Temperature", repeatPenalty: "Repeat Penalty",
-      maxTokens: "Max Tokens", systemPrompt: "System Prompt",
+      answerDepth: "Answer Length", depthBrief: "Brief", depthStandard: "Standard", depthDetailed: "Detailed",
+      maxTokens: "Max Tokens", systemPrompt: "System Prompt", systemPlaceholder: "e.g. Give detailed, step-by-step explanations with clear examples.",
       placeholder: "Ask anything, attach a document (PDF/TXT/CSV/code), or paste an image... (Enter to send)",
       dropTitle: "Drop documents (PDF, TXT, CSV, code) or images here",
       emptyTitle: "Welcome to Cipanion Studio",
@@ -819,7 +828,8 @@ body.is-desktop .main{height:100%;min-height:0}
       kvUsage: "Prefix KV-Cache", kvMem: "Memori KV", nvmeRead: "Aliran NVMe",
       hardwareTitle: "Pemecut Perkakasan", controlsTitle: "Kawalan Penjanaan",
       jsonOutput: "Output JSON Berstruktur", temperature: "Suhu (Temperature)", repeatPenalty: "Penalti Ulangan",
-      maxTokens: "Had Token", systemPrompt: "Arahan Sistem",
+      answerDepth: "Panjang Jawapan", depthBrief: "Ringkas", depthStandard: "Sederhana", depthDetailed: "Terperinci",
+      maxTokens: "Had Token", systemPrompt: "Arahan Sistem", systemPlaceholder: "cth. Terangkan dengan lengkap dan terperinci langkah demi langkah berserta contoh.",
       placeholder: "Tanya apa sahaja, lampirkan dokumen (PDF/TXT/CSV/kod), atau tampal gambar... (Enter hantar)",
       dropTitle: "Lepaskan dokumen (PDF, TXT, CSV, kod) atau gambar di sini",
       emptyTitle: "Selamat Datang ke Cipanion Studio",
@@ -881,6 +891,10 @@ body.is-desktop .main{height:100%;min-height:0}
         if (typeof saved.autoLearnPatterns !== "boolean") saved.autoLearnPatterns = true;
         if (!saved.patternStats) saved.patternStats = { turns: 0, bm: 0, en: 0, shortQ: 0, longQ: 0, topics: {} };
         if (saved.params && typeof saved.params.think_mode !== "boolean") saved.params.think_mode = false;
+        if (saved.params && !saved.params.answer_depth) {
+          saved.params.answer_depth = "standard";
+          if (Number(saved.params.max_tokens) === 512) saved.params.max_tokens = 1024;
+        }
         if (typeof saved.ragEnabled !== "boolean") saved.ragEnabled = true;
         if (typeof saved.activeProjectId === "undefined") saved.activeProjectId = null;
         return saved;
@@ -899,7 +913,7 @@ body.is-desktop .main{height:100%;min-height:0}
       patternStats: { turns: 0, bm: 0, en: 0, shortQ: 0, longQ: 0, topics: {} },
       activeId: id,
       chats: [{ id, title: "New Chat", projectId: null, messages: [] }],
-      params: { temperature: 0.3, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, max_tokens: 512, json_mode: false, think_mode: false, system: "" }
+      params: { temperature: 0.3, top_p: 0.9, top_k: 40, repeat_penalty: 1.1, max_tokens: 1024, answer_depth: "standard", json_mode: false, think_mode: false, system: "" }
     };
   }
   function saveState() {
@@ -1015,6 +1029,7 @@ body.is-desktop .main{height:100%;min-height:0}
     });
     document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
     $("promptInput").placeholder = t("placeholder");
+    if ($("inSystem")) $("inSystem").placeholder = t("systemPlaceholder");
     renderProjectsSidebar();
     renderProjectBanner();
     renderChats();
@@ -1024,12 +1039,19 @@ body.is-desktop .main{height:100%;min-height:0}
 
   function syncControlsFromState() {
     const p = state.params;
+    const depth = p.answer_depth || "standard";
     $("inTemp").value = p.temperature; $("valTemp").textContent = Number(p.temperature).toFixed(2);
     $("inTopP").value = p.top_p; $("valTopP").textContent = Number(p.top_p).toFixed(2);
     $("inTopK").value = p.top_k; $("valTopK").textContent = p.top_k;
     $("inRep").value = p.repeat_penalty; $("valRep").textContent = Number(p.repeat_penalty).toFixed(2);
     $("inMaxTok").value = p.max_tokens; $("valMaxTok").textContent = p.max_tokens;
     $("inSystem").value = p.system || "";
+    if ($("valDepth")) {
+      $("valDepth").textContent = depth === "brief" ? t("depthBrief") : depth === "detailed" ? t("depthDetailed") : t("depthStandard");
+    }
+    document.querySelectorAll("#depthSeg button").forEach(b => {
+      b.classList.toggle("active", b.dataset.depth === depth);
+    });
     $("swJson").classList.toggle("on", !!p.json_mode);
     $("swJson").setAttribute("aria-checked", String(!!p.json_mode));
     document.querySelectorAll(".pill[data-preset]").forEach(btn => {
@@ -1866,6 +1888,14 @@ body.is-desktop .main{height:100%;min-height:0}
       sysText = sysText ? `${sysText}\n\n${pSys}` : pSys;
     }
 
+    const depthMode = state.params.answer_depth || "standard";
+    const depthHint = depthMode === "brief"
+      ? "Response length: Keep your answer brief and concise (around 2-4 clear sentences or tight bullet points)."
+      : depthMode === "detailed"
+        ? "Response length: Provide a thorough, detailed, comprehensive explanation with clear step-by-step points, full reasoning, and practical examples."
+        : "Response length: Give clear, complete, well-explained answers with helpful steps and context without cutting answers prematurely short.";
+    sysText = sysText ? `${sysText}\n\n${depthHint}` : depthHint;
+
     function isErrorAssistantMessage(m) {
       if (!m || m.role !== "assistant") return false;
       if (m.isError) return true;
@@ -2039,10 +2069,15 @@ body.is-desktop .main{height:100%;min-height:0}
           newMemIds.push(patternEntry.id);
         }
         if (recalled.length) {
-          turnContextBlocks.push(
-            "[Relevant user memories from local TapirusDB]\n" +
-            recalled.map((c, i) => `${i + 1}. ${c}`).join("\n")
-          );
+          const cleanRecalled = depthMode === "brief"
+            ? recalled
+            : recalled.map(c => c.replace(/\s*Prefers direct, concise, structured answers without unnecessary fluff\./gi, "").trim()).filter(Boolean);
+          if (cleanRecalled.length) {
+            turnContextBlocks.push(
+              "[Relevant user memories from local TapirusDB]\n" +
+              cleanRecalled.map((c, i) => `${i + 1}. ${c}`).join("\n")
+            );
+          }
         }
       } catch (_) {}
     }
@@ -2340,7 +2375,20 @@ body.is-desktop .main{height:100%;min-height:0}
   $("inTopP").addEventListener("input", e => { state.params.top_p = parseFloat(e.target.value); saveState(); syncControlsFromState(); });
   $("inTopK").addEventListener("input", e => { state.params.top_k = parseInt(e.target.value, 10); saveState(); syncControlsFromState(); });
   $("inRep").addEventListener("input", e => { state.params.repeat_penalty = parseFloat(e.target.value); saveState(); syncControlsFromState(); });
-  $("inMaxTok").addEventListener("change", e => { state.params.max_tokens = Math.max(16, Math.min(8192, parseInt(e.target.value, 10) || 512)); saveState(); syncControlsFromState(); });
+  $("inMaxTok").addEventListener("change", e => { state.params.max_tokens = Math.max(16, Math.min(8192, parseInt(e.target.value, 10) || 1024)); saveState(); syncControlsFromState(); });
+  document.querySelectorAll("#depthSeg button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const d = btn.dataset.depth || "standard";
+      state.params.answer_depth = d;
+      if (d === "detailed" && Number(state.params.max_tokens) < 1536) {
+        state.params.max_tokens = 1536;
+      } else if (d === "standard" && Number(state.params.max_tokens) < 1024) {
+        state.params.max_tokens = 1024;
+      }
+      saveState();
+      syncControlsFromState();
+    });
+  });
   $("inSystem").addEventListener("input", e => { state.params.system = e.target.value; saveState(); });
 
   if (window.innerWidth <= 1080) {
@@ -2469,17 +2517,14 @@ body.is-desktop .main{height:100%;min-height:0}
     // Refresh the compact User Pattern Profile in TapirusDB every 2 turns (starting at turn 2).
     if (ps.turns >= 2 && ps.turns % 2 === 0) {
       const langStyle = ps.bm >= ps.en
-        ? "User frequently writes in concise Malaysian Bahasa Melayu (sometimes casual abbreviations like mcm/tntg/nk); reply naturally in standard Malaysian Bahasa Melayu unless they write in English."
+        ? "User frequently writes in Malaysian Bahasa Melayu (including casual abbreviations like mcm/tntg/nk); reply naturally in standard Malaysian Bahasa Melayu unless they write in English."
         : "User primarily communicates in English; match their language naturally.";
-      const lengthStyle = ps.shortQ >= ps.longQ
-        ? "Prefers direct, concise, structured answers without unnecessary fluff."
-        : "Comfortable with detailed explanations when needed.";
       const topTopics = Object.entries(ps.topics)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 3)
         .map(([k]) => k);
       const topicStr = topTopics.length ? ` Frequent topics: ${topTopics.join(", ")}.` : "";
-      const profileText = `[Learned User Pattern] ${langStyle} ${lengthStyle}${topicStr}`;
+      const profileText = `[Learned User Pattern] ${langStyle}${topicStr}`;
 
       try {
         const oldPatterns = existing.filter(m => Array.isArray(m.tags) && m.tags.includes("pattern"));
