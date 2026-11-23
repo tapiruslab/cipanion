@@ -686,16 +686,28 @@ body.is-desktop .main{height:100%;min-height:0}
             <strong style="font-size:13px;font-weight:600" data-i18n="ragDropTitle">Click or drop grounding files here (PDF, MD, TXT, CSV, JSON, Code)</strong>
             <span style="font-size:11.5px;color:var(--text-muted)" data-i18n="ragDropSub">Automatically chunked, SHA-256 deduplicated, and indexed into local Hybrid RAG</span>
           </div>
-          <details style="margin-top:4px">
-            <summary style="cursor:pointer;font-size:12px;font-weight:500;color:var(--link)">+ <span data-i18n="addTextNoteToggle">Add Quick Grounding Text / Note (No File Needed)</span></summary>
-            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-              <input type="text" id="inNoteFilename" style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px" placeholder="Filename e.g. fakta_malaysia.md">
-              <textarea id="inNoteContent" style="min-height:80px;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px;resize:vertical" placeholder="Paste policies, facts, SOPs, or project notes here..."></textarea>
-              <div style="display:flex;justify-content:flex-end">
-                <button class="btn btn-sm btn-primary" id="btnIngestNote" data-i18n="ingestNoteBtn">+ Index Note</button>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+            <details>
+              <summary style="cursor:pointer;font-size:12px;font-weight:500;color:var(--link)">+ <span data-i18n="addWebUrlToggle">Add Grounding Web Page / Article URL</span></summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                <div style="display:flex;gap:8px">
+                  <input type="url" id="inWebUrl" style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px" placeholder="https://example.com/article-or-documentation">
+                  <button class="btn btn-sm btn-primary" id="btnIngestUrl" data-i18n="ingestUrlBtn">+ Fetch &amp; Index URL</button>
+                </div>
+                <span style="font-size:11px;color:var(--text-dim)">Fetches live HTML, strips boilerplate/scripts, extracts clean text, and indexes it into this project.</span>
               </div>
-            </div>
-          </details>
+            </details>
+            <details>
+              <summary style="cursor:pointer;font-size:12px;font-weight:500;color:var(--link)">+ <span data-i18n="addTextNoteToggle">Add Quick Grounding Text / Note (No File Needed)</span></summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                <input type="text" id="inNoteFilename" style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px" placeholder="Filename e.g. fakta_malaysia.md">
+                <textarea id="inNoteContent" style="min-height:80px;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px;resize:vertical" placeholder="Paste policies, facts, SOPs, or project notes here..."></textarea>
+                <div style="display:flex;justify-content:flex-end">
+                  <button class="btn btn-sm btn-primary" id="btnIngestNote" data-i18n="ingestNoteBtn">+ Index Note</button>
+                </div>
+              </div>
+            </details>
+          </div>
           <div id="projDocList" style="display:flex;flex-direction:column;gap:6px;margin-top:4px"></div>
         </div>
 
@@ -837,6 +849,8 @@ body.is-desktop .main{height:100%;min-height:0}
       ragDropTitle: "Click or drop grounding files here (PDF, MD, TXT, CSV, JSON, Code)",
       ragDropSub: "Automatically chunked, SHA-256 deduplicated, and indexed into local Hybrid RAG",
       addTextNoteToggle: "Add Quick Grounding Text / Note (No File Needed)",
+      addWebUrlToggle: "Add Grounding Web Page / Article URL",
+      ingestUrlBtn: "+ Fetch & Index URL",
       ingestNoteBtn: "+ Index Note", testRagTitle: "Test Local Hybrid RAG Retrieval (BM25 + Vector RRF)",
       searchBtn: "Search", sourcesLabel: "Sources"
     },
@@ -884,6 +898,8 @@ body.is-desktop .main{height:100%;min-height:0}
       ragDropTitle: "Klik atau lepas fail grounding di sini (PDF, MD, TXT, CSV, JSON, Kod)",
       ragDropSub: "Dipecah automatik, dinyahganda SHA-256, dan diindeks ke Hybrid RAG tempatan",
       addTextNoteToggle: "Tambah Nota / Teks Grounding Pantas (Tanpa Fail)",
+      addWebUrlToggle: "Tambah URL / Pautan Laman Web Grounding",
+      ingestUrlBtn: "+ Ambil & Indeks URL",
       ingestNoteBtn: "+ Indeks Nota", testRagTitle: "Uji Carian Hibrid RAG Tempatan (BM25 + Vector RRF)",
       searchBtn: "Cari", sourcesLabel: "Sumber"
     }
@@ -3163,6 +3179,45 @@ body.is-desktop .main{height:100%;min-height:0}
   $("projFileInput")?.addEventListener("change", e => {
     if (e.target.files?.length) ingestFilesToProject(editingProjectId, e.target.files);
     e.target.value = "";
+  });
+
+  $("btnIngestUrl")?.addEventListener("click", async () => {
+    if (!editingProjectId) return;
+    const url = ($("inWebUrl")?.value || "").trim();
+    if (!url) return;
+    const msg = $("projStatusMsg");
+    msg.style.color = "var(--amber)";
+    msg.textContent = state.lang === "bm" ? `Mengambil kandungan ${url}...` : `Fetching content from ${url}...`;
+    try {
+      const res = await fetch("/api/studio/rag/ingest-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: editingProjectId, url })
+      });
+      const d = await res.json();
+      if (res.ok) {
+        if ($("inWebUrl")) $("inWebUrl").value = "";
+        msg.style.color = "var(--emerald)";
+        const titleStr = d.title ? ` "${d.title}"` : "";
+        msg.textContent = d.deduplicated
+          ? (state.lang === "bm" ? `Laman web${titleStr} sudah diindeks.` : `Web page${titleStr} already indexed.`)
+          : (state.lang === "bm"
+              ? `✓ Berjaya mengambil & mengindeks laman web${titleStr} (${d.document?.chunk_count || 1} chunks).`
+              : `✓ Fetched & indexed web page${titleStr} (${d.document?.chunk_count || 1} chunks).`);
+        await loadProjectDocs(editingProjectId);
+        await fetchStudioProjects();
+      } else {
+        msg.style.color = "var(--rose)";
+        msg.textContent = "Error: " + (d.error?.message || "Failed to fetch URL");
+      }
+    } catch (e) {
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Error: " + e.message;
+    }
+  });
+
+  $("inWebUrl")?.addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); $("btnIngestUrl")?.click(); }
   });
 
   $("btnIngestNote")?.addEventListener("click", async () => {

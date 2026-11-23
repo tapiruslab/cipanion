@@ -680,6 +680,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("POST", "/api/studio/rag/ingest") => {
             handle_studio_rag_ingest(stream, shared, &req.body)?;
         }
+        ("POST", "/api/studio/rag/ingest-url") => {
+            handle_studio_rag_ingest_url(stream, shared, &req.body)?;
+        }
         ("POST", "/api/studio/rag/delete") => {
             handle_studio_rag_delete(stream, shared, &req.body)?;
         }
@@ -3867,6 +3870,259 @@ fn handle_studio_rag_ingest(
         Ok(rep) => {
             let body = format!(
                 r#"{{"ok":true,"deduplicated":{},"document":{}}}"#,
+                rep.deduplicated,
+                format_doc_json(&rep.document),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn html_to_clean_text(html: &str) -> String {
+    // 1. Strip script, style, svg, noscript blocks completely
+    let mut clean = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag_content = String::new();
+            while let Some(&nc) = chars.peek() {
+                chars.next();
+                if nc == '>' {
+                    break;
+                }
+                tag_content.push(nc);
+            }
+            let tag_lower = tag_content.trim().to_ascii_lowercase();
+            let tag_name = tag_lower.split_whitespace().next().unwrap_or("");
+            if tag_name == "script" || tag_name == "style" || tag_name == "svg" || tag_name == "noscript" {
+                let closing = format!("</{}", tag_name);
+                let mut close_buf = String::new();
+                while let Some(sc) = chars.next() {
+                    close_buf.push(sc);
+                    if close_buf.to_ascii_lowercase().ends_with(&closing) {
+                        // Consume until '>'
+                        for cc in chars.by_ref() {
+                            if cc == '>' {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if tag_name == "br" || tag_name == "br/" || tag_name == "p" || tag_name == "/p"
+                || tag_name == "div" || tag_name == "/div" || tag_name == "h1" || tag_name == "/h1"
+                || tag_name == "h2" || tag_name == "/h2" || tag_name == "h3" || tag_name == "/h3"
+                || tag_name == "li" || tag_name == "/li" || tag_name == "tr" || tag_name == "/tr"
+            {
+                clean.push('\n');
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+
+    // 2. Decode common HTML entities
+    let decoded = clean
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    // 3. Normalize multiple whitespace and blank lines
+    let mut out_lines = Vec::new();
+    for line in decoded.split('\n') {
+        let trimmed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !trimmed.is_empty() {
+            out_lines.push(trimmed);
+        }
+    }
+    out_lines.join("\n\n")
+}
+
+fn fetch_url_content(url: &str) -> std::result::Result<(String, String), String> {
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let output = match std::process::Command::new(curl_bin)
+        .arg("-sSL")
+        .arg("--max-time")
+        .arg("20")
+        .arg("-A")
+        .arg("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+        .arg(url)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => return Err(format!("failed to run curl: {e}")),
+    };
+
+    if !output.status.success() {
+        return Err(format!(
+            "HTTP request failed with status code {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    if raw.trim().is_empty() {
+        return Err("URL returned empty response".to_string());
+    }
+
+    // Extract title if available
+    let title = if let Some(start) = raw.to_ascii_lowercase().find("<title>") {
+        if let Some(end) = raw[start + 7..].to_ascii_lowercase().find("</title>") {
+            let t = raw[start + 7..start + 7 + end].trim().to_string();
+            t.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let text = html_to_clean_text(&raw);
+    if text.trim().is_empty() {
+        return Err("Web page content did not contain readable text".to_string());
+    }
+    Ok((title, text))
+}
+
+fn handle_studio_rag_ingest_url(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let Some(url) = json
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `url`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"URL must start with http:// or https://","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    }
+
+    let (title, content) = match fetch_url_content(url) {
+        Ok(pair) => pair,
+        Err(err) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"fetch_error"}}}}"#,
+                    json_string(&err)
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    // Synthesize a clean virtual filename from the URL domain/path or page title
+    let host_part = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("webpage");
+    let safe_host: String = host_part
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let filename = if !title.is_empty() {
+        let safe_title: String = title
+            .chars()
+            .take(60)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+            .collect();
+        format!("{}.md", safe_title.trim().replace(' ', "-"))
+    } else {
+        format!("{}.md", safe_host)
+    };
+
+    let full_content = if !title.is_empty() {
+        format!("# {}\n\nSource URL: {}\n\n{}", title, url, content)
+    } else {
+        format!("Source URL: {}\n\n{}", url, content)
+    };
+
+    match rag.ingest_document(project_id, &filename, url, Some(url), &full_content) {
+        Ok(rep) => {
+            let body = format!(
+                r#"{{"ok":true,"url":{},"title":{},"deduplicated":{},"document":{}}}"#,
+                json_string(url),
+                json_string(&title),
                 rep.deduplicated,
                 format_doc_json(&rep.document),
             );
