@@ -1600,16 +1600,15 @@ impl CipanionRuntime {
         let io_before = self.total_nvme_bytes();
         let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
 
-        // Preserve the prefix KV-cache up to `max_seq_len - 96`! Never front-slice at `max_seq_len - 512`
-        // when a long multi-turn conversation (e.g. 3,100–3,950 tokens) is already cached in VRAM,
-        // because front-slicing shifts index 0 and forces re-prefilling the entire 3,500+ token window.
-        // If `prompt_tokens` genuinely overflows `max_seq_len - 96`, keep the cached head (system prompt
-        // + initial grounding) and trim the middle so the head KV-cache and system prompt stay intact!
-        let reserve_gen = params
-            .max_tokens
-            .min(96)
-            .min(self.max_seq_len / 4)
-            .clamp(32, self.max_seq_len.saturating_sub(1).max(1));
+        // Reserve genuine generation headroom up to `min(max_tokens, 1024, max_seq_len / 2)` so
+        // long conversations never silently starve replies down to tiny fragments when context fills.
+        // If `prompt_tokens` genuinely overflows `max_prompt_tokens`, keep the cached head (system
+        // prompt + initial grounding) and trim the middle so the prompt + reply fit cleanly.
+        let min_reserve = 32usize.min(self.max_seq_len / 4).max(1);
+        let max_reserve = (self.max_seq_len / 2)
+            .max(min_reserve)
+            .min(self.max_seq_len.saturating_sub(1).max(1));
+        let reserve_gen = params.max_tokens.min(1024).clamp(min_reserve, max_reserve);
         let max_prompt_tokens = self.max_seq_len.saturating_sub(reserve_gen).max(1);
         let owned_trimmed: Vec<u32>;
         let prompt_slice: &[u32] = if prompt_tokens.len() > max_prompt_tokens {

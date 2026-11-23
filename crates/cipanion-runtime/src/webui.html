@@ -1207,6 +1207,7 @@ body.is-desktop .main{height:100%;min-height:0}
           parts.push(`${m.stats.generated_tokens} tok`);
           if (m.stats.prefix_cache_tokens > 0) parts.push(`KV hit ${m.stats.prefix_cache_tokens}`);
           if (m.stats.nvme_bytes_read > 0) parts.push(`NVMe ${fmtBytes(m.stats.nvme_bytes_read)}`);
+          if (m.finishReason === "length") parts.push(state.lang === "bm" ? "⚠ Had konteks/token dicapai" : "⚠ Context/max_tokens reached");
         }
         meta = `<div class="msg-meta">${parts.map(p => `<span>${esc(p)}</span>`).join("<span>•</span>")}<button class="copy-msg">${t("copy")}</button></div>`;
       }
@@ -1921,9 +1922,41 @@ body.is-desktop .main{height:100%;min-height:0}
         priorMsgs.push(m);
       }
     }
+    const maxSeq = Number(statusData?.model?.max_seq_len || 4096);
+    const wantGen = Math.min(1024, Math.floor(maxSeq / 2), Number(state.params.max_tokens) || 1024);
+    const safePromptBudget = Math.max(256, maxSeq - wantGen);
+    let ctxStartIdx = Math.min(Math.max(0, Number(chat.ctxStartIdx || 0)), Math.max(0, priorMsgs.length - 1));
+    while (ctxStartIdx < priorMsgs.length - 1 && priorMsgs[ctxStartIdx].role !== "user") {
+      ctxStartIdx++;
+    }
+    const prevCtxStart = ctxStartIdx;
+    const msgCharLen = m => typeof m._sentContent === "string"
+      ? m._sentContent.length
+      : (typeof m.content === "string" ? m.content.length : JSON.stringify(m.content || "").length);
+    let keptChars = sysText.length + priorMsgs.slice(ctxStartIdx).reduce((acc, m) => acc + msgCharLen(m) + 24, 0);
+    const lastAsst = priorMsgs.length >= 2 ? priorMsgs[priorMsgs.length - 2] : null;
+    const lastUsedTok = lastAsst?.usage
+      ? (Number(lastAsst.usage.prompt_tokens || 0) + Number(lastAsst.usage.completion_tokens || 0))
+      : 0;
+    const needsCompact = lastAsst?.finishReason === "length" ||
+      lastUsedTok >= safePromptBudget - 64 ||
+      Math.ceil(keptChars / 3.0) > safePromptBudget - 128;
+    if (needsCompact) {
+      const targetChars = Math.floor(safePromptBudget * 0.62 * 3.0);
+      while (ctxStartIdx + 2 <= priorMsgs.length - 1 && keptChars > targetChars) {
+        keptChars -= msgCharLen(priorMsgs[ctxStartIdx]) + 24;
+        ctxStartIdx++;
+        while (ctxStartIdx < priorMsgs.length - 1 && priorMsgs[ctxStartIdx].role !== "user") {
+          keptChars -= msgCharLen(priorMsgs[ctxStartIdx]) + 24;
+          ctxStartIdx++;
+        }
+      }
+      chat.ctxStartIdx = ctxStartIdx;
+    }
+
     const alreadySentChunks = new Set();
     const alreadySentMemIds = new Set();
-    for (let i = 0; i < priorMsgs.length - 1; i++) {
+    for (let i = ctxStartIdx; i < priorMsgs.length - 1; i++) {
       const pm = priorMsgs[i];
       if (Array.isArray(pm.ragChunkKeys)) pm.ragChunkKeys.forEach(k => alreadySentChunks.add(k));
       if (Array.isArray(pm.memIds)) pm.memIds.forEach(id => alreadySentMemIds.add(id));
@@ -2085,15 +2118,15 @@ body.is-desktop .main{height:100%;min-height:0}
     if (sysText) {
       apiMessages.push({ role: "system", content: sysText });
     }
-    if (ragSavedNote || memorySavedNote) {
-      $("hintLeft").textContent = ragSavedNote || memorySavedNote;
+    if (ragSavedNote || memorySavedNote || ctxStartIdx > prevCtxStart) {
+      $("hintLeft").textContent = ragSavedNote || memorySavedNote || "⚡ Compacted oldest chat turns to keep context fast & full-length";
       setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
     }
     const activeArch = (statusData?.model?.architecture || "").toLowerCase();
     const activeId = (statusData?.model?.id || "").toLowerCase();
     const isQwen3 = activeArch === "qwen3" || activeId.includes("qwen3");
     const nonAssistantMsgs = priorMsgs;
-    for (let i = 0; i < nonAssistantMsgs.length; i++) {
+    for (let i = ctxStartIdx; i < nonAssistantMsgs.length; i++) {
       const m = nonAssistantMsgs[i];
       const isLastUser = m.role === "user" && i === nonAssistantMsgs.length - 1;
       if (!isLastUser && m.role === "user" && typeof m._sentContent !== "undefined") {
@@ -2181,6 +2214,12 @@ body.is-desktop .main{height:100%;min-height:0}
                 const dt = Math.max(0.05, (performance.now() - t0) / 1000);
                 $("liveSpeed").textContent = `${(tokCount / dt).toFixed(1)} tok/s`;
                 updateStreamingBubble(assistantMsg);
+              }
+              if (obj.choices?.[0]?.finish_reason) {
+                assistantMsg.finishReason = obj.choices[0].finish_reason;
+              }
+              if (obj.usage) {
+                assistantMsg.usage = obj.usage;
               }
               if (obj.cipanion) {
                 assistantMsg.stats = obj.cipanion;

@@ -1907,6 +1907,43 @@ mod tests {
         out
     }
 
+    #[test]
+    fn context_overflow_preserves_generous_reply_budget() {
+        let path = temp_gguf_path("ctx_overflow_budget");
+        write_synthetic_model(&path, false, true);
+
+        let mut rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                context_len: Some(128),
+                kv_precision: KvCachePrecision::F16,
+                num_threads: 2,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rt.max_seq_len(), 128);
+
+        let overflow_prompt = vec![3u32; 200];
+        let stats = rt
+            .generate_from_tokens(
+                &overflow_prompt,
+                &GenerationParams {
+                    max_tokens: 100,
+                    sampling: SamplingParams::greedy(),
+                    stop_sequences: Vec::new(),
+                    add_bos: Some(false),
+                    json_mode: false,
+                },
+                |_| true,
+            )
+            .unwrap();
+
+        assert_eq!(stats.prompt_tokens, 64);
+        assert!(stats.generated_tokens >= 1);
+        let _ = fs::remove_file(&path);
+    }
+
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(raw_request.as_bytes()).unwrap();
