@@ -166,7 +166,7 @@ jobs:
           # 4. MSIX Package (Microsoft Store Store-submission ready or LocalDev validation)
           $hasStoreIds = (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_IDENTITY_NAME)) -and (-not [string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_ID))
           if ($hasStoreIds) {
-            $pubDisp = if ([string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_DISPLAY)) { "Ahmad Faiz (Tapirus Tech Lab)" } else { $env:MS_STORE_PUBLISHER_DISPLAY }
+            $pubDisp = if ([string]::IsNullOrWhiteSpace($env:MS_STORE_PUBLISHER_DISPLAY)) { "Tapirus Tech Lab" } else { $env:MS_STORE_PUBLISHER_DISPLAY }
             & powershell -ExecutionPolicy Bypass -File packaging\windows\msix\build-msix.ps1 `
               -Mode Store `
               -Version $ver `

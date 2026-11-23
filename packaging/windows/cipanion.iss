@@ -6,7 +6,8 @@
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
-#define MyAppPublisher "Tapirus Tech Lab (Ahmad Faiz)"
+#define MyAppPublisher "Tapirus Tech Lab"
+#define MyAppCopyright "Copyright (c) 2026 Tapirus Tech Lab · Created by Ahmad Faiz"
 #define MyAppURL "https://tapirusdb.com/cipanion"
 #define MyAppExeName "cipanion.exe"
 #define MyStudioExeName "cipanion-studio.exe"
@@ -19,6 +20,11 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
+AppCopyright={#MyAppCopyright}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright={#MyAppCopyright}
+SetupIconFile=cipanion.ico
+UninstallDisplayIcon={app}\{#MyStudioExeName}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes

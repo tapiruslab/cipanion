@@ -12,19 +12,21 @@ Microsoft permanently waived individual developer registration fees ($0) and sup
 
 ### Step-by-Step Setup
 
-1. Register a free **Individual Developer** account at `https://storedeveloper.microsoft.com` and open **Microsoft Partner Center**.
+1. Register a **Microsoft Store** developer account via `https://storedeveloper.microsoft.com` and open **Microsoft Partner Center**:
+   - **Individual Account ($0 free, Malaysia ID + selfie):** Microsoft binds `<PublisherDisplayName>` to your legal ID name (`Ahmad Faiz`). You can still feature **Tapirus Tech Lab** in the Store listing title/description, support links, and app copyright.
+   - **Company Account (SSM-registered business):** Required if you want the Windows Store badge `<PublisherDisplayName>` itself to read **`Tapirus Tech Lab`** (must match your registered business name in Partner Center -> Product Identity).
 2. Reserve your app name (for example `Cipanion Studio`).
-3. Copy your Store identity values from **Product Management -> Product Identity**:
-   - **Package/Identity/Name** (e.g. `12345AhmadFaiz.CipanionStudio`)
+3. Copy your exact assigned identity strings from **Partner Center -> Product Management -> Product Identity** (MSIX upload validation requires `Identity Name`, `Publisher`, and `PublisherDisplayName` to match Partner Center verbatim):
+   - **Package/Identity/Name** (e.g. `TapirusTechLab.CipanionStudio`)
    - **Package/Identity/Publisher** (e.g. `CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`)
-   - **Package/Properties/PublisherDisplayName** (e.g. `Ahmad Faiz`)
+   - **Package/Properties/PublisherDisplayName** (e.g. `Tapirus Tech Lab` for Company account, or `Ahmad Faiz` for Individual account)
 4. Build a Store-ready `.msix` locally:
    ```powershell
    powershell -ExecutionPolicy Bypass -File packaging\windows\msix\build-msix.ps1 `
      -Mode Store `
      -IdentityName "YOUR_IDENTITY_NAME" `
      -Publisher "CN=YOUR_PARTNER_CENTER_GUID" `
-     -PublisherDisplayName "Ahmad Faiz"
+     -PublisherDisplayName "EXACT_PARTNER_CENTER_PUBLISHER_DISPLAY_NAME"
    ```
    Upload the generated `dist\Cipanion-Studio-<version>-Windows-x64-store.msix` directly to Partner Center (do **not** self-sign a Store submission; Partner Center signs it automatically after certification).
 5. To automate this in GitHub Releases, add three Repository Secrets:

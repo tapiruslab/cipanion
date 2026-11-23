@@ -316,45 +316,10 @@ fn parse_resize_dir(s: &str) -> Option<ResizeDirection> {
     }
 }
 
-/// Generates a crisp 32x32 RGBA Cipanion app icon (indigo-to-violet rounded square with bold 'C').
-fn build_app_icon() -> Option<Icon> {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
-    for y in 0..H {
-        for x in 0..W {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            // Rounded-rect SDF (half-size 15, corner radius 7)
-            let dx = (fx - 16.0).abs() - 8.0;
-            let dy = (fy - 16.0).abs() - 8.0;
-            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - 7.0;
-            if dist > 0.5 {
-                continue;
-            }
-            let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-            let t = ((fx + fy) / 64.0).clamp(0.0, 1.0);
-            let mut r = (99.0 * (1.0 - t) + 139.0 * t) as u8;
-            let mut g = (102.0 * (1.0 - t) + 92.0 * t) as u8;
-            let mut b = (241.0 * (1.0 - t) + 246.0 * t) as u8;
+/// Embedded 44x44 RGBA Cipanion Studio icon matching the official brand PNG asset.
+const APP_ICON_44X44_RGBA: &[u8] = include_bytes!("app_icon_44x44.rgba");
 
-            // Bold white 'C' ring centered at (16, 16), inner r=4.8, outer r=8.8, open on right.
-            let rx = fx - 16.0;
-            let ry = fy - 16.0;
-            let rad = rx.hypot(ry);
-            let in_ring = (4.7..=8.8).contains(&rad);
-            let in_gap = rx > 2.2 && ry.abs() < 3.8;
-            if in_ring && !in_gap {
-                r = 255;
-                g = 255;
-                b = 255;
-            }
-            let idx = (y * W + x) * 4;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = alpha;
-        }
-    }
-    Icon::from_rgba(rgba, W as u32, H as u32).ok()
+/// Loads the Cipanion Studio window and taskbar icon.
+fn build_app_icon() -> Option<Icon> {
+    Icon::from_rgba(APP_ICON_44X44_RGBA.to_vec(), 44, 44).ok()
 }

@@ -8,7 +8,7 @@ param(
     [string]$Version = "",
     [string]$IdentityName = "TapirusTechLab.CipanionStudio",
     [string]$Publisher = "",
-    [string]$PublisherDisplayName = "Ahmad Faiz (Tapirus Tech Lab)",
+    [string]$PublisherDisplayName = "Tapirus Tech Lab",
     [string]$OutputPath = "",
     [string]$PfxPath = "",
     [string]$PfxPassword = ""
