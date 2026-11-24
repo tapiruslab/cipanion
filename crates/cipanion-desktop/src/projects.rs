@@ -20,9 +20,10 @@ use std::sync::Mutex;
 
 use cipanion_runtime::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, EMEANS_IVF_THRESHOLD, EMeansConfig,
-    EMeansIndex, FolderSyncReport, IngestReport, RagClusterSummary, RagHit, RagTopicCluster,
-    Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document,
-    chunked_content_hash, clean_excerpt, extract_cluster_keywords, generate_studio_id,
+    EMeansIndex, FolderSyncReport, IngestReport, RagClusterSummary, RagHit, RagProgressReporter,
+    RagTopicCluster, Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend,
+    chunk_document, chunked_content_hash, clean_excerpt, extract_cluster_keywords,
+    extract_pdf_text, extract_pdf_text_with_progress, generate_studio_id,
     is_cross_script_hash_mismatch, is_global_corpus_overview_query, is_overview_or_author_query,
     is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor,
     unix_timestamp_secs,
@@ -413,6 +414,25 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         source_path: Option<&str>,
         content: &str,
     ) -> Result<IngestReport> {
+        self.ingest_document_with_progress(
+            project_id,
+            filename,
+            rel_path,
+            source_path,
+            content,
+            &|_, _, _, _, _| {},
+        )
+    }
+
+    fn ingest_document_with_progress(
+        &self,
+        project_id: &str,
+        filename: &str,
+        rel_path: &str,
+        source_path: Option<&str>,
+        content: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<IngestReport> {
         if self.load_project_row(project_id)?.is_none() {
             return Err(RuntimeError::Http(format!("project not found: {project_id}")));
         }
@@ -431,12 +451,20 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 "document appears to contain unreadable binary or corrupted text; please check the source file".to_owned(),
             ));
         }
+        on_progress(
+            "chunking",
+            &format!("Semantic chunking {clean_name}..."),
+            0,
+            1,
+            70,
+        );
         let chunks = chunk_document(content, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS);
         if chunks.is_empty() {
             return Err(RuntimeError::Http(
                 "document contains no indexable text content".to_owned(),
             ));
         }
+        let total_chunks = chunks.len();
 
         // Exact SHA-256 deduplication for the same relative path inside this project.
         let existing_docs = self.list_documents(project_id)?;
@@ -445,6 +473,13 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             .find(|d| d.rel_path == clean_rel && d.content_hash == hash)
             .cloned()
         {
+            on_progress(
+                "done",
+                &format!("Unchanged (already indexed, {} chunks)", existing.chunk_count),
+                existing.chunk_count,
+                existing.chunk_count.max(1),
+                100,
+            );
             return Ok(IngestReport {
                 document: existing,
                 deduplicated: true,
@@ -461,8 +496,18 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         let sp = source_path.unwrap_or("");
 
         // Build TapirusDB hybrid MemoryDocuments (BM25 + 256-dim deterministic vector) in batches.
-        let mut mem_docs: Vec<MemoryDocument> = Vec::with_capacity(chunks.len());
-        for ch in &chunks {
+        let mut mem_docs: Vec<MemoryDocument> = Vec::with_capacity(total_chunks);
+        for (idx, ch) in chunks.iter().enumerate() {
+            if idx % 32 == 0 || idx + 1 == total_chunks {
+                let pct = 72 + (((idx + 1) * 12) / total_chunks.max(1)).min(12) as u8;
+                on_progress(
+                    "embedding",
+                    &format!("Embedding chunk {} / {}...", idx + 1, total_chunks),
+                    idx + 1,
+                    total_chunks,
+                    pct,
+                );
+            }
             let embed_input = if ch.section_title.is_empty() {
                 format!("{clean_rel}\n{}", ch.text)
             } else {
@@ -490,10 +535,20 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         }
 
         // Respect TapirusDB batch admission limits by writing in safe batches of 64 chunks.
+        let mut written = 0usize;
         for batch in mem_docs.chunks(64) {
             self.db
                 .upsert_memory_batch(batch)
                 .map_err(|e| RuntimeError::Http(format!("TapirusDB index chunks failed: {e}")))?;
+            written += batch.len();
+            let pct = 85 + ((written * 13) / total_chunks.max(1)).min(13) as u8;
+            on_progress(
+                "indexing",
+                &format!("Writing TapirusDB index ({written} / {total_chunks} chunks)..."),
+                written,
+                total_chunks,
+                pct,
+            );
         }
 
         self.db
@@ -521,6 +576,13 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         );
 
         self.invalidate_emeans(project_id);
+        on_progress(
+            "done",
+            &format!("Indexed {total_chunks} chunks into TapirusDB"),
+            total_chunks,
+            total_chunks,
+            100,
+        );
 
         Ok(IngestReport {
             document: StudioDocument {
@@ -560,6 +622,14 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
     }
 
     fn sync_project_folder(&self, project_id: &str) -> Result<FolderSyncReport> {
+        self.sync_project_folder_with_progress(project_id, &|_, _, _, _, _| {})
+    }
+
+    fn sync_project_folder_with_progress(
+        &self,
+        project_id: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<FolderSyncReport> {
         let project = self
             .load_project_row(project_id)?
             .ok_or_else(|| RuntimeError::Http(format!("project not found: {project_id}")))?;
@@ -567,6 +637,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             RuntimeError::Http("project has no linked local folder_path".to_owned())
         })?;
 
+        on_progress("scanning", "Scanning linked folder & extracting PDFs...", 0, 1, 10);
         let scan = scan_folder_grounding_files_with_pdf_extractor(
             Path::new(&folder_path),
             extract_pdf_path_lopdf,
@@ -577,7 +648,15 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         let mut errors = scan.errors;
         let mut seen_rel: HashSet<String> = HashSet::new();
 
-        for file in scan.files {
+        for (idx, file) in scan.files.into_iter().enumerate() {
+            let pct = 15 + (((idx + 1) * 80) / scanned_files.max(1)).min(80) as u8;
+            on_progress(
+                "syncing",
+                &format!("Indexing ({}/{}) {}", idx + 1, scanned_files, file.rel_path),
+                idx + 1,
+                scanned_files,
+                pct,
+            );
             seen_rel.insert(file.rel_path.clone());
             let abs_str = file.abs_path.to_string_lossy().into_owned();
             match self.ingest_document(
@@ -609,6 +688,14 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 removed_missing += 1;
             }
         }
+
+        on_progress(
+            "done",
+            &format!("Synced {scanned_files} files ({ingested_files} indexed)"),
+            scanned_files,
+            scanned_files.max(1),
+            100,
+        );
 
         Ok(FolderSyncReport {
             project_id: project_id.to_owned(),
@@ -853,11 +940,20 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
     }
 
     fn extract_pdf_bytes(&self, bytes: &[u8]) -> Result<String> {
-        extract_pdf_bytes_lopdf(bytes).ok_or_else(|| {
-            RuntimeError::Http(
-                "PDF contains no selectable text layer (if scanned image, attach as screenshot with a Vision model)".to_owned(),
-            )
-        })
+        self.extract_pdf_bytes_with_progress(bytes, &|_, _| {})
+    }
+
+    fn extract_pdf_bytes_with_progress(
+        &self,
+        bytes: &[u8],
+        on_progress: &dyn Fn(usize, usize),
+    ) -> Result<String> {
+        if let Some(text) = extract_pdf_bytes_lopdf_with_progress(bytes, on_progress) {
+            return Ok(text);
+        }
+        // Fallback to pure-Rust FlateDecode/ToUnicode extractor (handles broken XRefs & emits
+        // clear diagnostics for encrypted vs scanned image PDFs).
+        extract_pdf_text_with_progress(bytes, on_progress)
     }
 }
 
@@ -977,13 +1073,18 @@ impl TapirusProjectRagStore {
 /// Extracts clean page-by-page UTF-8 text from any PDF (`/FlateDecode`, `/ObjStm`, `/ToUnicode`
 /// CMap, Word/LibreOffice/Google Docs exports) using `lopdf`, tagging pages as `## Page N` so
 /// RAG citations show exact page numbers.
-fn extract_pdf_doc_lopdf(doc: &lopdf::Document) -> Option<String> {
+fn extract_pdf_doc_lopdf_with_progress(
+    doc: &lopdf::Document,
+    on_progress: &dyn Fn(usize, usize),
+) -> Option<String> {
     let pages = doc.get_pages();
     if pages.is_empty() {
         return None;
     }
+    let total_pages = pages.len();
     let mut out = String::new();
-    for &page_num in pages.keys() {
+    for (idx, &page_num) in pages.keys().enumerate() {
+        on_progress(idx + 1, total_pages);
         let raw = doc.extract_text(&[page_num]).unwrap_or_default();
         let cleaned = normalize_pdf_page_text(&raw);
         if cleaned.is_empty() || !is_readable_grounding_text(&cleaned) {
@@ -1003,13 +1104,21 @@ fn extract_pdf_doc_lopdf(doc: &lopdf::Document) -> Option<String> {
 }
 
 fn extract_pdf_path_lopdf(path: &Path) -> Option<String> {
-    let doc = lopdf::Document::load(path).ok()?;
-    extract_pdf_doc_lopdf(&doc)
+    if let Ok(doc) = lopdf::Document::load(path)
+        && let Some(txt) = extract_pdf_doc_lopdf_with_progress(&doc, &|_, _| {})
+    {
+        return Some(txt);
+    }
+    let bytes = fs::read(path).ok()?;
+    extract_pdf_text(&bytes).ok()
 }
 
-fn extract_pdf_bytes_lopdf(bytes: &[u8]) -> Option<String> {
+fn extract_pdf_bytes_lopdf_with_progress(
+    bytes: &[u8],
+    on_progress: &dyn Fn(usize, usize),
+) -> Option<String> {
     let doc = lopdf::Document::load_mem(bytes).ok()?;
-    extract_pdf_doc_lopdf(&doc)
+    extract_pdf_doc_lopdf_with_progress(&doc, on_progress)
 }
 
 fn normalize_pdf_page_text(raw: &str) -> String {

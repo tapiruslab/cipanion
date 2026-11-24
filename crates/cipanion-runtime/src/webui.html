@@ -93,6 +93,19 @@ a:hover{text-decoration:underline}
 .proj-banner.show{display:flex}
 .rag-dropzone{border:1.5px dashed var(--border-strong);border-radius:var(--radius-lg);padding:18px 16px;text-align:center;background:var(--bg-elev);transition:all .15s ease;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:6px}
 .rag-dropzone:hover,.rag-dropzone.over{border-color:var(--text);background:var(--bg-hover)}
+.rag-dropzone.busy{opacity:.6;pointer-events:none}
+.rag-progress-wrap{display:none;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--radius);background:var(--bg-elev);border:1px solid var(--border-strong);margin-top:8px}
+.rag-progress-wrap.show{display:flex}
+.rag-progress-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px}
+.rag-progress-label{font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.rag-progress-meta{font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted);flex-shrink:0}
+.rag-progress-track{width:100%;height:7px;border-radius:999px;background:var(--border);overflow:hidden}
+.rag-progress-bar{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,var(--amber),#f59e0b);transition:width .18s ease}
+.rag-progress-bar.active{background-size:28px 28px;background-image:linear-gradient(45deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%,transparent);background-color:var(--amber);animation:ragStripe .75s linear infinite}
+.rag-progress-bar.done{background:var(--emerald);animation:none}
+.rag-progress-bar.err{background:var(--rose);animation:none}
+.rag-progress-sub{font-size:11px;color:var(--text-dim);display:flex;justify-content:space-between;gap:8px}
+@keyframes ragStripe{from{background-position:0 0}to{background-position:28px 0}}
 .rag-citations{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;align-items:center}
 .rag-cite-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:var(--radius-sm);font-size:11px;font-family:var(--font-mono);background:var(--bg-elev);color:var(--text-muted);border:1px solid var(--border-strong);cursor:pointer;transition:all .12s}
 .rag-cite-chip:hover,.rag-cite-chip.open{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
@@ -685,6 +698,19 @@ body.is-desktop .main{height:100%;min-height:0}
             <svg class="ico ico-lg" style="color:var(--text-muted)" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             <strong style="font-size:13px;font-weight:600" data-i18n="ragDropTitle">Click or drop grounding files here (PDF, MD, TXT, CSV, JSON, Code)</strong>
             <span style="font-size:11.5px;color:var(--text-muted)" data-i18n="ragDropSub">Automatically chunked, SHA-256 deduplicated, and indexed into local Hybrid RAG</span>
+          </div>
+          <div class="rag-progress-wrap" id="projProgressWrap" aria-live="polite">
+            <div class="rag-progress-head">
+              <span class="rag-progress-label" id="projProgressLabel">Preparing...</span>
+              <span class="rag-progress-meta" id="projProgressPct">0%</span>
+            </div>
+            <div class="rag-progress-track">
+              <div class="rag-progress-bar active" id="projProgressBar"></div>
+            </div>
+            <div class="rag-progress-sub">
+              <span id="projProgressDetail">Starting...</span>
+              <span id="projProgressElapsed">0.0s</span>
+            </div>
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
             <details>
@@ -3071,27 +3097,145 @@ body.is-desktop .main{height:100%;min-height:0}
     }
   }
 
+  let ragProgressHideTimer = null;
+
+  function makeRagJobId(prefix) {
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function setRagProgress(opts) {
+    const wrap = $("projProgressWrap");
+    if (!wrap) return;
+    if (ragProgressHideTimer) {
+      clearTimeout(ragProgressHideTimer);
+      ragProgressHideTimer = null;
+    }
+    if (!opts || opts.show === false) {
+      wrap.classList.remove("show");
+      return;
+    }
+    wrap.classList.add("show");
+    const pct = Math.max(0, Math.min(100, Math.round(opts.percent ?? 0)));
+    const bar = $("projProgressBar");
+    if ($("projProgressLabel") && opts.label !== undefined) $("projProgressLabel").textContent = opts.label;
+    if ($("projProgressPct")) $("projProgressPct").textContent = `${pct}%`;
+    if ($("projProgressDetail") && opts.detail !== undefined) $("projProgressDetail").textContent = opts.detail;
+    if ($("projProgressElapsed") && opts.elapsedMs !== undefined) {
+      $("projProgressElapsed").textContent = `${(opts.elapsedMs / 1000).toFixed(1)}s`;
+    }
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.classList.remove("active", "done", "err");
+      if (opts.tone === "done") bar.classList.add("done");
+      else if (opts.tone === "err") bar.classList.add("err");
+      else bar.classList.add("active");
+    }
+    if (opts.autoHideMs) {
+      ragProgressHideTimer = setTimeout(() => wrap.classList.remove("show"), opts.autoHideMs);
+    }
+  }
+
+  function postJsonWithUploadProgress(url, payloadObj, onUploadProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable && typeof onUploadProgress === "function") {
+          onUploadProgress(e.loaded, e.total);
+        }
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+      };
+      xhr.onerror = () => reject(new Error("Network error while uploading to local server"));
+      xhr.ontimeout = () => reject(new Error("Upload timed out"));
+      xhr.send(JSON.stringify(payloadObj));
+    });
+  }
+
+  function startRagJobPoller(jobId, onSnap) {
+    let stopped = false;
+    let inFlight = false;
+    const id = setInterval(async () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetch(`/api/studio/rag/progress?job_id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
+        if (res.ok && !stopped) {
+          const snap = await res.json();
+          if (snap && snap.found) onSnap(snap);
+        }
+      } catch (_) {
+      } finally {
+        inFlight = false;
+      }
+    }, 180);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+    };
+  }
+
   async function syncProjectFolder(projectId, fromModal) {
     if (!projectId) return;
     const msg = $("projStatusMsg");
+    const jobId = makeRagJobId("sync");
+    const t0 = performance.now();
     if (fromModal && msg) {
       msg.style.color = "var(--amber)";
-      msg.textContent = "Scanning & indexing linked folder...";
+      msg.textContent = state.lang === "bm" ? "Mengimbas & mengindeks folder..." : "Scanning & indexing linked folder...";
+      setRagProgress({
+        show: true,
+        percent: 5,
+        label: state.lang === "bm" ? "Menyegerak folder projek..." : "Syncing project folder...",
+        detail: state.lang === "bm" ? "Mengimbas fail..." : "Scanning files...",
+        elapsedMs: 0,
+        tone: "active"
+      });
     } else {
-      $("hintLeft").textContent = "↻ Syncing project grounding folder...";
+      $("hintLeft").textContent = "↻ Syncing project grounding folder (5%)...";
     }
+    const stopPoll = startRagJobPoller(jobId, snap => {
+      const elapsedMs = performance.now() - t0;
+      if (fromModal) {
+        setRagProgress({
+          show: true,
+          percent: snap.percent || 10,
+          label: state.lang === "bm" ? "Menyegerak folder projek..." : "Syncing project folder...",
+          detail: snap.detail || snap.phase,
+          elapsedMs,
+          tone: "active"
+        });
+      } else {
+        $("hintLeft").textContent = `↻ Syncing (${snap.percent || 0}%): ${snap.detail || "..."}`;
+      }
+    });
     try {
       const res = await fetch("/api/studio/projects/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_id: projectId })
+        body: JSON.stringify({ project_id: projectId, job_id: jobId })
       });
       const d = await res.json();
+      stopPoll();
       if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
-      const summary = `✓ Folder synced: ${d.ingested_files} indexed, ${d.skipped_unchanged} unchanged, ${d.removed_missing} removed (${d.scanned_files} scanned)`;
+      const elapsedMs = performance.now() - t0;
+      const summary = `✓ Folder synced: ${d.ingested_files} indexed, ${d.skipped_unchanged} unchanged, ${d.removed_missing} removed (${d.scanned_files} scanned · ${(elapsedMs / 1000).toFixed(1)}s)`;
       if (fromModal && msg) {
         msg.style.color = "var(--emerald)";
         msg.textContent = summary;
+        setRagProgress({
+          show: true,
+          percent: 100,
+          label: state.lang === "bm" ? "Segerak folder selesai" : "Folder sync complete",
+          detail: `${d.ingested_files} indexed, ${d.skipped_unchanged} unchanged`,
+          elapsedMs,
+          tone: "done",
+          autoHideMs: 2600
+        });
       } else {
         $("hintLeft").textContent = summary;
         setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 5000);
@@ -3099,9 +3243,19 @@ body.is-desktop .main{height:100%;min-height:0}
       await fetchStudioProjects();
       if (editingProjectId === projectId) await loadProjectDocs(projectId);
     } catch (e) {
+      stopPoll();
+      const elapsedMs = performance.now() - t0;
       if (fromModal && msg) {
         msg.style.color = "var(--rose)";
         msg.textContent = "Sync error: " + e.message;
+        setRagProgress({
+          show: true,
+          percent: 100,
+          label: state.lang === "bm" ? "Ralat segerak folder" : "Folder sync failed",
+          detail: e.message || String(e),
+          elapsedMs,
+          tone: "err"
+        });
       } else {
         alert("Folder sync error: " + e.message);
       }
@@ -3120,18 +3274,62 @@ body.is-desktop .main{height:100%;min-height:0}
 
   async function ingestFilesToProject(projectId, fileList) {
     if (!projectId || !fileList?.length) return;
+    const files = Array.from(fileList);
+    const totalFiles = files.length;
     const msg = $("projStatusMsg");
+    const dropEl = $("projDropZone");
+    if (dropEl) dropEl.classList.add("busy");
     msg.style.color = "var(--amber)";
     let indexed = 0, deduped = 0, failed = 0, lastErr = "";
-    for (const file of Array.from(fileList)) {
-      msg.textContent = `Indexing ${file.name}...`;
+    const batchStart = performance.now();
+
+    for (let fi = 0; fi < totalFiles; fi++) {
+      const file = files[fi];
+      const fileStart = performance.now();
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      const fileTag = totalFiles > 1 ? `[${fi + 1}/${totalFiles}] ${file.name}` : file.name;
+      const mapFilePct = localPct => Math.round(((fi + Math.max(0, Math.min(100, localPct)) / 100) / totalFiles) * 100);
+      const jobId = makeRagJobId("ingest");
+
+      msg.textContent = `Indexing ${fileTag} (${sizeMb} MB)...`;
+      setRagProgress({
+        show: true,
+        percent: mapFilePct(3),
+        label: `Indexing ${fileTag}`,
+        detail: state.lang === "bm" ? `Membaca fail (${sizeMb} MB)...` : `Reading file (${sizeMb} MB)...`,
+        elapsedMs: performance.now() - batchStart,
+        tone: "active"
+      });
+      // Yield 1 frame so progress UI paints immediately before reading/base64 encoding large PDFs.
+      await new Promise(r => setTimeout(r, 0));
+
+      let stopPoll = () => {};
+      let tickTimer = null;
+      let latestLocalPct = 5;
+      let latestDetail = state.lang === "bm" ? `Menyediakan fail (${sizeMb} MB)...` : `Preparing file (${sizeMb} MB)...`;
+
       try {
         const isPdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
+        if (isPdf && file.size > 48 * 1024 * 1024) {
+          throw new Error(`PDF is ${sizeMb} MB (limit 48 MB for direct upload; link its local folder to sync directly).`);
+        }
         let payload;
         if (isPdf) {
           const buf = await file.arrayBuffer();
+          latestLocalPct = 7;
+          latestDetail = state.lang === "bm" ? `Menghantar PDF (${sizeMb} MB) ke enjin tempatan...` : `Uploading PDF (${sizeMb} MB) to local engine...`;
+          setRagProgress({
+            show: true,
+            percent: mapFilePct(latestLocalPct),
+            label: `Indexing ${fileTag}`,
+            detail: latestDetail,
+            elapsedMs: performance.now() - batchStart,
+            tone: "active"
+          });
+          await new Promise(r => setTimeout(r, 0));
           payload = {
             project_id: projectId,
+            job_id: jobId,
             filename: file.name,
             rel_path: file.webkitRelativePath || file.name,
             pdf_base64: arrayBufferToBase64(buf)
@@ -3140,26 +3338,101 @@ body.is-desktop .main{height:100%;min-height:0}
           const text = await file.text();
           payload = {
             project_id: projectId,
+            job_id: jobId,
             filename: file.name,
             rel_path: file.webkitRelativePath || file.name,
             content: text
           };
         }
-        const res = await fetch("/api/studio/rag/ingest", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
+
+        // Smooth elapsed-time ticker while waiting between poll updates.
+        tickTimer = setInterval(() => {
+          setRagProgress({
+            show: true,
+            percent: mapFilePct(latestLocalPct),
+            label: `Indexing ${fileTag}`,
+            detail: latestDetail,
+            elapsedMs: performance.now() - batchStart,
+            tone: "active"
+          });
+        }, 250);
+
+        stopPoll = startRagJobPoller(jobId, snap => {
+          if (typeof snap.percent === "number" && snap.percent > latestLocalPct) {
+            latestLocalPct = snap.percent;
+          }
+          if (snap.detail) latestDetail = snap.detail;
+          msg.textContent = `Indexing ${fileTag} — ${mapFilePct(latestLocalPct)}% (${latestDetail})`;
+          setRagProgress({
+            show: true,
+            percent: mapFilePct(latestLocalPct),
+            label: `Indexing ${fileTag}`,
+            detail: latestDetail,
+            elapsedMs: performance.now() - batchStart,
+            tone: "active"
+          });
         });
-        const d = await res.json();
+
+        const res = await postJsonWithUploadProgress("/api/studio/rag/ingest", payload, (loaded, total) => {
+          const upFrac = total > 0 ? loaded / total : 1;
+          const pct = Math.min(18, Math.round(8 + upFrac * 10));
+          if (pct > latestLocalPct) latestLocalPct = pct;
+          latestDetail = upFrac < 1
+            ? (state.lang === "bm"
+                ? `Memuat naik ke enjin tempatan (${Math.round(upFrac * 100)}%)...`
+                : `Uploading to local engine (${Math.round(upFrac * 100)}%)...`)
+            : (state.lang === "bm"
+                ? `Mengekstrak teks & membina indeks...`
+                : `Extracting text & building index...`);
+          setRagProgress({
+            show: true,
+            percent: mapFilePct(latestLocalPct),
+            label: `Indexing ${fileTag}`,
+            detail: latestDetail,
+            elapsedMs: performance.now() - batchStart,
+            tone: "active"
+          });
+        });
+
+        stopPoll();
+        if (tickTimer) clearInterval(tickTimer);
+        const d = res.data || {};
         if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
         if (d.deduplicated) deduped++; else indexed++;
+        const chunksInfo = d.document?.chunk_count ? `${d.document.chunk_count} chunks` : "done";
+        const fileSec = ((performance.now() - fileStart) / 1000).toFixed(1);
+        setRagProgress({
+          show: true,
+          percent: mapFilePct(100),
+          label: `Indexed ${fileTag}`,
+          detail: `${chunksInfo} · ${fileSec}s`,
+          elapsedMs: performance.now() - batchStart,
+          tone: fi + 1 === totalFiles && !failed ? "done" : "active"
+        });
       } catch (e) {
+        stopPoll();
+        if (tickTimer) clearInterval(tickTimer);
         failed++;
         lastErr = e.message || String(e);
       }
     }
-    msg.style.color = failed ? "var(--amber)" : "var(--emerald)";
-    msg.textContent = `✓ Grounding complete: ${indexed} indexed, ${deduped} unchanged${failed ? `, ${failed} failed (${lastErr})` : ""}.`;
+
+    if (dropEl) dropEl.classList.remove("busy");
+    const totalElapsed = performance.now() - batchStart;
+    const elapsedStr = `${(totalElapsed / 1000).toFixed(1)}s`;
+    msg.style.color = failed ? "var(--rose)" : "var(--emerald)";
+    msg.textContent = `✓ Grounding complete (${elapsedStr}): ${indexed} indexed, ${deduped} unchanged${failed ? `, ${failed} failed (${lastErr})` : ""}.`;
+    setRagProgress({
+      show: true,
+      percent: 100,
+      label: failed
+        ? (state.lang === "bm" ? `Selesai dengan ${failed} ralat` : `Completed with ${failed} error(s)`)
+        : (state.lang === "bm" ? `Pengindeksan selesai (${elapsedStr})` : `Indexing complete (${elapsedStr})`),
+      detail: failed ? lastErr : `${indexed} indexed, ${deduped} unchanged`,
+      elapsedMs: totalElapsed,
+      tone: failed ? "err" : "done",
+      autoHideMs: failed ? 0 : 3000
+    });
     await loadProjectDocs(projectId);
     await fetchStudioProjects();
   }
@@ -3216,8 +3489,22 @@ body.is-desktop .main{height:100%;min-height:0}
     const url = ($("inWebUrl")?.value || "").trim();
     if (!url) return;
     const msg = $("projStatusMsg");
+    const t0 = performance.now();
     msg.style.color = "var(--amber)";
     msg.textContent = state.lang === "bm" ? `Mengambil kandungan ${url}...` : `Fetching content from ${url}...`;
+    setRagProgress({
+      show: true,
+      percent: 25,
+      label: state.lang === "bm" ? "Mengambil & mengindeks laman web..." : "Fetching & indexing web page...",
+      detail: url,
+      elapsedMs: 0,
+      tone: "active"
+    });
+    const timer = setInterval(() => {
+      const elapsedMs = performance.now() - t0;
+      const pct = Math.min(90, 25 + Math.round(elapsedMs / 120));
+      setRagProgress({ show: true, percent: pct, elapsedMs, tone: "active" });
+    }, 200);
     try {
       const res = await fetch("/api/studio/rag/ingest-url", {
         method: "POST",
@@ -3225,6 +3512,8 @@ body.is-desktop .main{height:100%;min-height:0}
         body: JSON.stringify({ project_id: editingProjectId, url })
       });
       const d = await res.json();
+      clearInterval(timer);
+      const elapsedMs = performance.now() - t0;
       if (res.ok) {
         if ($("inWebUrl")) $("inWebUrl").value = "";
         msg.style.color = "var(--emerald)";
@@ -3232,15 +3521,42 @@ body.is-desktop .main{height:100%;min-height:0}
         msg.textContent = d.deduplicated
           ? (state.lang === "bm" ? `Laman web${titleStr} sudah diindeks.` : `Web page${titleStr} already indexed.`)
           : (state.lang === "bm"
-              ? `✓ Berjaya mengambil & mengindeks laman web${titleStr} (${d.document?.chunk_count || 1} chunks).`
-              : `✓ Fetched & indexed web page${titleStr} (${d.document?.chunk_count || 1} chunks).`);
+              ? `✓ Berjaya mengambil & mengindeks laman web${titleStr} (${d.document?.chunk_count || 1} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`
+              : `✓ Fetched & indexed web page${titleStr} (${d.document?.chunk_count || 1} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`);
+        setRagProgress({
+          show: true,
+          percent: 100,
+          label: state.lang === "bm" ? "Laman web berjaya diindeks" : "Web page indexed",
+          detail: `${d.document?.chunk_count || 1} chunks`,
+          elapsedMs,
+          tone: "done",
+          autoHideMs: 2600
+        });
         await loadProjectDocs(editingProjectId);
         await fetchStudioProjects();
       } else {
         msg.style.color = "var(--rose)";
+        const errTxt = d.error?.message || ("HTTP " + res.status);
+        setRagProgress({
+          show: true,
+          percent: 100,
+          label: state.lang === "bm" ? "Gagal mengambil URL" : "URL ingest failed",
+          detail: errTxt,
+          elapsedMs,
+          tone: "err"
+        });
         msg.textContent = "Error: " + (d.error?.message || "Failed to fetch URL");
       }
     } catch (e) {
+      clearInterval(timer);
+      setRagProgress({
+        show: true,
+        percent: 100,
+        label: state.lang === "bm" ? "Gagal mengambil URL" : "URL ingest failed",
+        detail: e.message || String(e),
+        elapsedMs: performance.now() - t0,
+        tone: "err"
+      });
       msg.style.color = "var(--rose)";
       msg.textContent = "Error: " + e.message;
     }

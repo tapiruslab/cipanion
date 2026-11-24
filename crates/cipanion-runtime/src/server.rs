@@ -10,6 +10,7 @@
 //!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
 //! - Optional Bearer / `x-api-key` authentication (`CIPANION_API_KEY` or `--api-key`).
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -27,8 +28,8 @@ use crate::model_hub::{
     resolve_managed_model_files, scan_local_models,
 };
 use crate::rag::{
-    FolderSyncReport, LocalJsonProjectRagStore, RagHit, StudioDocument, StudioProject,
-    StudioProjectRagBackend,
+    FolderSyncReport, LocalJsonProjectRagStore, RagHit, RagProgressSnapshot, StudioDocument,
+    StudioProject, StudioProjectRagBackend,
 };
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
@@ -40,7 +41,7 @@ use crate::tools::{
 use crate::webui::INDEX_HTML;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 24 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 72 * 1024 * 1024;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -85,7 +86,7 @@ impl Default for ServerConfig {
         Self {
             host: "127.0.0.1".to_owned(),
             port: 11434,
-            read_timeout: Some(Duration::from_secs(30)),
+            read_timeout: Some(Duration::from_secs(60)),
             api_key: env_key,
         }
     }
@@ -152,6 +153,7 @@ pub fn serve_on_listener(
         downloader: DownloadManager::new(),
         memory: None,
         rag: None,
+        rag_jobs: Mutex::new(HashMap::new()),
         api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
@@ -241,6 +243,7 @@ pub fn serve_on_listener_optional_with_backends(
         downloader: DownloadManager::new(),
         memory,
         rag,
+        rag_jobs: Mutex::new(HashMap::new()),
         api_key: config.api_key.clone(),
         generating: AtomicBool::new(false),
         cached_status_inner: Mutex::new(initial_status),
@@ -305,13 +308,81 @@ struct ServerShared {
     downloader: DownloadManager,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
+    rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     api_key: Option<String>,
     generating: AtomicBool,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
 }
 
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl ServerShared {
+    fn update_rag_job(
+        &self,
+        job_id: Option<&str>,
+        phase: &str,
+        detail: &str,
+        current: usize,
+        total: usize,
+        percent: u8,
+    ) {
+        self.set_rag_job_state(job_id, phase, detail, current, total, percent, None);
+    }
+
+    fn fail_rag_job(&self, job_id: Option<&str>, err: &str) {
+        self.set_rag_job_state(job_id, "error", err, 0, 1, 100, Some(err.to_owned()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_rag_job_state(
+        &self,
+        job_id: Option<&str>,
+        phase: &str,
+        detail: &str,
+        current: usize,
+        total: usize,
+        percent: u8,
+        error: Option<String>,
+    ) {
+        let Some(jid) = job_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let done = phase == "done" || error.is_some();
+        let now = unix_timestamp_ms();
+        if let Ok(mut jobs) = self.rag_jobs.lock() {
+            if jobs.len() >= 64
+                && !jobs.contains_key(jid)
+                && let Some(oldest_key) = jobs
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                jobs.remove(&oldest_key);
+            }
+            let started_ms = jobs.get(jid).map(|j| j.started_ms).unwrap_or(now);
+            jobs.insert(
+                jid.to_owned(),
+                RagProgressSnapshot {
+                    job_id: jid.to_owned(),
+                    phase: phase.to_owned(),
+                    detail: detail.to_owned(),
+                    current,
+                    total,
+                    percent: percent.min(100),
+                    done,
+                    error,
+                    started_ms,
+                    updated_ms: now,
+                },
+            );
+        }
+    }
     fn current_profile(&self) -> RuntimeProfile {
         self.active_profile
             .lock()
@@ -691,6 +762,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("GET", "/api/studio/rag/clusters") => {
             handle_studio_rag_clusters(stream, shared, &req.path)?;
+        }
+        ("GET", "/api/studio/rag/progress") => {
+            handle_studio_rag_progress(stream, shared, &req.path)?;
         }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
@@ -3705,18 +3779,39 @@ fn handle_studio_projects_sync(
         )?;
         return Ok(());
     };
-    match rag.sync_project_folder(project_id) {
+    let job_id = json
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+    shared.update_rag_job(job_id, "scanning", "Scanning linked folder...", 0, 1, 5);
+    let reporter = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
+        shared.update_rag_job(job_id, phase, detail, cur, tot, pct);
+    };
+    match rag.sync_project_folder_with_progress(project_id, &reporter) {
         Ok(rep) => {
+            shared.update_rag_job(
+                job_id,
+                "done",
+                &format!(
+                    "Synced {} files ({} indexed, {} unchanged)",
+                    rep.scanned_files, rep.ingested_files, rep.skipped_unchanged
+                ),
+                rep.scanned_files,
+                rep.scanned_files.max(1),
+                100,
+            );
             write_json_response(stream, 200, "OK", &format_sync_report_json(&rep))?;
         }
         Err(e) => {
+            let msg = e.to_string();
+            shared.fail_rag_job(job_id, &msg);
             write_json_response(
                 stream,
                 400,
                 "Bad Request",
                 &format!(
                     r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
-                    json_string(&e.to_string())
+                    json_string(&msg)
                 ),
             )?;
         }
@@ -3850,6 +3945,53 @@ fn handle_studio_rag_clusters(
     Ok(())
 }
 
+fn handle_studio_rag_progress(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let Some(job_id) = query_param_from_path(raw_path, "job_id").filter(|s| !s.is_empty()) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `job_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let snap = shared
+        .rag_jobs
+        .lock()
+        .ok()
+        .and_then(|jobs| jobs.get(&job_id).cloned());
+    let Some(j) = snap else {
+        let body = format!(
+            r#"{{"found":false,"job_id":{},"phase":"pending","detail":"","current":0,"total":0,"percent":0,"done":false,"elapsed_ms":0}}"#,
+            json_string(&job_id)
+        );
+        write_json_response(stream, 200, "OK", &body)?;
+        return Ok(());
+    };
+    let elapsed_ms = unix_timestamp_ms().saturating_sub(j.started_ms);
+    let err_json = j
+        .error
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    let body = format!(
+        r#"{{"found":true,"job_id":{},"phase":{},"detail":{},"current":{},"total":{},"percent":{},"done":{},"error":{err_json},"elapsed_ms":{elapsed_ms}}}"#,
+        json_string(&j.job_id),
+        json_string(&j.phase),
+        json_string(&j.detail),
+        j.current,
+        j.total,
+        j.percent,
+        j.done,
+    );
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
 fn handle_studio_rag_ingest(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -3901,15 +4043,29 @@ fn handle_studio_rag_ingest(
         .and_then(JsonValue::as_str)
         .unwrap_or(filename);
     let source_path = json.get("source_path").and_then(JsonValue::as_str);
+    let job_id = json
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
     let content_owned: String;
     let content: &str = if let Some(pdf_b64) = json
         .get("pdf_base64")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.trim().is_empty())
     {
+        let approx_mb = (pdf_b64.len() as f64 * 0.75) / (1024.0 * 1024.0);
+        shared.update_rag_job(
+            job_id,
+            "decoding",
+            &format!("Decoding PDF ({approx_mb:.1} MB)..."),
+            0,
+            1,
+            15,
+        );
         let raw_bytes = match decode_base64_simple(pdf_b64) {
             Ok(b) => b,
             Err(e) => {
+                shared.fail_rag_job(job_id, &e);
                 write_json_response(
                     stream,
                     400,
@@ -3922,19 +4078,40 @@ fn handle_studio_rag_ingest(
                 return Ok(());
             }
         };
-        match rag.extract_pdf_bytes(&raw_bytes) {
+        shared.update_rag_job(
+            job_id,
+            "extracting",
+            &format!("Extracting text from {filename}..."),
+            0,
+            1,
+            20,
+        );
+        let pdf_progress = |cur: usize, tot: usize| {
+            let pct = 20 + ((cur * 48) / tot.max(1)).min(48) as u8;
+            shared.update_rag_job(
+                job_id,
+                "extracting",
+                &format!("Extracting PDF ({cur} / {tot})..."),
+                cur,
+                tot,
+                pct,
+            );
+        };
+        match rag.extract_pdf_bytes_with_progress(&raw_bytes, &pdf_progress) {
             Ok(extracted) => {
                 content_owned = extracted;
                 &content_owned
             }
             Err(e) => {
+                let msg = e.to_string();
+                shared.fail_rag_job(job_id, &msg);
                 write_json_response(
                     stream,
                     400,
                     "Bad Request",
                     &format!(
                         r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
-                        json_string(&e.to_string())
+                        json_string(&msg)
                     ),
                 )?;
                 return Ok(());
@@ -3946,8 +4123,26 @@ fn handle_studio_rag_ingest(
             .unwrap_or("")
     };
 
-    match rag.ingest_document(project_id, filename, rel_path, source_path, content) {
+    let ingest_progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
+        shared.update_rag_job(job_id, phase, detail, cur, tot, pct);
+    };
+    match rag.ingest_document_with_progress(
+        project_id,
+        filename,
+        rel_path,
+        source_path,
+        content,
+        &ingest_progress,
+    ) {
         Ok(rep) => {
+            shared.update_rag_job(
+                job_id,
+                "done",
+                &format!("Indexed {} chunks", rep.document.chunk_count),
+                rep.document.chunk_count,
+                rep.document.chunk_count.max(1),
+                100,
+            );
             let body = format!(
                 r#"{{"ok":true,"deduplicated":{},"document":{}}}"#,
                 rep.deduplicated,
@@ -3956,13 +4151,15 @@ fn handle_studio_rag_ingest(
             write_json_response(stream, 200, "OK", &body)?;
         }
         Err(e) => {
+            let msg = e.to_string();
+            shared.fail_rag_job(job_id, &msg);
             write_json_response(
                 stream,
                 400,
                 "Bad Request",
                 &format!(
                     r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
-                    json_string(&e.to_string())
+                    json_string(&msg)
                 ),
             )?;
         }
@@ -4173,9 +4370,25 @@ fn handle_studio_rag_ingest_url(
         return Ok(());
     }
 
+    let job_id = json
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    shared.update_rag_job(
+        job_id,
+        "fetching",
+        &format!("Fetching web page {url}..."),
+        0,
+        1,
+        20,
+    );
+
     let (title, content) = match fetch_url_content(url) {
         Ok(pair) => pair,
         Err(err) => {
+            shared.fail_rag_job(job_id, &err);
             write_json_response(
                 stream,
                 400,
@@ -4217,8 +4430,26 @@ fn handle_studio_rag_ingest_url(
         format!("Source URL: {}\n\n{}", url, content)
     };
 
-    match rag.ingest_document(project_id, &filename, url, Some(url), &full_content) {
+    let url_progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
+        shared.update_rag_job(job_id, phase, detail, cur, tot, pct);
+    };
+    match rag.ingest_document_with_progress(
+        project_id,
+        &filename,
+        url,
+        Some(url),
+        &full_content,
+        &url_progress,
+    ) {
         Ok(rep) => {
+            shared.update_rag_job(
+                job_id,
+                "done",
+                &format!("Indexed web page ({} chunks)", rep.document.chunk_count),
+                rep.document.chunk_count,
+                rep.document.chunk_count.max(1),
+                100,
+            );
             let body = format!(
                 r#"{{"ok":true,"url":{},"title":{},"deduplicated":{},"document":{}}}"#,
                 json_string(url),
@@ -4229,13 +4460,15 @@ fn handle_studio_rag_ingest_url(
             write_json_response(stream, 200, "OK", &body)?;
         }
         Err(e) => {
+            let msg = e.to_string();
+            shared.fail_rag_job(job_id, &msg);
             write_json_response(
                 stream,
                 400,
                 "Bad Request",
                 &format!(
                     r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
-                    json_string(&e.to_string())
+                    json_string(&msg)
                 ),
             )?;
         }
@@ -4770,8 +5003,8 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = vec![0u8; 65536];
     let header_end;
 
     loop {
@@ -4831,7 +5064,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         }
     }
     if content_length > MAX_BODY_BYTES {
-        return Err(RuntimeError::Http("request body exceeds 24 MiB limit".to_owned()));
+        return Err(RuntimeError::Http("request body exceeds 72 MiB limit".to_owned()));
     }
 
     let body_start = header_end + 4;

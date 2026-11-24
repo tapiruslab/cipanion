@@ -34,8 +34,8 @@ pub const DEFAULT_CHUNK_OVERLAP_CHARS: usize = 150;
 /// Schema version for intelligent sentence-clean chunking. Bumping this ensures re-syncing a
 /// folder or re-adding a URL automatically upgrades legacy chunks stored under an older chunker.
 pub const CHUNKER_SCHEMA_VERSION: &str = "chunker-v3";
-/// Maximum file size scanned during folder sync (10 MiB — allows real PDFs with embedded images).
-pub const MAX_FOLDER_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum file size scanned during folder sync (48 MiB — supports illustrated textbooks & PDFs).
+pub const MAX_FOLDER_FILE_BYTES: u64 = 48 * 1024 * 1024;
 /// Maximum number of grounding files scanned in a single project folder sync.
 pub const MAX_FOLDER_SCAN_FILES: usize = 500;
 /// Maximum directory recursion depth when syncing a project folder.
@@ -142,6 +142,24 @@ pub struct RagClusterSummary {
     pub clusters: Vec<RagTopicCluster>,
 }
 
+/// Live progress snapshot reported by `GET /api/studio/rag/progress?job_id=...`.
+#[derive(Debug, Clone)]
+pub struct RagProgressSnapshot {
+    pub job_id: String,
+    pub phase: String,
+    pub detail: String,
+    pub current: usize,
+    pub total: usize,
+    pub percent: u8,
+    pub done: bool,
+    pub error: Option<String>,
+    pub started_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// Callback reporting `(phase, detail, current, total, percent_0_to_100)` during indexing/sync.
+pub type RagProgressReporter<'a> = &'a dyn Fn(&str, &str, usize, usize, u8);
+
 /// Optional Studio-only Project Folder Manager & Local RAG backend.
 ///
 /// Only accessed by Studio UI routes (`/api/studio/projects*`, `/api/studio/rag/*`);
@@ -205,16 +223,60 @@ pub trait StudioProjectRagBackend: Send + Sync {
         })
     }
 
-    /// Extracts UTF-8 text from raw PDF bytes (overridden by Desktop `lopdf` extractor for full
-    /// `/FlateDecode` + `/ObjStm` + `/ToUnicode` CMap support).
+    /// Extracts UTF-8 text from raw PDF bytes using pure-Rust RFC 1950/1951 `/FlateDecode` +
+    /// `/ToUnicode` CMap extraction (overridden by Desktop `lopdf` extractor for full `/ObjStm`
+    /// support with pure-Rust fallback).
     fn extract_pdf_bytes(&self, bytes: &[u8]) -> Result<String> {
-        let text = extract_basic_pdf_text(bytes);
-        if text.trim().is_empty() {
-            return Err(RuntimeError::Http(
-                "PDF uses compressed streams or contains no selectable text; use Cipanion Studio Desktop or upload Markdown/TXT".to_owned(),
-            ));
-        }
-        Ok(text)
+        crate::pdf::extract_pdf_text(bytes)
+    }
+
+    /// Extracts UTF-8 text from raw PDF bytes while emitting live `(current, total)` progress.
+    fn extract_pdf_bytes_with_progress(
+        &self,
+        bytes: &[u8],
+        on_progress: &dyn Fn(usize, usize),
+    ) -> Result<String> {
+        crate::pdf::extract_pdf_text_with_progress(bytes, on_progress)
+    }
+
+    /// Ingests a document while emitting live progress callbacks `(phase, detail, cur, tot, pct)`.
+    fn ingest_document_with_progress(
+        &self,
+        project_id: &str,
+        filename: &str,
+        rel_path: &str,
+        source_path: Option<&str>,
+        content: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<IngestReport> {
+        on_progress("indexing", &format!("Chunking & indexing {filename}..."), 0, 1, 75);
+        let rep = self.ingest_document(project_id, filename, rel_path, source_path, content)?;
+        on_progress(
+            "done",
+            &format!("Indexed {} chunks", rep.document.chunk_count),
+            rep.document.chunk_count,
+            rep.document.chunk_count.max(1),
+            100,
+        );
+        Ok(rep)
+    }
+
+    /// Syncs a project's linked local folder while emitting live file-by-file progress callbacks.
+    fn sync_project_folder_with_progress(
+        &self,
+        project_id: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<FolderSyncReport> {
+        on_progress("syncing", "Scanning & indexing linked folder...", 0, 1, 15);
+        let rep = self.sync_project_folder(project_id)?;
+        on_progress(
+            "done",
+            &format!("Synced {} files", rep.scanned_files),
+            rep.scanned_files,
+            rep.scanned_files.max(1),
+            100,
+        );
+        Ok(rep)
     }
 }
 
@@ -925,8 +987,7 @@ pub fn is_supported_grounding_path(path: &Path) -> bool {
 pub fn scan_folder_grounding_files(root: &Path) -> Result<FolderScanOutcome> {
     scan_folder_grounding_files_with_pdf_extractor(root, |path| {
         let bytes = fs::read(path).ok()?;
-        let txt = extract_basic_pdf_text(&bytes);
-        if txt.trim().is_empty() { None } else { Some(txt) }
+        crate::pdf::extract_pdf_text(&bytes).ok()
     })
 }
 
@@ -1231,73 +1292,6 @@ pub fn is_global_corpus_overview_query(query: &str) -> bool {
     PATTERNS.iter().any(|p| q.contains(p))
 }
 
-/// Extracts uncompressed PDF `BT ... ET` text operators safely, strictly rejecting compressed
-/// `/FlateDecode` or `/ObjStm` binary streams so raw zlib bytes can never pollute the RAG index.
-fn extract_basic_pdf_text(bytes: &[u8]) -> String {
-    let latin: String = bytes.iter().map(|&b| b as char).collect();
-    if latin.contains("/FlateDecode") || latin.contains("/ObjStm") {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut rest = latin.as_str();
-    while let Some(bt) = rest.find("BT") {
-        let after_bt = &rest[bt + 2..];
-        let Some(et) = after_bt.find("ET") else {
-            break;
-        };
-        let block = &after_bt[..et];
-        let mut line = String::new();
-        let b = block.as_bytes();
-        let mut i = 0usize;
-        while i < b.len() {
-            if b[i] == b'(' {
-                i += 1;
-                let mut depth = 1usize;
-                while i < b.len() && depth > 0 {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        match b[i + 1] {
-                            b'n' => line.push('\n'),
-                            b'r' => line.push('\r'),
-                            b't' => line.push('\t'),
-                            c if (0x20..=0x7e).contains(&c) => line.push(c as char),
-                            _ => {}
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == b'(' {
-                        depth += 1;
-                        line.push('(');
-                    } else if b[i] == b')' {
-                        depth -= 1;
-                        if depth > 0 {
-                            line.push(')');
-                        }
-                    } else if (0x20..=0x7e).contains(&b[i]) || b[i] == b'\t' || b[i] == b'\n' {
-                        line.push(b[i] as char);
-                    }
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-        let cleaned = line.trim();
-        if !cleaned.is_empty() && is_readable_grounding_text(cleaned) {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(cleaned);
-        }
-        rest = &after_bt[et + 2..];
-    }
-    if is_readable_grounding_text(&out) {
-        out
-    } else {
-        String::new()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure-Rust Zero-Dep Fallback Store (`LocalJsonProjectRagStore`)
 // ---------------------------------------------------------------------------
@@ -1580,6 +1574,25 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         source_path: Option<&str>,
         content: &str,
     ) -> Result<IngestReport> {
+        self.ingest_document_with_progress(
+            project_id,
+            filename,
+            rel_path,
+            source_path,
+            content,
+            &|_, _, _, _, _| {},
+        )
+    }
+
+    fn ingest_document_with_progress(
+        &self,
+        project_id: &str,
+        filename: &str,
+        rel_path: &str,
+        source_path: Option<&str>,
+        content: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<IngestReport> {
         let clean_name = filename.trim();
         if clean_name.is_empty() {
             return Err(RuntimeError::Http("filename cannot be empty".to_owned()));
@@ -1595,12 +1608,27 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
                 "document appears to contain unreadable binary or corrupted text".to_owned(),
             ));
         }
+        on_progress(
+            "chunking",
+            &format!("Semantic chunking {clean_name}..."),
+            0,
+            1,
+            72,
+        );
         let chunks = chunk_document(content, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS);
         if chunks.is_empty() {
             return Err(RuntimeError::Http(
                 "document contains no indexable text content".to_owned(),
             ));
         }
+        let total_chunks = chunks.len();
+        on_progress(
+            "indexing",
+            &format!("Indexing {total_chunks} semantic chunks..."),
+            0,
+            total_chunks,
+            84,
+        );
 
         let mut st = self
             .state
@@ -1617,6 +1645,13 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             .find(|d| d.project_id == project_id && d.rel_path == clean_rel && d.content_hash == hash)
             .cloned()
         {
+            on_progress(
+                "done",
+                &format!("Unchanged (already indexed, {} chunks)", existing.chunk_count),
+                existing.chunk_count,
+                existing.chunk_count.max(1),
+                100,
+            );
             return Ok(IngestReport {
                 document: existing,
                 deduplicated: true,
@@ -1666,8 +1701,22 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         if let Some(p) = st.projects.iter_mut().find(|p| p.id == project_id) {
             p.updated_at = now;
         }
+        on_progress(
+            "indexing",
+            &format!("Saving {total_chunks} chunks to local index..."),
+            total_chunks,
+            total_chunks,
+            95,
+        );
         self.persist_locked(&st)?;
         self.invalidate_emeans(project_id);
+        on_progress(
+            "done",
+            &format!("Indexed {total_chunks} chunks"),
+            total_chunks,
+            total_chunks,
+            100,
+        );
         Ok(IngestReport {
             document: doc,
             deduplicated: false,
@@ -1694,6 +1743,14 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
     }
 
     fn sync_project_folder(&self, project_id: &str) -> Result<FolderSyncReport> {
+        self.sync_project_folder_with_progress(project_id, &|_, _, _, _, _| {})
+    }
+
+    fn sync_project_folder_with_progress(
+        &self,
+        project_id: &str,
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<FolderSyncReport> {
         let folder_path = {
             let st = self
                 .state
@@ -1708,6 +1765,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
                 })?
         };
 
+        on_progress("scanning", "Scanning linked folder & reading files...", 0, 1, 10);
         let scan = scan_folder_grounding_files(Path::new(&folder_path))?;
         let scanned_files = scan.files.len();
         let mut ingested_files = 0usize;
@@ -1715,7 +1773,15 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         let mut errors = scan.errors;
         let mut seen_rel: HashSet<String> = HashSet::new();
 
-        for file in scan.files {
+        for (idx, file) in scan.files.into_iter().enumerate() {
+            let pct = 15 + (((idx + 1) * 80) / scanned_files.max(1)).min(80) as u8;
+            on_progress(
+                "syncing",
+                &format!("Indexing ({}/{}) {}", idx + 1, scanned_files, file.rel_path),
+                idx + 1,
+                scanned_files,
+                pct,
+            );
             seen_rel.insert(file.rel_path.clone());
             let abs_str = file.abs_path.to_string_lossy().into_owned();
             match self.ingest_document(
@@ -1747,6 +1813,14 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
                 removed_missing += 1;
             }
         }
+
+        on_progress(
+            "done",
+            &format!("Synced {scanned_files} files ({ingested_files} indexed)"),
+            scanned_files,
+            scanned_files.max(1),
+            100,
+        );
 
         Ok(FolderSyncReport {
             project_id: project_id.to_owned(),

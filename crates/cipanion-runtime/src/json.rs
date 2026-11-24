@@ -289,6 +289,27 @@ impl<'a> Parser<'a> {
         self.pos += 1; // opening '"'
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            // Fast O(N) bulk scan for unescaped normal characters (critical for multi-MB base64 payloads).
+            let span_start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > span_start {
+                let chunk = std::str::from_utf8(&self.bytes[span_start..self.pos])
+                    .map_err(|_| RuntimeError::Json("invalid UTF-8 in string".to_owned()))?;
+                if out.is_empty() && self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
+                    self.pos += 1;
+                    return Ok(chunk.to_owned());
+                }
+                out.push_str(chunk);
+            }
+            if self.pos >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.pos];
             match b {
                 b'"' => {
@@ -350,14 +371,7 @@ impl<'a> Parser<'a> {
                         "unescaped control character in JSON string".to_owned(),
                     ));
                 }
-                _ => {
-                    // Decode full UTF-8 char directly from the underlying slice.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| RuntimeError::Json("invalid UTF-8 in string".to_owned()))?;
-                    let ch = rest.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => unreachable!(),
             }
         }
         Err(RuntimeError::Json("unterminated JSON string".to_owned()))
@@ -403,5 +417,30 @@ impl<'a> Parser<'a> {
             .parse::<f64>()
             .map_err(|_| RuntimeError::Json(format!("invalid JSON number: {s}")))?;
         Ok(JsonValue::Number(val))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn parse_large_base64_string_is_linear_time() {
+        // 2 MiB base64-like string would stall for tens of seconds under O(N^2) UTF-8 scanning,
+        // and must complete in well under 2 seconds even in unoptimized debug builds.
+        let payload = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw".repeat(48_000);
+        let raw = format!(r#"{{"filename":"textbook.pdf","pdf_base64":"{payload}"}}"#);
+        let t0 = Instant::now();
+        let val = parse_json(&raw).expect("large JSON object should parse");
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            val.get("pdf_base64").and_then(JsonValue::as_str).map(str::len),
+            Some(payload.len())
+        );
+        assert!(
+            elapsed.as_secs() < 2,
+            "expected O(N) JSON string parse, took {elapsed:?}"
+        );
     }
 }
