@@ -592,6 +592,12 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             });
         }
 
+        // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
+        // following chunk (`chunk_index + 1`) in TapirusDB belongs to the same document and same
+        // section (or the hit is short) and the combined passage stays <= 1,550 chars, stitch them
+        // cleanly so multi-chunk conclusions are never severed.
+        self.expand_top_hits_with_neighbors(project_id, &mut hits);
+
         // For cover/author/title/summary questions ("siapa tulis", "tajuk", "ringkasan", "author"),
         // ensure chunk 0 (Page 1 / cover header) is included at the top if not already retrieved.
         if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
@@ -624,6 +630,51 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
 }
 
 impl TapirusProjectRagStore {
+    fn expand_top_hits_with_neighbors(&self, project_id: &str, hits: &mut Vec<RagHit>) {
+        if hits.is_empty() {
+            return;
+        }
+        let mem = self.db.memory_engine().read();
+        let all = mem.all_entries();
+        let mut consumed: HashSet<(String, usize)> = HashSet::new();
+
+        for hit in hits.iter_mut().take(2) {
+            if hit.content.chars().count() >= 1300 || hit.doc_id.is_empty() {
+                continue;
+            }
+            let next_idx = hit.chunk_index + 1;
+            let expected_ext = format!("{}:{next_idx}", hit.doc_id);
+            let next_entry = all.values().find(|e| {
+                e.namespace
+                    .as_deref()
+                    .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+                    && e.external_id.as_deref() == Some(expected_ext.as_str())
+            });
+            if let Some(ne) = next_entry {
+                let next_sec = ne
+                    .tags
+                    .iter()
+                    .find_map(|t| t.strip_prefix("sec:"))
+                    .unwrap_or("");
+                let same_sec = !hit.section_title.is_empty() && hit.section_title == next_sec;
+                let short_tail = hit.content.chars().count() < 650;
+                if same_sec || short_tail {
+                    let merged =
+                        cipanion_runtime::rag::merge_adjacent_chunk_text(&hit.content, &ne.content);
+                    if merged.chars().count() <= 1550 {
+                        hit.content = merged;
+                        consumed.insert((hit.doc_id.clone(), next_idx));
+                    }
+                }
+            }
+        }
+        drop(mem);
+
+        if !consumed.is_empty() {
+            hits.retain(|h| !consumed.contains(&(h.doc_id.clone(), h.chunk_index)));
+        }
+    }
+
     fn collect_cover_chunks(
         &self,
         project_id: &str,

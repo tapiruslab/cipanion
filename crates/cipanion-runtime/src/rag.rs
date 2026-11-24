@@ -261,10 +261,18 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-/// Splits a UTF-8 document into overlapping, heading- and paragraph-aware chunks.
+/// Splits a UTF-8 document into intelligent, structure- and semantic-topic-aware chunks.
 ///
-/// Tracks Markdown headings (`#`..`####`) as `section_title` and guarantees every slice falls on
-/// valid UTF-8 character boundaries (preferring paragraph or word breaks).
+/// Combines three adaptive strategies (zero external dependencies):
+/// 1. **Heading & Anti-Orphan Section Splitting**: Recognizes Markdown headings (`#`..`####`)
+///    and natural BM/EN section headers (e.g. `Kesimpulannya:`, `Jawapan:`, `Conclusion:`),
+///    always starting a fresh chunk on new sections so headings are never stranded from their body.
+/// 2. **Semantic Topic-Shift & Elastic Sizing**: Computes lexical + character-trigram cohesion
+///    between adjacent paragraphs in the same section — splitting early on sharp topic shifts
+///    (>= 45% of `max_chars`) and stretching elastically (up to 145% of `max_chars`) to keep
+///    tightly cohesive arguments or short concluding paragraphs intact.
+/// 3. **Word-Boundary Overlap**: Carries clean word-boundary overlap only across continuation
+///    chunks within the same section (never polluting a brand-new section heading).
 pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<RagChunkInput> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
@@ -273,32 +281,40 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
     }
 
     let max_c = max_chars.max(200);
+    let soft_min = (max_c * 45) / 100;
+    let hard_max = (max_c * 145) / 100;
     let overlap_c = overlap_chars.min(max_c / 2);
 
-    // First split into (section_title, paragraph_text) units.
-    let mut blocks: Vec<(String, String)> = Vec::new();
+    // First split into (section_title, paragraph_text, starts_new_section) units.
+    let mut blocks: Vec<(String, String, bool)> = Vec::new();
     let mut current_section = String::new();
     let mut para = String::new();
+    let mut para_starts_section = false;
 
-    let flush_para = |para: &mut String, section: &str, out: &mut Vec<(String, String)>| {
+    let flush_para = |para: &mut String,
+                      section: &str,
+                      starts_sec: &mut bool,
+                      out: &mut Vec<(String, String, bool)>| {
         let p = para.trim();
         if !p.is_empty() {
-            out.push((section.to_owned(), p.to_owned()));
+            out.push((section.to_owned(), p.to_owned(), *starts_sec));
         }
         para.clear();
+        *starts_sec = false;
     };
 
     for line in trimmed.lines() {
         let ltrim = line.trim();
-        if let Some(heading) = parse_markdown_heading(ltrim) {
-            flush_para(&mut para, &current_section, &mut blocks);
+        if let Some(heading) = parse_section_heading(ltrim) {
+            flush_para(&mut para, &current_section, &mut para_starts_section, &mut blocks);
             current_section = heading;
+            para_starts_section = true;
             para.push_str(ltrim);
             para.push('\n');
             continue;
         }
         if ltrim.is_empty() {
-            flush_para(&mut para, &current_section, &mut blocks);
+            flush_para(&mut para, &current_section, &mut para_starts_section, &mut blocks);
         } else {
             if !para.is_empty() {
                 para.push('\n');
@@ -306,33 +322,61 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
             para.push_str(line.trim_end());
         }
     }
-    flush_para(&mut para, &current_section, &mut blocks);
+    flush_para(&mut para, &current_section, &mut para_starts_section, &mut blocks);
 
     // Split any oversized single paragraph on sentence/word boundaries first.
-    // Pass `overlap_chars = 0` here so the greedy merger below applies `tail_overlap` once,
+    // Pass `overlap_chars = 0` here so the semantic merger below applies `tail_overlap` once,
     // preventing duplicated back-to-back overlap text inside adjacent chunks.
-    let mut units: Vec<(String, String)> = Vec::new();
-    for (sec, blk) in blocks {
+    let mut units: Vec<(String, String, bool)> = Vec::new();
+    for (sec, blk, starts_sec) in blocks {
         if blk.chars().count() <= max_c {
-            units.push((sec, blk));
+            units.push((sec, blk, starts_sec));
         } else {
-            for piece in split_long_block(&blk, max_c, 0) {
-                units.push((sec.clone(), piece));
+            for (pi, piece) in split_long_block(&blk, max_c, 0).into_iter().enumerate() {
+                units.push((sec.clone(), piece, starts_sec && pi == 0));
             }
         }
     }
 
-    // Greedily merge adjacent units up to `max_c`, carrying trailing overlap into the next chunk.
+    // Intelligently merge adjacent units using section boundaries + semantic cohesion.
     let mut chunks: Vec<RagChunkInput> = Vec::new();
     let mut buf = String::new();
     let mut buf_section = String::new();
+    let mut last_unit = String::new();
 
-    for (sec, unit) in units {
+    for (sec, unit, starts_sec) in units {
         let unit_chars = unit.chars().count();
         let buf_chars = buf.chars().count();
         let sep_chars = if buf.is_empty() { 0 } else { 2 };
+        let combined_chars = buf_chars + sep_chars + unit_chars;
+        let same_section = !starts_sec && (sec == buf_section || sec.is_empty());
 
-        if !buf.is_empty() && buf_chars + sep_chars + unit_chars > max_c {
+        let should_flush = if buf.is_empty() {
+            false
+        } else if starts_sec && buf_chars >= 120 {
+            // Anti-orphan heading rule: start a clean chunk for a new section heading.
+            true
+        } else if combined_chars > hard_max {
+            // Hard elastic ceiling reached.
+            true
+        } else if combined_chars > max_c {
+            // Above target budget: only stretch elastically up to `hard_max` if same section
+            // and semantically cohesive (or a short concluding paragraph finishing the thought).
+            if same_section {
+                let cohesion = paragraph_cohesion(&last_unit, &unit);
+                !(cohesion >= 0.24 || unit_chars <= 340)
+            } else {
+                true
+            }
+        } else if same_section && buf_chars >= soft_min && !is_heading_only_block(&buf) {
+            // Semantic topic-shift boundary: flush early when consecutive paragraphs diverge sharply.
+            let cohesion = paragraph_cohesion(&last_unit, &unit);
+            cohesion < 0.12 && unit_chars >= 140
+        } else {
+            false
+        };
+
+        if should_flush {
             let emitted = buf.trim().to_owned();
             if !emitted.is_empty() {
                 chunks.push(RagChunkInput {
@@ -341,13 +385,16 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
                     text: emitted.clone(),
                 });
             }
-            let tail = tail_overlap(&emitted, overlap_c);
             buf.clear();
-            if !tail.is_empty() && tail.chars().count() + 2 + unit_chars <= max_c {
-                buf.push_str(&tail);
+            // Only carry trailing overlap when continuing within the same section.
+            if !starts_sec {
+                let tail = tail_overlap(&emitted, overlap_c);
+                if !tail.is_empty() && tail.chars().count() + 2 + unit_chars <= hard_max {
+                    buf.push_str(&tail);
+                }
             }
             buf_section = sec.clone();
-        } else if buf.is_empty() || (buf_section.is_empty() && !sec.is_empty()) {
+        } else if buf.is_empty() || starts_sec || (buf_section.is_empty() && !sec.is_empty()) {
             buf_section = sec.clone();
         }
 
@@ -355,6 +402,7 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
             buf.push_str("\n\n");
         }
         buf.push_str(&unit);
+        last_unit = unit;
     }
 
     let final_text = buf.trim().to_owned();
@@ -369,6 +417,13 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
     chunks
 }
 
+fn parse_section_heading(line: &str) -> Option<String> {
+    if let Some(md) = parse_markdown_heading(line) {
+        return Some(md);
+    }
+    parse_natural_heading(line)
+}
+
 fn parse_markdown_heading(line: &str) -> Option<String> {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
     if !(1..=4).contains(&hashes) {
@@ -379,6 +434,149 @@ fn parse_markdown_heading(line: &str) -> Option<String> {
         return None;
     }
     Some(rest.trim_end_matches('#').trim().chars().take(120).collect())
+}
+
+/// Detects natural standalone section headings in BM/EN web articles & PDFs that lack Markdown `#`
+/// prefixes (e.g. `Kesimpulannya:`, `Jawapan:`, `Soalan:`, `Conclusion:`, or short ALL-CAPS titles).
+fn parse_natural_heading(line: &str) -> Option<String> {
+    let t = line.trim();
+    let char_len = t.chars().count();
+    if !(3..=72).contains(&char_len) {
+        return None;
+    }
+    // Reject normal sentences or bullet items.
+    if t.ends_with('.') || t.ends_with(',') || t.ends_with(';') || t.starts_with('-') || t.starts_with('*') {
+        return None;
+    }
+    let word_count = t.split_whitespace().count();
+    if word_count == 0 || word_count > 9 {
+        return None;
+    }
+
+    // 1. Standalone heading ending with ':' (e.g. "Kesimpulannya:", "Soalan:", "Jawapan:").
+    if let Some(without_colon) = t.strip_suffix(':') {
+        let clean = without_colon.trim();
+        let lower = clean.to_ascii_lowercase();
+        if !clean.is_empty() && !lower.starts_with("http") && !lower.starts_with("source url") {
+            return Some(clean.chars().take(120).collect());
+        }
+    }
+
+    // 2. Known standalone section keywords (BM & EN).
+    let lower = t.to_ascii_lowercase();
+    const SECTION_KEYWORDS: &[&str] = &[
+        "kesimpulan",
+        "kesimpulannya",
+        "penutup",
+        "pendahuluan",
+        "pengenalan",
+        "soalan",
+        "jawapan",
+        "rumusan",
+        "ringkasan",
+        "perbahasan",
+        "hukum",
+        "dalil",
+        "rujukan",
+        "conclusion",
+        "summary",
+        "introduction",
+        "abstract",
+        "overview",
+        "verdict",
+        "recommendation",
+        "recommendations",
+        "references",
+    ];
+    if SECTION_KEYWORDS.iter().any(|&kw| lower == kw) {
+        return Some(t.to_owned());
+    }
+
+    // 3. Short ALL-CAPS standalone heading (e.g. "KESIMPULAN", "LATAR BELAKANG").
+    let alpha_count = t.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count >= 4 && t.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) {
+        return Some(t.to_owned());
+    }
+
+    None
+}
+
+fn is_heading_only_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.contains('\n') && parse_section_heading(trimmed).is_some()
+}
+
+/// Computes fast, zero-dependency semantic cohesion (`0.0..=1.0`) between two adjacent paragraphs
+/// using content-word overlap + character-trigram cosine similarity (morphology-tolerant for BM/EN).
+fn paragraph_cohesion(a: &str, b: &str) -> f32 {
+    let terms_a: HashSet<String> = tokenize_terms(a)
+        .into_iter()
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let terms_b: HashSet<String> = tokenize_terms(b)
+        .into_iter()
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let word_sim = if terms_a.is_empty() || terms_b.is_empty() {
+        0.0
+    } else {
+        let inter = terms_a.intersection(&terms_b).count() as f32;
+        inter / ((terms_a.len() as f32).sqrt() * (terms_b.len() as f32).sqrt())
+    };
+
+    let tri_a = char_trigrams(a);
+    let tri_b = char_trigrams(b);
+    let tri_sim = if tri_a.is_empty() || tri_b.is_empty() {
+        0.0
+    } else {
+        let inter = tri_a.intersection(&tri_b).count() as f32;
+        inter / ((tri_a.len() as f32).sqrt() * (tri_b.len() as f32).sqrt())
+    };
+
+    0.55 * word_sim + 0.45 * tri_sim
+}
+
+/// Cleanly merges two adjacent chunks from the same document/section while removing any duplicated
+/// overlap prefix at the start of `next`.
+pub fn merge_adjacent_chunk_text(primary: &str, next: &str) -> String {
+    let p = primary.trim();
+    let n = next.trim();
+    if p.is_empty() {
+        return n.to_owned();
+    }
+    if n.is_empty() {
+        return p.to_owned();
+    }
+    // Find the longest overlap where the tail of `p` matches the head of `n` (up to 260 chars).
+    let p_chars: Vec<(usize, char)> = p.char_indices().collect();
+    let n_chars: Vec<(usize, char)> = n.char_indices().collect();
+    let max_probe = p_chars.len().min(n_chars.len()).min(260);
+    let mut best_overlap_chars = 0usize;
+    for k in (24..=max_probe).rev() {
+        let p_start_byte = p_chars[p_chars.len() - k].0;
+        let n_end_byte = if k < n_chars.len() {
+            n_chars[k].0
+        } else {
+            n.len()
+        };
+        if p[p_start_byte..] == n[..n_end_byte] {
+            best_overlap_chars = k;
+            break;
+        }
+    }
+    if best_overlap_chars > 0 {
+        let rem_byte = if best_overlap_chars < n_chars.len() {
+            n_chars[best_overlap_chars].0
+        } else {
+            n.len()
+        };
+        let rest = n[rem_byte..].trim_start();
+        if rest.is_empty() {
+            return p.to_owned();
+        }
+        return format!("{p}\n\n{rest}");
+    }
+    format!("{p}\n\n{n}")
 }
 
 fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<String> {
@@ -1300,6 +1498,37 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         }
 
         let mut hits = rank_chunks_bm25_trigram(&pool, q, k);
+
+        // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
+        // following chunk (`index + 1`) belongs to the same document and same section (or the hit
+        // is short) and the merged passage stays within 1,550 chars, stitch them into one unbroken
+        // passage so multi-chunk conclusions are never severed.
+        let mut consumed_neighbors: HashSet<(String, usize)> = HashSet::new();
+        for hit in hits.iter_mut().take(2) {
+            if hit.content.chars().count() >= 1300 {
+                continue;
+            }
+            let next_idx = hit.chunk_index + 1;
+            if let Some(next_ch) = pool
+                .iter()
+                .find(|c| c.doc_id == hit.doc_id && c.index == next_idx)
+            {
+                let same_sec = !hit.section_title.is_empty()
+                    && hit.section_title == next_ch.section_title;
+                let short_tail = hit.content.chars().count() < 650;
+                if same_sec || short_tail {
+                    let merged = merge_adjacent_chunk_text(&hit.content, &next_ch.text);
+                    if merged.chars().count() <= 1550 {
+                        hit.content = merged;
+                        consumed_neighbors.insert((hit.doc_id.clone(), next_idx));
+                    }
+                }
+            }
+        }
+        if !consumed_neighbors.is_empty() {
+            hits.retain(|h| !consumed_neighbors.contains(&(h.doc_id.clone(), h.chunk_index)));
+        }
+
         if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
             let mut covers: Vec<RagHit> = pool
                 .iter()
@@ -1719,5 +1948,52 @@ mod tests {
                 "chunk started mid-word with `{first_word}`"
             );
         }
+    }
+
+    #[test]
+    fn natural_heading_never_orphans_kesimpulan_and_keeps_verdict_intact() {
+        let article = "\
+Pendahuluan:\n\n\
+Perbahasan mengenai hukum memakan haiwan liar sering ditanyakan dalam masyarakat Islam di Malaysia. \
+Ulama membahaskan pelbagai riwayat dan pandangan mazhab tentang jenis haiwan darat.\n\n\
+Perbahasan:\n\n\
+Sebahagian riwayat yang lemah pernah menyebut larangan, manakala mazhab Hanafi berpendapat makruh. \
+Namun majoriti ulama dalam mazhab Syafi'i dan Maliki menilai riwayat larangan tersebut tidak kuat.\n\n\
+Kesimpulannya:\n\n\
+Berdasarkan kepada perbahasan dan perbincangan di atas, kami berpendapat bahawa landak termasuk dalam haiwan yang halal untuk dimakan sebagaimana pendapat jumhur ulama.\n\n\
+Justeru, hukum landak kembali kepada hukum asalnya iaitu harus dan halal untuk dimakan selagi tidak memudaratkan.";
+
+        let chunks = chunk_document(article, 320, 80);
+        let kesimpulan_chunk = chunks
+            .iter()
+            .find(|c| c.section_title.eq_ignore_ascii_case("Kesimpulannya"))
+            .expect("expected dedicated Kesimpulannya section chunk");
+        assert!(
+            kesimpulan_chunk.text.contains("halal untuk dimakan"),
+            "Kesimpulannya chunk must keep its verdict intact, got: {}",
+            kesimpulan_chunk.text
+        );
+        // Ensure no earlier chunk ended with an orphaned "Kesimpulannya:" heading.
+        for ch in &chunks {
+            if !ch.section_title.eq_ignore_ascii_case("Kesimpulannya") {
+                assert!(
+                    !ch.text.trim_end().ends_with("Kesimpulannya:"),
+                    "earlier chunk must not orphan Kesimpulannya heading"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_adjacent_chunk_text_deduplicates_shared_overlap() {
+        let a = "Perenggan pertama menerangkan dalil.\n\nHadith yang menyatakan larangan itu dinilai lemah oleh ulama.";
+        let b = "Hadith yang menyatakan larangan itu dinilai lemah oleh ulama.\n\nJusteru landak adalah halal dimakan.";
+        let merged = merge_adjacent_chunk_text(a, b);
+        assert_eq!(
+            merged.matches("Hadith yang menyatakan larangan itu dinilai lemah oleh ulama.").count(),
+            1,
+            "overlap sentence must appear exactly once after auto-merge"
+        );
+        assert!(merged.contains("Justeru landak adalah halal dimakan."));
     }
 }
