@@ -16,13 +16,15 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cipanion_runtime::{
-    DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderSyncReport, IngestReport, RagHit,
+    DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, EMEANS_IVF_THRESHOLD, EMeansConfig,
+    EMeansIndex, FolderSyncReport, IngestReport, RagClusterSummary, RagHit, RagTopicCluster,
     Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document,
-    generate_studio_id, is_cross_script_hash_mismatch, is_overview_or_author_query,
-    is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
-    unix_timestamp_secs,
+    extract_cluster_keywords, generate_studio_id, is_cross_script_hash_mismatch,
+    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
+    scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
 };
 use tapirus::{
     Connection, DeterministicHashEmbedder, EmbeddingEngine, MemoryDeleteScope, MemoryDocument,
@@ -32,12 +34,32 @@ use tapirus::{
 const EMBED_DIMS: usize = 256;
 const EMBED_MODEL_ID: &str = "tapirus-hash-256";
 
-/// Studio-only Project Folder Manager & Local RAG store powered by embedded **TapirusDB**.
+#[derive(Debug, Clone)]
+struct TapirusChunkSnapshot {
+    doc_id: String,
+    filename: String,
+    rel_path: String,
+    section_title: String,
+    chunk_index: usize,
+    content: String,
+    vector: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTapirusEMeans {
+    chunk_count: usize,
+    snapshots: Vec<TapirusChunkSnapshot>,
+    index: EMeansIndex,
+}
+
+/// Studio-only Project Folder Manager & Local RAG store powered by embedded **TapirusDB**
+/// with **E-Means** topic clustering & IVF acceleration.
 pub struct TapirusProjectRagStore {
     db: Connection,
     embedder: DeterministicHashEmbedder,
     backend_label: String,
     storage_path: String,
+    emeans_cache: Mutex<HashMap<String, CachedTapirusEMeans>>,
 }
 
 impl TapirusProjectRagStore {
@@ -88,9 +110,113 @@ impl TapirusProjectRagStore {
         Ok(Self {
             db,
             embedder: DeterministicHashEmbedder::new(EMBED_DIMS),
-            backend_label: format!("TapirusDB v{} (SQL + Hybrid BM25/Vector RRF)", tapirus::VERSION),
+            backend_label: format!(
+                "TapirusDB v{} (SQL + Hybrid RRF + E-Means)",
+                tapirus::VERSION
+            ),
             storage_path: path.to_string_lossy().into_owned(),
+            emeans_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn invalidate_emeans(&self, project_id: &str) {
+        if let Ok(mut cache) = self.emeans_cache.lock() {
+            cache.remove(project_id);
+        }
+    }
+
+    fn get_or_build_emeans(
+        &self,
+        project_id: &str,
+        override_k: Option<usize>,
+    ) -> CachedTapirusEMeans {
+        let mem = self.db.memory_engine().read();
+        let all = mem.all_entries();
+        let live_count = all
+            .values()
+            .filter(|e| {
+                e.namespace
+                    .as_deref()
+                    .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+            })
+            .count();
+
+        if override_k.is_none()
+            && let Ok(cache) = self.emeans_cache.lock()
+            && let Some(hit) = cache.get(project_id)
+            && hit.chunk_count == live_count
+        {
+            return hit.clone();
+        }
+
+        let mut snapshots: Vec<TapirusChunkSnapshot> = Vec::with_capacity(live_count);
+        for e in all.values() {
+            if !e
+                .namespace
+                .as_deref()
+                .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+            {
+                continue;
+            }
+            if !is_readable_grounding_text(&e.content) {
+                continue;
+            }
+            let mut doc_id = e.session_id.clone().unwrap_or_default();
+            let mut filename = String::new();
+            let mut rel_path = String::new();
+            let mut section_title = String::new();
+            let mut chunk_index = 0usize;
+            for tag in &e.tags {
+                if let Some(v) = tag.strip_prefix("doc:") {
+                    doc_id = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("file:") {
+                    filename = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("rel:") {
+                    rel_path = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("sec:") {
+                    section_title = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("idx:") {
+                    chunk_index = v.parse::<usize>().unwrap_or(0);
+                }
+            }
+            if rel_path.is_empty() {
+                rel_path = filename.clone();
+            }
+            let vector = e
+                .vector
+                .clone()
+                .filter(|v| v.len() == EMBED_DIMS)
+                .unwrap_or_else(|| self.embedder.embed_text(&e.content));
+            snapshots.push(TapirusChunkSnapshot {
+                doc_id,
+                filename,
+                rel_path,
+                section_title,
+                chunk_index,
+                content: e.content.clone(),
+                vector,
+            });
+        }
+        drop(mem);
+
+        snapshots.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.chunk_index.cmp(&b.chunk_index)));
+        let vectors: Vec<Vec<f32>> = snapshots.iter().map(|s| s.vector.clone()).collect();
+        let cfg = EMeansConfig {
+            k: override_k,
+            ..EMeansConfig::default()
+        };
+        let index = EMeansIndex::fit(&vectors, cfg);
+        let built = CachedTapirusEMeans {
+            chunk_count: live_count,
+            snapshots,
+            index,
+        };
+        if override_k.is_none()
+            && let Ok(mut cache) = self.emeans_cache.lock()
+        {
+            cache.insert(project_id.to_owned(), built.clone());
+        }
+        built
     }
 
     fn load_project_row(&self, id: &str) -> Result<Option<StudioProject>> {
@@ -261,6 +387,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 &[Value::Text(id.to_owned())],
             )
             .map_err(|e| RuntimeError::Http(format!("TapirusDB delete project failed: {e}")))?;
+        self.invalidate_emeans(id);
         Ok(true)
     }
 
@@ -392,6 +519,8 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             &[Value::Integer(now as i64), Value::Text(project_id.to_owned())],
         );
 
+        self.invalidate_emeans(project_id);
+
         Ok(IngestReport {
             document: StudioDocument {
                 id: doc_id,
@@ -423,6 +552,9 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 &[Value::Text(doc_id.to_owned()), Value::Text(project_id.to_owned())],
             )
             .map_err(|e| RuntimeError::Http(format!("TapirusDB delete doc failed: {e}")))?;
+        if affected > 0 {
+            self.invalidate_emeans(project_id);
+        }
         Ok(affected > 0)
     }
 
@@ -501,6 +633,44 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             return Ok(Vec::new());
         }
         let k = limit.clamp(1, 20);
+
+        // Cross-document research overview synthesis via E-Means topic medoids: when asked for
+        // main themes / summary across all files, retrieve one centroid-nearest medoid passage
+        // from each distinct E-Means topic cluster for balanced corpus-wide coverage.
+        if is_global_corpus_overview_query(q) && doc_ids.is_none() {
+            let cached = self.get_or_build_emeans(project_id, None);
+            if cached.snapshots.len() >= 4 {
+                let medoids = cached.index.medoids_by_cluster_size();
+                if medoids.len() >= 2 {
+                    let mut overview_hits: Vec<RagHit> = Vec::with_capacity(k);
+                    for (cid, size, snap_idx) in medoids.into_iter().take(k) {
+                        if let Some(s) = cached.snapshots.get(snap_idx) {
+                            let sec_label = if s.section_title.is_empty() {
+                                format!("Topic Cluster #{} ({size} chunks)", cid + 1)
+                            } else {
+                                format!("{} • Cluster #{} ({size} chunks)", s.section_title, cid + 1)
+                            };
+                            overview_hits.push(RagHit {
+                                doc_id: s.doc_id.clone(),
+                                project_id: project_id.to_owned(),
+                                filename: s.filename.clone(),
+                                rel_path: s.rel_path.clone(),
+                                section_title: sec_label,
+                                chunk_index: s.chunk_index,
+                                content: s.content.clone(),
+                                score: 0.96,
+                                lexical_score: 0.0,
+                                semantic_score: 0.96,
+                            });
+                        }
+                    }
+                    if !overview_hits.is_empty() {
+                        return Ok(overview_hits);
+                    }
+                }
+            }
+        }
+
         let q_vec = self.embedder.embed_text(q);
         let tags: Vec<String> = doc_ids
             .map(|ids| ids.iter().map(|id| format!("doc:{id}")).collect())
@@ -618,6 +788,67 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         }
 
         Ok(hits)
+    }
+
+    fn cluster_project(
+        &self,
+        project_id: &str,
+        max_clusters: Option<usize>,
+    ) -> Result<RagClusterSummary> {
+        let cached = self.get_or_build_emeans(project_id, max_clusters);
+        let total_chunks = cached.snapshots.len();
+        if total_chunks == 0 {
+            return Ok(RagClusterSummary {
+                project_id: project_id.to_owned(),
+                algorithm: "e-means (EMA mini-batch)".to_owned(),
+                total_chunks: 0,
+                cluster_count: 0,
+                epochs: 0.0,
+                fit_ms: 0,
+                revived_clusters: 0,
+                ivf_active: false,
+                clusters: Vec::new(),
+            });
+        }
+
+        let mut clusters = Vec::new();
+        for (cid, size, medoid_idx) in cached.index.medoids_by_cluster_size() {
+            let member_texts: Vec<&str> = cached.index.inverted_lists[cid]
+                .iter()
+                .take(48)
+                .filter_map(|&si| cached.snapshots.get(si))
+                .map(|s| s.content.as_str())
+                .collect();
+            let keywords = extract_cluster_keywords(&member_texts, 5);
+            let (rep_doc, rep_sec, rep_excerpt) = match cached.snapshots.get(medoid_idx) {
+                Some(s) => (
+                    s.rel_path.clone(),
+                    s.section_title.clone(),
+                    s.content.chars().take(180).collect::<String>(),
+                ),
+                None => (String::new(), String::new(), String::new()),
+            };
+            clusters.push(RagTopicCluster {
+                cluster_id: cid,
+                size,
+                keywords,
+                representative_doc: rep_doc,
+                representative_section: rep_sec,
+                representative_excerpt: rep_excerpt,
+            });
+        }
+
+        Ok(RagClusterSummary {
+            project_id: project_id.to_owned(),
+            algorithm: "e-means (EMA mini-batch)".to_owned(),
+            total_chunks,
+            cluster_count: clusters.len(),
+            epochs: cached.index.epochs_run,
+            fit_ms: cached.index.fit_ms,
+            revived_clusters: cached.index.revived_clusters,
+            ivf_active: total_chunks >= EMEANS_IVF_THRESHOLD,
+            clusters,
+        })
     }
 
     fn extract_pdf_bytes(&self, bytes: &[u8]) -> Result<String> {

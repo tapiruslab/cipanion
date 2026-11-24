@@ -20,6 +20,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::emeans::{
+    DEFAULT_EMEANS_DIMS, EMEANS_IVF_THRESHOLD, EMeansConfig, EMeansIndex,
+    extract_cluster_keywords, hash_embed_text,
+};
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
 
@@ -110,6 +114,31 @@ pub struct FolderSyncReport {
     pub errors: Vec<String>,
 }
 
+/// A discovered research topic cluster produced by **E-Means** clustering over project chunks.
+#[derive(Debug, Clone)]
+pub struct RagTopicCluster {
+    pub cluster_id: usize,
+    pub size: usize,
+    pub keywords: Vec<String>,
+    pub representative_doc: String,
+    pub representative_section: String,
+    pub representative_excerpt: String,
+}
+
+/// Summary report of **E-Means** clustering & IVF partitioning for a Studio project.
+#[derive(Debug, Clone)]
+pub struct RagClusterSummary {
+    pub project_id: String,
+    pub algorithm: String,
+    pub total_chunks: usize,
+    pub cluster_count: usize,
+    pub epochs: f32,
+    pub fit_ms: u64,
+    pub revived_clusters: usize,
+    pub ivf_active: bool,
+    pub clusters: Vec<RagTopicCluster>,
+}
+
 /// Optional Studio-only Project Folder Manager & Local RAG backend.
 ///
 /// Only accessed by Studio UI routes (`/api/studio/projects*`, `/api/studio/rag/*`);
@@ -152,6 +181,26 @@ pub trait StudioProjectRagBackend: Send + Sync {
         limit: usize,
         doc_ids: Option<&[String]>,
     ) -> Result<Vec<RagHit>>;
+
+    /// Clusters project chunks into semantic research topics via **E-Means** (EMA mini-batch
+    /// clustering) for topic discovery, cross-document synthesis, and large-scale IVF search.
+    fn cluster_project(
+        &self,
+        project_id: &str,
+        _max_clusters: Option<usize>,
+    ) -> Result<RagClusterSummary> {
+        Ok(RagClusterSummary {
+            project_id: project_id.to_owned(),
+            algorithm: "e-means (EMA mini-batch)".to_owned(),
+            total_chunks: 0,
+            cluster_count: 0,
+            epochs: 0.0,
+            fit_ms: 0,
+            revived_clusters: 0,
+            ivf_active: false,
+            clusters: Vec::new(),
+        })
+    }
 
     /// Extracts UTF-8 text from raw PDF bytes (overridden by Desktop `lopdf` extractor for full
     /// `/FlateDecode` + `/ObjStm` + `/ToUnicode` CMap support).
@@ -1006,6 +1055,38 @@ pub fn is_overview_or_author_query(query: &str) -> bool {
     PATTERNS.iter().any(|p| q.contains(p))
 }
 
+/// Detects cross-document / whole-corpus research synthesis queries (BM & EN) where pulling one
+/// centroid-nearest medoid passage from each distinct **E-Means** topic cluster gives balanced
+/// coverage across all documents in a large research folder.
+pub fn is_global_corpus_overview_query(query: &str) -> bool {
+    let q = query.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "tema utama",
+        "topik utama",
+        "ringkaskan semua",
+        "rumusan keseluruhan",
+        "keseluruhan fail",
+        "semua fail",
+        "semua dokumen",
+        "semua artikel",
+        "senarai topik",
+        "kluster",
+        "main themes",
+        "key themes",
+        "key topics",
+        "summarize all",
+        "summarise all",
+        "all documents",
+        "all files",
+        "across all",
+        "corpus overview",
+        "research themes",
+        "overall summary",
+        "big picture",
+    ];
+    PATTERNS.iter().any(|p| q.contains(p))
+}
+
 /// Extracts uncompressed PDF `BT ... ET` text operators safely, strictly rejecting compressed
 /// `/FlateDecode` or `/ObjStm` binary streams so raw zlib bytes can never pollute the RAG index.
 fn extract_basic_pdf_text(bytes: &[u8]) -> String {
@@ -1095,13 +1176,22 @@ struct JsonRagState {
     chunks: Vec<StoredChunk>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedJsonEMeans {
+    chunk_count: usize,
+    chunk_indices: Vec<usize>,
+    vectors: Vec<Vec<f32>>,
+    index: EMeansIndex,
+}
+
 /// Zero-dependency pure-Rust Project Folder & Local RAG store persisted as JSON with BM25 +
-/// character-trigram hybrid scoring. Used by CLI `cipanion ui` and unit tests; `cipanion-desktop`
-/// plugs in the embedded TapirusDB `.tapir` SQL + HNSW Vector RRF backend instead.
+/// character-trigram hybrid scoring and **E-Means** IVF/topic clustering. Used by CLI `cipanion ui`
+/// and unit tests; `cipanion-desktop` plugs in the embedded TapirusDB `.tapir` backend instead.
 pub struct LocalJsonProjectRagStore {
     path: PathBuf,
     path_str: String,
     state: Mutex<JsonRagState>,
+    emeans_cache: Mutex<HashMap<String, CachedJsonEMeans>>,
 }
 
 impl LocalJsonProjectRagStore {
@@ -1131,7 +1221,65 @@ impl LocalJsonProjectRagStore {
             path,
             path_str,
             state: Mutex::new(state),
+            emeans_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn invalidate_emeans(&self, project_id: &str) {
+        if let Ok(mut cache) = self.emeans_cache.lock() {
+            cache.remove(project_id);
+        }
+    }
+
+    fn get_or_build_emeans(
+        &self,
+        st: &JsonRagState,
+        project_id: &str,
+        override_k: Option<usize>,
+    ) -> CachedJsonEMeans {
+        let matching: Vec<usize> = st
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.project_id == project_id)
+            .map(|(i, _)| i)
+            .collect();
+        if override_k.is_none()
+            && let Ok(cache) = self.emeans_cache.lock()
+            && let Some(hit) = cache.get(project_id)
+            && hit.chunk_count == matching.len()
+        {
+            return hit.clone();
+        }
+        let vectors: Vec<Vec<f32>> = matching
+            .iter()
+            .map(|&i| {
+                let c = &st.chunks[i];
+                let input = if c.section_title.is_empty() {
+                    format!("{}\n{}", c.rel_path, c.text)
+                } else {
+                    format!("{} — {}\n{}", c.rel_path, c.section_title, c.text)
+                };
+                hash_embed_text(&input, DEFAULT_EMEANS_DIMS)
+            })
+            .collect();
+        let cfg = EMeansConfig {
+            k: override_k,
+            ..EMeansConfig::default()
+        };
+        let index = EMeansIndex::fit(&vectors, cfg);
+        let built = CachedJsonEMeans {
+            chunk_count: matching.len(),
+            chunk_indices: matching,
+            vectors,
+            index,
+        };
+        if override_k.is_none()
+            && let Ok(mut cache) = self.emeans_cache.lock()
+        {
+            cache.insert(project_id.to_owned(), built.clone());
+        }
+        built
     }
 
     fn persist_locked(&self, st: &JsonRagState) -> Result<()> {
@@ -1163,7 +1311,7 @@ impl LocalJsonProjectRagStore {
 
 impl StudioProjectRagBackend for LocalJsonProjectRagStore {
     fn backend_name(&self) -> &str {
-        "Cipanion Local BM25 + Trigram RAG (Zero-Dep)"
+        "Cipanion Local BM25 + E-Means IVF RAG (Zero-Dep)"
     }
 
     fn storage_path(&self) -> &str {
@@ -1261,6 +1409,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         st.documents.retain(|d| d.project_id != id);
         st.chunks.retain(|c| c.project_id != id);
         self.persist_locked(&st)?;
+        self.invalidate_emeans(id);
         Ok(true)
     }
 
@@ -1374,6 +1523,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             p.updated_at = now;
         }
         self.persist_locked(&st)?;
+        self.invalidate_emeans(project_id);
         Ok(IngestReport {
             document: doc,
             deduplicated: false,
@@ -1395,6 +1545,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             .retain(|c| !(c.project_id == project_id && c.doc_id == doc_id));
         Self::recompute_project_stats(&mut st, project_id);
         self.persist_locked(&st)?;
+        self.invalidate_emeans(project_id);
         Ok(true)
     }
 
@@ -1497,7 +1648,72 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             return Ok(Vec::new());
         }
 
-        let mut hits = rank_chunks_bm25_trigram(&pool, q, k);
+        // Global research overview synthesis: pull centroid-nearest medoid passage from distinct
+        // E-Means topic clusters so the LLM sees balanced coverage across the entire corpus.
+        if is_global_corpus_overview_query(q) && pool.len() >= 4 && allowed_docs.is_none() {
+            let cached = self.get_or_build_emeans(&st, project_id, None);
+            let medoids = cached.index.medoids_by_cluster_size();
+            if medoids.len() >= 2 {
+                let mut overview_hits: Vec<RagHit> = Vec::with_capacity(k);
+                for (cid, size, local_idx) in medoids.into_iter().take(k) {
+                    if let Some(&global_idx) = cached.chunk_indices.get(local_idx)
+                        && let Some(c) = st.chunks.get(global_idx)
+                    {
+                        let sec_label = if c.section_title.is_empty() {
+                            format!("Topic Cluster #{} ({size} chunks)", cid + 1)
+                        } else {
+                            format!("{} • Cluster #{} ({size} chunks)", c.section_title, cid + 1)
+                        };
+                        overview_hits.push(RagHit {
+                            doc_id: c.doc_id.clone(),
+                            project_id: c.project_id.clone(),
+                            filename: c.filename.clone(),
+                            rel_path: c.rel_path.clone(),
+                            section_title: sec_label,
+                            chunk_index: c.index,
+                            content: c.text.clone(),
+                            score: 0.96,
+                            lexical_score: 0.0,
+                            semantic_score: 0.96,
+                        });
+                    }
+                }
+                if !overview_hits.is_empty() {
+                    return Ok(overview_hits);
+                }
+            }
+        }
+
+        // Large-corpus E-Means IVF candidate pruning: when a project grows beyond
+        // `EMEANS_IVF_THRESHOLD`, probe only the top nearest E-Means topic centroids before
+        // running BM25 + trigram reranking.
+        let mut hits = if pool.len() >= EMEANS_IVF_THRESHOLD && allowed_docs.is_none() {
+            let cached = self.get_or_build_emeans(&st, project_id, None);
+            let q_vec = hash_embed_text(q, DEFAULT_EMEANS_DIMS);
+            let nprobe = ((cached.index.k as f32).sqrt().ceil() as usize)
+                .clamp(3, 12)
+                .min(cached.index.k.max(1));
+            let cand_cap = (k * 16).clamp(48, 256);
+            let ivf_hits = cached
+                .index
+                .search_ivf(&q_vec, &cached.vectors, nprobe, cand_cap);
+            let ivf_pool: Vec<&StoredChunk> = ivf_hits
+                .iter()
+                .filter_map(|&(local_idx, _)| {
+                    cached
+                        .chunk_indices
+                        .get(local_idx)
+                        .and_then(|&gi| st.chunks.get(gi))
+                })
+                .collect();
+            if ivf_pool.is_empty() {
+                rank_chunks_bm25_trigram(&pool, q, k)
+            } else {
+                rank_chunks_bm25_trigram(&ivf_pool, q, k)
+            }
+        } else {
+            rank_chunks_bm25_trigram(&pool, q, k)
+        };
 
         // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
         // following chunk (`index + 1`) belongs to the same document and same section (or the hit
@@ -1565,6 +1781,75 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             }
         }
         Ok(hits)
+    }
+
+    fn cluster_project(
+        &self,
+        project_id: &str,
+        max_clusters: Option<usize>,
+    ) -> Result<RagClusterSummary> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let cached = self.get_or_build_emeans(&st, project_id, max_clusters);
+        let total_chunks = cached.chunk_count;
+        if total_chunks == 0 {
+            return Ok(RagClusterSummary {
+                project_id: project_id.to_owned(),
+                algorithm: "e-means (EMA mini-batch)".to_owned(),
+                total_chunks: 0,
+                cluster_count: 0,
+                epochs: 0.0,
+                fit_ms: 0,
+                revived_clusters: 0,
+                ivf_active: false,
+                clusters: Vec::new(),
+            });
+        }
+
+        let mut clusters = Vec::new();
+        for (cid, size, medoid_local) in cached.index.medoids_by_cluster_size() {
+            let member_texts: Vec<&str> = cached.index.inverted_lists[cid]
+                .iter()
+                .take(48)
+                .filter_map(|&li| cached.chunk_indices.get(li).and_then(|&gi| st.chunks.get(gi)))
+                .map(|c| c.text.as_str())
+                .collect();
+            let keywords = extract_cluster_keywords(&member_texts, 5);
+            let rep = cached
+                .chunk_indices
+                .get(medoid_local)
+                .and_then(|&gi| st.chunks.get(gi));
+            let (rep_doc, rep_sec, rep_excerpt) = match rep {
+                Some(c) => (
+                    c.rel_path.clone(),
+                    c.section_title.clone(),
+                    c.text.chars().take(180).collect::<String>(),
+                ),
+                None => (String::new(), String::new(), String::new()),
+            };
+            clusters.push(RagTopicCluster {
+                cluster_id: cid,
+                size,
+                keywords,
+                representative_doc: rep_doc,
+                representative_section: rep_sec,
+                representative_excerpt: rep_excerpt,
+            });
+        }
+
+        Ok(RagClusterSummary {
+            project_id: project_id.to_owned(),
+            algorithm: "e-means (EMA mini-batch)".to_owned(),
+            total_chunks,
+            cluster_count: clusters.len(),
+            epochs: cached.index.epochs_run,
+            fit_ms: cached.index.fit_ms,
+            revived_clusters: cached.index.revived_clusters,
+            ivf_active: total_chunks >= EMEANS_IVF_THRESHOLD,
+            clusters,
+        })
     }
 }
 

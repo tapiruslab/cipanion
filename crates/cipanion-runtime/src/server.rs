@@ -689,6 +689,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("POST", "/api/studio/rag/query") => {
             handle_studio_rag_query(stream, shared, &req.body)?;
         }
+        ("GET", "/api/studio/rag/clusters") => {
+            handle_studio_rag_clusters(stream, shared, &req.path)?;
+        }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
                 rt.clear_kv_cache();
@@ -3752,6 +3755,83 @@ fn handle_studio_rag_docs(
                 r#"{{"available":true,"project_id":{},"count":{},"documents":[{items}]}}"#,
                 json_string(&project_id),
                 docs.len(),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_clusters(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"available":false,"clusters":[]}"#,
+        )?;
+        return Ok(());
+    };
+    let Some(project_id) = query_param_from_path(raw_path, "project_id")
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let max_k = query_param_from_path(raw_path, "k").and_then(|v| v.parse::<usize>().ok());
+    match rag.cluster_project(&project_id, max_k) {
+        Ok(summary) => {
+            let clusters_json = summary
+                .clusters
+                .iter()
+                .map(|c| {
+                    let kw_json = c
+                        .keywords
+                        .iter()
+                        .map(|w| json_string(w))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        r#"{{"cluster_id":{},"size":{},"keywords":[{kw_json}],"representative_doc":{},"representative_section":{},"representative_excerpt":{}}}"#,
+                        c.cluster_id,
+                        c.size,
+                        json_string(&c.representative_doc),
+                        json_string(&c.representative_section),
+                        json_string(&c.representative_excerpt),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(
+                r#"{{"available":true,"project_id":{},"algorithm":{},"total_chunks":{},"cluster_count":{},"epochs":{:.2},"fit_ms":{},"revived_clusters":{},"ivf_active":{},"clusters":[{clusters_json}]}}"#,
+                json_string(&summary.project_id),
+                json_string(&summary.algorithm),
+                summary.total_chunks,
+                summary.cluster_count,
+                summary.epochs,
+                summary.fit_ms,
+                summary.revived_clusters,
+                summary.ivf_active,
             );
             write_json_response(stream, 200, "OK", &body)?;
         }

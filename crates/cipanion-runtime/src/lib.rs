@@ -1,5 +1,6 @@
 //! End-to-end inference runtime, GGUF tokenizer, token sampler, and OpenAI-compatible HTTP server (`Phase 5`).
 
+pub mod emeans;
 pub mod error;
 pub mod json;
 pub mod model_hub;
@@ -12,6 +13,10 @@ pub mod tools;
 pub mod vision;
 pub mod webui;
 
+pub use emeans::{
+    DEFAULT_EMEANS_DIMS, EMEANS_IVF_THRESHOLD, EMeansConfig, EMeansIndex,
+    extract_cluster_keywords, hash_embed_text,
+};
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
 pub use model_hub::{
@@ -22,10 +27,11 @@ pub use model_hub::{
 };
 pub use rag::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderScanOutcome, FolderSyncReport,
-    IngestReport, LocalJsonProjectRagStore, RagChunkInput, RagHit, ScannedGroundingFile,
-    StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document, generate_studio_id,
-    is_cross_script_hash_mismatch, is_overview_or_author_query, is_readable_grounding_text,
-    is_supported_grounding_path, scan_folder_grounding_files,
+    IngestReport, LocalJsonProjectRagStore, RagChunkInput, RagClusterSummary, RagHit,
+    RagTopicCluster, ScannedGroundingFile, StudioDocument, StudioProject, StudioProjectRagBackend,
+    chunk_document, generate_studio_id, is_cross_script_hash_mismatch,
+    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
+    is_supported_grounding_path, merge_adjacent_chunk_text, scan_folder_grounding_files,
     scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
