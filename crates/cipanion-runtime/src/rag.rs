@@ -31,6 +31,9 @@ use crate::json::{JsonValue, json_string, parse_json};
 pub const DEFAULT_CHUNK_MAX_CHARS: usize = 900;
 /// Default overlap between adjacent chunks in characters (~40 tokens).
 pub const DEFAULT_CHUNK_OVERLAP_CHARS: usize = 150;
+/// Schema version for intelligent sentence-clean chunking. Bumping this ensures re-syncing a
+/// folder or re-adding a URL automatically upgrades legacy chunks stored under an older chunker.
+pub const CHUNKER_SCHEMA_VERSION: &str = "chunker-v3";
 /// Maximum file size scanned during folder sync (10 MiB — allows real PDFs with embedded images).
 pub const MAX_FOLDER_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// Maximum number of grounding files scanned in a single project folder sync.
@@ -308,6 +311,44 @@ pub fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(hex, "{word:08x}");
     }
     hex
+}
+
+/// Computes a deterministic SHA-256 fingerprint combining [`CHUNKER_SCHEMA_VERSION`] and raw
+/// document text so unchanged documents deduplicate while upgraded chunkers cleanly re-index.
+pub fn chunked_content_hash(content: &str) -> String {
+    let mut salted = String::with_capacity(CHUNKER_SCHEMA_VERSION.len() + 1 + content.len());
+    salted.push_str(CHUNKER_SCHEMA_VERSION);
+    salted.push('\n');
+    salted.push_str(content);
+    sha256_hex(salted.as_bytes())
+}
+
+/// Truncates a preview excerpt cleanly at a sentence or word boundary (never mid-word).
+pub fn clean_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let ci: Vec<(usize, char)> = trimmed.char_indices().collect();
+    if ci.len() <= max_chars || max_chars < 16 {
+        return trimmed.to_owned();
+    }
+    let min_sent = (max_chars * 45) / 100;
+    let mut best_sent = None;
+    let mut best_space = None;
+    for i in (min_sent..max_chars).rev() {
+        if best_sent.is_none() && is_sentence_terminator(&ci, i) {
+            best_sent = Some(advance_closing_punct(&ci, i + 1, max_chars));
+            break;
+        }
+        if best_space.is_none() && ci[i].1.is_whitespace() {
+            best_space = Some(i);
+        }
+    }
+    if let Some(end_ci) = best_sent {
+        let byte_end = if end_ci < ci.len() { ci[end_ci].0 } else { trimmed.len() };
+        return trimmed[..byte_end].trim_end().to_owned();
+    }
+    let cut_ci = best_space.unwrap_or(max_chars);
+    let byte_end = if cut_ci < ci.len() { ci[cut_ci].0 } else { trimmed.len() };
+    format!("{}…", trimmed[..byte_end].trim_end())
 }
 
 /// Splits a UTF-8 document into intelligent, structure- and semantic-topic-aware chunks.
@@ -628,6 +669,57 @@ pub fn merge_adjacent_chunk_text(primary: &str, next: &str) -> String {
     format!("{p}\n\n{n}")
 }
 
+fn is_sentence_terminator(ci: &[(usize, char)], idx: usize) -> bool {
+    let ch = ci[idx].1;
+    if !matches!(ch, '.' | '!' | '?' | '。' | '؟' | '…') {
+        return false;
+    }
+    // Check what follows (allow optional closing quote/bracket before whitespace or end-of-text).
+    let mut next_i = idx + 1;
+    while next_i < ci.len() && matches!(ci[next_i].1, '"' | '\'' | '”' | '’' | ')' | ']') {
+        next_i += 1;
+    }
+    if next_i < ci.len() && !ci[next_i].1.is_whitespace() {
+        // e.g. decimal "3.14", domain "zulkiflialbakri.com", or ellipsis mid-word.
+        return false;
+    }
+    if ch != '.' {
+        return true;
+    }
+    // Extract the token immediately preceding '.' to skip honorifics, initials & numbered lists.
+    let mut tok_start = idx;
+    while tok_start > 0 && ci[tok_start - 1].1.is_alphanumeric() {
+        tok_start -= 1;
+    }
+    if tok_start == idx {
+        return false;
+    }
+    let word: String = ci[tok_start..idx]
+        .iter()
+        .map(|&(_, c)| c.to_ascii_lowercase())
+        .collect();
+    if word.chars().all(|c| c.is_ascii_digit()) && word.len() <= 3 {
+        // Numbered list item like "1. " or "2. ".
+        return false;
+    }
+    if word.chars().count() == 1 {
+        // Single-letter initial like "A. " or "S.A.W.".
+        return false;
+    }
+    const ABBREVS: &[&str] = &[
+        "dr", "prof", "ust", "hj", "hjh", "en", "pn", "tn", "cik", "no", "sdn", "bhd", "mr",
+        "mrs", "ms", "st", "vs", "eg", "ie", "etc", "al", "fig", "vol", "pp", "ms", "hlm",
+    ];
+    !ABBREVS.contains(&word.as_str())
+}
+
+fn advance_closing_punct(ci: &[(usize, char)], mut end_ci: usize, limit: usize) -> usize {
+    while end_ci < limit && end_ci < ci.len() && matches!(ci[end_ci].1, '"' | '\'' | '”' | '’' | ')' | ']') {
+        end_ci += 1;
+    }
+    end_ci
+}
+
 fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<String> {
     let char_indices: Vec<(usize, char)> = text.char_indices().collect();
     let total = char_indices.len();
@@ -642,20 +734,38 @@ fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<S
     while start_ci < total {
         let mut end_ci = (start_ci + max_chars).min(total);
         if end_ci < total {
-            // Walk back up to 25% of the window to find a clean newline, sentence, or space break.
-            let min_break = start_ci + (max_chars * 3) / 4;
-            let mut best = None;
+            // Walk back up to 45% of the window with strict priority:
+            // 1. Newline  2. Complete sentence boundary  3. Clause punctuation  4. Word space.
+            let min_break = start_ci + (max_chars * 55) / 100;
+            let mut best_newline = None;
+            let mut best_sentence = None;
+            let mut best_clause = None;
+            let mut best_space = None;
             for i in (min_break..end_ci).rev() {
                 let ch = char_indices[i].1;
                 if ch == '\n' {
-                    best = Some(i + 1);
+                    best_newline = Some(i + 1);
                     break;
                 }
-                if best.is_none() && (ch == '.' || ch == '!' || ch == '?' || ch == ' ') {
-                    best = Some(i + 1);
+                if best_sentence.is_none() && is_sentence_terminator(&char_indices, i) {
+                    best_sentence = Some(advance_closing_punct(&char_indices, i + 1, end_ci));
+                }
+                if best_clause.is_none()
+                    && matches!(ch, ';' | ':' | ',')
+                    && i + 1 < total
+                    && char_indices[i + 1].1.is_whitespace()
+                {
+                    best_clause = Some(i + 1);
+                }
+                if best_space.is_none() && ch.is_whitespace() {
+                    best_space = Some(i + 1);
                 }
             }
-            if let Some(b) = best {
+            if let Some(b) = best_newline
+                .or(best_sentence)
+                .or(best_clause)
+                .or(best_space)
+            {
                 end_ci = b;
             }
         }
@@ -673,10 +783,17 @@ fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<S
             break;
         }
         let mut next_start = end_ci.saturating_sub(overlap_chars).max(start_ci + step_floor);
+        // Skip leading whitespace for clean piece starts.
+        if overlap_chars == 0 {
+            while next_start < total && char_indices[next_start].1.is_whitespace() {
+                next_start += 1;
+            }
+            start_ci = next_start;
+            continue;
+        }
         // If overlapping back into previous text, advance to the next word boundary so a split
         // piece never starts mid-word (e.g. "annya kerana...").
-        if overlap_chars > 0
-            && next_start > 0
+        if next_start > 0
             && next_start < end_ci
             && !char_indices[next_start - 1].1.is_whitespace()
         {
@@ -696,22 +813,49 @@ fn tail_overlap(text: &str, overlap_chars: usize) -> String {
     if overlap_chars == 0 {
         return String::new();
     }
-    let indices: Vec<(usize, char)> = text.char_indices().collect();
-    if indices.len() <= overlap_chars {
-        return text.trim().to_owned();
+    let trimmed = text.trim();
+    let indices: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let len = indices.len();
+    if len <= overlap_chars {
+        return trimmed.to_owned();
     }
-    let mut start_ci = indices.len() - overlap_chars;
-    // Advance to the next word boundary so overlap doesn't start mid-word.
-    while start_ci < indices.len() && !indices[start_ci].1.is_whitespace() {
-        start_ci += 1;
+    // Prefer starting overlap on a complete sentence boundary near `len - overlap_chars`
+    // so continuation chunks never begin awkwardly mid-sentence.
+    let target = len.saturating_sub(overlap_chars);
+    let min_ci = len.saturating_sub((overlap_chars * 2).min(280));
+    let max_ci = len.saturating_sub(28);
+    let mut best_start: Option<usize> = None;
+    let mut best_dist = usize::MAX;
+
+    for i in min_ci..max_ci {
+        let is_break = indices[i].1 == '\n' || is_sentence_terminator(&indices, i);
+        if !is_break {
+            continue;
+        }
+        let mut s = if indices[i].1 == '\n' {
+            i + 1
+        } else {
+            advance_closing_punct(&indices, i + 1, len)
+        };
+        while s < len && indices[s].1.is_whitespace() {
+            s += 1;
+        }
+        if s >= max_ci || s >= len {
+            continue;
+        }
+        let dist = s.abs_diff(target);
+        if dist < best_dist {
+            best_dist = dist;
+            best_start = Some(s);
+        }
     }
-    while start_ci < indices.len() && indices[start_ci].1.is_whitespace() {
-        start_ci += 1;
+
+    if let Some(s) = best_start {
+        return trimmed[indices[s].0..].trim().to_owned();
     }
-    if start_ci >= indices.len() {
-        return String::new();
-    }
-    text[indices[start_ci].0..].trim().to_owned()
+    // If no clean sentence boundary exists within the trailing overlap window, omit overlap
+    // rather than prepending a broken mid-sentence fragment to the next chunk.
+    String::new()
 }
 
 /// A grounding file discovered when scanning a linked project folder on disk.
@@ -1445,7 +1589,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         } else {
             rel_path.trim()
         };
-        let hash = sha256_hex(content.as_bytes());
+        let hash = chunked_content_hash(content);
         if !is_readable_grounding_text(content) {
             return Err(RuntimeError::Http(
                 "document appears to contain unreadable binary or corrupted text".to_owned(),
@@ -1825,7 +1969,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
                 Some(c) => (
                     c.rel_path.clone(),
                     c.section_title.clone(),
-                    c.text.chars().take(180).collect::<String>(),
+                    clean_excerpt(&c.text, 180),
                 ),
                 None => (String::new(), String::new(), String::new()),
             };
@@ -2280,5 +2424,52 @@ Justeru, hukum landak kembali kepada hukum asalnya iaitu harus dan halal untuk d
             "overlap sentence must appear exactly once after auto-merge"
         );
         assert!(merged.contains("Justeru landak adalah halal dimakan."));
+    }
+
+    #[test]
+    fn long_malay_paragraph_always_breaks_at_full_sentence_boundaries() {
+        let para = "\
+Landak ialah haiwan yang mempunyai bulu yang panjang, lembut dan duri yang kuat keras di belakang, sisi dan ekornya. \
+Duri landak adalah bulu kejur yang panjang, tajam yang bercantum (tumbuh bersama). \
+Landak mempertahankan dirinya dengan menyerang musuh dengan ekornya yang berduri. \
+Duri landak mudah tertanggal dan melekat pada daging penyerang. \
+Duri baru tumbuh untuk menggantikan duri yang telah tanggal. \
+Landak tidak boleh melepaskan duri pada musuhnya seperti yang disangka oleh sesetengah orang. \
+Pada sesetengah jenis landak, hujung setiap durinya diliputi dengan unjuran kecil menghala ke belakang yang dinamakan cangkuk. \
+Cangkuk ini mencangkuk daging mangsa dan durinya sukar untuk dicabut. \
+Mangsa landak boleh mati akibat jangkitan yang disebabkan oleh kuman pada duri landak atau akibat kerosakan pada organ penting. \
+Duri landak boleh tersangkut pada rahang mangsa, menjadikan mangsa tidak dapat makan dan akhirnya mati kebuluran. \
+Menurut Dr. Zulkifli Al-Bakri, landak termasuk dalam haiwan yang halal untuk dimakan.";
+
+        let raw_pieces = split_long_block(para, DEFAULT_CHUNK_MAX_CHARS, 0);
+        assert!(
+            raw_pieces.len() >= 2,
+            "expected split_long_block to split >900-char paragraph"
+        );
+        assert!(
+            raw_pieces[0].ends_with("organ penting."),
+            "first split piece must end at full sentence boundary, got: `{}`",
+            raw_pieces[0]
+        );
+        assert!(
+            raw_pieces[1].starts_with("Duri landak boleh tersangkut"),
+            "second split piece must start cleanly at next sentence, got: `{}`",
+            raw_pieces[1]
+        );
+
+        let chunks = chunk_document(para, 600, 120);
+        assert!(chunks.len() >= 2, "expected multiple chunks at 600-char budget");
+        for ch in &chunks {
+            let t = ch.text.trim();
+            assert!(
+                t.ends_with('.') || t.ends_with('!') || t.ends_with('?'),
+                "chunk ended mid-sentence: `{t}`"
+            );
+            let first = t.chars().next().unwrap();
+            assert!(
+                first.is_uppercase(),
+                "chunk started mid-sentence instead of a full sentence: `{t}`"
+            );
+        }
     }
 }

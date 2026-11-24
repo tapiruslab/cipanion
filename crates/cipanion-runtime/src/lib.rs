@@ -26,12 +26,13 @@ pub use model_hub::{
     scan_local_models,
 };
 pub use rag::{
-    DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderScanOutcome, FolderSyncReport,
-    IngestReport, LocalJsonProjectRagStore, RagChunkInput, RagClusterSummary, RagHit,
-    RagTopicCluster, ScannedGroundingFile, StudioDocument, StudioProject, StudioProjectRagBackend,
-    chunk_document, generate_studio_id, is_cross_script_hash_mismatch,
-    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
-    is_supported_grounding_path, merge_adjacent_chunk_text, scan_folder_grounding_files,
+    CHUNKER_SCHEMA_VERSION, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS,
+    FolderScanOutcome, FolderSyncReport, IngestReport, LocalJsonProjectRagStore, RagChunkInput,
+    RagClusterSummary, RagHit, RagTopicCluster, ScannedGroundingFile, StudioDocument,
+    StudioProject, StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
+    generate_studio_id, is_cross_script_hash_mismatch, is_global_corpus_overview_query,
+    is_overview_or_author_query, is_readable_grounding_text, is_supported_grounding_path,
+    merge_adjacent_chunk_text, scan_folder_grounding_files,
     scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};

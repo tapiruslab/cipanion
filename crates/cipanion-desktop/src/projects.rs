@@ -22,9 +22,10 @@ use cipanion_runtime::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, EMEANS_IVF_THRESHOLD, EMeansConfig,
     EMeansIndex, FolderSyncReport, IngestReport, RagClusterSummary, RagHit, RagTopicCluster,
     Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend, chunk_document,
-    extract_cluster_keywords, generate_studio_id, is_cross_script_hash_mismatch,
-    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
-    scan_folder_grounding_files_with_pdf_extractor, sha256_hex, unix_timestamp_secs,
+    chunked_content_hash, clean_excerpt, extract_cluster_keywords, generate_studio_id,
+    is_cross_script_hash_mismatch, is_global_corpus_overview_query, is_overview_or_author_query,
+    is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor,
+    unix_timestamp_secs,
 };
 use tapirus::{
     Connection, DeterministicHashEmbedder, EmbeddingEngine, MemoryDeleteScope, MemoryDocument,
@@ -424,7 +425,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         } else {
             rel_path.trim()
         };
-        let hash = sha256_hex(content.as_bytes());
+        let hash = chunked_content_hash(content);
         if !is_readable_grounding_text(content) {
             return Err(RuntimeError::Http(
                 "document appears to contain unreadable binary or corrupted text; please check the source file".to_owned(),
@@ -824,7 +825,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 Some(s) => (
                     s.rel_path.clone(),
                     s.section_title.clone(),
-                    s.content.chars().take(180).collect::<String>(),
+                    clean_excerpt(&s.content, 180),
                 ),
                 None => (String::new(), String::new(), String::new()),
             };
