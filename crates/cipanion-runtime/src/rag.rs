@@ -309,12 +309,14 @@ pub fn chunk_document(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
     flush_para(&mut para, &current_section, &mut blocks);
 
     // Split any oversized single paragraph on sentence/word boundaries first.
+    // Pass `overlap_chars = 0` here so the greedy merger below applies `tail_overlap` once,
+    // preventing duplicated back-to-back overlap text inside adjacent chunks.
     let mut units: Vec<(String, String)> = Vec::new();
     for (sec, blk) in blocks {
         if blk.chars().count() <= max_c {
             units.push((sec, blk));
         } else {
-            for piece in split_long_block(&blk, max_c, overlap_c) {
+            for piece in split_long_block(&blk, max_c, 0) {
                 units.push((sec.clone(), piece));
             }
         }
@@ -423,8 +425,22 @@ fn split_long_block(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<S
         if end_ci >= total {
             break;
         }
-        let next_start = end_ci.saturating_sub(overlap_chars);
-        start_ci = next_start.max(start_ci + step_floor);
+        let mut next_start = end_ci.saturating_sub(overlap_chars).max(start_ci + step_floor);
+        // If overlapping back into previous text, advance to the next word boundary so a split
+        // piece never starts mid-word (e.g. "annya kerana...").
+        if overlap_chars > 0
+            && next_start > 0
+            && next_start < end_ci
+            && !char_indices[next_start - 1].1.is_whitespace()
+        {
+            while next_start < end_ci && !char_indices[next_start].1.is_whitespace() {
+                next_start += 1;
+            }
+            while next_start < end_ci && char_indices[next_start].1.is_whitespace() {
+                next_start += 1;
+            }
+        }
+        start_ci = next_start.min(end_ci);
     }
     out
 }
@@ -1674,4 +1690,34 @@ fn deserialize_json_state(raw: &str) -> Result<JsonRagState> {
         }
     }
     Ok(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_paragraph_chunks_avoid_duplicate_overlap_and_midword_starts() {
+        let sentence = "Berdasarkan perbahasan ulama, landak termasuk dalam haiwan yang halal untuk dimakan kerana orang Arab menganggapnya makanan yang baik-baik. ";
+        let long_para = sentence.repeat(12);
+        let chunks = chunk_document(&long_para, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS);
+        assert!(chunks.len() >= 2, "expected multiple chunks for long paragraph");
+        for ch in &chunks {
+            // Must never duplicate an identical 80-char phrase back-to-back inside the same chunk.
+            let parts: Vec<&str> = ch.text.split("\n\n").collect();
+            if parts.len() >= 2 {
+                assert_ne!(
+                    parts[0].trim(),
+                    parts[1].trim(),
+                    "chunk must not contain duplicated back-to-back overlap blocks"
+                );
+            }
+            // Must start on a full word boundary (first word must be a valid word from `sentence`).
+            let first_word = ch.text.split_whitespace().next().unwrap_or("");
+            assert!(
+                sentence.split_whitespace().any(|w| w == first_word),
+                "chunk started mid-word with `{first_word}`"
+            );
+        }
+    }
 }

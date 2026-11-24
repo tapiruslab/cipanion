@@ -3906,7 +3906,10 @@ fn html_to_clean_text(html: &str) -> String {
             }
             let tag_lower = tag_content.trim().to_ascii_lowercase();
             let tag_name = tag_lower.split_whitespace().next().unwrap_or("");
-            if tag_name == "script" || tag_name == "style" || tag_name == "svg" || tag_name == "noscript" {
+            if matches!(
+                tag_name,
+                "script" | "style" | "svg" | "noscript" | "head" | "nav" | "footer" | "aside"
+            ) {
                 let closing = format!("</{}", tag_name);
                 let mut close_buf = String::new();
                 while let Some(sc) = chars.next() {
@@ -3923,11 +3926,36 @@ fn html_to_clean_text(html: &str) -> String {
                 }
                 continue;
             }
-            if tag_name == "br" || tag_name == "br/" || tag_name == "p" || tag_name == "/p"
-                || tag_name == "div" || tag_name == "/div" || tag_name == "h1" || tag_name == "/h1"
-                || tag_name == "h2" || tag_name == "/h2" || tag_name == "h3" || tag_name == "/h3"
-                || tag_name == "li" || tag_name == "/li" || tag_name == "tr" || tag_name == "/tr"
-            {
+            if matches!(
+                tag_name,
+                "br" | "br/"
+                    | "p"
+                    | "/p"
+                    | "div"
+                    | "/div"
+                    | "h1"
+                    | "/h1"
+                    | "h2"
+                    | "/h2"
+                    | "h3"
+                    | "/h3"
+                    | "h4"
+                    | "/h4"
+                    | "h5"
+                    | "/h5"
+                    | "h6"
+                    | "/h6"
+                    | "li"
+                    | "/li"
+                    | "tr"
+                    | "/tr"
+                    | "blockquote"
+                    | "/blockquote"
+                    | "article"
+                    | "/article"
+                    | "section"
+                    | "/section"
+            ) {
                 clean.push('\n');
             }
         } else {
@@ -3935,7 +3963,7 @@ fn html_to_clean_text(html: &str) -> String {
         }
     }
 
-    // 2. Decode common HTML entities
+    // 2. Decode common HTML & WordPress typographic entities
     let decoded = clean
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -3943,7 +3971,21 @@ fn html_to_clean_text(html: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&apos;", "'");
+        .replace("&apos;", "'")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&rdquo;", "\"")
+        .replace("&#8211;", "–")
+        .replace("&#8212;", "—")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&#8230;", "…")
+        .replace("&hellip;", "…");
 
     // 3. Normalize multiple whitespace and blank lines
     let mut out_lines = Vec::new();

@@ -2029,12 +2029,12 @@ body.is-desktop .main{height:100%;min-height:0}
     let ragSavedNote = "";
     if (proj && state.ragEnabled && text && shouldRunRagQuery(text)) {
       try {
-        // Dynamically scale RAG excerpt budget when KV-cache is already >75% full so new chunks
-        // never push the prompt past the context boundary.
+        // Dynamically scale RAG excerpt budget when KV-cache is filling up, while keeping enough
+        // room for all top-3 chunks (up to ~900 chars each) so conclusions are never chopped off.
         const kvCur = Number(statusData?.model?.cached_tokens || 0);
         const kvMax = Number(statusData?.model?.max_seq_len || 4096);
         const kvRemain = Math.max(200, kvMax - kvCur);
-        const dynamicMaxRagChars = kvRemain < 900 ? 600 : 1350;
+        const dynamicMaxRagChars = kvRemain < 900 ? 950 : (kvRemain < 1600 ? 1850 : 2850);
 
         // Provide last 2 turns of concise conversation context so the KV-preserving LLM Query
         // Rewriter can resolve slang, dialects, shortforms, and follow-up pronouns intelligently.
@@ -2081,10 +2081,20 @@ body.is-desktop .main{height:100%;min-height:0}
                 continue;
               }
               const remain = MAX_RAG_CHARS - usedChars;
-              if (remain < 180) break;
-              const body = (h.content || "").length > remain
-                ? h.content.slice(0, remain) + "…"
-                : (h.content || "");
+              if (remain < 220) break;
+              const rawBody = h.content || "";
+              let body = rawBody;
+              if (rawBody.length > remain) {
+                let cut = rawBody.slice(0, remain);
+                const lastSent = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "), cut.lastIndexOf("\n"));
+                if (lastSent > remain * 0.55) {
+                  cut = cut.slice(0, lastSent + 1);
+                } else {
+                  const lastSp = cut.lastIndexOf(" ");
+                  if (lastSp > remain * 0.5) cut = cut.slice(0, lastSp);
+                }
+                body = cut.trimEnd() + "…";
+              }
               const trimmedHit = { ...h, content: body };
               keptHits.push(trimmedHit);
               freshHits.push(trimmedHit);
@@ -2100,13 +2110,16 @@ body.is-desktop .main{height:100%;min-height:0}
                 return `[${i + 1}] Source: ${h.rel_path || h.filename}${sec}\n${h.content}`;
               }).join("\n\n");
               turnContextBlocks.push(
-                `[Retrieved excerpts from project "${proj.name}" — ONLY use and cite [1], [2] if an excerpt directly answers the user's exact question. If the excerpts do not cover the question or topic, IGNORE them completely, do NOT cite [1]/[2], and strictly obey the system instructions.]\n\n` +
+                `[GROUNDING SOURCES from project "${proj.name}" — CRITICAL RULE: When any excerpt below covers the user's question, you MUST base your answer and final conclusion STRICTLY on the facts and verdict stated in these excerpts and cite [1], [2]. NEVER contradict or override the retrieved excerpts with your own prior knowledge. Only ignore the excerpts and skip citations if none of them relate to the user's topic.]\n\n` +
                 ctxLines
               );
               ragSavedNote = rwQuery
                 ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
                 : `Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
             } else if (keptHits.length) {
+              turnContextBlocks.push(
+                `[GROUNDING REMINDER — Answer this follow-up strictly based on the previously retrieved excerpts from project "${proj.name}" above. Never contradict the stated conclusion in those excerpts.]`
+              );
               ragSavedNote = rwQuery
                 ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
                 : `Reused ${keptHits.length} cached source${keptHits.length === 1 ? "" : "s"} from KV-cache`;
