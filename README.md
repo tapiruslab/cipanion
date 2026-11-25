@@ -7,18 +7,29 @@ Website & Downloads: **[tapirusdb.com/cipanion](https://tapirusdb.com/cipanion)*
 
 Cipanion is a modular, pure-Rust LLM runtime designed to run dense and Mixture-of-Experts (MoE) GGUF models on ordinary laptops and desktops—without Python, PyTorch, or mandatory CUDA toolkits:
 
-- **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~3.1 MiB):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`), including a built-in pure-Rust `/FlateDecode` + `/ToUnicode` CMap PDF extractor, E-Means IVF topic clustering, and embedded Studio Web UI.
+- **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~3.2 MiB):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`), including a built-in pure-Rust `/FlateDecode` + `/ToUnicode` CMap PDF extractor, E-Means IVF topic clustering, and embedded Studio Web UI.
 - **Cipanion Studio Desktop (`cipanion-studio.exe`, ~8.5 MiB on Windows x64):** Native standalone Win32 WebView2 desktop window bundling the 1-Click Model Hub, Project Folders + PDF/Web-URL/Vision attachment chat, live indexing progress bar, and embedded **TapirusDB** `.tapir` hybrid BM25/Vector memory & RAG. On **macOS and Linux**, `cipanion ui` launches the identical Studio Web UI directly in your default browser.
 
 > **Supported GGUF Model Families (`v0.1.0`):** Llama / Llama 3.x, Qwen 2 / 2.5 / 3 / MoE, Gemma 1 / 2 / 3 (+ Vision `mmproj`), SmolLM2 / SmolVLM2, DeepSeek-R1-Qwen distillations, Phi-3, StarCoder2, and OLMo2 (`31` GGML quantization types including `Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`). CUDA PTX accelerates `F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`; Vulkan provides cross-platform GPU discovery.
 
 ## Quick Install
 
-- **Windows x64 (1-Click Studio Desktop + CLI):** Download `Cipanion-Studio-0.1.0-Windows-x64.zip` from [tapirusdb.com/cipanion](https://tapirusdb.com/cipanion) or run the Inno Setup `-setup.exe` installer from [GitHub Releases](https://github.com/tapiruslab/cipanion/releases). See [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md) for SHA-256 verification and SmartScreen instructions on unsigned open-source builds.
+- **Windows x64 (1-Line PowerShell Installer + Studio Desktop + CLI):**
+  ```powershell
+  irm https://tapirusdb.com/cipanion/install.ps1 | iex
+  cipanion ui
+  ```
+  Or download `Cipanion-Studio-0.1.0-Windows-x64.zip` from [tapirusdb.com/cipanion](https://tapirusdb.com/cipanion) or run the Inno Setup `-setup.exe` installer from [GitHub Releases](https://github.com/tapiruslab/cipanion/releases). See [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md) for SHA-256 verification and SmartScreen instructions on unsigned open-source builds.
 - **macOS (`arm64` / Intel) & Linux (`x86_64` / `aarch64`):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/tapiruslab/cipanion/main/packaging/install.sh | sh
+  curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh
   cipanion ui
+  ```
+- **Launch Coding Agents (`Claude Code` / `Codex CLI` / `OpenCode`) locally:**
+  ```sh
+  cipanion launch claude     # Claude Code via local Anthropic /v1/messages
+  cipanion launch codex      # Codex CLI via local OpenAI /v1
+  cipanion launch opencode   # OpenCode via local OpenAI /v1
   ```
 
 ## Architecture
@@ -32,7 +43,7 @@ Cipanion's core inference engine is structured as a 6-crate pure-Rust workspace 
 | `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache / working-set eviction (`posix_fadvise` on Linux, `SetProcessWorkingSetSize` on Windows). | Ready |
 | `cipanion-compute` | Phase 4, 6–12 | Zero-dependency dynamic NVIDIA CUDA Driver API (`nvcuda.dll`/`libcuda.so.1`) + PTX 7.0 JIT GPU backend (`F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`) with Resident VRAM Weight Cache & async CUDA streams, cross-platform Vulkan Compute probe (`vulkan-1.dll`/`libvulkan.so.1`/`libMoltenVK.dylib`), hardware AVX2 `vpmaddubsw` int8 + `F16C` + `ARM64 NEON` kernels across 22 GGML types, persistent zero-spawn CPU worker pool, batched GEMM (`matmul`), QK-Norm / Post-Norm / Gemma-2 Soft-Capping / Partial RoPE, multi-precision GQA `KvCache`, MoE Top-K router, and 8-shader WGSL catalog. | Ready |
 | `cipanion-runtime` | Phase 5–15 | Pure-Rust $O(N \log N)$ priority-queue GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + zero-copy symbol arena + streaming UTF-8 decoder + chat templates), deterministic sampler + `JsonConstraint` structured JSON output (`response_format: json_object`), Layer-Major Batched Prompt Prefill (`forward_tokens_batch`), automatic Prefix KV-Cache reuse, pure-Rust RFC 1950/1951 `/FlateDecode` + `/ToUnicode` CMap PDF extractor (`pdf.rs`), 3-layer intelligent semantic chunking (`chunker-v3`) + **E-Means** IVF topic clustering (`emeans.rs`), end-to-end `CipanionRuntime` orchestrator, multi-threaded OpenAI/Anthropic/Ollama HTTP/SSE server, and zero-dependency embedded **Cipanion Studio Web UI** (`GET /`, `GET /api/studio/rag/progress`, `GET /api/studio/rag/clusters`, `GET /api/status`, `POST /api/cache/clear`). | Ready |
-| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), embedded browser Web UI (`ui`), and OpenAI-compatible serving (`serve --open`). | Ready |
+| `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), embedded browser Web UI (`ui`), Universal AI Gateway serving (`serve --open`), and 1-command coding agent launcher (`launch claude|codex|opencode`). | Ready |
 
 ## Quick Start
 
@@ -80,12 +91,12 @@ cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 0.0.0.0 
 
 ## Multi-Edition Packaging & Installers
 
-- **Windows 1-Click Installer (Inno Setup 6) & Portable Studio Bundle:** [packaging/windows/cipanion.iss](packaging/windows/cipanion.iss), `packaging/windows/Start-Cipanion-Studio.cmd`, `packaging/windows/Start-Cipanion-Eco-LowRAM.cmd`
+- **Windows 1-Line PowerShell, Inno Setup 6 & Portable Studio Bundle:** [packaging/windows/install.ps1](packaging/windows/install.ps1), [packaging/windows/cipanion.iss](packaging/windows/cipanion.iss), `packaging/windows/Start-Cipanion-Studio.cmd`, `packaging/windows/Start-Cipanion-Eco-LowRAM.cmd`
 - **Microsoft Store (`MSIX`) Packaging Template ($0 SmartScreen-Free Route):** [packaging/windows/msix/build-msix.ps1](packaging/windows/msix/build-msix.ps1) & [packaging/windows/MSIX_AND_SIGNING_GUIDE.md](packaging/windows/MSIX_AND_SIGNING_GUIDE.md)
 - **Windows SmartScreen & Code-Signing Guide:** [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md)
   - Unsigned open-source Windows binaries may trigger Windows SmartScreen (*"Windows protected your PC"*). Verify integrity with `Get-FileHash <archive>.zip -Algorithm SHA256` against `SHA256SUMS.txt`, then click **More info** -> **Run anyway**.
   - Set repository secrets `WINDOWS_SIGNING_CERT_B64` and `WINDOWS_SIGNING_CERT_PASSWORD` to automatically Authenticode-sign `cipanion.exe`, `cipanion-studio.exe`, and the Inno Setup `-setup.exe` installer in CI, or `MS_STORE_IDENTITY_NAME` + `MS_STORE_PUBLISHER_ID` to generate a Microsoft Store `.msix`.
-- **Linux & macOS Universal Installer:** `packaging/install.sh` (auto-detects `x86_64`/`aarch64` + SHA-256 verification)
+- **Linux & macOS Universal Installer:** `packaging/install.sh` (auto-detects `x86_64`/`aarch64`, verifies SHA-256, and falls back cleanly to Cargo source build if no prebuilt archive exists)
 - **Linux Enterprise / HPC `systemd` Unit:** `packaging/systemd/cipanion.service`
 - **Minimal Container Image (`FROM scratch`):** `Dockerfile` (~5 MiB static musl runtime exposing port `11434` and `/metrics`)
 - **Automated CI & Multi-Platform Release Workflows:** `.github/workflows/ci.yml` (Clippy + Workspace + Windows Studio Desktop tests on every push/PR) and `.github/workflows/release.yml` (Windows Studio ZIP + Inno Setup installer + Linux GNU/musl + macOS `arm64`/`x86_64` + `SHA256SUMS.txt`)

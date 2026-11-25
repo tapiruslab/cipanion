@@ -1,13 +1,14 @@
 #!/usr/bin/env sh
 # Cipanion Cross-Platform Installer (Linux x86_64/aarch64 & macOS arm64/x86_64)
 # Copyright (c) 2026 Ahmad Faiz (faiz@tapirusdb.com) - Tapirus Tech Lab
-# Usage: curl -fsSL https://raw.githubusercontent.com/tapiruslab/cipanion/main/packaging/install.sh | sh
+# Usage: curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh
 
 set -eu
 
 REPO="${CIPANION_REPO:-tapiruslab/cipanion}"
 VERSION="${CIPANION_VERSION:-latest}"
 INSTALL_DIR="${CIPANION_INSTALL_DIR:-$HOME/.local/bin}"
+FROM_SOURCE="${CIPANION_FROM_SOURCE:-0}"
 
 detect_target() {
   OS="$(uname -s)"
@@ -28,8 +29,12 @@ detect_target() {
         *) echo "Unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
       esac
       ;;
+    MINGW*|MSYS*|CYGWIN*)
+      echo "On Windows, run PowerShell: irm https://tapirusdb.com/cipanion/install.ps1 | iex" >&2
+      exit 1
+      ;;
     *)
-      echo "Unsupported OS: $OS (on Windows, use the Inno Setup .exe installer)" >&2
+      echo "Unsupported OS: $OS" >&2
       exit 1
       ;;
   esac
@@ -52,6 +57,23 @@ verify_sha256() {
   fi
 }
 
+build_from_source() {
+  if ! command -v git >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+    echo "No prebuilt archive found for ${TARGET} yet, and git/cargo are not installed." >&2
+    echo "Install Rust (https://rustup.rs) then re-run this installer, or build manually:" >&2
+    echo "  git clone https://github.com/${REPO}.git && cd cipanion && cargo build --release --locked -p cipanion-cli" >&2
+    exit 1
+  fi
+  echo "Building Cipanion CLI from source (${REPO})..."
+  git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_DIR}/src"
+  (
+    cd "${TMP_DIR}/src"
+    CARGO_INCREMENTAL=0 cargo build --release --locked -p cipanion-cli
+  )
+  mkdir -p "$INSTALL_DIR"
+  install -m 0755 "${TMP_DIR}/src/target/release/cipanion" "${INSTALL_DIR}/cipanion"
+}
+
 TARGET="$(detect_target)"
 ASSET="cipanion-${TARGET}.tar.gz"
 
@@ -64,20 +86,22 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading Cipanion (${TARGET}) from ${BASE_URL}/${ASSET} ..."
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-
-if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-  EXPECTED="$(grep " ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
-  if [ -n "$EXPECTED" ]; then
-    verify_sha256 "${TMP_DIR}/${ASSET}" "$EXPECTED"
-    echo "SHA-256 checksum verified."
+if [ "$FROM_SOURCE" != "1" ] && curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" 2>/dev/null; then
+  echo "Downloaded Cipanion (${TARGET}) from ${BASE_URL}/${ASSET}"
+  if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+    EXPECTED="$(grep " ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
+    if [ -n "$EXPECTED" ]; then
+      verify_sha256 "${TMP_DIR}/${ASSET}" "$EXPECTED"
+      echo "SHA-256 checksum verified."
+    fi
   fi
+  mkdir -p "$INSTALL_DIR"
+  tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+  install -m 0755 "${TMP_DIR}/cipanion" "${INSTALL_DIR}/cipanion"
+else
+  echo "Prebuilt archive for ${TARGET} unavailable on GitHub Releases; falling back to source build..."
+  build_from_source
 fi
-
-mkdir -p "$INSTALL_DIR"
-tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-install -m 0755 "${TMP_DIR}/cipanion" "${INSTALL_DIR}/cipanion"
 
 echo ""
 echo "Cipanion installed to ${INSTALL_DIR}/cipanion"
@@ -91,5 +115,7 @@ esac
 echo ""
 echo "Quick start:"
 echo "  cipanion hw"
-echo "  cipanion ui /path/to/model.gguf --profile eco     # Low-RAM PC (4-8 GB)"
-echo "  cipanion serve /path/to/model.gguf --profile hpc  # Workstation / Server"
+echo "  cipanion ui                        # Open Cipanion Studio Web UI & Model Hub"
+echo "  cipanion launch claude             # Connect Claude Code to local Cipanion"
+echo "  cipanion launch codex              # Connect Codex CLI to local Cipanion"
+echo "  cipanion launch opencode           # Connect OpenCode to local Cipanion"

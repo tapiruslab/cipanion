@@ -569,19 +569,23 @@ body.is-desktop .main{height:100%;min-height:0}
     </div>
     <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
       <div class="card">
-        <div class="card-title"><span>1. Claude Code (Anthropic Messages API · <code>POST /v1/messages</code>)</span><button class="btn btn-sm" data-copy-el="cfgClaudeCode">Copy</button></div>
+        <div class="card-title"><span>1. 1-Command Agent Launcher (<code>cipanion launch</code>)</span><button class="btn btn-sm" data-copy-el="cfgQuickLaunch">Copy</button></div>
+        <pre id="cfgQuickLaunch" style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>2. Claude Code Manual Env (Anthropic Messages API · <code>POST /v1/messages</code>)</span><button class="btn btn-sm" data-copy-el="cfgClaudeCode">Copy</button></div>
         <pre id="cfgClaudeCode" style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
       </div>
       <div class="card">
-        <div class="card-title"><span>2. OpenCode (<code>opencode.json</code> · OpenAI Compatible + Tool Calling)</span><button class="btn btn-sm" data-copy-el="cfgOpenCode">Copy</button></div>
+        <div class="card-title"><span>3. OpenCode (<code>opencode.json</code> · OpenAI Compatible + Tool Calling)</span><button class="btn btn-sm" data-copy-el="cfgOpenCode">Copy</button></div>
         <pre id="cfgOpenCode" style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
       </div>
       <div class="card">
-        <div class="card-title"><span>3. VS Code (Continue / Cline / Roo Code / Copilot BYOK) &amp; Ollama Clients</span><button class="btn btn-sm" data-copy-el="cfgVsCode">Copy</button></div>
+        <div class="card-title"><span>4. VS Code (Continue / Cline / Roo Code / Copilot BYOK) &amp; Ollama Clients</span><button class="btn btn-sm" data-copy-el="cfgVsCode">Copy</button></div>
         <pre id="cfgVsCode" style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
       </div>
       <div class="card">
-        <div class="card-title"><span>4. Secure Self-Hosted Team Gateway (Bearer / <code>x-api-key</code> Auth)</span><button class="btn btn-sm" data-copy-el="cfgGateway">Copy</button></div>
+        <div class="card-title"><span>5. Secure Self-Hosted Team Gateway (Bearer / <code>x-api-key</code> Auth)</span><button class="btn btn-sm" data-copy-el="cfgGateway">Copy</button></div>
         <pre id="cfgGateway" style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
       </div>
     </div>
@@ -2836,6 +2840,13 @@ body.is-desktop .main{height:100%;min-height:0}
   function populateConnectSnippets() {
     const base = window.location.origin;
     const activeModel = (statusData?.model?.id || "cipanion").trim();
+    const ql = $("cfgQuickLaunch");
+    if (ql) {
+      ql.textContent =
+        `cipanion launch claude     # Claude Code via local Anthropic /v1/messages\n` +
+        `cipanion launch codex      # OpenAI Codex CLI via local /v1\n` +
+        `cipanion launch opencode   # OpenCode via local /v1`;
+    }
     const cc = $("cfgClaudeCode");
     if (cc) {
       cc.textContent =

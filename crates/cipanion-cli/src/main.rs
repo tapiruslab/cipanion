@@ -1,5 +1,7 @@
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile,
-    SamplingParams, ServerConfig, models_dir, serve_http_optional,
+    SamplingParams, ServerConfig, json_string, models_dir, scan_local_models, serve_http_optional,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -107,6 +109,17 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("launch") => {
+            let rest: Vec<String> = args.collect();
+            match cmd_launch(&rest) {
+                Ok(code) if code != 0 => process::exit(code),
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    process::exit(1);
+                }
+            }
+        }
         None => {
             println!(
                 "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
@@ -139,6 +152,8 @@ fn main() {
             println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
             println!("  cipanion serve [<model.gguf>] [--profile eco|balanced|hpc] [--open] [--api-key KEY]");
             println!("                                                    Start Universal AI Gateway (OpenAI + Anthropic + Ollama + Studio)");
+            println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
+            println!("                                                    Launch a coding agent pre-wired to local Cipanion");
         }
     }
 }
@@ -1783,5 +1798,528 @@ fn open_browser(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAgent {
+    Claude,
+    Codex,
+    OpenCode,
+}
+
+impl LaunchAgent {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" => Some(Self::Claude),
+            "codex" | "codex-cli" | "openai-codex" => Some(Self::Codex),
+            "opencode" | "open-code" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    fn bin_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex CLI",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    fn install_hint(self) -> &'static str {
+        match self {
+            Self::Claude => "npm install -g @anthropic-ai/claude-code",
+            Self::Codex => "npm install -g @openai/codex",
+            Self::OpenCode => "npm install -g opencode-ai",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LaunchOptions {
+    agent: LaunchAgent,
+    model: Option<String>,
+    server_flags: Vec<String>,
+    host: String,
+    port: u16,
+    api_key: String,
+    print_env: bool,
+    agent_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchSpec {
+    envs: Vec<(String, String)>,
+    args: Vec<String>,
+}
+
+fn parse_launch_args(args: &[String]) -> std::result::Result<LaunchOptions, String> {
+    let Some(first) = args.first() else {
+        return Err(
+            "missing agent name. Usage: cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile eco|balanced|hpc] [--port 11434] [--print-env] [-- <agent args>]"
+                .to_owned(),
+        );
+    };
+    let agent = LaunchAgent::parse(first).ok_or_else(|| {
+        format!(
+            "unsupported coding agent `{first}` (expected `claude`, `codex`, or `opencode`)"
+        )
+    })?;
+
+    let mut model: Option<String> = None;
+    let mut server_flags: Vec<String> = Vec::new();
+    let mut host = "127.0.0.1".to_owned();
+    let mut port = 11434u16;
+    let mut api_key = env::var("CIPANION_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cipanion".to_owned());
+    let mut print_env = false;
+    let mut agent_args: Vec<String> = Vec::new();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let cur = &args[i];
+        if cur == "--" {
+            agent_args.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        match cur.as_str() {
+            "--print-env" => {
+                print_env = true;
+                i += 1;
+            }
+            "--model" | "-m" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value after `{cur}`"));
+                };
+                model = Some(val.clone());
+                i += 2;
+            }
+            "--host" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value after `--host`".to_owned());
+                };
+                host = val.clone();
+                server_flags.push(cur.clone());
+                server_flags.push(val.clone());
+                i += 2;
+            }
+            "--port" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value after `--port`".to_owned());
+                };
+                port = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid `--port` value `{val}`"))?;
+                server_flags.push(cur.clone());
+                server_flags.push(val.clone());
+                i += 2;
+            }
+            "--api-key" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value after `--api-key`".to_owned());
+                };
+                api_key = val.trim().to_owned();
+                server_flags.push(cur.clone());
+                server_flags.push(val.clone());
+                i += 2;
+            }
+            "--profile" | "--ctx" | "--kv-prec" | "--threads" | "--ring-slots" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value after `{cur}`"));
+                };
+                server_flags.push(cur.clone());
+                server_flags.push(val.clone());
+                i += 2;
+            }
+            "--no-gpu" => {
+                server_flags.push(cur.clone());
+                i += 1;
+            }
+            other if !other.starts_with('-') && model.is_none() => {
+                model = Some(other.to_owned());
+                i += 1;
+            }
+            other => {
+                agent_args.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    Ok(LaunchOptions {
+        agent,
+        model,
+        server_flags,
+        host,
+        port,
+        api_key,
+        print_env,
+        agent_args,
+    })
+}
+
+fn find_executable_in_path(bin: &str) -> Option<PathBuf> {
+    let direct = Path::new(bin);
+    if direct.components().count() > 1 && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let path_var = env::var_os("PATH")?;
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<String> = if Path::new(bin).extension().is_some() {
+        vec![bin.to_owned()]
+    } else {
+        vec![
+            format!("{bin}.exe"),
+            format!("{bin}.cmd"),
+            format!("{bin}.bat"),
+            bin.to_owned(),
+        ]
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<String> = vec![bin.to_owned()];
+
+    for dir in env::split_paths(&path_var) {
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_connect_host(host: &str) -> &str {
+    if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host
+    }
+}
+
+fn is_tcp_listening(host: &str, port: u16) -> bool {
+    let target = format!("{}:{port}", resolve_connect_host(host));
+    let Ok(addrs) = target.to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn query_loaded_model_id(host: &str, port: u16) -> Option<String> {
+    let target = format!("{}:{port}", resolve_connect_host(host));
+    let addr: SocketAddr = target.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let req = format!("GET /v1/models HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    let (_, body) = buf.split_once("\r\n\r\n")?;
+    let json = cipanion_runtime::parse_json(body).ok()?;
+    let id = json
+        .get("data")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()?
+        .trim()
+        .to_owned();
+    (!id.is_empty()).then_some(id)
+}
+
+fn resolve_launch_model_path(explicit: Option<&str>) -> std::result::Result<Option<PathBuf>, String> {
+    let hw = HardwareProfile::detect();
+    let local = scan_local_models(&hw);
+
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        let direct = PathBuf::from(trimmed);
+        if direct.is_file() {
+            return Ok(Some(direct));
+        }
+        let in_models = models_dir().join(trimmed);
+        if in_models.is_file() {
+            return Ok(Some(in_models));
+        }
+        let stripped = trimmed.strip_suffix(":latest").unwrap_or(trimmed);
+        if let Some(found) = local.iter().find(|m| {
+            m.filename.eq_ignore_ascii_case(stripped)
+                || m.name.eq_ignore_ascii_case(stripped)
+                || m.catalog_id.is_some_and(|id| id.eq_ignore_ascii_case(stripped))
+        }) {
+            return Ok(Some(PathBuf::from(&found.path)));
+        }
+        return Err(format!(
+            "local GGUF model `{trimmed}` not found (checked path and `{}`)",
+            models_dir().display()
+        ));
+    }
+
+    Ok(local.first().map(|m| PathBuf::from(&m.path)))
+}
+
+fn build_launch_spec(
+    agent: LaunchAgent,
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+    user_args: &[String],
+) -> LaunchSpec {
+    let base = base_url.trim_end_matches('/');
+    let mut envs = Vec::new();
+    let mut args = Vec::new();
+
+    match agent {
+        LaunchAgent::Claude => {
+            envs.push(("ANTHROPIC_BASE_URL".to_owned(), base.to_owned()));
+            envs.push(("ANTHROPIC_API_KEY".to_owned(), api_key.to_owned()));
+            envs.push(("ANTHROPIC_AUTH_TOKEN".to_owned(), api_key.to_owned()));
+            let has_model_flag = user_args
+                .iter()
+                .any(|a| a == "--model" || a.starts_with("--model="));
+            if !has_model_flag && !model_id.is_empty() {
+                args.push("--model".to_owned());
+                args.push(model_id.to_owned());
+            }
+        }
+        LaunchAgent::Codex => {
+            let v1 = format!("{base}/v1");
+            envs.push(("OPENAI_BASE_URL".to_owned(), v1.clone()));
+            envs.push(("OPENAI_API_KEY".to_owned(), api_key.to_owned()));
+            let has_provider = user_args
+                .iter()
+                .any(|a| a.contains("model_provider"));
+            if !has_provider {
+                args.push("-c".to_owned());
+                args.push("model_provider=\"cipanion\"".to_owned());
+                args.push("-c".to_owned());
+                args.push("model_providers.cipanion.name=\"Cipanion\"".to_owned());
+                args.push("-c".to_owned());
+                args.push(format!("model_providers.cipanion.base_url=\"{v1}\""));
+                args.push("-c".to_owned());
+                args.push("model_providers.cipanion.env_key=\"OPENAI_API_KEY\"".to_owned());
+            }
+            let has_model_flag = user_args
+                .iter()
+                .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="));
+            if !has_model_flag && !model_id.is_empty() {
+                args.push("-m".to_owned());
+                args.push(model_id.to_owned());
+            }
+        }
+        LaunchAgent::OpenCode => {
+            let v1 = format!("{base}/v1");
+            envs.push(("OPENAI_BASE_URL".to_owned(), v1.clone()));
+            envs.push(("OPENAI_API_KEY".to_owned(), api_key.to_owned()));
+            let cfg = format!(
+                r#"{{"$schema":"https://opencode.ai/config.json","model":{},"provider":{{"cipanion":{{"npm":"@ai-sdk/openai-compatible","name":"Cipanion Local","options":{{"baseURL":{},"apiKey":{}}},"models":{{{}:{{"name":{}}}}}}}}}}}"#,
+                json_string(&format!("cipanion/{model_id}")),
+                json_string(&v1),
+                json_string(api_key),
+                json_string(model_id),
+                json_string(model_id),
+            );
+            envs.push(("OPENCODE_CONFIG_CONTENT".to_owned(), cfg));
+        }
+    }
+
+    args.extend_from_slice(user_args);
+    LaunchSpec { envs, args }
+}
+
+fn cmd_launch(raw_args: &[String]) -> std::result::Result<i32, String> {
+    let opts = parse_launch_args(raw_args)?;
+    let connect_host = resolve_connect_host(&opts.host).to_owned();
+    let base_url = format!("http://{connect_host}:{}", opts.port);
+
+    if opts.print_env {
+        let model_id = opts
+            .model
+            .clone()
+            .or_else(|| {
+                resolve_launch_model_path(None)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            })
+            .unwrap_or_else(|| "cipanion".to_owned());
+        let spec = build_launch_spec(
+            opts.agent,
+            &base_url,
+            &opts.api_key,
+            &model_id,
+            &opts.agent_args,
+        );
+        for (k, v) in &spec.envs {
+            println!("{k}={v}");
+        }
+        println!(
+            "COMMAND={} {}",
+            opts.agent.bin_name(),
+            spec.args.join(" ")
+        );
+        return Ok(0);
+    }
+
+    let Some(agent_exe) = find_executable_in_path(opts.agent.bin_name()) else {
+        return Err(format!(
+            "{} (`{}`) was not found in PATH.\nInstall it first: {}\nOr inspect the gateway env with: cipanion launch {} --print-env",
+            opts.agent.display_name(),
+            opts.agent.bin_name(),
+            opts.agent.install_hint(),
+            opts.agent.bin_name()
+        ));
+    };
+
+    let already_running = is_tcp_listening(&connect_host, opts.port);
+    let model_id = if already_running {
+        println!(
+            "Cipanion gateway already active at {base_url}; connecting {}...",
+            opts.agent.display_name()
+        );
+        opts.model
+            .clone()
+            .or_else(|| query_loaded_model_id(&connect_host, opts.port))
+            .unwrap_or_else(|| "cipanion".to_owned())
+    } else {
+        let model_path = resolve_launch_model_path(opts.model.as_deref())?;
+        let derived_id = model_path
+            .as_ref()
+            .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "cipanion".to_owned());
+
+        let path_str = model_path.map(|p| p.to_string_lossy().into_owned());
+        let flags = opts.server_flags.clone();
+        thread::spawn(move || {
+            let _ = cmd_serve(path_str.as_deref(), &flags, false);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !is_tcp_listening(&connect_host, opts.port) {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for Cipanion gateway on {base_url}"
+                ));
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        println!(
+            "Launching {} connected to Cipanion ({base_url}, model `{derived_id}`)...",
+            opts.agent.display_name()
+        );
+        derived_id
+    };
+
+    let spec = build_launch_spec(
+        opts.agent,
+        &base_url,
+        &opts.api_key,
+        &model_id,
+        &opts.agent_args,
+    );
+    let mut cmd = process::Command::new(&agent_exe);
+    cmd.args(&spec.args);
+    for (k, v) in &spec.envs {
+        cmd.env(k, v);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to launch `{}`: {e}", agent_exe.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_launch_args_supports_agent_model_flags_and_passthrough() {
+        let args = svec(&[
+            "claude",
+            "qwen3-8b.gguf",
+            "--profile",
+            "eco",
+            "--port",
+            "11435",
+            "--print-env",
+            "--",
+            "-p",
+            "Explain repo",
+        ]);
+        let opts = parse_launch_args(&args).expect("valid launch args");
+        assert_eq!(opts.agent, LaunchAgent::Claude);
+        assert_eq!(opts.model.as_deref(), Some("qwen3-8b.gguf"));
+        assert_eq!(opts.port, 11435);
+        assert!(opts.print_env);
+        assert_eq!(opts.server_flags, svec(&["--profile", "eco", "--port", "11435"]));
+        assert_eq!(opts.agent_args, svec(&["-p", "Explain repo"]));
+    }
+
+    #[test]
+    fn build_launch_spec_generates_clean_env_and_args_for_all_agents() {
+        let claude = build_launch_spec(
+            LaunchAgent::Claude,
+            "http://127.0.0.1:11434",
+            "cipanion",
+            "Qwen3-8B",
+            &svec(&["-p", "hi"]),
+        );
+        assert!(claude.envs.contains(&(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "http://127.0.0.1:11434".to_owned()
+        )));
+        assert_eq!(claude.args, svec(&["--model", "Qwen3-8B", "-p", "hi"]));
+
+        let codex = build_launch_spec(
+            LaunchAgent::Codex,
+            "http://127.0.0.1:11434/",
+            "cipanion",
+            "Qwen3-8B",
+            &[],
+        );
+        assert!(codex.envs.contains(&(
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:11434/v1".to_owned()
+        )));
+        assert!(codex.args.contains(&"model_provider=\"cipanion\"".to_owned()));
+        assert!(codex.args.windows(2).any(|w| w == ["-m", "Qwen3-8B"]));
+
+        let opencode = build_launch_spec(
+            LaunchAgent::OpenCode,
+            "http://127.0.0.1:11434",
+            "cipanion",
+            "Qwen3-8B",
+            &[],
+        );
+        let cfg = opencode
+            .envs
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("opencode config env");
+        assert!(cfg.contains("\"http://127.0.0.1:11434/v1\""));
+        assert!(cfg.contains("\"cipanion/Qwen3-8B\""));
     }
 }
