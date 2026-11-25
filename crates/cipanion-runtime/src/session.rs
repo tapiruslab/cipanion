@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, GgmlType, GpuLmHeadParams, GpuMatrixRef, GpuVectorRef, KvCache,
-    KvCacheConfig, KvCachePrecision, TransformerScratch, dequantize_embedding_row, dequantize_row,
-    forward_layer, forward_layer_batch, forward_layer_gpu_resident, forward_lm_head_with_softcap,
-    is_supported_quant, rms_norm,
+    ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
+    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, RecurrentStateCache,
+    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_bidirectional_layer,
+    forward_layer_batch_ex, forward_layer_ex, forward_layer_gpu_resident,
+    forward_lm_head_with_softcap, is_supported_quant, rms_norm,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -299,6 +300,19 @@ impl GenerationStats {
     }
 }
 
+struct GlobalMatrix {
+    bytes: Vec<u8>,
+    ggml_type: GgmlType,
+    n_rows: usize,
+    n_cols: usize,
+}
+
+struct GlobalVector {
+    bytes: Vec<u8>,
+    ggml_type: GgmlType,
+    len: usize,
+}
+
 struct GlobalWeights {
     token_embd_bytes: Vec<u8>,
     token_embd_type: GgmlType,
@@ -307,6 +321,17 @@ struct GlobalWeights {
     /// `None` indicates weight tying (`output.weight` shares `token_embd.weight`).
     output_bytes: Option<Vec<u8>>,
     output_type: GgmlType,
+    /// Optional non-vocab output embedding projection (e.g. `output.weight` `[512, 768]` in `gemma-embedding2`).
+    output_embd_proj: Option<GlobalMatrix>,
+    /// Optional SentenceTransformers dense projections (`dense_2.weight`, `dense_3.weight` in `gemma-embedding`).
+    dense_2: Option<GlobalMatrix>,
+    dense_3: Option<GlobalMatrix>,
+    /// Optional Gemma 4 Per-Layer Token Embeddings (`per_layer_token_embd.weight`).
+    per_layer_tok_embd: Option<GlobalMatrix>,
+    /// Optional Gemma 4 / EmbeddingGemma 2 Per-Layer Model Projection (`per_layer_model_proj.weight`).
+    per_layer_model_proj: Option<GlobalMatrix>,
+    /// Optional Gemma 4 / EmbeddingGemma 2 Per-Layer Projection Norm (`per_layer_proj_norm.weight`).
+    per_layer_proj_norm: Option<GlobalVector>,
     vocab_size: usize,
     hidden_dim: usize,
     tied_embeddings: bool,
@@ -320,7 +345,7 @@ impl GlobalWeights {
     }
 }
 
-/// Complete end-to-end Cipanion inference runtime for dense and MoE GGUF models.
+/// Complete end-to-end Cipanion inference runtime for dense, MoE, MLA, and hybrid SSM GGUF models.
 pub struct CipanionRuntime {
     profile: RuntimeProfile,
     model_path: PathBuf,
@@ -343,6 +368,7 @@ pub struct CipanionRuntime {
     gpu_resident_active: bool,
     gpu_resident_status: &'static str,
     kv_cache: KvCache,
+    recurrent: RecurrentStateCache,
     cached_tokens: Vec<u32>,
     scratch: TransformerScratch,
     hidden: Vec<f32>,
@@ -366,15 +392,57 @@ impl CipanionRuntime {
             .ok_or(RuntimeError::InvalidConfig(
                 "GGUF missing `{arch}.embedding_length`",
             ))? as usize;
-        let n_heads = arch
-            .head_count
-            .ok_or(RuntimeError::InvalidConfig(
-                "GGUF missing `{arch}.attention.head_count`",
-            ))? as usize;
-        let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
-        let head_dim = arch.effective_head_dim().ok_or(RuntimeError::InvalidConfig(
-            "embedding_length must be divisible by head_count or key_length must be set",
-        ))?;
+        let is_pure_mamba = arch.architecture.eq_ignore_ascii_case("mamba2");
+        let n_heads = if is_pure_mamba {
+            arch.head_count.unwrap_or(1).max(1) as usize
+        } else {
+            arch.head_count
+                .ok_or(RuntimeError::InvalidConfig(
+                    "GGUF missing `{arch}.attention.head_count`",
+                ))? as usize
+        };
+
+        // Determine KV-cache dimensions covering standard GQA, variable-KV Gemma 4 / Nemotron-H,
+        // and DeepSeek Native MLA (absorbed MQA `[kv_lora_rank + n_rot]` or unsplit MHA).
+        let first_layer_has_mla_absorbed = layout.layers.first().is_some_and(|l| {
+            l.tensors
+                .iter()
+                .any(|t| t.role == LayerTensorRole::AttnKB)
+        });
+        let first_layer_has_mla_unsplit = layout.layers.first().is_some_and(|l| {
+            l.tensors
+                .iter()
+                .any(|t| t.role == LayerTensorRole::AttnKvB)
+        });
+        let (n_kv_heads, head_dim) = if is_pure_mamba {
+            (1usize, arch.effective_head_dim().unwrap_or(64).max(2))
+        } else if first_layer_has_mla_absorbed {
+            let kv_rank = arch.kv_lora_rank.unwrap_or(512) as usize;
+            let n_rot = arch.rope_dimension_count.unwrap_or(64) as usize;
+            let k_mla = arch.key_length_mla.unwrap_or(0) as usize;
+            (1usize, (kv_rank + n_rot).max(k_mla).max(2))
+        } else if first_layer_has_mla_unsplit {
+            let k_mla = arch
+                .key_length_mla
+                .map(|v| v as usize)
+                .or_else(|| arch.effective_head_dim())
+                .unwrap_or(128);
+            let v_mla = arch.value_length_mla.unwrap_or(0) as usize;
+            (n_heads.max(1), k_mla.max(v_mla).max(2))
+        } else {
+            let max_kv = arch
+                .head_count_kv_by_layer
+                .iter()
+                .copied()
+                .max()
+                .filter(|&v| v > 0)
+                .or(arch.head_count_kv.filter(|&v| v > 0))
+                .unwrap_or(n_heads as u32) as usize;
+            let hd = arch.effective_head_dim().ok_or(RuntimeError::InvalidConfig(
+                "embedding_length must be divisible by head_count or key_length must be set",
+            ))?;
+            (max_kv.max(1), hd)
+        };
 
         let model_ctx = arch.context_length.unwrap_or(4096) as usize;
         let max_seq_len = config
@@ -420,8 +488,19 @@ impl CipanionRuntime {
             Err(_) => Tokenizer::fallback(globals.vocab_size)?,
         };
 
-        let layer_ids: Vec<u32> = layout.layers.iter().map(|l| l.layer_index).collect();
-        let has_moe_layers = layout.layers.iter().any(|l| l.has_moe_experts());
+        // Skip appended NextN/MTP draft blocks (`layer_index >= block_count`) during normal forward pass.
+        let active_blocks = arch.block_count.unwrap_or(layout.layers.len() as u32);
+        let layer_ids: Vec<u32> = layout
+            .layers
+            .iter()
+            .map(|l| l.layer_index)
+            .filter(|&id| id < active_blocks)
+            .collect();
+        let has_moe_layers = layout
+            .layers
+            .iter()
+            .filter(|l| l.layer_index < active_blocks)
+            .any(|l| l.has_moe_experts());
 
         // Pin all resident layers (VRAM/RAM) that fit safely in host RAM alongside the 2 double-buffered
         // NVMe streaming slots so resident layers are NEVER re-read from SSD on every token!
@@ -490,7 +569,25 @@ impl CipanionRuntime {
             ..ComputeConfig::default()
         });
 
+        let is_nextgen_arch = matches!(
+            arch.architecture.as_str(),
+            "llama4"
+                | "gpt-oss"
+                | "gemma4"
+                | "gemma4-assistant"
+                | "gemma-embedding"
+                | "gemma-embedding2"
+                | "deepseek2"
+                | "qwen35"
+                | "qwen35moe"
+                | "qwen3next"
+                | "nemotron_h"
+                | "nemotron_h_moe"
+                | "mamba2"
+        );
+
         let all_layers_gpu_eligible = engine.has_cuda_gpu()
+            && !is_nextgen_arch
             && moe_store.is_none()
             && !arch.uses_geglu()
             && arch.attn_logit_softcapping.is_none()
@@ -664,6 +761,7 @@ impl CipanionRuntime {
             gpu_resident_active,
             gpu_resident_status,
             kv_cache,
+            recurrent: RecurrentStateCache::new(),
             cached_tokens: Vec::with_capacity(max_seq_len),
             scratch,
             hidden: vec![0.0; hidden_dim],
@@ -804,9 +902,10 @@ impl CipanionRuntime {
         self.cached_tokens.len()
     }
 
-    /// Clears the KV-cache and prefix token history (including any attached speculative draft model).
+    /// Clears the KV-cache, recurrent SSM/DeltaNet states, and prefix token history.
     pub fn clear_kv_cache(&mut self) {
         self.kv_cache.clear();
+        self.recurrent.clear();
         self.cached_tokens.clear();
         if let Some(ref mut draft) = self.draft_runtime {
             draft.clear_kv_cache();
@@ -987,6 +1086,9 @@ impl CipanionRuntime {
         if pos < self.cached_tokens.len() {
             self.cached_tokens.truncate(pos);
             self.kv_cache.truncate(pos);
+            if pos == 0 {
+                self.recurrent.clear();
+            }
         }
 
         let clamped_id = if (token_id as usize) < self.globals.vocab_size {
@@ -1008,6 +1110,9 @@ impl CipanionRuntime {
                 *v *= scale;
             }
         }
+
+        let ple_per_layer =
+            self.compute_ple_inputs(&self.hidden, Some(&[clamped_id as u32]), 1)?;
 
         if let Some(&first_layer) = self.layer_ids.first() {
             let _ = self.prefetcher.prefetch_layer(first_layer)?;
@@ -1068,7 +1173,14 @@ impl CipanionRuntime {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
 
-                let res = forward_layer(
+                let mut ctx = ForwardLayerContext {
+                    recurrent: Some(&mut self.recurrent),
+                    ple_input: ple_per_layer
+                        .as_ref()
+                        .and_then(|p| p.get(layer_id as usize))
+                        .map(Vec::as_slice),
+                };
+                let res = forward_layer_ex(
                     &self.engine,
                     &self.index,
                     arch,
@@ -1077,6 +1189,7 @@ impl CipanionRuntime {
                     &mut self.hidden,
                     &mut self.kv_cache,
                     self.moe_store.as_mut(),
+                    &mut ctx,
                     &mut self.scratch,
                 );
                 let keep_this_warm =
@@ -1110,13 +1223,119 @@ impl CipanionRuntime {
         Ok(())
     }
 
+    /// Computes Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding (PLE) inputs (`[n_layers][batch_size * ple_dim]`).
+    fn compute_ple_inputs(
+        &self,
+        hidden_batch: &[f32],
+        tokens: Option<&[u32]>,
+        batch_size: usize,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
+        let Some(ref proj) = self.globals.per_layer_model_proj else {
+            return Ok(None);
+        };
+        let n_layers = self.layer_ids.len();
+        let ple_dim = self
+            .layout
+            .arch
+            .embedding_length_per_layer
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| proj.n_rows / n_layers.max(1));
+        if ple_dim == 0 || n_layers == 0 {
+            return Ok(None);
+        }
+
+        let hidden_dim = self.globals.hidden_dim;
+        let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-6);
+        let inv_sqrt_embd = 1.0 / (hidden_dim.max(1) as f32).sqrt();
+        let inv_sqrt_2 = std::f32::consts::FRAC_1_SQRT_2;
+
+        let proj_norm_w = if let Some(ref pn) = self.globals.per_layer_proj_norm {
+            let mut v = vec![0.0f32; pn.len];
+            dequantize_row(&pn.bytes, pn.ggml_type, &mut v)?;
+            Some(v)
+        } else {
+            None
+        };
+
+        let mut per_layer: Vec<Vec<f32>> = vec![vec![0.0f32; batch_size * ple_dim]; n_layers];
+        let mut scaled_in = vec![0.0f32; hidden_dim];
+        let mut proj_out = vec![0.0f32; proj.n_rows];
+        let mut normed_slice = vec![0.0f32; ple_dim];
+        let has_tok_ple = self.globals.per_layer_tok_embd.is_some();
+        let mut tok_ple_row = if has_tok_ple {
+            vec![0.0f32; proj.n_rows]
+        } else {
+            Vec::new()
+        };
+        let tok_embd_scale = (ple_dim as f32).sqrt() * inv_sqrt_2;
+
+        for b in 0..batch_size {
+            let h_row = &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
+            for (d, &v) in scaled_in.iter_mut().zip(h_row.iter()) {
+                *d = v * inv_sqrt_embd;
+            }
+            self.engine.matvec(
+                &proj.bytes,
+                proj.ggml_type,
+                proj.n_rows,
+                proj.n_cols,
+                &scaled_in,
+                &mut proj_out,
+            )?;
+
+            let use_tok = if let (Some(tok_ple), Some(toks)) =
+                (self.globals.per_layer_tok_embd.as_ref(), tokens)
+            {
+                let tid = (toks[b] as usize).min(tok_ple.n_rows.saturating_sub(1));
+                dequantize_embedding_row(
+                    &tok_ple.bytes,
+                    tok_ple.ggml_type,
+                    tok_ple.n_cols,
+                    tid,
+                    &mut tok_ple_row,
+                )?;
+                true
+            } else {
+                false
+            };
+
+            for il in 0..n_layers {
+                let src = &proj_out[il * ple_dim..(il + 1) * ple_dim];
+                if let Some(ref nw) = proj_norm_w {
+                    rms_norm(&mut normed_slice, src, nw, eps)?;
+                } else {
+                    normed_slice.copy_from_slice(src);
+                }
+                let dst = &mut per_layer[il][b * ple_dim..(b + 1) * ple_dim];
+                if use_tok {
+                    let t_src = &tok_ple_row[il * ple_dim..(il + 1) * ple_dim];
+                    for i in 0..ple_dim {
+                        dst[i] = normed_slice[i] * inv_sqrt_2 + t_src[i] * tok_embd_scale;
+                    }
+                } else {
+                    dst.copy_from_slice(&normed_slice);
+                }
+            }
+        }
+        Ok(Some(per_layer))
+    }
+
     /// Runs the Transformer block stack over a precomputed embedding matrix
     /// `hidden_batch` (`batch_size * hidden_dim`) at sequence positions `start_pos..start_pos + batch_size`.
-    ///
-    /// Used by both text batched prefill and multimodal vision embedding injection.
     pub fn forward_embeddings_batch(
         &mut self,
         hidden_batch: &mut [f32],
+        start_pos: usize,
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        self.forward_embeddings_batch_inner(hidden_batch, None, start_pos, compute_last_logits)
+    }
+
+    fn forward_embeddings_batch_inner(
+        &mut self,
+        hidden_batch: &mut [f32],
+        tokens: Option<&[u32]>,
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
@@ -1131,7 +1350,12 @@ impl CipanionRuntime {
         if start_pos < self.cached_tokens.len() {
             self.cached_tokens.truncate(start_pos);
             self.kv_cache.truncate(start_pos);
+            if start_pos == 0 {
+                self.recurrent.clear();
+            }
         }
+
+        let ple_per_layer = self.compute_ple_inputs(hidden_batch, tokens, batch_size)?;
 
         if let Some(&first_layer) = self.layer_ids.first() {
             let _ = self.prefetcher.prefetch_layer(first_layer)?;
@@ -1188,8 +1412,6 @@ impl CipanionRuntime {
                     Some(lm_head),
                 )?;
             } else {
-                // Copy all rows back so speculative verification (`forward_tokens_batch_all_logits`)
-                // and embedding extraction observe every token's final hidden state identically to CPU.
                 self.engine
                     .gpu_finish_forward(batch_size, hidden_dim, hidden_batch, None)?;
                 let last_hidden =
@@ -1203,7 +1425,14 @@ impl CipanionRuntime {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
 
-                let res = forward_layer_batch(
+                let mut ctx = ForwardLayerContext {
+                    recurrent: Some(&mut self.recurrent),
+                    ple_input: ple_per_layer
+                        .as_ref()
+                        .and_then(|p| p.get(layer_id as usize))
+                        .map(Vec::as_slice),
+                };
+                let res = forward_layer_batch_ex(
                     &self.engine,
                     &self.index,
                     arch,
@@ -1213,6 +1442,7 @@ impl CipanionRuntime {
                     hidden_batch,
                     &mut self.kv_cache,
                     self.moe_store.as_mut(),
+                    &mut ctx,
                     &mut self.scratch,
                 );
                 let keep_this_warm =
@@ -1247,9 +1477,6 @@ impl CipanionRuntime {
 
     /// Executes a Layer-Major Batched Prefill pass for `tokens` at sequence positions
     /// `start_pos..start_pos + tokens.len()`.
-    ///
-    /// Streams each Transformer layer from NVMe/RAM **once** across the entire token batch and
-    /// uses [`ComputeEngine::matmul`] to amortize weight memory bandwidth and thread syncs.
     pub fn forward_tokens_batch(
         &mut self,
         tokens: &[u32],
@@ -1267,7 +1494,12 @@ impl CipanionRuntime {
         let hidden_dim = self.globals.hidden_dim;
         let mut hidden_batch = vec![0.0f32; batch_size * hidden_dim];
         self.embed_tokens_into(tokens, &mut hidden_batch)?;
-        self.forward_embeddings_batch(&mut hidden_batch, start_pos, compute_last_logits)?;
+        self.forward_embeddings_batch_inner(
+            &mut hidden_batch,
+            Some(tokens),
+            start_pos,
+            compute_last_logits,
+        )?;
 
         if start_pos == self.cached_tokens.len() {
             self.cached_tokens.extend_from_slice(tokens);
@@ -1554,8 +1786,8 @@ impl CipanionRuntime {
     }
 
     /// Computes an L2-normalized dense text embedding vector (`Vec<f32>`) and prompt token count
-    /// for `text` (supporting OpenAI `POST /v1/embeddings` on EmbeddingGemma, Qwen3-Embedding, or
-    /// any loaded GGUF model).
+    /// for `text` (supporting OpenAI `POST /v1/embeddings` on EmbeddingGemma 1 & 2, Qwen3-Embedding,
+    /// or any loaded GGUF model).
     pub fn embed(&mut self, text: &str) -> Result<(Vec<f32>, usize)> {
         let mut tokens = self.tokenizer.encode(text, None);
         let add_eos = self.index.get_bool("tokenizer.ggml.add_eos_token") == Some(true);
@@ -1579,19 +1811,144 @@ impl CipanionRuntime {
             tokens.push(self.tokenizer.bos_token_id().unwrap_or(0));
         }
         let prompt_len = tokens.len();
-        self.clear_kv_cache();
-        self.forward_tokens_batch(&tokens, 0, false)?;
-
         let hidden_dim = self.globals.hidden_dim;
         let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
-        self.scratch.tmp_1d.resize(hidden_dim, 0.0);
-        dequantize_row(
-            &self.globals.output_norm_bytes,
-            self.globals.output_norm_type,
-            &mut self.scratch.tmp_1d,
-        )?;
-        let mut out = vec![0.0f32; hidden_dim];
-        rms_norm(&mut out, &self.hidden, &self.scratch.tmp_1d, eps)?;
+        self.clear_kv_cache();
+
+        let mut pooled = vec![0.0f32; hidden_dim];
+        if self.layout.arch.is_bidirectional_embedding() {
+            let mut hidden_batch = vec![0.0f32; prompt_len * hidden_dim];
+            self.embed_tokens_into(&tokens, &mut hidden_batch)?;
+            let ple_per_layer = self.compute_ple_inputs(&hidden_batch, Some(&tokens), prompt_len)?;
+
+            if let Some(&first_layer) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_layer)?;
+            }
+            let arch = &self.layout.arch;
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+                let ple_slice = ple_per_layer
+                    .as_ref()
+                    .and_then(|p| p.get(layer_id as usize))
+                    .map(Vec::as_slice);
+                let res = forward_bidirectional_layer(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    prompt_len,
+                    &mut hidden_batch,
+                    &mut self.kv_cache,
+                    ple_slice,
+                    &mut self.scratch,
+                );
+                let keep_this_warm =
+                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
+            }
+
+            self.scratch.tmp_1d.resize(hidden_dim, 0.0);
+            dequantize_row(
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                &mut self.scratch.tmp_1d,
+            )?;
+
+            let pooling = self.layout.arch.pooling_type.unwrap_or(1);
+            let mut normed_row = vec![0.0f32; hidden_dim];
+            match pooling {
+                2 => {
+                    // CLS pooling (token 0)
+                    rms_norm(
+                        &mut pooled,
+                        &hidden_batch[..hidden_dim],
+                        &self.scratch.tmp_1d,
+                        eps,
+                    )?;
+                }
+                3 => {
+                    // Last-token pooling
+                    rms_norm(
+                        &mut pooled,
+                        &hidden_batch[(prompt_len - 1) * hidden_dim..],
+                        &self.scratch.tmp_1d,
+                        eps,
+                    )?;
+                }
+                _ => {
+                    // Mean pooling across all tokens (default for EmbeddingGemma 1 & 2)
+                    for t in 0..prompt_len {
+                        rms_norm(
+                            &mut normed_row,
+                            &hidden_batch[t * hidden_dim..(t + 1) * hidden_dim],
+                            &self.scratch.tmp_1d,
+                            eps,
+                        )?;
+                        for (dst, &v) in pooled.iter_mut().zip(normed_row.iter()) {
+                            *dst += v;
+                        }
+                    }
+                    let inv = 1.0 / (prompt_len as f32);
+                    for v in &mut pooled {
+                        *v *= inv;
+                    }
+                }
+            }
+        } else {
+            self.forward_tokens_batch(&tokens, 0, false)?;
+            self.scratch.tmp_1d.resize(hidden_dim, 0.0);
+            dequantize_row(
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                &mut self.scratch.tmp_1d,
+            )?;
+            rms_norm(&mut pooled, &self.hidden, &self.scratch.tmp_1d, eps)?;
+        }
+
+        // Apply optional SentenceTransformers dense projections (`dense_2` -> `dense_3` for EmbeddingGemma v1)
+        // or final embedding projection (`output.weight` `[512 -> 768]` for EmbeddingGemma 2).
+        let mut out = pooled;
+        if let Some(ref d2) = self.globals.dense_2 {
+            let mut next = vec![0.0f32; d2.n_rows];
+            self.engine.matvec(
+                &d2.bytes,
+                d2.ggml_type,
+                d2.n_rows,
+                d2.n_cols,
+                &out,
+                &mut next,
+            )?;
+            out = next;
+        }
+        if let Some(ref d3) = self.globals.dense_3 {
+            let mut next = vec![0.0f32; d3.n_rows];
+            self.engine.matvec(
+                &d3.bytes,
+                d3.ggml_type,
+                d3.n_rows,
+                d3.n_cols,
+                &out,
+                &mut next,
+            )?;
+            out = next;
+        }
+        if let Some(ref embd_proj) = self.globals.output_embd_proj {
+            let mut next = vec![0.0f32; embd_proj.n_rows];
+            self.engine.matvec(
+                &embd_proj.bytes,
+                embd_proj.ggml_type,
+                embd_proj.n_rows,
+                embd_proj.n_cols,
+                &out,
+                &mut next,
+            )?;
+            out = next;
+        }
 
         let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
         if norm > 1e-12 {
@@ -2277,7 +2634,6 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
     if matches!(
         arch_lower.as_str(),
         "mamba"
-            | "mamba2"
             | "rwkv"
             | "rwkv6"
             | "jamba"
@@ -2291,19 +2647,15 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             | "command-r"
             | "cohere2"
             | "clip"
-            | "qwen35"
-            | "qwen3next"
-            | "nemotron_h"
-            | "gemma-embedding2"
     ) {
         return Err(RuntimeError::UnsupportedModel(format!(
-            "architecture `{arch_raw}` is not supported yet; Cipanion supports Llama/Mistral/SmolLM, Qwen2/2.5/3/MoE, Gemma 1/2/3, DeepSeek-R1-Qwen, Phi-3, StarCoder2, and OLMo2 GGUFs"
+            "architecture `{arch_raw}` is not supported yet; Cipanion supports Llama 1-4, Mistral, SmolLM, Qwen2/2.5/3/3.5/Next, Gemma 1-4 & EmbeddingGemma 1-2, OpenAI gpt-oss, DeepSeek Native MLA/R1, Nemotron-H/Mamba-2, Phi-3/4, StarCoder2, and OLMo2 GGUFs"
         )));
     }
 
     if layout.layers.is_empty() {
         return Err(RuntimeError::UnsupportedModel(format!(
-            "`{arch_raw}` GGUF contains no Transformer decoder blocks (`blk.{{i}}.*`)"
+            "`{arch_raw}` GGUF contains no Transformer or SSM blocks (`blk.{{i}}.*`)"
         )));
     }
 
@@ -2312,25 +2664,36 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             "missing `{arch_raw}.embedding_length` metadata"
         )));
     };
-    let Some(heads) = layout.arch.head_count else {
+    let is_pure_mamba = arch_lower == "mamba2";
+    if embd == 0 {
         return Err(RuntimeError::UnsupportedModel(format!(
-            "missing `{arch_raw}.attention.head_count` metadata"
-        )));
-    };
-    if embd == 0 || heads == 0 {
-        return Err(RuntimeError::UnsupportedModel(format!(
-            "invalid `{arch_raw}` attention dimensions (embedding_length={embd}, head_count={heads})"
+            "invalid `{arch_raw}` embedding_length ({embd})"
         )));
     }
-    let Some(head_dim) = layout.arch.effective_head_dim() else {
-        return Err(RuntimeError::UnsupportedModel(format!(
-            "`{arch_raw}` embedding_length ({embd}) is not divisible by head_count ({heads}) and key_length is missing"
-        )));
-    };
-    if head_dim == 0 || head_dim % 2 != 0 {
-        return Err(RuntimeError::UnsupportedModel(format!(
-            "`{arch_raw}` head_dim ({head_dim}) must be a positive even integer for RoPE"
-        )));
+    if !is_pure_mamba {
+        let Some(heads) = layout.arch.head_count else {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "missing `{arch_raw}.attention.head_count` metadata"
+            )));
+        };
+        if heads == 0 {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "invalid `{arch_raw}` attention dimensions (embedding_length={embd}, head_count={heads})"
+            )));
+        }
+        let is_mla = arch_lower == "deepseek2";
+        if !is_mla {
+            let Some(head_dim) = layout.arch.effective_head_dim() else {
+                return Err(RuntimeError::UnsupportedModel(format!(
+                    "`{arch_raw}` embedding_length ({embd}) is not divisible by head_count ({heads}) and key_length is missing"
+                )));
+            };
+            if head_dim == 0 || head_dim % 2 != 0 {
+                return Err(RuntimeError::UnsupportedModel(format!(
+                    "`{arch_raw}` head_dim ({head_dim}) must be a positive even integer for RoPE"
+                )));
+            }
+        }
     }
 
     let embd_t = index
@@ -2361,13 +2724,33 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         )));
     }
 
+    let active_blocks = layout.arch.block_count.unwrap_or(layout.layers.len() as u32);
+    let is_single_sublayer_arch =
+        matches!(arch_lower.as_str(), "mamba2" | "nemotron_h" | "nemotron_h_moe");
+    let allows_optional_v = matches!(
+        arch_lower.as_str(),
+        "gemma4" | "gemma4-assistant" | "gemma-embedding2"
+    );
+
     for layer in &layout.layers {
+        if layer.layer_index >= active_blocks {
+            // Skip appended NextN / Multi-Token Prediction draft blocks.
+            continue;
+        }
         let mut has_attn_norm = false;
+        let mut has_attn_post_norm = false;
         let mut has_qkv = false;
+        let mut has_qkv_gate = false;
         let mut has_q = false;
         let mut has_k = false;
         let mut has_v = false;
         let mut has_o = false;
+        let mut has_mla_kv_a = false;
+        let mut has_mla_k_b = false;
+        let mut has_mla_v_b = false;
+        let mut has_mla_kv_b = false;
+        let mut has_ssm_in = false;
+        let mut has_ssm_out = false;
         let mut has_ffn_norm = false;
         let mut has_router = false;
         let mut has_expert = false;
@@ -2378,14 +2761,23 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         for tref in &layer.tensors {
             let t = &index.tensors[tref.tensor_index];
             let is_bias = t.name.ends_with(".bias");
-            let is_2d = !is_bias && t.shape().len() >= 2;
+            let is_scale = t.name.ends_with(".scale");
+            let is_2d = !is_bias && !is_scale && t.shape().len() >= 2;
             match tref.role {
                 LayerTensorRole::AttnNorm if !is_bias => has_attn_norm = true,
+                LayerTensorRole::AttnPostNorm if !is_bias => has_attn_post_norm = true,
                 LayerTensorRole::AttnQkv if is_2d => has_qkv = true,
+                LayerTensorRole::AttnQkvGate if is_2d => has_qkv_gate = true,
                 LayerTensorRole::AttnQ if is_2d => has_q = true,
                 LayerTensorRole::AttnK if is_2d => has_k = true,
                 LayerTensorRole::AttnV if is_2d => has_v = true,
                 LayerTensorRole::AttnOutput if is_2d => has_o = true,
+                LayerTensorRole::AttnKvAMqa if is_2d => has_mla_kv_a = true,
+                LayerTensorRole::AttnKB if !is_bias => has_mla_k_b = true,
+                LayerTensorRole::AttnVB if !is_bias => has_mla_v_b = true,
+                LayerTensorRole::AttnKvB if is_2d => has_mla_kv_b = true,
+                LayerTensorRole::SsmIn if is_2d => has_ssm_in = true,
+                LayerTensorRole::SsmOut if is_2d => has_ssm_out = true,
                 LayerTensorRole::FfnNorm if !is_bias => has_ffn_norm = true,
                 LayerTensorRole::FfnGateInp if is_2d => has_router = true,
                 LayerTensorRole::FfnExpert if !is_bias => has_expert = true,
@@ -2402,24 +2794,37 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
                 "`{arch_raw}` layer blk.{li} is missing required `attn_norm.weight`"
             )));
         }
-        if !has_qkv && !(has_q && has_k && has_v) {
-            let hint = if arch_lower == "deepseek2" {
-                " (DeepSeek MLA latent KV tensors are not supported yet; use DeepSeek-R1-Distill-Qwen/Llama GGUFs)"
-            } else {
-                ""
-            };
+
+        if is_single_sublayer_arch {
+            let ssm_ok = has_ssm_in && has_ssm_out;
+            let attn_ok = (has_qkv || (has_q && has_k && has_v)) && has_o;
+            let ffn_ok = (has_router && has_expert) || (has_up && has_down);
+            if !ssm_ok && !attn_ok && !ffn_ok {
+                return Err(RuntimeError::UnsupportedModel(format!(
+                    "`{arch_raw}` layer blk.{li} lacks valid Mamba-2 SSM, GQA attention, or ReLU² FFN/MoE tensors"
+                )));
+            }
+            continue;
+        }
+
+        let is_delta_net = has_ssm_out && (has_qkv_gate || has_qkv || has_ssm_in);
+        let is_mla_layer = has_mla_kv_a && ((has_mla_k_b && has_mla_v_b) || has_mla_kv_b);
+        let is_shared_kv_layer = !layout.arch.layer_has_own_kv(li) && has_q;
+        let is_std_attn = has_qkv || (has_q && has_k && (has_v || allows_optional_v));
+
+        if !is_delta_net && !is_mla_layer && !is_shared_kv_layer && !is_std_attn {
             return Err(RuntimeError::UnsupportedModel(format!(
-                "`{arch_raw}` layer blk.{li} lacks standard Q/K/V attention projections{hint}"
+                "`{arch_raw}` layer blk.{li} lacks supported Q/K/V, MLA, or Gated DeltaNet attention projections"
             )));
         }
-        if !has_o {
+        if !is_delta_net && !has_o {
             return Err(RuntimeError::UnsupportedModel(format!(
                 "`{arch_raw}` layer blk.{li} is missing required `attn_output.weight`"
             )));
         }
-        if !has_ffn_norm {
+        if !has_ffn_norm && !has_attn_post_norm {
             return Err(RuntimeError::UnsupportedModel(format!(
-                "`{arch_raw}` layer blk.{li} is missing required `ffn_norm.weight`"
+                "`{arch_raw}` layer blk.{li} is missing required `ffn_norm.weight` (or `attn_post_norm.weight`)"
             )));
         }
         let ffn_ok = (has_router && has_expert) || (has_gate && has_up && has_down);
@@ -2431,6 +2836,45 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
     }
 
     Ok(())
+}
+
+fn load_optional_global_matrix(
+    reader: &GgufFileReader,
+    index: &GgufIndex,
+    name: &str,
+) -> Result<Option<GlobalMatrix>> {
+    let Some(t) = index.tensor(name) else {
+        return Ok(None);
+    };
+    let shape = t.shape();
+    if shape.len() < 2 {
+        return Ok(None);
+    }
+    Ok(Some(GlobalMatrix {
+        bytes: read_tensor_vec(reader, t)?,
+        ggml_type: t.dtype,
+        n_cols: shape[0] as usize,
+        n_rows: shape[1] as usize,
+    }))
+}
+
+fn load_optional_global_vector(
+    reader: &GgufFileReader,
+    index: &GgufIndex,
+    name: &str,
+) -> Result<Option<GlobalVector>> {
+    let Some(t) = index.tensor(name) else {
+        return Ok(None);
+    };
+    let len = t.shape().first().copied().unwrap_or(0) as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(GlobalVector {
+        bytes: read_tensor_vec(reader, t)?,
+        ggml_type: t.dtype,
+        len,
+    }))
 }
 
 fn load_global_weights(
@@ -2461,13 +2905,36 @@ fn load_global_weights(
         .ok_or(RuntimeError::MissingTensor("output_norm.weight"))?;
     let output_norm_bytes = read_tensor_vec(reader, norm_t)?;
 
-    let (output_bytes, output_type, tied_embeddings) = if let Some(out_t) =
-        index.tensor("output.weight")
-    {
-        (Some(read_tensor_vec(reader, out_t)?), out_t.dtype, false)
-    } else {
-        (None, embd_t.dtype, true)
-    };
+    // Distinguish standard LM head (`output.weight` `[hidden_dim, vocab_size]`) from
+    // EmbeddingGemma 2 output embedding projection (`output.weight` `[hidden_dim, embd_out]`).
+    let mut output_embd_proj = None;
+    let (output_bytes, output_type, tied_embeddings) =
+        if let Some(out_t) = index.tensor("output.weight") {
+            let out_shape = out_t.shape();
+            let out_rows = out_shape.get(1).copied().unwrap_or(0) as usize;
+            if out_shape.len() >= 2 && out_rows != vocab_size && out_rows > 0 {
+                output_embd_proj = Some(GlobalMatrix {
+                    bytes: read_tensor_vec(reader, out_t)?,
+                    ggml_type: out_t.dtype,
+                    n_cols: out_shape[0] as usize,
+                    n_rows: out_rows,
+                });
+                (None, embd_t.dtype, true)
+            } else {
+                (Some(read_tensor_vec(reader, out_t)?), out_t.dtype, false)
+            }
+        } else {
+            (None, embd_t.dtype, true)
+        };
+
+    let dense_2 = load_optional_global_matrix(reader, index, "dense_2.weight")?;
+    let dense_3 = load_optional_global_matrix(reader, index, "dense_3.weight")?;
+    let per_layer_tok_embd =
+        load_optional_global_matrix(reader, index, "per_layer_token_embd.weight")?;
+    let per_layer_model_proj =
+        load_optional_global_matrix(reader, index, "per_layer_model_proj.weight")?;
+    let per_layer_proj_norm =
+        load_optional_global_vector(reader, index, "per_layer_proj_norm.weight")?;
 
     Ok(GlobalWeights {
         token_embd_bytes,
@@ -2476,6 +2943,12 @@ fn load_global_weights(
         output_norm_type: norm_t.dtype,
         output_bytes,
         output_type,
+        output_embd_proj,
+        dense_2,
+        dense_3,
+        per_layer_tok_embd,
+        per_layer_model_proj,
+        per_layer_proj_norm,
         vocab_size,
         hidden_dim,
         tied_embeddings,

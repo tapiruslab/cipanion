@@ -57,11 +57,14 @@ pub struct MultimodalMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatTemplateFormat {
     Llama3,
+    Llama4,
     Phi4,
     Phi3,
     DeepSeek,
     ChatMl,
     Gemma,
+    Gemma4,
+    Harmony,
     Llama2Inst,
 }
 
@@ -203,9 +206,13 @@ impl Tokenizer {
                     | "<|endoftext|>"
                     | "<|eot_id|>"
                     | "<|eom_id|>"
+                    | "<|eot|>"
+                    | "<|eom|>"
                     | "<|end_of_text|>"
                     | "<|im_end|>"
                     | "<end_of_turn>"
+                    | "<turn|>"
+                    | "<|return|>"
                     | "<|end|>"
                     | "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
             ) {
@@ -412,10 +419,29 @@ impl Tokenizer {
 
     fn detect_chat_format(&self, arch: &str) -> ChatTemplateFormat {
         let hint = self.chat_template.as_deref().unwrap_or("");
+        if hint.contains("<|header_start|>")
+            || self.token_to_id.contains_key("<|header_start|>")
+            || arch.eq_ignore_ascii_case("llama4")
+        {
+            return ChatTemplateFormat::Llama4;
+        }
         if hint.contains("<|start_header_id|>")
             || self.token_to_id.contains_key("<|start_header_id|>")
         {
             return ChatTemplateFormat::Llama3;
+        }
+        if hint.contains("<|turn>")
+            || self.token_to_id.contains_key("<|turn>")
+            || matches!(arch, "gemma4" | "gemma4-assistant")
+        {
+            return ChatTemplateFormat::Gemma4;
+        }
+        if (hint.contains("<|start|>") && hint.contains("<|message|>"))
+            || (self.token_to_id.contains_key("<|start|>")
+                && self.token_to_id.contains_key("<|message|>"))
+            || arch.eq_ignore_ascii_case("gpt-oss")
+        {
+            return ChatTemplateFormat::Harmony;
         }
         if hint.contains("<|im_sep|>") || self.token_to_id.contains_key("<|im_sep|>") {
             return ChatTemplateFormat::Phi4;
@@ -440,6 +466,7 @@ impl Tokenizer {
             || arch.starts_with("qwen")
             || arch.starts_with("yi")
             || arch.starts_with("internlm2")
+            || arch.starts_with("nemotron")
         {
             return ChatTemplateFormat::ChatMl;
         }
@@ -470,6 +497,51 @@ impl Tokenizer {
                     prompt.push_str("<|eot_id|>");
                 }
                 prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+            ChatTemplateFormat::Llama4 => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|header_start|>");
+                    prompt.push_str(role);
+                    prompt.push_str("<|header_end|>\n\n");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|eot|>");
+                }
+                prompt.push_str("<|header_start|>assistant<|header_end|>\n\n");
+            }
+            ChatTemplateFormat::Gemma4 => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "model",
+                    };
+                    prompt.push_str("<|turn>");
+                    prompt.push_str(role);
+                    prompt.push('\n');
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<turn|>\n");
+                }
+                prompt.push_str("<|turn>model\n");
+            }
+            ChatTemplateFormat::Harmony => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "developer",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|start|>");
+                    prompt.push_str(role);
+                    prompt.push_str("<|message|>");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|end|>");
+                }
+                prompt.push_str("<|start|>assistant<|channel|>final<|message|>");
             }
             ChatTemplateFormat::Phi4 => {
                 for msg in messages {
@@ -641,6 +713,15 @@ impl Tokenizer {
         match self.detect_chat_format(arch) {
             ChatTemplateFormat::Llama3 => format!(
                 "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            ),
+            ChatTemplateFormat::Llama4 => format!(
+                "<|eot|><|header_start|>user<|header_end|>\n\n{user_msg}<|eot|><|header_start|>assistant<|header_end|>\n\n"
+            ),
+            ChatTemplateFormat::Gemma4 => format!(
+                "<turn|>\n<|turn>user\n{user_msg}<turn|>\n<|turn>model\n"
+            ),
+            ChatTemplateFormat::Harmony => format!(
+                "<|end|><|start|>user<|message|>{user_msg}<|end|><|start|>assistant<|channel|>final<|message|>"
             ),
             ChatTemplateFormat::Phi4 => format!(
                 "<|im_end|><|im_start|>user<|im_sep|>{user_msg}<|im_end|><|im_start|>assistant<|im_sep|>"

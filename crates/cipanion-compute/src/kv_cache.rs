@@ -279,6 +279,251 @@ impl KvCache {
         Ok(())
     }
 
+    /// Extended Online-Softmax Tiled FlashAttention supporting per-layer variable `(n_kv_heads, k_head_dim, v_head_dim)`
+    /// (for Gemma 4 SWA/Global layers and DeepSeek Native MLA) and optional per-head learned attention sinks (OpenAI `gpt-oss`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_flash_attention_gqa_ext(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        sinks: Option<&[f32]>,
+        num_threads: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers {
+            return Err(ComputeError::InvalidConfig(
+                "KV-cache layer_idx out of bounds",
+            ));
+        }
+        if pos >= self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: pos,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        if n_kv_heads == 0
+            || n_kv_heads > self.cfg.n_kv_heads
+            || n_heads == 0
+            || n_heads % n_kv_heads != 0
+            || k_head_dim == 0
+            || v_head_dim == 0
+            || k_head_dim > self.cfg.head_dim
+            || v_head_dim > self.cfg.head_dim
+        {
+            return Err(ComputeError::InvalidConfig(
+                "invalid variable FlashAttention head configuration for KV-cache",
+            ));
+        }
+        let q_len = n_heads * k_head_dim;
+        let out_len = n_heads * v_head_dim;
+        if q.len() != q_len || out.len() != out_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::compute_flash_attention_gqa_ext",
+                expected: if q.len() != q_len { q_len } else { out_len },
+                actual: if q.len() != q_len { q.len() } else { out.len() },
+            });
+        }
+        if let Some(sk) = sinks
+            && sk.len() != n_heads
+        {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache attention sinks",
+                expected: n_heads,
+                actual: sk.len(),
+            });
+        }
+
+        let ty = self.cfg.precision.ggml_type();
+        let k_stride = row_byte_size(ty, k_head_dim)?;
+        let v_stride = row_byte_size(ty, v_head_dim)?;
+        let attend_len = pos + 1;
+        let start_t = match sliding_window {
+            Some(w) if w > 0 => pos.saturating_sub(w - 1),
+            _ => 0,
+        };
+        let active_len = attend_len - start_t;
+        let kv_group_size = n_heads / n_kv_heads;
+        let scale = match attn_scale {
+            Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0 / (k_head_dim.max(1) as f32).sqrt(),
+        };
+
+        let use_parallel =
+            num_threads > 1 && n_heads >= 4 && active_len * n_heads * k_head_dim >= 131_072;
+        if use_parallel {
+            let workers = num_threads.min(n_heads);
+            let heads_per_chunk = n_heads.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, out_chunk) in out.chunks_mut(heads_per_chunk * v_head_dim).enumerate()
+                {
+                    let h_start = chunk_idx * heads_per_chunk;
+                    let h_count = out_chunk.len() / v_head_dim;
+                    scope.spawn(move || {
+                        for local_h in 0..h_count {
+                            let h = h_start + local_h;
+                            let kv_h = h / kv_group_size;
+                            let q_head = &q[h * k_head_dim..(h + 1) * k_head_dim];
+                            let out_head =
+                                &mut out_chunk[local_h * v_head_dim..(local_h + 1) * v_head_dim];
+                            let sink = sinks.map(|sk| sk[h]);
+                            self.flash_attention_head_ext(
+                                layer_idx,
+                                start_t,
+                                attend_len,
+                                kv_h,
+                                k_stride,
+                                v_stride,
+                                q_head,
+                                scale,
+                                logit_softcap,
+                                sink,
+                                out_head,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for h in 0..n_heads {
+                let kv_h = h / kv_group_size;
+                let q_head = &q[h * k_head_dim..(h + 1) * k_head_dim];
+                let out_head = &mut out[h * v_head_dim..(h + 1) * v_head_dim];
+                let sink = sinks.map(|sk| sk[h]);
+                self.flash_attention_head_ext(
+                    layer_idx,
+                    start_t,
+                    attend_len,
+                    kv_h,
+                    k_stride,
+                    v_stride,
+                    q_head,
+                    scale,
+                    logit_softcap,
+                    sink,
+                    out_head,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_head_ext(
+        &self,
+        layer_idx: usize,
+        start_t: usize,
+        attend_len: usize,
+        kv_h: usize,
+        k_stride: usize,
+        v_stride: usize,
+        q_head: &[f32],
+        scale: f32,
+        logit_softcap: Option<f32>,
+        sink: Option<f32>,
+        out_head: &mut [f32],
+    ) {
+        let ty = self.cfg.precision.ggml_type();
+        let mut tile_scores = [0.0f32; FLASH_ATTN_TILE_KV];
+
+        out_head.fill(0.0);
+        let mut m_i = f32::NEG_INFINITY;
+        let mut l_i = 0.0f32;
+
+        let mut tile_start = start_t;
+        while tile_start < attend_len {
+            let tile_end = (tile_start + FLASH_ATTN_TILE_KV).min(attend_len);
+            let tile_len = tile_end - tile_start;
+            let scores = &mut tile_scores[..tile_len];
+
+            for (j, score) in scores.iter_mut().enumerate() {
+                let t = tile_start + j;
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let k_bytes = &self.k_data[off..off + k_stride];
+                let dot = match self.cfg.precision {
+                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
+                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
+                        vec_dot_row_unchecked(k_bytes, ty, q_head)
+                    }
+                };
+                *score = dot * scale;
+            }
+
+            if let Some(cap) = logit_softcap {
+                softcap_logits_inplace(scores, cap);
+            }
+
+            let mut m_tile = f32::NEG_INFINITY;
+            for &s in scores.iter() {
+                if s > m_tile {
+                    m_tile = s;
+                }
+            }
+            let m_new = m_i.max(m_tile);
+            let alpha = if m_i.is_finite() {
+                (m_i - m_new).exp()
+            } else {
+                0.0
+            };
+
+            if alpha != 1.0 && l_i > 0.0 {
+                for o in out_head.iter_mut() {
+                    *o *= alpha;
+                }
+                l_i *= alpha;
+            }
+
+            let mut tile_sum = 0.0f32;
+            for (j, &s) in scores.iter().enumerate() {
+                let p = (s - m_new).exp();
+                tile_sum += p;
+                if p == 0.0 {
+                    continue;
+                }
+                let t = tile_start + j;
+                let off = self.head_offset(layer_idx, t, kv_h);
+                let v_bytes = &self.v_data[off..off + v_stride];
+                accumulate_weighted_head(self.cfg.precision, v_bytes, p, out_head);
+            }
+
+            l_i += tile_sum;
+            m_i = m_new;
+            tile_start = tile_end;
+        }
+
+        // OpenAI `gpt-oss` learned attention sink: virtual token with logit `s_sink` and zero value.
+        if let Some(s_sink) = sink {
+            let m_new = m_i.max(s_sink);
+            let alpha = if m_i.is_finite() {
+                (m_i - m_new).exp()
+            } else {
+                0.0
+            };
+            if alpha != 1.0 && l_i > 0.0 {
+                for o in out_head.iter_mut() {
+                    *o *= alpha;
+                }
+                l_i *= alpha;
+            }
+            l_i += (s_sink - m_new).exp();
+        }
+
+        if l_i > 0.0 {
+            let inv_l = 1.0 / l_i;
+            for o in out_head.iter_mut() {
+                *o *= inv_l;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn flash_attention_head(
         &self,
@@ -422,6 +667,148 @@ impl KvCache {
 
         if pos + 1 > self.seq_len {
             self.seq_len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Writes variable-shape Key (`n_kv_heads * k_head_dim`) and Value (`n_kv_heads * v_head_dim`)
+    /// vectors into `(layer_idx, pos)` for architectures whose KV dimensions vary per layer (Gemma 4, DeepSeek MLA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_variable(
+        &mut self,
+        layer_idx: usize,
+        pos: usize,
+        k: &[f32],
+        v: &[f32],
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers {
+            return Err(ComputeError::InvalidConfig(
+                "KV-cache layer_idx out of bounds",
+            ));
+        }
+        if pos >= self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: pos,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        if n_kv_heads == 0
+            || n_kv_heads > self.cfg.n_kv_heads
+            || k_head_dim == 0
+            || v_head_dim == 0
+            || k_head_dim > self.cfg.head_dim
+            || v_head_dim > self.cfg.head_dim
+        {
+            return Err(ComputeError::InvalidConfig(
+                "KvCache::append_variable dimensions exceed allocated KV-cache capacity",
+            ));
+        }
+        if k.len() != n_kv_heads * k_head_dim || v.len() != n_kv_heads * v_head_dim {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::append_variable",
+                expected: n_kv_heads * k_head_dim,
+                actual: k.len(),
+            });
+        }
+
+        let ty = self.cfg.precision.ggml_type();
+        let k_stride = row_byte_size(ty, k_head_dim)?;
+        let v_stride = row_byte_size(ty, v_head_dim)?;
+        for h in 0..n_kv_heads {
+            let off = self.head_offset(layer_idx, pos, h);
+            encode_head(
+                self.cfg.precision,
+                &k[h * k_head_dim..(h + 1) * k_head_dim],
+                &mut self.k_data[off..off + k_stride],
+            )?;
+            encode_head(
+                self.cfg.precision,
+                &v[h * v_head_dim..(h + 1) * v_head_dim],
+                &mut self.v_data[off..off + v_stride],
+            )?;
+        }
+
+        if pos + 1 > self.seq_len {
+            self.seq_len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Computes bidirectional GQA attention for query `q` at sequence position `pos` attending
+    /// over `0..total_len` (optionally restricted to symmetric window `[pos - w/2 ..= pos + w/2]`),
+    /// used by `gemma-embedding` and `gemma-embedding2` (`attention.causal = false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_bidirectional_attention_gqa(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        total_len: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers || total_len == 0 || total_len > self.cfg.max_seq_len {
+            return Err(ComputeError::InvalidConfig(
+                "invalid layer or total_len for bidirectional attention",
+            ));
+        }
+        if n_kv_heads == 0
+            || n_kv_heads > self.cfg.n_kv_heads
+            || n_heads == 0
+            || n_heads % n_kv_heads != 0
+            || head_dim == 0
+            || head_dim > self.cfg.head_dim
+        {
+            return Err(ComputeError::InvalidConfig(
+                "invalid head configuration for bidirectional attention",
+            ));
+        }
+        let q_len = n_heads * head_dim;
+        if q.len() != q_len || out.len() != q_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::compute_bidirectional_attention_gqa",
+                expected: q_len,
+                actual: if q.len() != q_len { q.len() } else { out.len() },
+            });
+        }
+        let ty = self.cfg.precision.ggml_type();
+        let stride = row_byte_size(ty, head_dim)?;
+        let (start_t, end_t) = match sliding_window {
+            Some(w) if w > 0 => {
+                let half = w / 2;
+                (pos.saturating_sub(half), (pos + half + 1).min(total_len))
+            }
+            _ => (0, total_len),
+        };
+        let kv_group_size = n_heads / n_kv_heads;
+        let scale = match attn_scale {
+            Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0 / (head_dim.max(1) as f32).sqrt(),
+        };
+        for h in 0..n_heads {
+            let kv_h = h / kv_group_size;
+            let q_head = &q[h * head_dim..(h + 1) * head_dim];
+            let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
+            self.flash_attention_head_ext(
+                layer_idx,
+                start_t,
+                end_t,
+                kv_h,
+                stride,
+                stride,
+                q_head,
+                scale,
+                None,
+                None,
+                out_head,
+            );
         }
         Ok(())
     }

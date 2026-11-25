@@ -59,10 +59,10 @@ impl RopeStyle {
     /// Selects the standard RoPE convention for a GGUF `general.architecture` string.
     pub fn for_architecture(arch: &str) -> Self {
         match arch {
-            "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "gemma" | "gemma2" | "gemma3"
-            | "gemma-embedding" | "phi3" | "gptneox" | "starcoder2" | "deepseek2" | "olmo2" => {
-                Self::NeoX
-            }
+            "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next"
+            | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4-assistant"
+            | "gemma-embedding" | "gemma-embedding2" | "gpt-oss" | "phi3" | "gptneox"
+            | "starcoder2" | "olmo2" => Self::NeoX,
             _ => Self::Interleaved,
         }
     }
@@ -221,6 +221,90 @@ pub fn softmax_inplace(logits: &mut [f32]) {
     }
 }
 
+/// Applies in-place unweighted RMSNorm to each head (`n_heads * head_dim`) with no learned scale.
+///
+/// Used by Gemma 4 / EmbeddingGemma 2 Value-RMSNorm and Llama 4 `Llama4TextL2Norm`.
+pub fn rms_norm_heads_unweighted_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    eps: f32,
+) -> Result<()> {
+    let total = n_heads.saturating_mul(head_dim);
+    if vec.len() != total || head_dim == 0 {
+        return Err(ComputeError::DimensionMismatch {
+            context: "rms_norm_heads_unweighted_inplace",
+            expected: total,
+            actual: vec.len(),
+        });
+    }
+    for h in 0..n_heads {
+        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
+        let ss = dot_f32(head, head);
+        let inv_rms = 1.0 / ((ss / head_dim as f32) + eps).sqrt();
+        for v in head.iter_mut() {
+            *v *= inv_rms;
+        }
+    }
+    Ok(())
+}
+
+/// Applies in-place unweighted RMSNorm to a single vector.
+pub fn rms_norm_unweighted_inplace(vec: &mut [f32], eps: f32) {
+    if vec.is_empty() {
+        return;
+    }
+    let ss = dot_f32(vec, vec);
+    let inv_rms = 1.0 / ((ss / vec.len() as f32) + eps).sqrt();
+    for v in vec.iter_mut() {
+        *v *= inv_rms;
+    }
+}
+
+/// Applies in-place L2 normalization per head (`x / sqrt(sum(x^2) + eps)`), used by Qwen 3.5 / Qwen3-Next Gated DeltaNet.
+pub fn l2_norm_heads_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    eps: f32,
+) -> Result<()> {
+    let total = n_heads.saturating_mul(head_dim);
+    if vec.len() != total || head_dim == 0 {
+        return Err(ComputeError::DimensionMismatch {
+            context: "l2_norm_heads_inplace",
+            expected: total,
+            actual: vec.len(),
+        });
+    }
+    for h in 0..n_heads {
+        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
+        let ss = dot_f32(head, head);
+        let inv_norm = 1.0 / (ss + eps).sqrt();
+        for v in head.iter_mut() {
+            *v *= inv_norm;
+        }
+    }
+    Ok(())
+}
+
+/// Logistic sigmoid activation: `1 / (1 + exp(-x))`.
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Numerically stable softplus activation: `ln(1 + exp(x))`.
+#[inline]
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
 /// Sigmoid Linear Unit activation: `x / (1 + exp(-x))`.
 #[inline]
 pub fn silu(x: f32) -> f32 {
@@ -247,6 +331,33 @@ pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) -> Result<()> {
         *g = silu(*g) * u;
     }
     Ok(())
+}
+
+/// OpenAI `gpt-oss` clamped SwiGLU activation (`alpha = 1.702`, `limit = 7.0`):
+/// `x = min(gate, limit)`, `y = clamp(up, -limit, limit)`, `out = (x / (1 + exp(-alpha * x))) * (y + 1)`.
+pub fn swiglu_oai_inplace(gate: &mut [f32], up: &[f32], alpha: f32, limit: f32) -> Result<()> {
+    if gate.len() != up.len() {
+        return Err(ComputeError::DimensionMismatch {
+            context: "swiglu_oai_inplace",
+            expected: gate.len(),
+            actual: up.len(),
+        });
+    }
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let x = g.min(limit);
+        let y = u.clamp(-limit, limit);
+        let out_glu = x / (1.0 + (alpha * (-x)).exp());
+        *g = out_glu * (y + 1.0);
+    }
+    Ok(())
+}
+
+/// Squared ReLU activation in-place (`relu(x)^2`, used by Nemotron-H).
+pub fn relu_sqr_inplace(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        let r = v.max(0.0);
+        *v = r * r;
+    }
 }
 
 /// Fused in-place GeGLU activation: `gate[i] = gelu_tanh(gate[i]) * up[i]`.

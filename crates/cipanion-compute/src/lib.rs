@@ -17,6 +17,7 @@ pub mod kv_cache;
 pub mod moe;
 pub mod ops;
 pub mod quant;
+pub mod recurrent;
 pub mod vulkan;
 pub mod wgsl;
 
@@ -34,17 +35,26 @@ pub use executor::{
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
-pub use moe::{ExpertFfnWeights, ExpertMatrixView, SelectedExpert, resolve_expert_ffn_weights, route_top_k};
+pub use moe::{
+    ExpertFfnWeights, ExpertGatingFunc, ExpertMatrixView, ExpertVectorView, SelectedExpert,
+    resolve_expert_ffn_weights, route_top_k, route_top_k_ex,
+};
 pub use ops::{
     RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace,
     apply_rope_scaled_inplace, apply_rope_yarn_inplace, dequantize_embedding_row, geglu_inplace,
-    gelu_tanh, layer_norm, rms_norm, rms_norm_heads_inplace, silu, softcap_logits_inplace,
-    softmax_inplace, swiglu_inplace,
+    gelu_tanh, l2_norm_heads_inplace, layer_norm, relu_sqr_inplace, rms_norm,
+    rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, rms_norm_unweighted_inplace,
+    sigmoid, silu, softcap_logits_inplace, softmax_inplace, softplus, swiglu_inplace,
+    swiglu_oai_inplace,
 };
 pub use quant::{
     KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,
     is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
     vec_dot_q8_activated, vec_dot_row,
+};
+pub use recurrent::{
+    LayerRecurrentState, RecurrentStateCache, step_causal_conv1d_silu, step_gated_delta_net,
+    step_mamba2_scan,
 };
 pub use vulkan::{VulkanAccelerator, VulkanDeviceInfo};
 pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};

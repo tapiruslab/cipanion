@@ -1982,10 +1982,757 @@ mod tests {
             .filter(|m| m.category == "embedding")
             .map(|m| m.id)
             .collect();
+        assert!(emb_ids.contains(&"embeddinggemma-2"));
         assert!(emb_ids.contains(&"embeddinggemma-300m"));
         assert!(emb_ids.contains(&"qwen3-embedding-0.6b"));
         assert!(emb_ids.contains(&"qwen3-embedding-4b"));
         assert!(emb_ids.contains(&"qwen3-embedding-8b"));
+        let all_ids: Vec<&str> = CURATED_MODELS.iter().map(|m| m.id).collect();
+        assert!(all_ids.contains(&"gemma4-e2b"));
+        assert!(all_ids.contains(&"gemma4-e4b"));
+        assert!(all_ids.contains(&"qwen3.5-4b"));
+        assert!(all_ids.contains(&"gpt-oss-20b"));
+    }
+
+    fn write_kv_u32_array(buf: &mut Vec<u8>, key: &str, items: &[u32]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for &v in items {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn write_kv_bool_array(buf: &mut Vec<u8>, key: &str, items: &[bool]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for &v in items {
+            buf.push(u8::from(v));
+        }
+    }
+
+    fn f32_matrix(rows: usize, cols: usize, seed: f32) -> Vec<u8> {
+        let mut vals = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                vals.push((((r * 17 + c * 11) as f32) * 0.07 + seed).sin() * 0.15);
+            }
+        }
+        f32_bytes(&vals)
+    }
+
+    fn build_custom_gguf(
+        path: &PathBuf,
+        arch: &str,
+        extra_kv_count: u64,
+        write_extra_kvs: impl FnOnce(&mut Vec<u8>),
+        tensors: &[(String, Vec<u64>, GgmlType, Vec<u8>)],
+    ) {
+        let vocab = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "a",
+            "b",
+            "c",
+            "d",
+            "\u{2581}",
+        ];
+        let scores = vec![0.0, 0.0, 0.0, -1.0, -1.1, -1.2, -1.3, -1.4];
+        let token_types = vec![2, 3, 3, 1, 1, 1, 1, 1];
+        let alignment = 32usize;
+        let kv_count = 9 + extra_kv_count;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+
+        write_kv_str(&mut buf, "general.architecture", arch);
+        write_kv_str(&mut buf, "general.name", &format!("Cipanion-Test-{arch}"));
+        write_kv_str(&mut buf, "tokenizer.ggml.model", "llama");
+        write_kv_str_array(&mut buf, "tokenizer.ggml.tokens", &vocab);
+        write_kv_f32_array(&mut buf, "tokenizer.ggml.scores", &scores);
+        write_kv_i32_array(&mut buf, "tokenizer.ggml.token_type", &token_types);
+        write_kv_u32(&mut buf, "tokenizer.ggml.bos_token_id", 1);
+        write_kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 2);
+        write_kv_bool(&mut buf, "tokenizer.ggml.add_bos_token", true);
+        write_extra_kvs(&mut buf);
+
+        let mut data_section = Vec::new();
+        let mut rel_offsets = Vec::with_capacity(tensors.len());
+        for (_, _, _, payload) in tensors {
+            let aligned = data_section.len().next_multiple_of(alignment);
+            data_section.resize(aligned, 0);
+            rel_offsets.push(data_section.len() as u64);
+            data_section.extend_from_slice(payload);
+        }
+        for ((name, dims, ty, _), rel_off) in tensors.iter().zip(rel_offsets.iter()) {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(*ty as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_off.to_le_bytes());
+        }
+        let aligned_hdr = buf.len().next_multiple_of(alignment);
+        buf.resize(aligned_hdr, 0);
+        buf.extend_from_slice(&data_section);
+        fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn nextgen_engine_1_llama4_irope_and_weight_before_ffn_moe_works() {
+        let path = temp_gguf_path("engine_llama4");
+        let hidden = 32usize;
+        let ffn = 32usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let kv_dim = (hidden / n_heads) * n_kv;
+        let vocab = 8usize;
+        let n_experts = 4usize;
+        let ones = f32_bytes(&vec![1.0f32; hidden]);
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.1),
+        )];
+        for l in 0..4usize {
+            let s = (l + 1) as f32 * 0.2;
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones.clone()));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s)));
+            tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.1)));
+            tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.2)));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.3)));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones.clone()));
+            tensors.push((format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, s + 0.4)));
+            tensors.push((format!("blk.{l}.ffn_gate_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_up_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.6)));
+            tensors.push((format!("blk.{l}.ffn_down_exps.weight"), vec![ffn as u64, hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * hidden, ffn, s + 0.7)));
+            tensors.push((format!("blk.{l}.ffn_gate_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.8)));
+            tensors.push((format!("blk.{l}.ffn_up_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.9)));
+            tensors.push((format!("blk.{l}.ffn_down_shexp.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 1.0)));
+        }
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones));
+
+        build_custom_gguf(
+            &path,
+            "llama4",
+            12,
+            |buf| {
+                write_kv_u32(buf, "llama4.block_count", 4);
+                write_kv_u32(buf, "llama4.context_length", 64);
+                write_kv_u32(buf, "llama4.embedding_length", hidden as u32);
+                write_kv_u32(buf, "llama4.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "llama4.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "llama4.feed_forward_length", ffn as u32);
+                write_kv_u32(buf, "llama4.expert_count", n_experts as u32);
+                write_kv_u32(buf, "llama4.expert_used_count", 1);
+                write_kv_u32(buf, "llama4.attention.sliding_window", 16);
+                write_kv_f32(buf, "llama4.attention.temperature_scale", 0.1);
+                write_kv_u32(buf, "llama4.attention.temperature_length", 16);
+                write_kv_f32(buf, "llama4.attention.layer_norm_rms_epsilon", 1e-5);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        assert!(rt.arch().layer_uses_rope(0));
+        assert!(!rt.arch().layer_uses_rope(3));
+        let stats = rt
+            .generate(
+                "hello world",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats.generated_tokens >= 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nextgen_engine_2_openai_gpt_oss_sinks_and_swiglu_oai_moe_works() {
+        let path = temp_gguf_path("engine_gpt_oss");
+        let hidden = 32usize;
+        let ffn = 32usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let kv_dim = (hidden / n_heads) * n_kv;
+        let vocab = 8usize;
+        let n_experts = 4usize;
+        let ones = f32_bytes(&vec![1.0f32; hidden]);
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.2),
+        )];
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.25;
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones.clone()));
+            tensors.push((format!("blk.{l}.attn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones.clone()));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s)));
+            tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.1)));
+            tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.2)));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.3)));
+            tensors.push((format!("blk.{l}.attn_output.bias"), vec![hidden as u64], GgmlType::F32, f32_bytes(&vec![0.02f32; hidden])));
+            tensors.push((format!("blk.{l}.attn_sinks.weight"), vec![n_heads as u64], GgmlType::F32, f32_bytes(&[0.5, -0.2, 0.1, 0.3])));
+            tensors.push((format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, s + 0.4)));
+            tensors.push((format!("blk.{l}.ffn_gate_inp.bias"), vec![n_experts as u64], GgmlType::F32, f32_bytes(&[0.1, -0.1, 0.05, 0.0])));
+            tensors.push((format!("blk.{l}.ffn_gate_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_gate_exps.bias"), vec![ffn as u64, n_experts as u64], GgmlType::F32, f32_bytes(&vec![0.01f32; n_experts * ffn])));
+            tensors.push((format!("blk.{l}.ffn_up_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.6)));
+            tensors.push((format!("blk.{l}.ffn_up_exps.bias"), vec![ffn as u64, n_experts as u64], GgmlType::F32, f32_bytes(&vec![0.02f32; n_experts * ffn])));
+            tensors.push((format!("blk.{l}.ffn_down_exps.weight"), vec![ffn as u64, hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * hidden, ffn, s + 0.7)));
+            tensors.push((format!("blk.{l}.ffn_down_exps.bias"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_bytes(&vec![-0.01f32; n_experts * hidden])));
+        }
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones));
+        tensors.push(("output.weight".to_owned(), vec![hidden as u64, vocab as u64], GgmlType::F32, f32_matrix(vocab, hidden, 0.9)));
+
+        build_custom_gguf(
+            &path,
+            "gpt-oss",
+            10,
+            |buf| {
+                write_kv_u32(buf, "gpt-oss.block_count", 2);
+                write_kv_u32(buf, "gpt-oss.context_length", 64);
+                write_kv_u32(buf, "gpt-oss.embedding_length", hidden as u32);
+                write_kv_u32(buf, "gpt-oss.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "gpt-oss.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "gpt-oss.expert_feed_forward_length", ffn as u32);
+                write_kv_u32(buf, "gpt-oss.expert_count", n_experts as u32);
+                write_kv_u32(buf, "gpt-oss.expert_used_count", 2);
+                write_kv_u32(buf, "gpt-oss.attention.sliding_window", 16);
+                write_kv_f32(buf, "gpt-oss.attention.layer_norm_rms_epsilon", 1e-5);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        let stats = rt
+            .generate(
+                "hello rust",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats.generated_tokens >= 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nextgen_engine_3_gemma4_ple_dual_moe_and_embeddinggemma2_bidirectional_work() {
+        // Part A: Gemma 4 with per-layer head_count_kv, dual key_length, shared KV layer, PLE, dual-branch MoE & layer_output_scale.
+        let path_g4 = temp_gguf_path("engine_gemma4");
+        let hidden = 32usize;
+        let ple_dim = 16usize;
+        let ffn = 32usize;
+        let n_heads = 2usize;
+        let vocab = 8usize;
+        let n_experts = 4usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let ones_ple = f32_bytes(&vec![1.0f32; ple_dim]);
+        let mut tensors = vec![
+            ("token_embd.weight".to_owned(), vec![hidden as u64, vocab as u64], GgmlType::F32, f32_matrix(vocab, hidden, 0.1)),
+            ("per_layer_token_embd.weight".to_owned(), vec![(ple_dim * 3) as u64, vocab as u64], GgmlType::F32, f32_matrix(vocab, ple_dim * 3, 0.2)),
+            ("per_layer_model_proj.weight".to_owned(), vec![hidden as u64, (ple_dim * 3) as u64], GgmlType::F32, f32_matrix(ple_dim * 3, hidden, 0.3)),
+            ("per_layer_proj_norm.weight".to_owned(), vec![ple_dim as u64], GgmlType::F32, ones_ple),
+        ];
+        // Layer 0 (SWA, hd=8, kv=2, own KV), Layer 1 (Global, hd=16, kv=1, own KV, no wv -> uses wk), Layer 2 (SWA, hd=8, kv=2, shared KV from layer 0)
+        for l in 0..3usize {
+            let is_swa = l != 1;
+            let hd = if is_swa { 8usize } else { 16usize };
+            let n_kv = if is_swa { 2usize } else { 1usize };
+            let q_dim = n_heads * hd;
+            let kv_dim = n_kv * hd;
+            let s = (l + 1) as f32 * 0.2;
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, q_dim as u64], GgmlType::F32, f32_matrix(q_dim, hidden, s)));
+            tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+            if l < 2 {
+                tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.1)));
+                tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+                if l == 0 {
+                    tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.2)));
+                }
+            }
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![q_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, q_dim, s + 0.3)));
+            tensors.push((format!("blk.{l}.attn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.4)));
+            tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.6)));
+            tensors.push((format!("blk.{l}.ffn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            if l == 1 {
+                // Dual-branch MoE on layer 1
+                tensors.push((format!("blk.{l}.pre_ffw_norm_2.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.post_ffw_norm_1.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.post_ffw_norm_2.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, s + 0.7)));
+                tensors.push((format!("blk.{l}.ffn_gate_inp.scale"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.ffn_gate_up_exps.weight"), vec![hidden as u64, (2 * ffn) as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * 2 * ffn, hidden, s + 0.8)));
+                tensors.push((format!("blk.{l}.ffn_down_exps.weight"), vec![ffn as u64, hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * hidden, ffn, s + 0.9)));
+            }
+            tensors.push((format!("blk.{l}.inp_gate.weight"), vec![hidden as u64, ple_dim as u64], GgmlType::F32, f32_matrix(ple_dim, hidden, s + 1.0)));
+            tensors.push((format!("blk.{l}.proj.weight"), vec![ple_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ple_dim, s + 1.1)));
+            tensors.push((format!("blk.{l}.post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.layer_output_scale.weight"), vec![1], GgmlType::F32, f32_bytes(&[0.95f32])));
+        }
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+
+        build_custom_gguf(
+            &path_g4,
+            "gemma4",
+            17,
+            |buf| {
+                write_kv_u32(buf, "gemma4.block_count", 3);
+                write_kv_u32(buf, "gemma4.context_length", 64);
+                write_kv_u32(buf, "gemma4.embedding_length", hidden as u32);
+                write_kv_u32(buf, "gemma4.embedding_length_per_layer_input", ple_dim as u32);
+                write_kv_u32(buf, "gemma4.attention.head_count", n_heads as u32);
+                write_kv_u32_array(buf, "gemma4.attention.head_count_kv", &[2, 1, 2]);
+                write_kv_bool_array(buf, "gemma4.attention.sliding_window_pattern", &[true, false, true]);
+                write_kv_u32(buf, "gemma4.attention.sliding_window", 16);
+                write_kv_u32(buf, "gemma4.attention.shared_kv_layers", 1);
+                write_kv_u32(buf, "gemma4.attention.key_length", 16);
+                write_kv_u32(buf, "gemma4.attention.key_length_swa", 8);
+                write_kv_u32(buf, "gemma4.feed_forward_length", ffn as u32);
+                write_kv_u32(buf, "gemma4.expert_count", n_experts as u32);
+                write_kv_u32(buf, "gemma4.expert_used_count", 2);
+                write_kv_f32(buf, "gemma4.rope.freq_base", 1_000_000.0);
+                write_kv_f32(buf, "gemma4.rope.freq_base_swa", 10_000.0);
+                write_kv_f32(buf, "gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path_g4).unwrap();
+        let mut rt_g4 = CipanionRuntime::open(&path_g4, RuntimeConfig::default()).unwrap();
+        assert_eq!(rt_g4.arch().kv_source_layer(2), 0);
+        let stats = rt_g4
+            .generate(
+                "hello cipanion",
+                &GenerationParams {
+                    max_tokens: 3,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats.generated_tokens >= 1);
+        let _ = fs::remove_file(&path_g4);
+
+        // Part B: EmbeddingGemma 2 bidirectional attention + PLE (without per_layer_token_embd) + `[32 -> 48]` output.weight projection + mean pooling.
+        let path_eg2 = temp_gguf_path("engine_gemma_embedding2");
+        let out_dim = 48usize;
+        let mut eg_tensors = vec![
+            ("token_embd.weight".to_owned(), vec![hidden as u64, vocab as u64], GgmlType::F32, f32_matrix(vocab, hidden, 0.15)),
+            ("per_layer_model_proj.weight".to_owned(), vec![hidden as u64, (ple_dim * 2) as u64], GgmlType::F32, f32_matrix(ple_dim * 2, hidden, 0.25)),
+            ("per_layer_proj_norm.weight".to_owned(), vec![ple_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; ple_dim])),
+        ];
+        for l in 0..2usize {
+            let hd = 16usize;
+            let q_dim = n_heads * hd;
+            let kv_dim = hd;
+            let s = (l + 1) as f32 * 0.3;
+            eg_tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            eg_tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, q_dim as u64], GgmlType::F32, f32_matrix(q_dim, hidden, s)));
+            eg_tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+            eg_tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.1)));
+            eg_tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+            eg_tensors.push((format!("blk.{l}.attn_output.weight"), vec![q_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, q_dim, s + 0.2)));
+            eg_tensors.push((format!("blk.{l}.attn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            eg_tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            eg_tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.3)));
+            eg_tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.4)));
+            eg_tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.5)));
+            eg_tensors.push((format!("blk.{l}.ffn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            eg_tensors.push((format!("blk.{l}.inp_gate.weight"), vec![hidden as u64, ple_dim as u64], GgmlType::F32, f32_matrix(ple_dim, hidden, s + 0.6)));
+            eg_tensors.push((format!("blk.{l}.proj.weight"), vec![ple_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ple_dim, s + 0.7)));
+            eg_tensors.push((format!("blk.{l}.post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        }
+        eg_tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h));
+        eg_tensors.push(("output.weight".to_owned(), vec![hidden as u64, out_dim as u64], GgmlType::F32, f32_matrix(out_dim, hidden, 0.8)));
+
+        build_custom_gguf(
+            &path_eg2,
+            "gemma-embedding2",
+            12,
+            |buf| {
+                write_kv_u32(buf, "gemma-embedding2.block_count", 2);
+                write_kv_u32(buf, "gemma-embedding2.context_length", 64);
+                write_kv_u32(buf, "gemma-embedding2.embedding_length", hidden as u32);
+                write_kv_u32(buf, "gemma-embedding2.embedding_length_per_layer_input", ple_dim as u32);
+                write_kv_u32(buf, "gemma-embedding2.embedding_length_out", out_dim as u32);
+                write_kv_u32(buf, "gemma-embedding2.attention.head_count", n_heads as u32);
+                write_kv_u32_array(buf, "gemma-embedding2.attention.head_count_kv", &[1, 1]);
+                write_kv_u32(buf, "gemma-embedding2.attention.key_length", 16);
+                write_kv_u32(buf, "gemma-embedding2.feed_forward_length", ffn as u32);
+                write_kv_bool(buf, "gemma-embedding2.attention.causal", false);
+                write_kv_u32(buf, "gemma-embedding2.pooling_type", 1);
+                write_kv_f32(buf, "gemma-embedding2.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &eg_tensors,
+        );
+
+        preflight_validate_gguf(&path_eg2).unwrap();
+        let mut rt_eg2 = CipanionRuntime::open(&path_eg2, RuntimeConfig::default()).unwrap();
+        let (emb_a, n_a) = rt_eg2.embed("a b").unwrap();
+        let (emb_b, _) = rt_eg2.embed("c d").unwrap();
+        assert_eq!(emb_a.len(), out_dim);
+        assert!(n_a >= 2);
+        let norm_a: f32 = emb_a.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm_a - 1.0).abs() < 1e-4, "expected unit L2 norm, got {norm_a}");
+        assert_ne!(emb_a, emb_b);
+        let _ = fs::remove_file(&path_eg2);
+    }
+
+    #[test]
+    fn nextgen_engine_4_deepseek2_native_absorbed_mla_and_moe_works() {
+        let path = temp_gguf_path("engine_deepseek2");
+        let hidden = 32usize;
+        let ffn = 32usize;
+        let n_heads = 2usize;
+        let q_rank = 16usize;
+        let kv_rank = 12usize;
+        let n_rot = 4usize;
+        let n_nope = 8usize;
+        let n_k_mla = n_nope + n_rot; // 12
+        let n_v_mla = 8usize;
+        let vocab = 8usize;
+        let n_experts = 4usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.1),
+        )];
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.2;
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.attn_q_a.weight"), vec![hidden as u64, q_rank as u64], GgmlType::F32, f32_matrix(q_rank, hidden, s)));
+            tensors.push((format!("blk.{l}.attn_q_a_norm.weight"), vec![q_rank as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; q_rank])));
+            tensors.push((format!("blk.{l}.attn_q_b.weight"), vec![q_rank as u64, (n_heads * n_k_mla) as u64], GgmlType::F32, f32_matrix(n_heads * n_k_mla, q_rank, s + 0.1)));
+            tensors.push((format!("blk.{l}.attn_kv_a_mqa.weight"), vec![hidden as u64, (kv_rank + n_rot) as u64], GgmlType::F32, f32_matrix(kv_rank + n_rot, hidden, s + 0.2)));
+            tensors.push((format!("blk.{l}.attn_kv_a_norm.weight"), vec![kv_rank as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; kv_rank])));
+            tensors.push((format!("blk.{l}.attn_k_b.weight"), vec![n_nope as u64, kv_rank as u64, n_heads as u64], GgmlType::F32, f32_matrix(n_heads * kv_rank, n_nope, s + 0.3)));
+            tensors.push((format!("blk.{l}.attn_v_b.weight"), vec![kv_rank as u64, n_v_mla as u64, n_heads as u64], GgmlType::F32, f32_matrix(n_heads * n_v_mla, kv_rank, s + 0.4)));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![(n_heads * n_v_mla) as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, n_heads * n_v_mla, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            if l == 0 {
+                tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.6)));
+                tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.7)));
+                tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.8)));
+            } else {
+                tensors.push((format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, s + 0.6)));
+                tensors.push((format!("blk.{l}.exp_probs_b.bias"), vec![n_experts as u64], GgmlType::F32, f32_bytes(&[0.1, -0.05, 0.02, 0.0])));
+                tensors.push((format!("blk.{l}.ffn_gate_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.7)));
+                tensors.push((format!("blk.{l}.ffn_up_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.8)));
+                tensors.push((format!("blk.{l}.ffn_down_exps.weight"), vec![ffn as u64, hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * hidden, ffn, s + 0.9)));
+                tensors.push((format!("blk.{l}.ffn_gate_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 1.0)));
+                tensors.push((format!("blk.{l}.ffn_up_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 1.1)));
+                tensors.push((format!("blk.{l}.ffn_down_shexp.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 1.2)));
+            }
+        }
+        // Appended MTP/NextN block 2 (>= block_count) — must be cleanly ignored during normal generation!
+        tensors.push(("blk.2.nextn.enorm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h));
+
+        build_custom_gguf(
+            &path,
+            "deepseek2",
+            17,
+            |buf| {
+                write_kv_u32(buf, "deepseek2.block_count", 2);
+                write_kv_u32(buf, "deepseek2.context_length", 64);
+                write_kv_u32(buf, "deepseek2.embedding_length", hidden as u32);
+                write_kv_u32(buf, "deepseek2.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "deepseek2.attention.q_lora_rank", q_rank as u32);
+                write_kv_u32(buf, "deepseek2.attention.kv_lora_rank", kv_rank as u32);
+                write_kv_u32(buf, "deepseek2.attention.key_length_mla", n_k_mla as u32);
+                write_kv_u32(buf, "deepseek2.attention.value_length_mla", n_v_mla as u32);
+                write_kv_u32(buf, "deepseek2.rope.dimension_count", n_rot as u32);
+                write_kv_str(buf, "deepseek2.rope.scaling.type", "yarn");
+                write_kv_f32(buf, "deepseek2.rope.scaling.factor", 4.0);
+                write_kv_f32(buf, "deepseek2.rope.scaling.yarn_log_multiplier", 0.1);
+                write_kv_u32(buf, "deepseek2.leading_dense_block_count", 1);
+                write_kv_u32(buf, "deepseek2.expert_count", n_experts as u32);
+                write_kv_u32(buf, "deepseek2.expert_used_count", 2);
+                write_kv_u32(buf, "deepseek2.expert_gating_func", 2);
+                write_kv_f32(buf, "deepseek2.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        let stats = rt
+            .generate(
+                "hello world",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats.generated_tokens >= 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nextgen_engine_5_qwen35_gated_deltanet_and_gated_full_attn_moe_works() {
+        let path = temp_gguf_path("engine_qwen35moe");
+        let hidden = 32usize;
+        let ffn = 32usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim; // 32
+        let kv_dim = n_kv * head_dim; // 16
+        let ssm_state = 8usize;
+        let ssm_k_heads = 2usize;
+        let ssm_v_heads = 4usize;
+        let ssm_key_dim = ssm_state * ssm_k_heads; // 16
+        let ssm_val_dim = ssm_state * ssm_v_heads; // 32
+        let conv_dim = 2 * ssm_key_dim + ssm_val_dim; // 64
+        let d_conv = 4usize;
+        let n_experts = 4usize;
+        let vocab = 8usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.1),
+        )];
+        // Layer 0: Gated DeltaNet recurrent layer + MoE + sigmoid-gated shared expert
+        tensors.push(("blk.0.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.0.attn_post_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.0.attn_qkv_gate.weight".to_owned(), vec![hidden as u64, (conv_dim + ssm_val_dim) as u64], GgmlType::F32, f32_matrix(conv_dim + ssm_val_dim, hidden, 0.2)));
+        tensors.push(("blk.0.ssm_conv1d.weight".to_owned(), vec![d_conv as u64, conv_dim as u64], GgmlType::F32, f32_matrix(conv_dim, d_conv, 0.3)));
+        tensors.push(("blk.0.ssm_dt.bias".to_owned(), vec![ssm_v_heads as u64], GgmlType::F32, f32_bytes(&vec![0.1f32; ssm_v_heads])));
+        tensors.push(("blk.0.ssm_a".to_owned(), vec![ssm_v_heads as u64], GgmlType::F32, f32_bytes(&vec![-0.5f32; ssm_v_heads])));
+        tensors.push(("blk.0.ssm_beta_alpha.weight".to_owned(), vec![hidden as u64, (2 * ssm_v_heads) as u64], GgmlType::F32, f32_matrix(2 * ssm_v_heads, hidden, 0.4)));
+        tensors.push(("blk.0.ssm_norm.weight".to_owned(), vec![ssm_state as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; ssm_state])));
+        tensors.push(("blk.0.ssm_out.weight".to_owned(), vec![ssm_val_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ssm_val_dim, 0.5)));
+
+        // Layer 1: Gated Full Attention (`wq` outputs `2 * q_dim` = [Q, gate]) + QK-Norm
+        tensors.push(("blk.1.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.1.attn_post_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.1.attn_q.weight".to_owned(), vec![hidden as u64, (2 * q_dim) as u64], GgmlType::F32, f32_matrix(2 * q_dim, hidden, 0.6)));
+        tensors.push(("blk.1.attn_k.weight".to_owned(), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, 0.7)));
+        tensors.push(("blk.1.attn_v.weight".to_owned(), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, 0.8)));
+        tensors.push(("blk.1.attn_q_norm.weight".to_owned(), vec![head_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; head_dim])));
+        tensors.push(("blk.1.attn_k_norm.weight".to_owned(), vec![head_dim as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; head_dim])));
+        tensors.push(("blk.1.attn_output.weight".to_owned(), vec![q_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, q_dim, 0.9)));
+
+        // Both layers use MoE + sigmoid-gated shared expert
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.4;
+            tensors.push((format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, s)));
+            tensors.push((format!("blk.{l}.ffn_gate_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.1)));
+            tensors.push((format!("blk.{l}.ffn_up_exps.weight"), vec![hidden as u64, ffn as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn, hidden, s + 0.2)));
+            tensors.push((format!("blk.{l}.ffn_down_exps.weight"), vec![ffn as u64, hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * hidden, ffn, s + 0.3)));
+            tensors.push((format!("blk.{l}.ffn_gate_inp_shexp.weight"), vec![hidden as u64], GgmlType::F32, f32_bytes(&vec![0.05f32; hidden])));
+            tensors.push((format!("blk.{l}.ffn_gate_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.4)));
+            tensors.push((format!("blk.{l}.ffn_up_shexp.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_down_shexp.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.6)));
+        }
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h));
+
+        build_custom_gguf(
+            &path,
+            "qwen35moe",
+            15,
+            |buf| {
+                write_kv_u32(buf, "qwen35moe.block_count", 2);
+                write_kv_u32(buf, "qwen35moe.context_length", 64);
+                write_kv_u32(buf, "qwen35moe.embedding_length", hidden as u32);
+                write_kv_u32(buf, "qwen35moe.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "qwen35moe.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "qwen35moe.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "qwen35moe.full_attention_interval", 2);
+                write_kv_u32(buf, "qwen35moe.ssm.conv_kernel", d_conv as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.inner_size", ssm_val_dim as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.state_size", ssm_state as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.time_step_rank", ssm_v_heads as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.group_count", ssm_k_heads as u32);
+                write_kv_u32(buf, "qwen35moe.expert_count", n_experts as u32);
+                write_kv_u32(buf, "qwen35moe.expert_used_count", 2);
+                write_kv_f32(buf, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        assert!(rt.arch().is_recurrent_layer(0));
+        assert!(!rt.arch().is_recurrent_layer(1));
+        let stats1 = rt
+            .generate(
+                "hello cipanion",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats1.generated_tokens >= 1);
+        // Resetting cache must reproduce identical greedy tokens (verifying recurrent state reset!).
+        rt.clear_kv_cache();
+        let stats2 = rt
+            .generate(
+                "hello cipanion",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(stats1.text, stats2.text);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nextgen_engine_6_nemotron_h_mamba2_attn_and_relu_sqr_moe_works() {
+        let path = temp_gguf_path("engine_nemotron_h_moe");
+        let hidden = 32usize;
+        let latent_dim = 16usize;
+        let ffn_exp = 24usize;
+        let ffn_shexp = 24usize;
+        let n_heads = 2usize;
+        let head_dim = 16usize;
+        let d_conv = 4usize;
+        let d_inner = 32usize;
+        let d_state = 8usize;
+        let n_ssm_head = 4usize;
+        let n_group = 2usize;
+        let d_in_proj = 2 * d_inner + 2 * n_group * d_state + n_ssm_head; // 64 + 32 + 4 = 100
+        let conv_ch = d_inner + 2 * n_group * d_state; // 64
+        let n_experts = 4usize;
+        let vocab = 8usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.1),
+        )];
+        // Layer 0: Mamba-2 SSM block
+        tensors.push(("blk.0.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.0.ssm_in.weight".to_owned(), vec![hidden as u64, d_in_proj as u64], GgmlType::F32, f32_matrix(d_in_proj, hidden, 0.2)));
+        tensors.push(("blk.0.ssm_conv1d.weight".to_owned(), vec![d_conv as u64, conv_ch as u64], GgmlType::F32, f32_matrix(conv_ch, d_conv, 0.3)));
+        tensors.push(("blk.0.ssm_conv1d.bias".to_owned(), vec![conv_ch as u64], GgmlType::F32, f32_bytes(&vec![0.01f32; conv_ch])));
+        tensors.push(("blk.0.ssm_dt.bias".to_owned(), vec![n_ssm_head as u64], GgmlType::F32, f32_bytes(&vec![0.2f32; n_ssm_head])));
+        tensors.push(("blk.0.ssm_a".to_owned(), vec![1, n_ssm_head as u64], GgmlType::F32, f32_bytes(&vec![-0.4f32; n_ssm_head])));
+        tensors.push(("blk.0.ssm_d".to_owned(), vec![1, n_ssm_head as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; n_ssm_head])));
+        tensors.push(("blk.0.ssm_norm.weight".to_owned(), vec![(d_inner / n_group) as u64, n_group as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; d_inner])));
+        tensors.push(("blk.0.ssm_out.weight".to_owned(), vec![d_inner as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, d_inner, 0.4)));
+
+        // Layer 1: Pure GQA Attention block (no RoPE)
+        tensors.push(("blk.1.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.1.attn_q.weight".to_owned(), vec![hidden as u64, (n_heads * head_dim) as u64], GgmlType::F32, f32_matrix(n_heads * head_dim, hidden, 0.5)));
+        tensors.push(("blk.1.attn_k.weight".to_owned(), vec![hidden as u64, head_dim as u64], GgmlType::F32, f32_matrix(head_dim, hidden, 0.6)));
+        tensors.push(("blk.1.attn_v.weight".to_owned(), vec![hidden as u64, head_dim as u64], GgmlType::F32, f32_matrix(head_dim, hidden, 0.7)));
+        tensors.push(("blk.1.attn_output.weight".to_owned(), vec![(n_heads * head_dim) as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, n_heads * head_dim, 0.8)));
+        tensors.push(("blk.1.attn_output.bias".to_owned(), vec![hidden as u64], GgmlType::F32, f32_bytes(&vec![0.01f32; hidden])));
+
+        // Layer 2: ReLU² MoE block with latent projections + gateless ReLU² shared expert
+        tensors.push(("blk.2.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        tensors.push(("blk.2.ffn_gate_inp.weight".to_owned(), vec![hidden as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts, hidden, 0.9)));
+        tensors.push(("blk.2.exp_probs_b.bias".to_owned(), vec![n_experts as u64], GgmlType::F32, f32_bytes(&[0.1, 0.0, -0.05, 0.02])));
+        tensors.push(("blk.2.ffn_latent_down.weight".to_owned(), vec![hidden as u64, latent_dim as u64], GgmlType::F32, f32_matrix(latent_dim, hidden, 1.0)));
+        tensors.push(("blk.2.ffn_latent_up.weight".to_owned(), vec![latent_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, latent_dim, 1.1)));
+        tensors.push(("blk.2.ffn_up_exps.weight".to_owned(), vec![latent_dim as u64, ffn_exp as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * ffn_exp, latent_dim, 1.2)));
+        tensors.push(("blk.2.ffn_down_exps.weight".to_owned(), vec![ffn_exp as u64, latent_dim as u64, n_experts as u64], GgmlType::F32, f32_matrix(n_experts * latent_dim, ffn_exp, 1.3)));
+        tensors.push(("blk.2.ffn_up_shexp.weight".to_owned(), vec![hidden as u64, ffn_shexp as u64], GgmlType::F32, f32_matrix(ffn_shexp, hidden, 1.4)));
+        tensors.push(("blk.2.ffn_down_shexp.weight".to_owned(), vec![ffn_shexp as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn_shexp, 1.5)));
+
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h));
+
+        build_custom_gguf(
+            &path,
+            "nemotron_h_moe",
+            17,
+            |buf| {
+                write_kv_u32(buf, "nemotron_h_moe.block_count", 3);
+                write_kv_u32(buf, "nemotron_h_moe.context_length", 64);
+                write_kv_u32(buf, "nemotron_h_moe.embedding_length", hidden as u32);
+                write_kv_u32(buf, "nemotron_h_moe.attention.head_count", n_heads as u32);
+                write_kv_u32_array(buf, "nemotron_h_moe.attention.head_count_kv", &[0, 1, 0]);
+                write_kv_u32(buf, "nemotron_h_moe.attention.key_length", head_dim as u32);
+                write_kv_u32_array(buf, "nemotron_h_moe.feed_forward_length", &[0, 0, ffn_exp as u32]);
+                write_kv_u32(buf, "nemotron_h_moe.moe_latent_size", latent_dim as u32);
+                write_kv_u32(buf, "nemotron_h_moe.expert_count", n_experts as u32);
+                write_kv_u32(buf, "nemotron_h_moe.expert_used_count", 2);
+                write_kv_u32(buf, "nemotron_h_moe.ssm.conv_kernel", d_conv as u32);
+                write_kv_u32(buf, "nemotron_h_moe.ssm.inner_size", d_inner as u32);
+                write_kv_u32(buf, "nemotron_h_moe.ssm.state_size", d_state as u32);
+                write_kv_u32(buf, "nemotron_h_moe.ssm.time_step_rank", n_ssm_head as u32);
+                write_kv_u32(buf, "nemotron_h_moe.ssm.group_count", n_group as u32);
+                write_kv_f32(buf, "nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5);
+                write_kv_f32(buf, "nemotron_h_moe.expert_weights_scale", 2.5);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        assert!(rt.arch().is_recurrent_layer(0));
+        assert!(!rt.arch().is_recurrent_layer(1));
+        let stats1 = rt
+            .generate(
+                "hello rust",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert!(stats1.generated_tokens >= 1);
+        rt.clear_kv_cache();
+        let stats2 = rt
+            .generate(
+                "hello rust",
+                &GenerationParams {
+                    max_tokens: 4,
+                    sampling: SamplingParams::greedy(),
+                    ..GenerationParams::default()
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(stats1.text, stats2.text);
+        let _ = fs::remove_file(&path);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

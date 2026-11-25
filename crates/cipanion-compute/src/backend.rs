@@ -918,6 +918,44 @@ impl ComputeEngine {
         Ok(())
     }
 
+    /// Executes extended GQA/MLA FlashAttention supporting variable per-layer KV head counts,
+    /// distinct Key/Value head dimensions, and optional per-head learned attention sinks (`gpt-oss`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_gqa_ext(
+        &self,
+        kv_cache: &KvCache,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        sinks: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        kv_cache.compute_flash_attention_gqa_ext(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            n_kv_heads,
+            k_head_dim,
+            v_head_dim,
+            logit_softcap,
+            sliding_window,
+            attn_scale,
+            sinks,
+            self.num_threads,
+            out,
+        )?;
+        self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Returns `true` if `ty` has a native CUDA PTX kernel available on this engine.
     #[inline]
     pub fn supports_gpu_type(&self, ty: GgmlType) -> bool {

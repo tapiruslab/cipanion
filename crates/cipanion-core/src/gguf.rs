@@ -524,6 +524,39 @@ impl GgufIndex {
         self.metadata.get(key).and_then(MetadataValue::as_f32)
     }
 
+    /// Returns a `Vec<u32>` from either an inline GGUF array or a single scalar integer metadata entry.
+    pub fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.as_u32()?);
+                }
+                Some(out)
+            }
+            scalar => Some(vec![scalar.as_u32()?]),
+        }
+    }
+
+    /// Returns a `Vec<bool>` from either an inline GGUF boolean/integer array or a single scalar boolean.
+    pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let b = item.as_bool().or_else(|| item.as_u32().map(|v| v != 0))?;
+                    out.push(b);
+                }
+                Some(out)
+            }
+            scalar => Some(vec![
+                scalar
+                    .as_bool()
+                    .or_else(|| scalar.as_u32().map(|v| v != 0))?,
+            ]),
+        }
+    }
+
     #[inline]
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensor_by_name

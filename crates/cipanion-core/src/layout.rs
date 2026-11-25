@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::gguf::{GgufIndex, TensorInfo};
 
-/// High-level Transformer hyperparameters extracted from GGUF metadata.
+/// High-level Transformer & Hybrid SSM hyperparameters extracted from GGUF metadata.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelArchMeta {
     pub architecture: String,
@@ -12,37 +12,102 @@ pub struct ModelArchMeta {
     pub embedding_length: Option<u32>,
     pub head_count: Option<u32>,
     pub head_count_kv: Option<u32>,
-    /// Explicit per-head dimension (`{arch}.attention.key_length`, used when `n_heads * head_dim != embedding_length`, e.g., Gemma 2/3 & Qwen3).
+    /// Per-layer KV head count (`{arch}.attention.head_count_kv` when stored as an array, e.g. Gemma 4 / EmbeddingGemma 2 / Nemotron-H).
+    pub head_count_kv_by_layer: Vec<u32>,
+    /// Explicit per-head dimension (`{arch}.attention.key_length`, used when `n_heads * head_dim != embedding_length`, e.g., Gemma 2/3/4 & Qwen3).
     pub head_dim_override: Option<u32>,
+    /// Explicit per-head value dimension (`{arch}.attention.value_length`).
+    pub value_dim_override: Option<u32>,
+    /// Per-head key dimension on sliding-window layers (`{arch}.attention.key_length_swa` in Gemma 4 / EmbeddingGemma 2).
+    pub head_dim_swa: Option<u32>,
+    /// Per-head value dimension on sliding-window layers (`{arch}.attention.value_length_swa` in Gemma 4 / EmbeddingGemma 2).
+    pub value_dim_swa: Option<u32>,
     pub feed_forward_length: Option<u32>,
+    /// Per-layer feed-forward length array when `{arch}.feed_forward_length` is stored per block (e.g. Gemma 4 / Nemotron-H).
+    pub feed_forward_length_by_layer: Vec<u32>,
+    pub expert_feed_forward_length: Option<u32>,
+    pub expert_shared_feed_forward_length: Option<u32>,
     pub expert_count: Option<u32>,
     pub expert_used_count: Option<u32>,
+    pub expert_shared_count: Option<u32>,
+    pub expert_weights_scale: Option<f32>,
+    pub expert_weights_norm: Option<bool>,
+    pub expert_gating_func: Option<u32>,
+    pub interleave_moe_layer_step: Option<u32>,
+    pub leading_dense_block_count: Option<u32>,
+    pub moe_latent_size: Option<u32>,
     pub rope_freq_base: Option<f32>,
-    /// Local sliding-window RoPE base frequency (`{arch}.rope.local_freq_base` in Gemma 3).
+    /// Local sliding-window RoPE base frequency (`{arch}.rope.local_freq_base` or `{arch}.rope.freq_base_swa` in Gemma 3/4 & gpt-oss).
     pub rope_freq_base_local: Option<f32>,
-    /// Sliding window global-attention layer stride (`{arch}.attention.sliding_window_pattern`, default 6 for Gemma 3).
+    /// Sliding window global-attention layer stride (`{arch}.attention.sliding_window_pattern` when scalar u32, default 6 for Gemma 3).
     pub sliding_window_pattern: Option<u32>,
+    /// Per-layer sliding-window boolean pattern (`{arch}.attention.sliding_window_pattern` when bool array in Gemma 4 / EmbeddingGemma 2).
+    pub sliding_window_by_layer: Vec<bool>,
     /// Sliding window span (`{arch}.attention.sliding_window`) for local-attention layers.
     pub sliding_window: Option<u32>,
+    /// Number of trailing layers that reuse earlier layers' KV-caches (`{arch}.attention.shared_kv_layers` in Gemma 4).
+    pub shared_kv_layers: Option<u32>,
     pub rope_dimension_count: Option<u32>,
+    /// RoPE dimension count on sliding-window layers (`{arch}.rope.dimension_count_swa` in Gemma 4 / EmbeddingGemma 2).
+    pub rope_dimension_count_swa: Option<u32>,
     pub rope_freq_scale: Option<f32>,
     /// RoPE scaling strategy (`{arch}.rope.scaling.type`, e.g., `"linear"`, `"yarn"`).
     pub rope_scaling_type: Option<String>,
     /// Original training context length for YaRN (`{arch}.rope.scaling.original_context_length`).
     pub rope_orig_ctx_len: Option<u32>,
-    /// YaRN extrapolation mix factor (`{arch}.rope.scaling.ext_factor`, default 1.0 for YaRN).
+    /// YaRN extrapolation mix factor (`{arch}.rope.scaling.ext_factor` or `yarn_ext_factor`, default 1.0 for YaRN).
     pub rope_yarn_ext_factor: Option<f32>,
-    /// YaRN attention magnitude scale (`{arch}.rope.scaling.attn_factor`, default 1.0).
+    /// YaRN attention magnitude scale (`{arch}.rope.scaling.attn_factor` or `yarn_attn_factor`, default 1.0).
     pub rope_yarn_attn_factor: Option<f32>,
+    /// YaRN log multiplier (`{arch}.rope.scaling.yarn_log_multiplier` in DeepSeek-V2/V3/R1).
+    pub rope_yarn_log_mul: Option<f32>,
     /// YaRN high-frequency beta parameter (`{arch}.rope.scaling.beta_fast`, default 32.0).
     pub rope_yarn_beta_fast: Option<f32>,
     /// YaRN low-frequency beta parameter (`{arch}.rope.scaling.beta_slow`, default 1.0).
     pub rope_yarn_beta_slow: Option<f32>,
     /// Custom query attention scale override (`{arch}.attention.scale`, e.g., Gemma-2 27B).
     pub attn_scale: Option<f32>,
+    pub attn_temp_scale: Option<f32>,
+    pub attn_temp_length: Option<u32>,
     pub rms_norm_eps: Option<f32>,
+    pub layer_norm_eps: Option<f32>,
     pub attn_logit_softcapping: Option<f32>,
     pub final_logit_softcapping: Option<f32>,
+    /// Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding input width (`{arch}.embedding_length_per_layer_input`).
+    pub embedding_length_per_layer: Option<u32>,
+    /// Final projected embedding dimension (`{arch}.embedding_length_out`, e.g. 768 in EmbeddingGemma 2).
+    pub embedding_length_out: Option<u32>,
+    /// SentenceTransformers dense projection dimensions (`{arch}.dense_2_feat_out`, `{arch}.dense_3_feat_out` in EmbeddingGemma).
+    pub dense_2_feat_out: Option<u32>,
+    pub dense_3_feat_out: Option<u32>,
+    /// Explicit causal attention flag (`{arch}.attention.causal`, `false` for bidirectional embedding models).
+    pub causal_attn: Option<bool>,
+    /// Embedding pooling strategy (`{arch}.pooling_type`: `1` = Mean, `2` = CLS, `3` = Last).
+    pub pooling_type: Option<u32>,
+    /// DeepSeek MLA Query LoRA rank (`{arch}.attention.q_lora_rank`).
+    pub q_lora_rank: Option<u32>,
+    /// DeepSeek MLA KV LoRA rank (`{arch}.attention.kv_lora_rank`).
+    pub kv_lora_rank: Option<u32>,
+    /// DeepSeek MLA decompressed key head length (`{arch}.attention.key_length_mla`).
+    pub key_length_mla: Option<u32>,
+    /// DeepSeek MLA decompressed value head length (`{arch}.attention.value_length_mla`).
+    pub value_length_mla: Option<u32>,
+    /// Hybrid SSM / Gated DeltaNet conv1d kernel size (`{arch}.ssm.conv_kernel`).
+    pub ssm_conv_kernel: Option<u32>,
+    /// Hybrid SSM / Gated DeltaNet inner state width (`{arch}.ssm.inner_size`).
+    pub ssm_inner_size: Option<u32>,
+    /// Hybrid SSM / Gated DeltaNet head/group state size (`{arch}.ssm.state_size`).
+    pub ssm_state_size: Option<u32>,
+    /// Hybrid SSM / Gated DeltaNet time-step rank / V-head count (`{arch}.ssm.time_step_rank`).
+    pub ssm_time_step_rank: Option<u32>,
+    /// Hybrid SSM / Gated DeltaNet group / K-head count (`{arch}.ssm.group_count`).
+    pub ssm_group_count: Option<u32>,
+    /// Qwen 3.5 / Qwen3-Next full-attention layer interval (`{arch}.full_attention_interval`, default 4).
+    pub full_attention_interval: Option<u32>,
+    /// Explicit per-layer recurrent/SSM flag array (`{arch}.attention.recurrent_layers`).
+    pub recurrent_layers: Vec<bool>,
+    /// Number of trailing NextN / Multi-Token Prediction draft blocks (`{arch}.nextn_predict_layers`).
+    pub nextn_predict_layers: Option<u32>,
 }
 
 impl ModelArchMeta {
@@ -58,32 +123,130 @@ impl ModelArchMeta {
             .get_f32(&key("rope.scaling.factor"))
             .or_else(|| gguf.get_f32(&key("rope.scale_linear")));
 
+        let head_count_kv_by_layer = gguf
+            .get_u32_array(&key("attention.head_count_kv"))
+            .unwrap_or_default();
+        let head_count_kv = gguf
+            .get_u32(&key("attention.head_count_kv"))
+            .or_else(|| head_count_kv_by_layer.iter().copied().max().filter(|&v| v > 0))
+            .or_else(|| head_count_kv_by_layer.first().copied());
+
+        let feed_forward_length_by_layer = gguf
+            .get_u32_array(&key("feed_forward_length"))
+            .unwrap_or_default();
+        let feed_forward_length = gguf
+            .get_u32(&key("feed_forward_length"))
+            .or_else(|| feed_forward_length_by_layer.iter().copied().max());
+
+        let expert_ff_arr = gguf
+            .get_u32_array(&key("expert_feed_forward_length"))
+            .unwrap_or_default();
+        let expert_feed_forward_length = gguf
+            .get_u32(&key("expert_feed_forward_length"))
+            .or_else(|| expert_ff_arr.iter().copied().find(|&v| v > 0));
+
+        let sliding_window_pattern = gguf.get_u32(&key("attention.sliding_window_pattern"));
+        let sliding_window_by_layer = if sliding_window_pattern.is_none() {
+            gguf.get_bool_array(&key("attention.sliding_window_pattern"))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let rope_freq_base_local = gguf
+            .get_f32(&key("rope.local_freq_base"))
+            .or_else(|| gguf.get_f32(&key("rope.freq_base_swa")));
+
+        let rms_norm_eps = gguf
+            .get_f32(&key("attention.layer_norm_rms_epsilon"))
+            .or_else(|| gguf.get_f32(&key("attention.layer_norm_epsilon")));
+
         Self {
             block_count: gguf.get_u32(&key("block_count")),
             context_length: gguf.get_u32(&key("context_length")),
             embedding_length: gguf.get_u32(&key("embedding_length")),
-            head_count: gguf.get_u32(&key("attention.head_count")),
-            head_count_kv: gguf.get_u32(&key("attention.head_count_kv")),
+            head_count: gguf
+                .get_u32(&key("attention.head_count"))
+                .or_else(|| {
+                    gguf.get_u32_array(&key("attention.head_count"))
+                        .and_then(|v| v.into_iter().max())
+                }),
+            head_count_kv,
+            head_count_kv_by_layer,
             head_dim_override: gguf.get_u32(&key("attention.key_length")),
-            feed_forward_length: gguf.get_u32(&key("feed_forward_length")),
+            value_dim_override: gguf.get_u32(&key("attention.value_length")),
+            head_dim_swa: gguf.get_u32(&key("attention.key_length_swa")),
+            value_dim_swa: gguf.get_u32(&key("attention.value_length_swa")),
+            feed_forward_length,
+            feed_forward_length_by_layer,
+            expert_feed_forward_length,
+            expert_shared_feed_forward_length: gguf
+                .get_u32(&key("expert_shared_feed_forward_length")),
             expert_count: gguf.get_u32(&key("expert_count")),
-            expert_used_count: gguf.get_u32(&key("expert_used_count")),
+            expert_used_count: gguf
+                .get_u32(&key("expert_used_count"))
+                .or_else(|| {
+                    gguf.get_u32_array(&key("expert_used_count"))
+                        .and_then(|v| v.into_iter().find(|&x| x > 0))
+                }),
+            expert_shared_count: gguf.get_u32(&key("expert_shared_count")),
+            expert_weights_scale: gguf.get_f32(&key("expert_weights_scale")),
+            expert_weights_norm: gguf.get_bool(&key("expert_weights_norm")),
+            expert_gating_func: gguf.get_u32(&key("expert_gating_func")),
+            interleave_moe_layer_step: gguf.get_u32(&key("interleave_moe_layer_step")),
+            leading_dense_block_count: gguf.get_u32(&key("leading_dense_block_count")),
+            moe_latent_size: gguf.get_u32(&key("moe_latent_size")),
             rope_freq_base: gguf.get_f32(&key("rope.freq_base")),
-            rope_freq_base_local: gguf.get_f32(&key("rope.local_freq_base")),
-            sliding_window_pattern: gguf.get_u32(&key("attention.sliding_window_pattern")),
+            rope_freq_base_local,
+            sliding_window_pattern,
+            sliding_window_by_layer,
             sliding_window: gguf.get_u32(&key("attention.sliding_window")),
+            shared_kv_layers: gguf.get_u32(&key("attention.shared_kv_layers")),
             rope_dimension_count: gguf.get_u32(&key("rope.dimension_count")),
+            rope_dimension_count_swa: gguf.get_u32(&key("rope.dimension_count_swa")),
             rope_freq_scale,
             rope_scaling_type: gguf.get_str(&key("rope.scaling.type")).map(str::to_owned),
             rope_orig_ctx_len: gguf.get_u32(&key("rope.scaling.original_context_length")),
-            rope_yarn_ext_factor: gguf.get_f32(&key("rope.scaling.ext_factor")),
-            rope_yarn_attn_factor: gguf.get_f32(&key("rope.scaling.attn_factor")),
-            rope_yarn_beta_fast: gguf.get_f32(&key("rope.scaling.beta_fast")),
-            rope_yarn_beta_slow: gguf.get_f32(&key("rope.scaling.beta_slow")),
+            rope_yarn_ext_factor: gguf
+                .get_f32(&key("rope.scaling.ext_factor"))
+                .or_else(|| gguf.get_f32(&key("rope.scaling.yarn_ext_factor"))),
+            rope_yarn_attn_factor: gguf
+                .get_f32(&key("rope.scaling.attn_factor"))
+                .or_else(|| gguf.get_f32(&key("rope.scaling.yarn_attn_factor"))),
+            rope_yarn_log_mul: gguf.get_f32(&key("rope.scaling.yarn_log_multiplier")),
+            rope_yarn_beta_fast: gguf
+                .get_f32(&key("rope.scaling.beta_fast"))
+                .or_else(|| gguf.get_f32(&key("rope.scaling.yarn_beta_fast"))),
+            rope_yarn_beta_slow: gguf
+                .get_f32(&key("rope.scaling.beta_slow"))
+                .or_else(|| gguf.get_f32(&key("rope.scaling.yarn_beta_slow"))),
             attn_scale: gguf.get_f32(&key("attention.scale")),
-            rms_norm_eps: gguf.get_f32(&key("attention.layer_norm_rms_epsilon")),
-            attn_logit_softcapping: gguf.get_f32(&key("attention.logit_softcapping")),
+            attn_temp_scale: gguf.get_f32(&key("attention.temperature_scale")),
+            attn_temp_length: gguf.get_u32(&key("attention.temperature_length")),
+            rms_norm_eps,
+            layer_norm_eps: gguf.get_f32(&key("attention.layer_norm_epsilon")),
+            attn_logit_softcapping: gguf.get_f32(&key("attn_logit_softcapping")),
             final_logit_softcapping: gguf.get_f32(&key("final_logit_softcapping")),
+            embedding_length_per_layer: gguf.get_u32(&key("embedding_length_per_layer_input")),
+            embedding_length_out: gguf.get_u32(&key("embedding_length_out")),
+            dense_2_feat_out: gguf.get_u32(&key("dense_2_feat_out")),
+            dense_3_feat_out: gguf.get_u32(&key("dense_3_feat_out")),
+            causal_attn: gguf.get_bool(&key("attention.causal")),
+            pooling_type: gguf.get_u32(&key("pooling_type")),
+            q_lora_rank: gguf.get_u32(&key("attention.q_lora_rank")),
+            kv_lora_rank: gguf.get_u32(&key("attention.kv_lora_rank")),
+            key_length_mla: gguf.get_u32(&key("attention.key_length_mla")),
+            value_length_mla: gguf.get_u32(&key("attention.value_length_mla")),
+            ssm_conv_kernel: gguf.get_u32(&key("ssm.conv_kernel")),
+            ssm_inner_size: gguf.get_u32(&key("ssm.inner_size")),
+            ssm_state_size: gguf.get_u32(&key("ssm.state_size")),
+            ssm_time_step_rank: gguf.get_u32(&key("ssm.time_step_rank")),
+            ssm_group_count: gguf.get_u32(&key("ssm.group_count")),
+            full_attention_interval: gguf.get_u32(&key("full_attention_interval")),
+            recurrent_layers: gguf
+                .get_bool_array(&key("attention.recurrent_layers"))
+                .unwrap_or_default(),
+            nextn_predict_layers: gguf.get_u32(&key("nextn_predict_layers")),
             architecture: arch,
             model_name,
         }
@@ -94,11 +257,19 @@ impl ModelArchMeta {
         self.expert_count.is_some_and(|n| n > 1)
     }
 
-    /// Returns explicit `{arch}.attention.scale` when valid, or `1.0 / sqrt(head_dim)`.
+    /// Returns explicit `{arch}.attention.scale` when valid, `1.0` for Gemma 4 / EmbeddingGemma 2
+    /// (`q_norm` absorbs pre-attention scaling), or `1.0 / sqrt(head_dim)`.
     #[inline]
     pub fn effective_attn_scale(&self, head_dim: usize) -> f32 {
         match self.attn_scale {
             Some(s) if s.is_finite() && s > 0.0 => s,
+            _ if matches!(
+                self.architecture.as_str(),
+                "gemma4" | "gemma4-assistant" | "gemma-embedding2"
+            ) =>
+            {
+                1.0
+            }
             _ => 1.0 / (head_dim.max(1) as f32).sqrt(),
         }
     }
@@ -111,14 +282,64 @@ impl ModelArchMeta {
             .is_some_and(|t| t.eq_ignore_ascii_case("yarn"))
     }
 
-    /// Returns the effective attention `head_dim`, honoring explicit `{arch}.attention.key_length`
-    /// when `n_heads * head_dim != embedding_length` (Gemma 2/3, Qwen3).
+    /// Returns `true` if `layer_idx` is a local sliding-window attention layer.
+    #[inline]
+    pub fn is_swa_layer(&self, layer_idx: u32) -> bool {
+        if let Some(&b) = self.sliding_window_by_layer.get(layer_idx as usize) {
+            return b;
+        }
+        match self.architecture.as_str() {
+            "gemma3" | "gemma4" | "gemma4-assistant" | "gemma-embedding" | "gemma-embedding2" => {
+                let pattern = self.sliding_window_pattern.unwrap_or(6).max(1);
+                (layer_idx + 1) % pattern != 0
+            }
+            "gemma2" | "gpt-oss" => layer_idx % 2 == 0,
+            "llama4" => {
+                if self.sliding_window == Some(0) {
+                    false
+                } else {
+                    let pattern = self.sliding_window_pattern.unwrap_or(4).max(1);
+                    (layer_idx + 1) % pattern != 0
+                }
+            }
+            _ => self.sliding_window.is_some_and(|w| w > 0),
+        }
+    }
+
+    /// Returns the KV head count for `layer_idx`, honoring per-layer arrays (`gemma4`, `gemma-embedding2`, `nemotron_h`).
+    #[inline]
+    pub fn layer_head_count_kv(&self, layer_idx: u32) -> Option<usize> {
+        if let Some(&kv) = self.head_count_kv_by_layer.get(layer_idx as usize) {
+            return Some(kv as usize);
+        }
+        self.head_count_kv
+            .or(self.head_count)
+            .map(|v| v as usize)
+    }
+
+    /// Returns the feed-forward length for `layer_idx`, honoring per-layer arrays (`gemma4`, `nemotron_h`).
+    #[inline]
+    pub fn layer_feed_forward_length(&self, layer_idx: u32) -> Option<usize> {
+        if let Some(&ff) = self.feed_forward_length_by_layer.get(layer_idx as usize) {
+            return Some(ff as usize);
+        }
+        self.feed_forward_length.map(|v| v as usize)
+    }
+
+    /// Returns the effective attention `head_dim` (max across layers for KV-cache allocation),
+    /// honoring explicit `{arch}.attention.key_length` when `n_heads * head_dim != embedding_length`.
     #[inline]
     pub fn effective_head_dim(&self) -> Option<usize> {
         if let Some(kd) = self.head_dim_override
             && kd > 0
         {
-            return Some(kd as usize);
+            let swa = self.head_dim_swa.unwrap_or(0);
+            return Some(kd.max(swa) as usize);
+        }
+        if let Some(mla_k) = self.key_length_mla
+            && mla_k > 0
+        {
+            return Some(mla_k as usize);
         }
         let embd = self.embedding_length? as usize;
         let heads = self.head_count? as usize;
@@ -128,12 +349,106 @@ impl ModelArchMeta {
         Some(embd / heads)
     }
 
+    /// Returns the attention `head_dim` for a specific `layer_idx` (supporting dual SWA/global `key_length` in Gemma 4 / EmbeddingGemma 2).
+    #[inline]
+    pub fn layer_head_dim(&self, layer_idx: u32) -> Option<usize> {
+        if self.is_swa_layer(layer_idx)
+            && let Some(swa_kd) = self.head_dim_swa
+            && swa_kd > 0
+        {
+            return Some(swa_kd as usize);
+        }
+        if let Some(kd) = self.head_dim_override
+            && kd > 0
+        {
+            return Some(kd as usize);
+        }
+        self.effective_head_dim()
+    }
+
+    /// Returns the RoPE rotary dimension count for `layer_idx`.
+    #[inline]
+    pub fn layer_rope_dim(&self, layer_idx: u32, head_dim: usize) -> usize {
+        if self.is_swa_layer(layer_idx)
+            && let Some(d_swa) = self.rope_dimension_count_swa
+            && d_swa > 0
+        {
+            return (d_swa as usize).clamp(2, head_dim);
+        }
+        self.rope_dimension_count
+            .filter(|&d| d > 0)
+            .map(|d| (d as usize).clamp(2, head_dim))
+            .unwrap_or(head_dim)
+    }
+
+    /// Returns `true` if `layer_idx` applies RoPE (in `llama4` iRoPE, every 4th layer is a NoPE layer).
+    #[inline]
+    pub fn layer_uses_rope(&self, layer_idx: u32) -> bool {
+        if self.architecture == "llama4" && self.sliding_window != Some(0) {
+            let step = self.sliding_window_pattern.unwrap_or(4).max(1);
+            (layer_idx + 1) % step != 0
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` if `layer_idx` is a recurrent linear-attention / SSM layer (`qwen35`, `qwen3next`, `nemotron_h`, `mamba2`).
+    #[inline]
+    pub fn is_recurrent_layer(&self, layer_idx: u32) -> bool {
+        if let Some(&b) = self.recurrent_layers.get(layer_idx as usize) {
+            return b;
+        }
+        match self.architecture.as_str() {
+            "mamba" | "mamba2" => true,
+            "qwen35" | "qwen35moe" | "qwen3next" => {
+                let interval = self.full_attention_interval.unwrap_or(4).max(1);
+                (layer_idx + 1) % interval != 0
+            }
+            "nemotron_h" | "nemotron_h_moe" => {
+                self.layer_head_count_kv(layer_idx) == Some(0)
+                    && self.layer_feed_forward_length(layer_idx).unwrap_or(0) == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the source layer index whose KV-cache should be read by `layer_idx`
+    /// (supporting Gemma 4 `{arch}.attention.shared_kv_layers`).
+    #[inline]
+    pub fn kv_source_layer(&self, layer_idx: u32) -> u32 {
+        if let Some(shared) = self.shared_kv_layers
+            && shared > 0
+            && let Some(total) = self.block_count
+            && total > shared + 1
+        {
+            let kv_from_start = total - shared;
+            if layer_idx >= kv_from_start {
+                let offset = if self.is_swa_layer(layer_idx) { 2 } else { 1 };
+                return kv_from_start.saturating_sub(offset);
+            }
+        }
+        layer_idx
+    }
+
+    /// Returns `true` if `layer_idx` computes and writes its own K/V projections.
+    #[inline]
+    pub fn layer_has_own_kv(&self, layer_idx: u32) -> bool {
+        self.kv_source_layer(layer_idx) == layer_idx
+    }
+
     /// Returns `true` for architectures using GeGLU (`gelu_tanh(gate) * up`) instead of SwiGLU.
     #[inline]
     pub fn uses_geglu(&self) -> bool {
         matches!(
             self.architecture.as_str(),
-            "gemma" | "gemma2" | "gemma3" | "gemma-embedding"
+            "gemma"
+                | "gemma2"
+                | "gemma3"
+                | "gemma3n"
+                | "gemma4"
+                | "gemma4-assistant"
+                | "gemma-embedding"
+                | "gemma-embedding2"
         )
     }
 
@@ -142,41 +457,81 @@ impl ModelArchMeta {
     pub fn scales_embeddings(&self) -> bool {
         matches!(
             self.architecture.as_str(),
-            "gemma" | "gemma2" | "gemma3" | "gemma-embedding"
+            "gemma"
+                | "gemma2"
+                | "gemma3"
+                | "gemma3n"
+                | "gemma4"
+                | "gemma4-assistant"
+                | "gemma-embedding"
+                | "gemma-embedding2"
         )
     }
 
-    /// Returns the RoPE base frequency for `layer_idx`, supporting Gemma 3 alternating local/global layers.
+    /// Returns `true` for bidirectional embedding architectures (`attention.causal == false`).
+    #[inline]
+    pub fn is_bidirectional_embedding(&self) -> bool {
+        self.causal_attn == Some(false)
+            || matches!(
+                self.architecture.as_str(),
+                "gemma-embedding" | "gemma-embedding2"
+            )
+    }
+
+    /// Returns the RoPE base frequency for `layer_idx`, supporting alternating SWA/global layers.
     #[inline]
     pub fn layer_rope_freq_base(&self, layer_idx: u32) -> f32 {
         let global_base = self.rope_freq_base.unwrap_or(10_000.0);
-        if self.architecture == "gemma3" {
-            let pattern = self.sliding_window_pattern.unwrap_or(6).max(1);
-            let is_global = (layer_idx + 1) % pattern == 0;
-            if is_global {
+        if matches!(
+            self.architecture.as_str(),
+            "gemma3"
+                | "gemma4"
+                | "gemma4-assistant"
+                | "gemma-embedding"
+                | "gemma-embedding2"
+                | "gpt-oss"
+                | "llama4"
+        ) && self.is_swa_layer(layer_idx)
+        {
+            self.rope_freq_base_local.unwrap_or(if matches!(
+                self.architecture.as_str(),
+                "gpt-oss" | "llama4"
+            ) {
                 global_base
             } else {
-                self.rope_freq_base_local.unwrap_or(10_000.0)
-            }
+                10_000.0
+            })
         } else {
             global_base
         }
     }
 
     /// Returns the causal attention sliding window for `layer_idx` (`None` = full global attention).
-    ///
-    /// - `gemma3`: every `sliding_window_pattern`-th layer (1-based, default 6: layers 5, 11, 17, …)
-    ///   uses full global attention; all other layers attend within `sliding_window`.
-    /// - `gemma2`: alternating local (even) / global (odd) layers.
     #[inline]
     pub fn layer_sliding_window(&self, layer_idx: u32) -> Option<usize> {
+        if self.architecture == "llama4" {
+            if self.sliding_window == Some(0) {
+                return None;
+            }
+            let sw = self.sliding_window.unwrap_or(8192) as usize;
+            return if self.is_swa_layer(layer_idx) {
+                Some(sw)
+            } else {
+                None
+            };
+        }
         let sw = self.sliding_window.filter(|&w| w > 0)? as usize;
-        if self.architecture == "gemma3" {
-            let pattern = self.sliding_window_pattern.unwrap_or(6).max(1);
-            let is_global = (layer_idx + 1) % pattern == 0;
-            if is_global { None } else { Some(sw) }
-        } else if self.architecture == "gemma2" {
-            if layer_idx % 2 == 0 {
+        if matches!(
+            self.architecture.as_str(),
+            "gemma3"
+                | "gemma4"
+                | "gemma4-assistant"
+                | "gemma-embedding"
+                | "gemma-embedding2"
+                | "gemma2"
+                | "gpt-oss"
+        ) {
+            if self.is_swa_layer(layer_idx) {
                 Some(sw)
             } else {
                 None
@@ -187,7 +542,7 @@ impl ModelArchMeta {
     }
 }
 
-/// Semantic role of a tensor within a Transformer block (`blk.{i}.*`).
+/// Semantic role of a tensor within a Transformer or Hybrid SSM block (`blk.{i}.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerTensorRole {
     AttnNorm,
@@ -195,25 +550,88 @@ pub enum LayerTensorRole {
     AttnK,
     AttnV,
     AttnQkv,
-    /// Per-head or full-projection Query RMSNorm (`attn_q_norm` in Qwen3 / Gemma-3 / Cohere).
+    /// Fused Q+K+V+Gate projection (`attn_qkv_gate` in Qwen 3.5 Gated DeltaNet).
+    AttnQkvGate,
+    /// Separate linear-attention gate projection (`attn_gate` in Qwen 3.5 / Qwen3-Next).
+    AttnGate,
+    /// Per-head or full-projection Query RMSNorm (`attn_q_norm` in Qwen3 / Gemma-3/4 / Cohere).
     AttnQNorm,
-    /// Per-head or full-projection Key RMSNorm (`attn_k_norm` in Qwen3 / Gemma-3 / Cohere).
+    /// Per-head or full-projection Key RMSNorm (`attn_k_norm` in Qwen3 / Gemma-3/4 / Cohere).
     AttnKNorm,
+    /// Learned attention sink logits per head (`attn_sinks` in OpenAI `gpt-oss`).
+    AttnSinks,
+    /// DeepSeek MLA Query LoRA down-projection (`attn_q_a`).
+    AttnQA,
+    /// DeepSeek MLA Query LoRA RMSNorm (`attn_q_a_norm`).
+    AttnQANorm,
+    /// DeepSeek MLA Query LoRA up-projection (`attn_q_b`).
+    AttnQB,
+    /// DeepSeek MLA compressed KV + K_pe projection (`attn_kv_a_mqa`).
+    AttnKvAMqa,
+    /// DeepSeek MLA compressed KV RMSNorm (`attn_kv_a_norm`).
+    AttnKvANorm,
+    /// DeepSeek MLA unsplit KV up-projection (`attn_kv_b`).
+    AttnKvB,
+    /// DeepSeek MLA absorbed Key up-projection (`attn_k_b`).
+    AttnKB,
+    /// DeepSeek MLA Value up-projection (`attn_v_b`).
+    AttnVB,
     AttnOutput,
-    /// Optional Post-Attention RMSNorm (`attn_post_norm` in Gemma-2).
+    /// Optional Post-Attention RMSNorm (`attn_post_norm` / `post_attention_norm`).
     AttnPostNorm,
     FfnNorm,
-    /// Optional Post-FFN RMSNorm (`ffn_post_norm` / `post_ffw_norm` in Gemma-2).
+    /// Gemma 4 MoE pre-expert RMSNorm (`pre_ffw_norm_2`).
+    FfnPreNorm2,
+    /// Optional Post-FFN RMSNorm (`ffn_post_norm` / `post_ffw_norm`).
     FfnPostNorm,
+    /// Gemma 4 MoE shared-MLP post-norm (`post_ffw_norm_1`).
+    FfnPostNorm1,
+    /// Gemma 4 MoE expert-branch post-norm (`post_ffw_norm_2`).
+    FfnPostNorm2,
     FfnGate,
     FfnUp,
     FfnDown,
-    /// MoE router gating projection (`ffn_gate_inp`).
+    /// MoE router gating projection (`ffn_gate_inp`, plus `.scale` in Gemma 4).
     FfnGateInp,
+    /// DeepSeek V3 / Nemotron-H expert selection probability bias (`exp_probs_b`).
+    FfnExpProbsB,
+    /// Qwen 3.5 MoE / Qwen3-Next shared-expert scalar gate (`ffn_gate_inp_shexp`).
+    FfnGateInpShexp,
+    /// Nemotron-H MoE latent down/up projections (`ffn_latent_down`, `ffn_latent_up`).
+    FfnLatentDown,
+    FfnLatentUp,
     /// Stacked or indexed MoE expert weights (`ffn_*_exps` or `ffn_*.{expert}`).
     FfnExpert,
     /// Shared MoE expert weights (`ffn_*_shexp`).
     FfnSharedExpert,
+    /// Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding input gate (`inp_gate`).
+    PerLayerInpGate,
+    /// Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding output projection (`proj`).
+    PerLayerProj,
+    /// Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding post-norm (`post_norm`).
+    PerLayerPostNorm,
+    /// Gemma 4 / EmbeddingGemma 2 per-block residual output scalar (`layer_output_scale`).
+    LayerOutScale,
+    /// Mamba-2 / Qwen3-Next SSM input projection (`ssm_in`).
+    SsmIn,
+    /// Mamba-2 / Qwen 3.5 causal 1D depthwise convolution (`ssm_conv1d`).
+    SsmConv1d,
+    /// Mamba-2 / Qwen 3.5 time-step bias (`ssm_dt`).
+    SsmDt,
+    /// Mamba-2 / Qwen 3.5 state decay parameter (`ssm_a`).
+    SsmA,
+    /// Mamba-2 skip multiplier (`ssm_d`).
+    SsmD,
+    /// Qwen 3.5 / Qwen3-Next concatenated beta+alpha projection (`ssm_ba` / `ssm_beta_alpha`).
+    SsmBetaAlpha,
+    /// Qwen 3.5 DeltaNet beta projection (`ssm_beta`).
+    SsmBeta,
+    /// Qwen 3.5 DeltaNet alpha projection (`ssm_alpha`).
+    SsmAlpha,
+    /// Mamba-2 / Qwen 3.5 gated output RMSNorm (`ssm_norm`).
+    SsmNorm,
+    /// Mamba-2 / Qwen 3.5 output projection (`ssm_out`).
+    SsmOut,
     Other,
 }
 
@@ -222,6 +640,7 @@ impl LayerTensorRole {
         let stem = suffix
             .strip_suffix(".weight")
             .or_else(|| suffix.strip_suffix(".bias"))
+            .or_else(|| suffix.strip_suffix(".scale"))
             .unwrap_or(suffix);
 
         match stem {
@@ -230,16 +649,48 @@ impl LayerTensorRole {
             "attn_k" => Self::AttnK,
             "attn_v" => Self::AttnV,
             "attn_qkv" => Self::AttnQkv,
+            "attn_qkv_gate" => Self::AttnQkvGate,
+            "attn_gate" => Self::AttnGate,
             "attn_q_norm" => Self::AttnQNorm,
             "attn_k_norm" => Self::AttnKNorm,
+            "attn_sinks" => Self::AttnSinks,
+            "attn_q_a" => Self::AttnQA,
+            "attn_q_a_norm" => Self::AttnQANorm,
+            "attn_q_b" => Self::AttnQB,
+            "attn_kv_a_mqa" => Self::AttnKvAMqa,
+            "attn_kv_a_norm" => Self::AttnKvANorm,
+            "attn_kv_b" => Self::AttnKvB,
+            "attn_k_b" => Self::AttnKB,
+            "attn_v_b" => Self::AttnVB,
             "attn_output" => Self::AttnOutput,
             "attn_post_norm" | "post_attention_norm" => Self::AttnPostNorm,
             "ffn_norm" => Self::FfnNorm,
+            "pre_ffw_norm_2" => Self::FfnPreNorm2,
             "ffn_post_norm" | "post_ffw_norm" => Self::FfnPostNorm,
+            "post_ffw_norm_1" => Self::FfnPostNorm1,
+            "post_ffw_norm_2" => Self::FfnPostNorm2,
             "ffn_gate" => Self::FfnGate,
             "ffn_up" => Self::FfnUp,
             "ffn_down" => Self::FfnDown,
             "ffn_gate_inp" => Self::FfnGateInp,
+            "exp_probs_b" => Self::FfnExpProbsB,
+            "ffn_gate_inp_shexp" => Self::FfnGateInpShexp,
+            "ffn_latent_down" => Self::FfnLatentDown,
+            "ffn_latent_up" => Self::FfnLatentUp,
+            "inp_gate" => Self::PerLayerInpGate,
+            "proj" => Self::PerLayerProj,
+            "post_norm" => Self::PerLayerPostNorm,
+            "layer_output_scale" => Self::LayerOutScale,
+            "ssm_in" => Self::SsmIn,
+            "ssm_conv1d" => Self::SsmConv1d,
+            "ssm_dt" => Self::SsmDt,
+            "ssm_a" => Self::SsmA,
+            "ssm_d" => Self::SsmD,
+            "ssm_ba" | "ssm_beta_alpha" => Self::SsmBetaAlpha,
+            "ssm_beta" => Self::SsmBeta,
+            "ssm_alpha" => Self::SsmAlpha,
+            "ssm_norm" => Self::SsmNorm,
+            "ssm_out" => Self::SsmOut,
             s if s.contains("_shexp") => Self::FfnSharedExpert,
             s if s.contains("_exps") || is_indexed_expert_stem(s) => Self::FfnExpert,
             _ => Self::Other,
