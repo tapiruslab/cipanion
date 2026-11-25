@@ -60,7 +60,9 @@ impl RopeStyle {
     pub fn for_architecture(arch: &str) -> Self {
         match arch {
             "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "gemma" | "gemma2" | "gemma3"
-            | "phi3" | "gptneox" | "starcoder2" | "deepseek2" | "olmo2" => Self::NeoX,
+            | "gemma-embedding" | "phi3" | "gptneox" | "starcoder2" | "deepseek2" | "olmo2" => {
+                Self::NeoX
+            }
             _ => Self::Interleaved,
         }
     }

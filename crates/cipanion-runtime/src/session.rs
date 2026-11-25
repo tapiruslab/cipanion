@@ -1558,11 +1558,25 @@ impl CipanionRuntime {
     /// any loaded GGUF model).
     pub fn embed(&mut self, text: &str) -> Result<(Vec<f32>, usize)> {
         let mut tokens = self.tokenizer.encode(text, None);
+        let add_eos = self.index.get_bool("tokenizer.ggml.add_eos_token") == Some(true);
+        let eos_opt = self.tokenizer.eos_token_id();
+        let needs_eos = add_eos && eos_opt.is_some_and(|eos| tokens.last().copied() != Some(eos));
+        let limit = if needs_eos {
+            self.max_seq_len.saturating_sub(1).max(1)
+        } else {
+            self.max_seq_len
+        };
+        if tokens.len() > limit {
+            tokens.truncate(limit);
+        }
+        if needs_eos
+            && tokens.len() < self.max_seq_len
+            && let Some(eos) = eos_opt
+        {
+            tokens.push(eos);
+        }
         if tokens.is_empty() {
             tokens.push(self.tokenizer.bos_token_id().unwrap_or(0));
-        }
-        if tokens.len() > self.max_seq_len {
-            tokens.truncate(self.max_seq_len);
         }
         let prompt_len = tokens.len();
         self.clear_kv_cache();
@@ -2280,6 +2294,7 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             | "qwen35"
             | "qwen3next"
             | "nemotron_h"
+            | "gemma-embedding2"
     ) {
         return Err(RuntimeError::UnsupportedModel(format!(
             "architecture `{arch_raw}` is not supported yet; Cipanion supports Llama/Mistral/SmolLM, Qwen2/2.5/3/MoE, Gemma 1/2/3, DeepSeek-R1-Qwen, Phi-3, StarCoder2, and OLMo2 GGUFs"

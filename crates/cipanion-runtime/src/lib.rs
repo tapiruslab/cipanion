@@ -1969,6 +1969,25 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[test]
+    fn curated_catalog_contains_high_performance_qwen3_embedding_tiers() {
+        let mut ids = std::collections::HashSet::new();
+        for item in CURATED_MODELS {
+            assert!(ids.insert(item.id), "duplicate catalog id {}", item.id);
+            assert!(item.size_bytes > 0);
+            assert!(item.url.starts_with("https://huggingface.co/"));
+        }
+        let emb_ids: Vec<&str> = CURATED_MODELS
+            .iter()
+            .filter(|m| m.category == "embedding")
+            .map(|m| m.id)
+            .collect();
+        assert!(emb_ids.contains(&"embeddinggemma-300m"));
+        assert!(emb_ids.contains(&"qwen3-embedding-0.6b"));
+        assert!(emb_ids.contains(&"qwen3-embedding-4b"));
+        assert!(emb_ids.contains(&"qwen3-embedding-8b"));
+    }
+
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(raw_request.as_bytes()).unwrap();

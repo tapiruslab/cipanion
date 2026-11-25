@@ -561,6 +561,8 @@ mod tests {
         apply_rope_scaled_inplace(&mut linear_rot, 2, 4, 4, 25, 10_000.0, 4.0, RopeStyle::NeoX)
             .unwrap();
         assert_ne!(yarn_rot, linear_rot);
+        assert_eq!(RopeStyle::for_architecture("gemma-embedding"), RopeStyle::NeoX);
+        assert_eq!(RopeStyle::for_architecture("qwen3"), RopeStyle::NeoX);
     }
 
     #[test]
