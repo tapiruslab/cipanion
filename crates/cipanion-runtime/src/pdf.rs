@@ -1105,8 +1105,14 @@ where
         }
     }
 
-    // Fallback: uncompressed inline `BT ... ET` outside stream objects.
-    if out.trim().is_empty() {
+    // Fallback: uncompressed inline `BT ... ET` only for headerless/streamless legacy PDFs.
+    // Never scan raw `bytes` across `stream ... endstream` payloads (raster `/Image` streams
+    // often contain accidental `BT`/`ET` byte sequences that turn into WinAnsi mojibake).
+    if out.trim().is_empty()
+        && streams.is_empty()
+        && !has_images
+        && !contains_bytes(bytes, b"stream")
+    {
         let inline = extract_text_from_content_stream(bytes, &cmap);
         if !inline.trim().is_empty() && is_readable_grounding_text(&inline) {
             out = inline;
@@ -1256,5 +1262,16 @@ mod tests {
             msg.contains("scanned image") && msg.contains("OCR"),
             "expected scanned OCR guidance, got: {msg}"
         );
+    }
+
+    #[test]
+    fn image_stream_with_accidental_bt_et_bytes_is_rejected() {
+        // Simulate compressed `/Subtype /Image` bytes that happen to contain accidental `BT ... ET`
+        // markers around binary WinAnsi bytes: must NOT leak into extracted grounding text.
+        let fake_image_pdf = b"%PDF-1.4\n1 0 obj\n<< /Subtype /Image /Width 2481 /Height 3509 /Filter /FlateDecode >>\nstream\n\
+            BT (\xa2i\xc9\xe3\xc0\x94\xc2ft1\xab\xd3y/\xf8\xb1\x82\xe6o^C\xec)\xa81\x8b\xd1x1b\x95\xc2j) Tj ET\n\
+            endstream\nendobj\n%%EOF";
+        let err = extract_pdf_text(fake_image_pdf).expect_err("accidental BT/ET inside image stream must fail");
+        assert!(err.to_string().contains("scanned image"));
     }
 }

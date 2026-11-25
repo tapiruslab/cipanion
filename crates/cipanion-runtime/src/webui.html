@@ -1844,10 +1844,13 @@ body.is-desktop .main{height:100%;min-height:0}
     const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
     let match;
     while ((match = streamRe.exec(latin)) !== null) {
+      const headerCtx = latin.slice(Math.max(0, match.index - 320), match.index);
+      if (/\/Subtype\s*\/Image\b|\/DCTDecode\b|\/JPXDecode\b|\/JBIG2Decode\b|\/CCITTFaxDecode\b/i.test(headerCtx)) {
+        continue;
+      }
       const startOff = match.index + match[0].indexOf("\n") + 1;
       const bodyLen = match[1].length;
       const rawSlice = bytes.subarray(startOff, startOff + bodyLen);
-      const headerCtx = latin.slice(Math.max(0, match.index - 220), match.index);
       let decodedStr = match[1];
       if (/\/FlateDecode\b/.test(headerCtx)) {
         const inflated = await inflateDeflateBytes(rawSlice);
@@ -1857,7 +1860,7 @@ body.is-desktop .main{height:100%;min-height:0}
       if (txt) chunks.push(txt);
       if (chunks.join("\n").length > MAX_DOC_CHARS * 2) break;
     }
-    if (!chunks.length) {
+    if (!chunks.length && !/\/Subtype\s*\/Image\b/i.test(latin)) {
       const direct = extractPdfTextOperators(latin);
       if (direct) chunks.push(direct);
     }

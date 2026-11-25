@@ -1129,19 +1129,38 @@ pub fn is_readable_grounding_text(text: &str) -> bool {
     let mut readable = 0usize;
     let mut mojibake = 0usize;
     let mut noise_sym = 0usize;
+    let mut lat1_sym_noise = 0usize;
+    let mut lat1_ext = 0usize;
     for ch in text.chars().take(8000) {
         if ch.is_whitespace() {
             continue;
         }
         total += 1;
+        let code = ch as u32;
         if matches!(
             ch,
             '%' | '$' | '#' | '@' | '\\' | '^' | '|' | '~' | '[' | ']' | '<' | '>' | '&' | '*' | '+' | '='
         ) {
             noise_sym += 1;
         }
+        if matches!(
+            ch,
+            '†' | '‡' | 'ˆ' | '‰' | '‹' | '›' | '™' | '˜' | '‚' | '„' | 'Š' | 'š' | 'Ž' | 'ž'
+                | 'Œ' | 'œ' | 'Ÿ' | 'ƒ'
+        ) || (0x00A1..=0x00BF).contains(&code)
+        {
+            lat1_sym_noise += 1;
+        }
+        if (0x0080..=0x024F).contains(&code)
+            || matches!(
+                ch,
+                '†' | '‡' | 'ˆ' | '‰' | '‹' | '›' | '™' | '˜' | '‚' | '„' | '€'
+            )
+        {
+            lat1_ext += 1;
+        }
         if matches!(ch, 'Ã' | 'Â' | 'ƒ' | '\u{FFFD}')
-            || ((ch as u32) >= 0x80 && (ch as u32) <= 0x9f)
+            || (0x80..=0x9f).contains(&code)
         {
             mojibake += 1;
         } else if ch.is_alphanumeric()
@@ -1163,24 +1182,36 @@ pub fn is_readable_grounding_text(text: &str) -> bool {
     if readable_ratio < 0.72 || mojibake_ratio > 0.08 {
         return false;
     }
+    // Reject compressed/binary stream bytes decoded as WinAnsi/Latin-1 (dense Latin-1 symbols
+    // such as `¡..¿` or Windows-1252 high punctuation `† ‡ ‰ Š š œ`).
+    if total >= 30 && lat1_sym_noise * 100 >= total * 8 {
+        return false;
+    }
 
-    // Reject legacy non-Unicode PDF font-encoding glyph soup (e.g. `b3%!&B3V%K4F %%-O/$%%`):
-    // printable ASCII characters that fail real-language symbol density and word-structure checks.
+    // Reject legacy non-Unicode PDF font-encoding glyph soup (e.g. `b3%!&B3V%K4F %%-O/$%%`) and
+    // binary-as-Latin1 accented gibberish: fail real-language word-structure checks.
     let sym_ratio = noise_sym as f32 / total as f32;
-    if total >= 40 && sym_ratio > 0.14 {
+    let high_lat1 = total >= 40 && lat1_ext * 100 >= total * 18;
+    if (total >= 40 && sym_ratio > 0.14) || high_lat1 {
         let tokens: Vec<&str> = text.split_whitespace().take(400).collect();
         if tokens.len() >= 10 {
             let real_words = tokens
                 .iter()
                 .filter(|tok| {
                     let clean = tok.trim_matches(|c: char| c.is_ascii_punctuation());
-                    clean.chars().count() >= 3 && clean.chars().all(char::is_alphabetic)
+                    clean.chars().count() >= 3
+                        && clean.chars().all(|c| {
+                            c.is_ascii_alphabetic()
+                                || (c.is_alphabetic() && (c as u32) >= 0x0250)
+                        })
                 })
                 .count();
             let word_ratio = real_words as f32 / tokens.len() as f32;
             if word_ratio < 0.30 {
                 return false;
             }
+        } else if high_lat1 {
+            return false;
         }
     }
     true
@@ -2545,5 +2576,16 @@ Menurut Dr. Zulkifli Al-Bakri, landak termasuk dalam haiwan yang halal untuk dim
                 "chunk started mid-sentence instead of a full sentence: `{t}`"
             );
         }
+    }
+
+    #[test]
+    fn rejects_winansi_binary_mojibake_from_raw_pdf_streams() {
+        let mojibake = "¢iÉ£À”Âft1«Óy/ö±·æo^C¬)¨1‹Ñx1b•Âj%$LF#³~² *žá;²<”£¡,gx8À IÚ“b<9ÙWP ‚¬«¨@Ã€êTTÃ$£ #½ôlš<[U]ƒAO";
+        assert!(
+            !is_readable_grounding_text(mojibake),
+            "WinAnsi binary noise must be rejected by is_readable_grounding_text"
+        );
+        let valid_malay = "Pelan Strategik Pengajian Tinggi USIM 2026-2030 menumpukan kepada lima teras utama termasuk pembangunan akademik dan penyelidikan berimpak tinggi.";
+        assert!(is_readable_grounding_text(valid_malay));
     }
 }
