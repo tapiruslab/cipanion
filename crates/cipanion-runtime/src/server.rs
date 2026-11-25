@@ -4674,11 +4674,12 @@ fn verify_and_prune_rag_hits(
             .iter()
             .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| hay.contains(t.as_str())));
 
-    if check_terms.len() >= 2
-        && best_sem < 0.48
-        && ((raw_missing_long && raw_best_cov < 0.55)
-            || (has_unmatched_long_subject && best_lex < 18.0 && best_cov <= 0.67)
-            || (!has_unmatched_long_subject && best_lex < 6.0 && best_cov < 0.50))
+    if best_sem < 0.48
+        && ((check_terms.len() == 1 && best_lex <= 0.0 && best_cov <= 0.0)
+            || (check_terms.len() >= 2
+                && ((raw_missing_long && raw_best_cov < 0.55)
+                    || (has_unmatched_long_subject && best_lex < 18.0 && best_cov <= 0.67)
+                    || (!has_unmatched_long_subject && best_lex < 6.0 && best_cov < 0.50))))
     {
         hits.clear();
         return false;
@@ -4782,11 +4783,15 @@ fn handle_studio_rag_query(
                 .collect();
             let has_question_mark = query.contains('?');
 
-            // Stage 1 Fast Corpus Gate (0 ms): if a 1-word non-question utterance (e.g. "malas",
-            // "penat", "ok", "faham", "baik", "entah") has ZERO BM25 lexical overlap with any
-            // document in the project, it is casual chitchat/reaction — skip RAG and skip the
-            // LLM rewriter immediately so the conversation responds in < 1s with 100% KV-cache!
-            if q_terms.len() <= 1 && !has_question_mark && best_lex <= 0.0 {
+            // Stage 1 Fast Corpus Gate (0 ms): if a short 1-2 word non-question utterance with
+            // only short terms (e.g. "malas", "penat", "ok", "awak la", "ya ka") has ZERO BM25
+            // lexical overlap with any document in the project, it is casual chitchat/reaction —
+            // skip RAG and skip the LLM rewriter immediately with 100% KV-cache preservation.
+            if !has_question_mark
+                && best_lex <= 0.0
+                && (q_terms.len() <= 1
+                    || (q_terms.len() == 2 && q_terms.iter().all(|t| t.chars().count() <= 5)))
+            {
                 let body = format!(
                     r#"{{"available":true,"project_id":{},"rewritten_query":null,"skipped_chitchat":true,"out_of_scope":false,"rewrite_ms":0,"count":0,"hits":[]}}"#,
                     json_string(project_id),
@@ -4913,9 +4918,30 @@ fn handle_studio_rag_query(
                     && verify_and_prune_rag_hits(query, None, &mut raw_hits_backup)
                 {
                     hits = raw_hits_backup;
+                } else if rewritten_query.is_none()
+                    && best_lex <= 0.0
+                    && !has_question_mark
+                    && q_terms.len() <= 2
+                    && q_terms.iter().all(|t| t.chars().count() <= 5)
+                {
+                    // Short 1-2 word non-question banter (e.g. "awak la", "ya ka", "ok je") with
+                    // zero corpus overlap should stay casual chat rather than triggering an
+                    // `out_of_scope` RAG error banner.
+                    skipped_chitchat = true;
                 } else {
                     out_of_scope = true;
                 }
+            }
+
+            if !skipped_chitchat
+                && hits.is_empty()
+                && best_lex <= 0.0
+                && !has_question_mark
+                && q_terms.len() <= 2
+                && q_terms.iter().all(|t| t.chars().count() <= 5)
+            {
+                skipped_chitchat = true;
+                out_of_scope = false;
             }
 
             let rw_json = match rewritten_query.as_deref() {

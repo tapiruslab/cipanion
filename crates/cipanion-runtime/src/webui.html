@@ -1993,10 +1993,10 @@ body.is-desktop .main{height:100%;min-height:0}
 
     const depthMode = state.params.answer_depth || "standard";
     const depthHint = depthMode === "brief"
-      ? "Response length: Keep your answer brief and concise (around 2-4 clear sentences or tight bullet points)."
+      ? "Response length: Keep your answer brief and concise (around 2-4 clear sentences or tight bullet points). Always connect naturally to earlier messages in the conversation."
       : depthMode === "detailed"
-        ? "Response length: Provide a thorough, detailed, comprehensive explanation with clear step-by-step points, full reasoning, and practical examples."
-        : "Response length: Give clear, complete, well-explained answers with helpful steps and context without cutting answers prematurely short.";
+        ? "Response length: Provide a thorough, detailed, comprehensive explanation with clear step-by-step points, full reasoning, and practical examples. Connect naturally to earlier messages on follow-ups."
+        : "Response length: Match the user's conversational tone—answer casual banter or short follow-ups directly in context of earlier messages, and give clear, complete explanations for substantive questions without padding.";
     sysText = sysText ? `${sysText}\n\n${depthHint}` : depthHint;
 
     function isErrorAssistantMessage(m) {
@@ -2068,6 +2068,9 @@ body.is-desktop .main{height:100%;min-height:0}
     let newChunkKeys = [];
     let newMemIds = [];
     let ragSavedNote = "";
+    let ragSkippedChitchat = false;
+    let hasFreshRagHits = false;
+    const hasStrictProjectScope = Boolean(proj && proj.system_prompt && proj.system_prompt.trim());
     if (proj && state.ragEnabled && text && shouldRunRagQuery(text)) {
       try {
         // Dynamically scale RAG excerpt budget when KV-cache is filling up, while keeping enough
@@ -2077,12 +2080,15 @@ body.is-desktop .main{height:100%;min-height:0}
         const kvRemain = Math.max(200, kvMax - kvCur);
         const dynamicMaxRagChars = kvRemain < 900 ? 950 : (kvRemain < 1600 ? 1850 : 2850);
 
-        // Provide last 2 turns of concise conversation context so the KV-preserving LLM Query
-        // Rewriter can resolve slang, dialects, shortforms, and follow-up pronouns intelligently.
-        const recentTurns = priorMsgs.slice(-5, -1).map(m => {
+        // Provide last 3 turns of clean conversation context so the KV-preserving Query
+        // Contextualizer resolves pronouns & follow-ups cleanly (like frontier chat apps).
+        const recentTurns = priorMsgs.slice(-7, -1).map(m => {
           const role = m.role === "user" ? "User" : "Assistant";
-          const plain = (m.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-          return `${role}: ${plain.slice(0, 140)}`;
+          const plain = (m.content || "")
+            .replace(/<think>[\s\S]*?<\/think>/g, "")
+            .replace(/<(?:grounding_context|grounding_reminder|user_memory)[^>]*>[\s\S]*?<\/(?:grounding_context|grounding_reminder|user_memory)>/g, "")
+            .trim();
+          return `${role}: ${plain.slice(0, 260)}`;
         }).filter(Boolean).join("\n");
         const ragRes = await fetch("/api/studio/rag/query", {
           method: "POST",
@@ -2100,15 +2106,16 @@ body.is-desktop .main{height:100%;min-height:0}
           const rwQuery = typeof ragData.rewritten_query === "string" && ragData.rewritten_query.trim()
             ? ragData.rewritten_query.trim()
             : "";
-          if (ragData.out_of_scope && (!Array.isArray(ragData.hits) || !ragData.hits.length)) {
-            turnContextBlocks.push(
-              `[Project "${proj.name}" search: 0 matching passages found in uploaded files. Follow the system instructions and do not cite document numbers.]`
-            );
-            ragSavedNote = ragData.skipped_chitchat
-              ? `Skipped RAG (${ragData.rewrite_ms || 0} ms) — outside "${proj.name}" scope`
-              : `Off-topic (${ragData.rewrite_ms || 0} ms) — skipped "${proj.name}" excerpts`;
-          } else if (ragData.skipped_chitchat) {
+          if (ragData.skipped_chitchat) {
+            ragSkippedChitchat = true;
             ragSavedNote = `Casual chat detected — skipped RAG grounding`;
+          } else if (ragData.out_of_scope && (!Array.isArray(ragData.hits) || !ragData.hits.length)) {
+            if (hasStrictProjectScope) {
+              turnContextBlocks.push(
+                `<project_scope_note project="${proj.name}">0 matching passages found in uploaded files. Answer strictly according to your Project Workspace instructions and do not invent document citations.</project_scope_note>`
+              );
+            }
+            ragSavedNote = `Off-topic (${ragData.rewrite_ms || 0} ms) — skipped "${proj.name}" excerpts`;
           } else if (Array.isArray(ragData.hits) && ragData.hits.length) {
             const MAX_RAG_CHARS = dynamicMaxRagChars;
             const keptHits = [];
@@ -2149,20 +2156,22 @@ body.is-desktop .main{height:100%;min-height:0}
               assistantMsg.citations = keptHits;
             }
             if (freshHits.length) {
+              hasFreshRagHits = true;
               const ctxLines = freshHits.map((h, i) => {
                 const sec = h.section_title ? ` — ${h.section_title}` : "";
                 return `[${i + 1}] Source: ${h.rel_path || h.filename}${sec}\n${h.content}`;
               }).join("\n\n");
               turnContextBlocks.push(
-                `[GROUNDING SOURCES from project "${proj.name}" — CRITICAL RULE: When any excerpt below covers the user's question, you MUST base your answer and final conclusion STRICTLY on the facts and verdict stated in these excerpts and cite [1], [2]. NEVER contradict or override the retrieved excerpts with your own prior knowledge. Only ignore the excerpts and skip citations if none of them relate to the user's topic.]\n\n` +
-                ctxLines
+                `<grounding_context project="${proj.name}" rule="Base your answer and verdict strictly on matching excerpts below and cite [1], [2]. Do not contradict retrieved excerpts; ignore them only if unrelated.">\n` +
+                ctxLines +
+                `\n</grounding_context>`
               );
               ragSavedNote = rwQuery
                 ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
                 : `Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
             } else if (keptHits.length) {
               turnContextBlocks.push(
-                `[GROUNDING REMINDER — Answer this follow-up strictly based on the previously retrieved excerpts from project "${proj.name}" above. Never contradict the stated conclusion in those excerpts.]`
+                `<grounding_reminder project="${proj.name}">Answer this follow-up based on the earlier retrieved excerpts from "${proj.name}" above.</grounding_reminder>`
               );
               ragSavedNote = rwQuery
                 ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
@@ -2195,42 +2204,53 @@ body.is-desktop .main{height:100%;min-height:0}
         const learned = await learnUserPatternsFromMessage(text, currentAtts);
         if (learned) memorySavedNote = learned;
       }
-      try {
-        const rec = await fetch("/api/studio/memory/recall", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: text, limit: 3 })
-        });
-        const recalled = [];
-        const seenIds = new Set();
-        if (rec.ok) {
-          const rd = await rec.json();
-          if (Array.isArray(rd.results)) {
-            for (const r of rd.results) {
-              if (alreadySentMemIds.has(r.id)) continue;
-              recalled.push(r.content);
-              seenIds.add(r.id);
-              newMemIds.push(r.id);
+      const skipMemoryNoiseForBanter =
+        ragSkippedChitchat ||
+        (!hasFreshRagHits && !text.includes("?") && text.trim().split(/\s+/).length <= 2);
+      if (!skipMemoryNoiseForBanter) {
+        try {
+          const rec = await fetch("/api/studio/memory/recall", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: text, limit: 3 })
+          });
+          const qWords = text.toLowerCase().split(/\W+/).filter(w => w.length >= 4);
+          const recalled = [];
+          const seenIds = new Set();
+          if (rec.ok) {
+            const rd = await rec.json();
+            if (Array.isArray(rd.results)) {
+              for (const r of rd.results) {
+                if (alreadySentMemIds.has(r.id)) continue;
+                const low = String(r.content || "").toLowerCase();
+                const lexHit = qWords.some(w => low.includes(w));
+                const scoreOk = typeof r.score !== "number" || r.score >= 0.42;
+                if (!lexHit && !scoreOk) continue;
+                recalled.push(r.content);
+                seenIds.add(r.id);
+                newMemIds.push(r.id);
+              }
             }
           }
-        }
-        const patternEntry = (memoryState.memories || []).find(m => Array.isArray(m.tags) && m.tags.includes("pattern"));
-        if (patternEntry && !seenIds.has(patternEntry.id) && !alreadySentMemIds.has(patternEntry.id)) {
-          recalled.unshift(patternEntry.content);
-          newMemIds.push(patternEntry.id);
-        }
-        if (recalled.length) {
-          const cleanRecalled = depthMode === "brief"
-            ? recalled
-            : recalled.map(c => c.replace(/\s*Prefers direct, concise, structured answers without unnecessary fluff\./gi, "").trim()).filter(Boolean);
-          if (cleanRecalled.length) {
-            turnContextBlocks.push(
-              "[Relevant user memories from local TapirusDB]\n" +
-              cleanRecalled.map((c, i) => `${i + 1}. ${c}`).join("\n")
-            );
+          const patternEntry = (memoryState.memories || []).find(m => Array.isArray(m.tags) && m.tags.includes("pattern"));
+          if (patternEntry && !seenIds.has(patternEntry.id) && !alreadySentMemIds.has(patternEntry.id) && text.trim().split(/\s+/).length >= 4) {
+            recalled.unshift(patternEntry.content);
+            newMemIds.push(patternEntry.id);
           }
-        }
-      } catch (_) {}
+          if (recalled.length) {
+            const cleanRecalled = depthMode === "brief"
+              ? recalled
+              : recalled.map(c => c.replace(/\s*Prefers direct, concise, structured answers without unnecessary fluff\./gi, "").trim()).filter(Boolean);
+            if (cleanRecalled.length) {
+              turnContextBlocks.push(
+                "<user_memory>\n" +
+                cleanRecalled.map((c, i) => `${i + 1}. ${c}`).join("\n") +
+                "\n</user_memory>"
+              );
+            }
+          }
+        } catch (_) {}
+      }
     }
 
     if (sysText) {
@@ -2254,7 +2274,9 @@ body.is-desktop .main{height:100%;min-height:0}
       }
       let content = buildApiMessageContent(m);
       if (isLastUser && turnContextBlocks.length) {
-        const prefix = turnContextBlocks.join("\n\n") + "\n\nUser question:\n";
+        // Frontier Clean-Turn Separation: never overwrite or re-label natural dialogue with
+        // synthetic "User question:" headers so multi-turn pronouns & follow-ups stay intact.
+        const prefix = turnContextBlocks.join("\n\n") + "\n\n";
         if (typeof content === "string") {
           content = prefix + content;
         } else if (Array.isArray(content)) {
@@ -2875,7 +2897,10 @@ body.is-desktop .main{height:100%;min-height:0}
     if (/^(hai|hi|hey|hello|helo|halo|yo|salam|assalamualaikum|waalaikumussalam)(\s+(awak|kamu|bro|bos|boss|there|cipanion|ai|bot|semua))?$/.test(stripped)) {
       return false;
     }
-    if (/^(ok|okay|oke|baik|tq|thanks|thank you|terima kasih(\s+banyak)?|thx|bye|selamat pagi|selamat petang|selamat malam|good morning|good afternoon|good evening|apa khabar|how are you|sihat|test|testing|ping|cek|check|haha|hehe|lol)$/.test(stripped)) {
+    if (/^(ok|okay|oke|baik|tq|thanks|thank you|terima kasih(\s+banyak)?|thx|bye|selamat pagi|selamat petang|selamat malam|good morning|good afternoon|good evening|apa khabar|how are you|sihat|test|testing|ping|cek|check|haha|hehe|lol|sama[- ]sama|no problem|alright|noted|faham|paham|bagus|mantap|terbaik|steady)$/.test(stripped)) {
+      return false;
+    }
+    if (/^(awak|kamu|kau|ko|dia|saya|aku)\s+(la|lah|pulak|pula|je|jer|ke)$/.test(stripped) && !t.includes("?")) {
       return false;
     }
     return true;

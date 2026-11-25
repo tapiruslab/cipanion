@@ -851,7 +851,14 @@ impl CipanionRuntime {
             .filter(|s| !s.is_empty())
             .map(|p| format!(" dalam ruang kerja \"{p}\""))
             .unwrap_or_default();
-        let _ = project_scope;
+        let scope_hint = project_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let clipped: String = s.chars().take(140).collect();
+                format!(" (Skop: {clipped})")
+            })
+            .unwrap_or_default();
         let is_qwen3 = self.layout.arch.architecture.eq_ignore_ascii_case("qwen3");
         let no_think_tag = if is_qwen3 { " /no_think" } else { "" };
 
@@ -865,7 +872,7 @@ impl CipanionRuntime {
                 // In-place KV-preserving branch: the model sees the entire prior conversation
                 // already resident in GPU/CPU KV-cache with ZERO re-prefill of previous turns!
                 let user_msg = format!(
-                    "Tugas anda:\n1. Jika mesej pengguna hanyalah luahan emosi, sembang kosong, atau ucapan salam/terima kasih/setuju sahaja, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna ialah pertanyaan, sambungan topik, atau carian maklumat{proj_hint} (walaupun pendek atau guna bahasa pasar, dialek, atau singkatan SMS), tulis semula kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan atau slanga. Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
+                    "Tugas anda:\n1. Jika mesej pengguna ialah sembang santai, emosi, salam, terima kasih, atau soalan peribadi kepada AI (cth. \"dah makan?\", \"awak la\", \"sihat?\") yang tidak memerlukan carian dokumen{proj_hint}{scope_hint}, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna mencari fakta, maklumat dokumen, atau menyambung topik ilmu{proj_hint}, tulis semula menggunakan konteks perbualan terdahulu kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap tanpa slanga atau kata ganti samar. Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
                 );
                 let suffix = self.tokenizer.format_branch_turn(
                     &self.layout.arch.architecture,
@@ -886,15 +893,15 @@ impl CipanionRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|c| {
-                        let clipped: String = c.chars().take(240).collect();
-                        format!("Konteks terdahulu (rujuk hanya jika mesej ini berganti nama/sambungan topik; jika topik baharu, kekalkan topik baharu):\n{clipped}\n\n")
+                        let clipped: String = c.chars().take(480).collect();
+                        format!("Konteks terdahulu (rujuk hanya jika mesej ini menyambung topik; jika topik baharu, kekalkan topik baharu):\n{clipped}\n\n")
                     })
                     .unwrap_or_default();
                 let msgs = [
                     ChatMessage {
                         role: ChatRole::System,
                         content: format!(
-                            "Tugas anda:\n1. Jika mesej pengguna hanyalah luahan emosi, sembang kosong, atau ucapan salam/terima kasih/setuju sahaja, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna ialah pertanyaan, sambungan topik, atau carian maklumat{proj_hint} (walaupun pendek atau guna bahasa pasar, dialek, atau singkatan SMS), tulis semula kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap dan jelas tanpa sebarang singkatan atau slanga. Jawab satu ayat sahaja tanpa penjelasan."
+                            "Tugas anda:\n1. Jika mesej pengguna ialah sembang santai, emosi, salam, terima kasih, atau soalan peribadi kepada AI (cth. \"dah makan?\", \"awak la\", \"sihat?\") yang tidak memerlukan carian dokumen{proj_hint}{scope_hint}, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna mencari fakta, maklumat dokumen, atau menyambung topik ilmu{proj_hint}, tulis semula menggunakan konteks perbualan terdahulu kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap tanpa slanga atau kata ganti samar. Jawab satu ayat sahaja tanpa penjelasan."
                         ),
                     },
                     ChatMessage {

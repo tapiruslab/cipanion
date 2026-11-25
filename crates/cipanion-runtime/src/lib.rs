@@ -1745,6 +1745,22 @@ mod tests {
         assert!(chat_resp.contains(r#""skipped_chitchat":true"#), "got: {chat_resp}");
         assert!(chat_resp.contains(r#""count":0"#), "got: {chat_resp}");
 
+        let banter_body = format!(
+            r#"{{"project_id":{},"query":"awak la","limit":3}}"#,
+            json_string(&proj_id)
+        );
+        let banter_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/studio/rag/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                banter_body.len(),
+                banter_body
+            ),
+        );
+        assert!(banter_resp.starts_with("HTTP/1.1 200"), "got: {banter_resp}");
+        assert!(banter_resp.contains(r#""skipped_chitchat":true"#), "got: {banter_resp}");
+        assert!(banter_resp.contains(r#""out_of_scope":false"#), "got: {banter_resp}");
+
         // 5. Manual grounding note ingest + list docs + delete project cleanly.
         let ing_body = format!(
             r##"{{"project_id":{},"filename":"nota_manual.md","content":"# Kod Projek\n\nKod rahsia projek ialah TAPIR-2026."}}"##,
