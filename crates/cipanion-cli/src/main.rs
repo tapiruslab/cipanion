@@ -14,9 +14,10 @@ use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
-    Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig, delete_model_alias,
-    json_string, list_model_aliases, models_dir, offload_local_model, resolve_local_model_spec,
-    save_model_alias, scan_local_models, serve_http_optional,
+    LocalJsonMemoryBank, Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig,
+    StudioMemoryBackend, TapSystemOneEngine, delete_model_alias, json_string, list_model_aliases,
+    models_dir, offload_local_model, resolve_local_model_spec, save_model_alias, scan_local_models,
+    serve_http_optional,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -161,6 +162,13 @@ fn main() {
                 }
             }
         }
+        Some("systemone") | Some("tap") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_systemone(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         None => {
             println!(
                 "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
@@ -196,7 +204,9 @@ fn main() {
             println!("  cipanion ui [<model>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
             println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
             println!("  cipanion serve [<model>] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
-            println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + Studio)");
+            println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1)");
+            println!("  cipanion systemone [--state S --questions JSON | --file F | --route PROMPT | --bench N]");
+            println!("                                                    Run sub-ms TAP System-1 decisions (JEV & Laya wire-compatible)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
             println!("                                                    Launch a coding agent pre-wired to local Cipanion");
         }
@@ -2520,6 +2530,145 @@ fn cmd_create(name: &str, flags: &[String]) -> std::result::Result<(), String> {
     let mf = Modelfile::parse(&raw).map_err(|e| e.to_string())?;
     let saved = save_model_alias(name, &mf).map_err(|e| e.to_string())?;
     println!("Created model `{name}` (FROM {}) -> {}", mf.from, saved.display());
+    Ok(())
+}
+
+fn cmd_systemone(flags: &[String]) -> std::result::Result<(), String> {
+    let mut state_arg: Option<String> = None;
+    let mut questions_arg: Option<String> = None;
+    let mut file_arg: Option<String> = None;
+    let mut route_arg: Option<String> = None;
+    let mut adapter_arg: Option<String> = None;
+    let mut bench_iters: Option<usize> = None;
+    let mut ground = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state" | "-s" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_arg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--questions" | "-q" => {
+                if let Some(v) = flags.get(i + 1) {
+                    questions_arg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--file" | "-f" => {
+                if let Some(v) = flags.get(i + 1) {
+                    file_arg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--route" => {
+                if let Some(v) = flags.get(i + 1) {
+                    route_arg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--adapter" => {
+                if let Some(v) = flags.get(i + 1) {
+                    adapter_arg = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--bench" => {
+                let n = flags
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1000);
+                bench_iters = Some(n.max(1));
+                i += if flags.get(i + 1).and_then(|v| v.parse::<usize>().ok()).is_some() {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            "--ground" => {
+                ground = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let engine = TapSystemOneEngine::default();
+    if let Some(ref p) = adapter_arg {
+        engine.load_tapmodel(p).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(iters) = bench_iters {
+        let sample = r#"{
+            "model": "tap-system1-v1",
+            "state": "My server database crashed during backup at 3am, need urgent support!",
+            "questions": {
+                "is_urgent": {"type": "noul", "instructions": "Does this require urgent escalation?"},
+                "team": {"type": "choice", "instructions": "Assign team", "criteria": {"infra": "server and database", "billing": "invoice and payment", "sales": "pricing and quotes"}},
+                "severity": {"type": "score", "instructions": "Rate severity", "criteria": ["Low", "Medium", "Critical"]}
+            }
+        }"#;
+        let req = engine.parse_request_json(sample).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = engine.evaluate(&req, None).map_err(|e| e.to_string())?;
+        }
+        let elapsed = t0.elapsed();
+        let total_ms = elapsed.as_secs_f64() * 1000.0;
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / iters as f64;
+        let dec_per_sec = (iters as f64 * 3.0) / elapsed.as_secs_f64().max(1e-9);
+        println!("TAP System-1 Benchmark (BitNet 1.58-bit Ternary + JEV/Laya Wire)");
+        println!("  Batches run       : {iters} ({} total decisions)", iters * 3);
+        println!("  Total wall time   : {total_ms:.2} ms");
+        println!("  Avg batch latency : {avg_us:.1} us ({:.3} ms)", avg_us / 1000.0);
+        println!("  Throughput        : {dec_per_sec:.0} decisions/sec");
+        return Ok(());
+    }
+
+    if let Some(prompt) = route_arg {
+        let resp = engine
+            .decide_dual_system_path(&prompt)
+            .map_err(|e| e.to_string())?;
+        println!("{}", resp.to_json_string());
+        return Ok(());
+    }
+
+    let raw_payload = if let Some(path) = file_arg {
+        std::fs::read_to_string(&path).map_err(|e| format!("failed to read `{path}`: {e}"))?
+    } else if let (Some(state), Some(questions)) = (state_arg, questions_arg) {
+        format!(
+            r#"{{"state":{},"questions":{questions},"ground":{ground}}}"#,
+            json_string(&state)
+        )
+    } else {
+        return Err(
+            "Usage: cipanion systemone --state \"...\" --questions '{\"q\":{\"type\":\"noul\",\"instructions\":\"...\"}}' | --file payload.json | --route \"prompt\" | --bench [N]"
+                .to_owned(),
+        );
+    };
+
+    let req = engine
+        .parse_request_json(&raw_payload)
+        .map_err(|e| e.to_string())?;
+    let mem = if req.ground {
+        LocalJsonMemoryBank::open_default()
+            .ok()
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn StudioMemoryBackend>)
+    } else {
+        None
+    };
+    let resp = engine
+        .evaluate(&req, mem.as_ref())
+        .map_err(|e| e.to_string())?;
+    println!("{}", resp.to_json_string());
     Ok(())
 }
 

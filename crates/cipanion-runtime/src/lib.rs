@@ -14,6 +14,7 @@ pub mod rag;
 pub mod sampler;
 pub mod server;
 pub mod session;
+pub mod system_one;
 pub mod tokenizer;
 pub mod tools;
 pub mod vision;
@@ -69,6 +70,12 @@ pub use server::{
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RagRewriteOutcome,
     RuntimeConfig, RuntimeProfile, StopReason, preflight_validate_gguf,
+};
+pub use system_one::{
+    BitNetLinear, GroundingEvidence, MAX_CHOICE_OPTIONS, MAX_SYSTEM_ONE_QUESTIONS,
+    QuestionCriteria, QuestionType, SystemOneAnswer, SystemOneQuestion, SystemOneRequest,
+    SystemOneResponse, SystemOneUsage, TAP_MODEL_MAGIC, TapEngineTelemetry, TapSystemOneConfig,
+    TapSystemOneEngine, TapTokenizer, TapWeights, TernaryVal,
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,

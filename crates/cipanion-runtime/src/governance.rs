@@ -396,6 +396,7 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/create"
             | "/api/copy"
             | "/api/cache/clear"
+            | "/api/tap/load"
             | "/v1/memory/sleep"
             | "/api/studio/memory/sleep"
             | "/v1/admin/governance"
@@ -408,14 +409,25 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
     }
     if matches!(
         path,
-        "/v1/models" | "/metrics" | "/api/tags" | "/api/ps" | "/api/show" | "/api/version"
+        "/v1/models"
+            | "/metrics"
+            | "/api/tags"
+            | "/api/ps"
+            | "/api/show"
+            | "/api/version"
+            | "/api/tap/status"
     ) {
         return Some(ApiRole::ReadOnly);
     }
     if path.starts_with("/v1/")
         || matches!(
             path,
-            "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings"
+            "/api/chat"
+                | "/api/generate"
+                | "/api/embed"
+                | "/api/embeddings"
+                | "/api/systemone"
+                | "/systemone"
         )
     {
         return Some(ApiRole::Inference);

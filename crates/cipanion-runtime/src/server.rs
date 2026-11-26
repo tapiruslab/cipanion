@@ -5,6 +5,8 @@
 //!   `POST /v1/messages/count_tokens`
 //! - **Ollama Native API** (VS Code, OpenCode, Open WebUI, n8n): `GET /api/version`, `GET /api/tags`,
 //!   `GET /api/ps`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`
+//! - **TAP System-1 Decision API** (JEV & Laya wire-compatible): `POST /v1/systemone`, `POST /api/systemone`,
+//!   `POST /v1/tap/route`, `GET /api/tap/status`, `POST /api/tap/load`
 //! - **Cipanion Studio & Ops**: `GET /`, `GET /api/status`, `GET /api/models/local`, `POST /api/models/load`,
 //!   `POST /api/models/unload`, `POST /api/models/download`, `POST /api/cache/clear`,
 //!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
@@ -47,6 +49,7 @@ use crate::rag::{
 };
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
+use crate::system_one::TapSystemOneEngine;
 use crate::tokenizer::{ChatRole, MultimodalMessage};
 use crate::tools::{
     ParsedToolCall, ReasoningStreamSplitter, StreamToolEvent, StreamingToolCallParser, ToolDef,
@@ -205,6 +208,7 @@ pub fn serve_on_listener(
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Fixed(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
+        tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
         host_hw,
@@ -307,6 +311,7 @@ pub fn serve_on_listener_optional_with_backends(
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Optional(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
+        tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
         host_hw,
@@ -375,6 +380,7 @@ enum RuntimeSlot {
 struct ServerShared {
     slot: RuntimeSlot,
     pool: MultiModelPool,
+    tap_engine: TapSystemOneEngine,
     rbac: RbacAuthorizer,
     audit: Option<AuditLogger>,
     host_hw: HardwareProfile,
@@ -774,7 +780,7 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("GET", "/metrics") => {
             let is_gen = shared.generating.load(Ordering::Relaxed);
-            let body = match shared.try_with_runtime(|rt| format_prometheus_metrics(rt, is_gen)) {
+            let mut body = match shared.try_with_runtime(|rt| format_prometheus_metrics(rt, is_gen)) {
                 Ok(Some(fresh)) => {
                     if let Ok(mut slot) = shared.cached_metrics.lock() {
                         *slot = fresh.clone();
@@ -788,6 +794,11 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                     .map(|s| s.clone())
                     .unwrap_or_else(|_| "cipanion_up 1\n".to_owned()),
             };
+            let tap_tel = shared.tap_engine.telemetry();
+            body.push_str(&format!(
+                "cipanion_tap_requests_total {}\ncipanion_tap_questions_total {}\ncipanion_tap_avg_latency_us {:.2}\n",
+                tap_tel.total_requests, tap_tel.total_questions, tap_tel.avg_latency_us
+            ));
             write_text_response(
                 stream,
                 200,
@@ -1081,6 +1092,20 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                     &format!(r#"{{"error":{}}}"#, json_string(&err.to_string())),
                 );
             }
+        }
+        // TAP System-1 Decision API (JEV & Laya wire-compatible + Dual-System Router)
+        ("POST", "/v1/systemone") | ("POST", "/systemone") | ("POST", "/api/systemone") => {
+            handle_system_one(stream, shared, &req.body)?;
+        }
+        ("POST", "/v1/tap/route") | ("POST", "/api/tap/route") => {
+            handle_tap_dual_route(stream, shared, &req.body)?;
+        }
+        ("GET", "/api/tap/status") | ("GET", "/v1/systemone/status") => {
+            let body = shared.tap_engine.telemetry().to_json_string();
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/tap/load") => {
+            handle_tap_load(stream, shared, &req.body)?;
         }
         _ => {
             write_json_response(
@@ -2633,6 +2658,135 @@ fn handle_ollama_copy(stream: &mut TcpStream, body_str: &str) -> Result<()> {
     }
     copy_model_alias(src, dst)?;
     write_json_response(stream, 200, "OK", r#"{"status":"success"}"#)?;
+    Ok(())
+}
+
+/// JEV & Laya wire-compatible `POST /v1/systemone` / `POST /api/systemone` handler
+/// powered by TapirusLab's native pure-Rust TAP System-1 cognitive decision engine.
+fn handle_system_one(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let req = match shared.tap_engine.parse_request_json(body_str) {
+        Ok(r) => r,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    match shared.tap_engine.evaluate(&req, shared.memory.as_ref()) {
+        Ok(resp) => {
+            write_json_response(stream, 200, "OK", &resp.to_json_string())?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"server_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Dual-System fast-path router (`POST /v1/tap/route` / `POST /api/tap/route`) that decides in <1ms
+/// whether a prompt should run on System-1 TAP, Memory Lookup, or System-2 GGUF LLM.
+fn handle_tap_dual_route(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+    let prompt = json
+        .get("prompt")
+        .or_else(|| json.get("state"))
+        .or_else(|| json.get("text"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    if prompt.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing non-empty `prompt` (or `state`) field"}"#,
+        )?;
+        return Ok(());
+    }
+    let resp = shared.tap_engine.decide_dual_system_path(prompt)?;
+    write_json_response(stream, 200, "OK", &resp.to_json_string())?;
+    Ok(())
+}
+
+/// Hot-loads a trained `.tapmodel` (`TAP1`) adapter file into the live TAP System-1 engine.
+fn handle_tap_load(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+            return Ok(());
+        }
+    };
+    let path = json
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    if path.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":"missing `path` to .tapmodel file"}"#,
+        )?;
+        return Ok(());
+    }
+    match shared.tap_engine.load_tapmodel(path) {
+        Ok(tel) => {
+            write_json_response(stream, 200, "OK", &tel.to_json_string())?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{}}}"#, json_string(&e.to_string())),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -6571,5 +6725,65 @@ mod tests {
             let _recovered = ServerShared::lock_optional_recover(&arc);
         }
         assert!(arc.lock().is_ok(), "poison flag must be cleared cleanly");
+    }
+
+    #[test]
+    fn http_systemone_jev_laya_tap_endpoints_work_in_standby() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(Duration::from_secs(5)),
+            api_key: None,
+            rbac_file: None,
+            audit_log: None,
+            max_loaded_models: 2,
+            num_parallel: 4,
+        };
+        let handle = std::thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+            );
+        });
+
+        let send = |method: &str, path: &str, body: &str| -> String {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let body = r#"{"state":"Server database crashed during backup, urgent help!","questions":{"urgent":{"type":"noul","instructions":"Does this need urgent escalation?"},"team":{"type":"choice","instructions":"Assign team","criteria":{"infra":"server database crash","billing":"invoice charge"}}}}"#;
+        let r1 = send("POST", "/v1/systemone", body);
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "unexpected r1: {r1}");
+        assert!(r1.contains("\"choice\":\"infra\""), "r1={r1}");
+        assert!(r1.contains("\"verified\":true"), "r1={r1}");
+
+        let r2 = send("POST", "/v1/tap/route", r#"{"prompt":"Classify this ticket into billing or infra"}"#);
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "unexpected r2: {r2}");
+        assert!(r2.contains("\"selected_route\":\"system1_decision\""), "r2={r2}");
+
+        let r3 = send("GET", "/api/tap/status", "");
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "unexpected r3: {r3}");
+        assert!(r3.contains("\"total_requests\":2"), "r3={r3}");
+        assert!(r3.contains("\"jev-v1\""), "r3={r3}");
+
+        let r4 = send("GET", "/metrics", "");
+        assert!(r4.contains("cipanion_tap_requests_total 2"), "r4={r4}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }
