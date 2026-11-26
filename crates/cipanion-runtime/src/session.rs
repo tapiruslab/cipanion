@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
-    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, RecurrentStateCache,
-    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_bidirectional_layer,
-    forward_layer_batch_ex, forward_layer_ex, forward_layer_gpu_resident,
-    forward_lm_head_with_softcap, is_supported_quant, rms_norm,
+    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, RadixCacheStats, RadixPrefixKvCache,
+    RecurrentStateCache, TransformerScratch, dequantize_embedding_row, dequantize_row,
+    forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
+    forward_layer_gpu_resident, forward_lm_head_with_softcap, is_supported_quant, rms_norm,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -368,6 +368,7 @@ pub struct CipanionRuntime {
     gpu_resident_active: bool,
     gpu_resident_status: &'static str,
     kv_cache: KvCache,
+    radix_kv: RadixPrefixKvCache,
     recurrent: RecurrentStateCache,
     cached_tokens: Vec<u32>,
     scratch: TransformerScratch,
@@ -456,7 +457,7 @@ impl CipanionRuntime {
         sched_cfg.kv_cache_bytes_per_elem = match kv_precision {
             KvCachePrecision::F32 => 4,
             KvCachePrecision::F16 => 2,
-            KvCachePrecision::Q8_0 => 1,
+            KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => 1,
         };
         let hardware = HardwareProfile::detect();
         let mut plan = plan_execution(&layout, &hardware, &sched_cfg);
@@ -760,6 +761,11 @@ impl CipanionRuntime {
             engine,
             gpu_resident_active,
             gpu_resident_status,
+            radix_kv: RadixPrefixKvCache::new(if gpu_resident_active {
+                0
+            } else {
+                kv_cache.memory_bytes().saturating_mul(2).min(32 * 1024 * 1024)
+            }),
             kv_cache,
             recurrent: RecurrentStateCache::new(),
             cached_tokens: Vec::with_capacity(max_seq_len),
@@ -776,6 +782,11 @@ impl CipanionRuntime {
 
     pub fn has_draft_model(&self) -> bool {
         self.draft_runtime.is_some()
+    }
+
+    /// Returns telemetry for the SGLang-style Radix Prefix KV-Cache Tree.
+    pub fn radix_kv_stats(&self) -> RadixCacheStats {
+        self.radix_kv.stats()
     }
 
     pub fn draft_model_id(&self) -> Option<&str> {
@@ -2013,14 +2024,40 @@ impl CipanionRuntime {
             ));
         }
 
-        // Prefix KV-cache matching: reuse `0..prefix_reuse` and always evaluate at least the last prompt token.
-        let common_prefix = self
+        // Radix Prefix KV-Cache Tree + Linear Prefix matching:
+        // 1. Before mutating the active KV-cache on a branch switch, snapshot completed 16-token pages
+        //    of `cached_tokens` into the SGLang-style Radix Tree (pure-attention host KV only).
+        let can_use_radix = !self.gpu_resident_active
+            && !matches!(
+                self.layout.arch.architecture.as_str(),
+                "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
+            );
+        let mut common_prefix = self
             .cached_tokens
             .iter()
             .zip(prompt_slice.iter())
             .take_while(|(a, b)| a == b)
             .count();
-        let prefix_reuse = common_prefix.min(prompt_slice.len().saturating_sub(1));
+        let max_reusable = prompt_slice.len().saturating_sub(1);
+        if can_use_radix && common_prefix < max_reusable {
+            self.radix_kv
+                .commit_from_kv(&self.cached_tokens, &self.kv_cache);
+            let radix_match = self.radix_kv.match_prefix_len(prompt_slice).min(max_reusable);
+            if radix_match > common_prefix {
+                let restored = self.radix_kv.restore_prefix_into_kv(
+                    prompt_slice,
+                    max_reusable,
+                    &mut self.kv_cache,
+                );
+                if restored > 0 {
+                    self.cached_tokens.clear();
+                    self.cached_tokens
+                        .extend_from_slice(&prompt_slice[..restored]);
+                    common_prefix = restored;
+                }
+            }
+        }
+        let prefix_reuse = common_prefix.min(max_reusable);
         self.cached_tokens.truncate(prefix_reuse);
         self.kv_cache.truncate(prefix_reuse);
 

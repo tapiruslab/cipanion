@@ -36,7 +36,10 @@ pub use executor::{
     forward_layer_gpu_resident, forward_lm_head, forward_lm_head_with_softcap,
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
-pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};
+pub use kv_cache::{
+    KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, RadixCacheStats,
+    RadixPrefixKvCache,
+};
 pub use moe::{
     ExpertFfnWeights, ExpertGatingFunc, ExpertMatrixView, ExpertVectorView, SelectedExpert,
     resolve_expert_ffn_weights, route_top_k, route_top_k_ex,
@@ -55,8 +58,9 @@ pub use quant::{
     vec_dot_q8_activated, vec_dot_row,
 };
 pub use recurrent::{
-    LayerRecurrentState, RecurrentStateCache, step_causal_conv1d_silu, step_gated_delta_net,
-    step_mamba2_scan,
+    LayerRecurrentState, RECURRENT_PREFILL_CHUNK_SIZE, RecurrentStateCache,
+    chunked_gated_delta_net_prefill, chunked_mamba2_ssd_prefill, step_causal_conv1d_silu,
+    step_gated_delta_net, step_mamba2_scan,
 };
 pub use vulkan::{VulkanAccelerator, VulkanDeviceInfo};
 pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};
@@ -1781,5 +1785,102 @@ mod tests {
 
         let _ = prefetcher.release_layer(loaded, false);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cuda_nextgen_flash_attention_ptx_matches_cpu_mla_softcap_and_sinks() {
+        assert!(
+            CIPANION_CUDA_PTX.contains("cipanion_flash_attn_nextgen_f16"),
+            "expected fused next-gen FlashAttention-2 PTX entry point"
+        );
+        let engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: true,
+            ..ComputeConfig::default()
+        });
+        let Some(cuda) = engine.cuda_accelerator() else {
+            return;
+        };
+
+        // DeepSeek V3/R1 Absorbed MLA shape (`n_kv_heads=1, k_head_dim=576, v_head_dim=512`)
+        // combined with Gemma 4 soft-capping (`30.0`) AND `gpt-oss` attention sinks!
+        let n_heads = 4usize;
+        let n_kv_heads = 1usize;
+        let k_hd = 576usize;
+        let v_hd = 512usize;
+        let attend_len = 24usize;
+        let start_t = 4usize;
+        let scale = 1.0 / (k_hd as f32).sqrt();
+        let softcap = Some(30.0f32);
+        let sinks = [0.4f32, -0.2, 0.8, 0.1];
+
+        let mut kv = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads: 1,
+            head_dim: k_hd,
+            max_seq_len: attend_len,
+            precision: KvCachePrecision::F16,
+        })
+        .unwrap();
+        for t in 0..attend_len {
+            let k: Vec<f32> = (0..k_hd)
+                .map(|i| (((t * 17 + i) as f32) * 0.031).sin() * 0.4)
+                .collect();
+            let v: Vec<f32> = (0..v_hd)
+                .map(|i| (((t * 13 + i) as f32) * 0.029).cos() * 0.4)
+                .collect();
+            kv.append_variable(0, t, &k, &v, n_kv_heads, k_hd, v_hd)
+                .unwrap();
+        }
+        let q: Vec<f32> = (0..n_heads * k_hd)
+            .map(|i| ((i as f32) * 0.043).sin() * 0.5)
+            .collect();
+        let mut cpu_out = vec![0.0f32; n_heads * v_hd];
+        let mut gpu_out = vec![0.0f32; n_heads * v_hd];
+
+        kv.compute_flash_attention_gqa_ext(
+            0,
+            attend_len - 1,
+            &q,
+            n_heads,
+            n_kv_heads,
+            k_hd,
+            v_hd,
+            softcap,
+            Some(attend_len - start_t),
+            Some(scale),
+            Some(&sinks),
+            1,
+            &mut cpu_out,
+        )
+        .unwrap();
+
+        cuda.flash_attention_nextgen_f16(
+            &q,
+            kv.layer_k_bytes(0, attend_len).unwrap(),
+            kv.layer_v_bytes(0, attend_len).unwrap(),
+            n_heads,
+            n_kv_heads,
+            k_hd,
+            v_hd,
+            k_hd,
+            k_hd,
+            start_t,
+            attend_len,
+            scale,
+            softcap,
+            Some(&sinks),
+            &mut gpu_out,
+        )
+        .unwrap();
+
+        let max_diff = cpu_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-3,
+            "CUDA next-gen FlashAttention-2 PTX mismatch vs CPU: max_diff={max_diff}"
+        );
     }
 }

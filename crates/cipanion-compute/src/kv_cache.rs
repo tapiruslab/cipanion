@@ -1,15 +1,24 @@
-//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`)
-//! with Online-Softmax Tiled FlashAttention (`Bc = 64`, $O(1)$ scratch memory per head).
+//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`, `Q4_0`)
+//! with Online-Softmax Tiled FlashAttention (`Bc = 64`, $O(1)$ scratch memory per head),
+//! fixed-size **Paged KV-Cache Blocks** (`KV_PAGE_TOKENS = 16`), and an SGLang-style
+//! **Radix Prefix KV-Cache Tree** (`RadixPrefixKvCache`) with LRU leaf eviction.
+
+use std::collections::HashMap;
 
 use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::float16::{f16_to_f32, f32_to_f16};
 use crate::ops::softcap_logits_inplace;
-use crate::quant::{dot_f32, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked};
+use crate::quant::{
+    dot_f32, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked,
+};
 
 /// KV block size (`Bc`) for CPU L1-resident Online-Softmax Tiled FlashAttention.
 pub const FLASH_ATTN_TILE_KV: usize = 64;
+
+/// Fixed token block size for Paged KV-Cache & Radix Prefix KV-Cache Tree pages (vLLM / SGLang style).
+pub const KV_PAGE_TOKENS: usize = 16;
 
 /// Storage precision for cached Key and Value vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +29,8 @@ pub enum KvCachePrecision {
     F16,
     /// GGML `Q8_0` block quantization (34 bytes per 32 elements, ~3.76x memory savings).
     Q8_0,
+    /// GGML `Q4_0` 4-bit block quantization (18 bytes per 32 elements, ~7.11x memory savings vs F32).
+    Q4_0,
 }
 
 impl KvCachePrecision {
@@ -29,6 +40,7 @@ impl KvCachePrecision {
             Self::F32 => GgmlType::F32,
             Self::F16 => GgmlType::F16,
             Self::Q8_0 => GgmlType::Q8_0,
+            Self::Q4_0 => GgmlType::Q4_0,
         }
     }
 }
@@ -450,7 +462,7 @@ impl KvCache {
                 let k_bytes = &self.k_data[off..off + k_stride];
                 let dot = match self.cfg.precision {
                     KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
-                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
+                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => {
                         vec_dot_row_unchecked(k_bytes, ty, q_head)
                     }
                 };
@@ -557,7 +569,7 @@ impl KvCache {
                 let k_bytes = &self.k_data[off..off + stride];
                 let dot = match self.cfg.precision {
                     KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
-                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 => {
+                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => {
                         vec_dot_row_unchecked(k_bytes, ty, q_head)
                     }
                 };
@@ -835,6 +847,63 @@ impl KvCache {
         )
     }
 
+    /// Exports one fixed-size [`KV_PAGE_TOKENS`]-token paged KV block starting at `start_pos`
+    /// across all layers (`0..n_layers`) for storage in [`RadixPrefixKvCache`].
+    pub fn export_page(&self, start_pos: usize) -> Option<KvPage> {
+        let end_pos = start_pos.checked_add(KV_PAGE_TOKENS)?;
+        if end_pos > self.seq_len || end_pos > self.cfg.max_seq_len {
+            return None;
+        }
+        let layer_chunk = KV_PAGE_TOKENS.checked_mul(self.pos_stride_bytes)?;
+        let total = self.cfg.n_layers.checked_mul(layer_chunk)?;
+        let mut k_bytes = Vec::with_capacity(total);
+        let mut v_bytes = Vec::with_capacity(total);
+        let pos_off = start_pos * self.pos_stride_bytes;
+        for layer_idx in 0..self.cfg.n_layers {
+            let base = layer_idx * self.layer_stride_bytes + pos_off;
+            k_bytes.extend_from_slice(&self.k_data[base..base + layer_chunk]);
+            v_bytes.extend_from_slice(&self.v_data[base..base + layer_chunk]);
+        }
+        Some(KvPage {
+            k_bytes,
+            v_bytes,
+            n_layers: self.cfg.n_layers,
+            pos_stride_bytes: self.pos_stride_bytes,
+        })
+    }
+
+    /// Imports a previously exported [`KvPage`] directly into `start_pos..start_pos + KV_PAGE_TOKENS`
+    /// across all layers (`0..n_layers`), advancing `seq_len` accordingly.
+    pub fn import_page(&mut self, start_pos: usize, page: &KvPage) -> bool {
+        let Some(end_pos) = start_pos.checked_add(KV_PAGE_TOKENS) else {
+            return false;
+        };
+        if end_pos > self.cfg.max_seq_len
+            || page.n_layers != self.cfg.n_layers
+            || page.pos_stride_bytes != self.pos_stride_bytes
+        {
+            return false;
+        }
+        let layer_chunk = KV_PAGE_TOKENS * self.pos_stride_bytes;
+        let expected = self.cfg.n_layers * layer_chunk;
+        if page.k_bytes.len() != expected || page.v_bytes.len() != expected {
+            return false;
+        }
+        let pos_off = start_pos * self.pos_stride_bytes;
+        for layer_idx in 0..self.cfg.n_layers {
+            let dst_base = layer_idx * self.layer_stride_bytes + pos_off;
+            let src_base = layer_idx * layer_chunk;
+            self.k_data[dst_base..dst_base + layer_chunk]
+                .copy_from_slice(&page.k_bytes[src_base..src_base + layer_chunk]);
+            self.v_data[dst_base..dst_base + layer_chunk]
+                .copy_from_slice(&page.v_bytes[src_base..src_base + layer_chunk]);
+        }
+        if end_pos > self.seq_len {
+            self.seq_len = end_pos;
+        }
+        true
+    }
+
     /// Computes causal Grouped-Query Attention with optional Gemma-2 attention logit soft-capping.
     ///
     /// Backed by L1-tiled Online-Softmax FlashAttention (`Bc = 64`); `scores_scratch` is retained
@@ -868,6 +937,9 @@ fn encode_head(precision: KvCachePrecision, src: &[f32], dst: &mut [u8]) -> Resu
         }
         KvCachePrecision::Q8_0 => {
             quantize_f32_to_q8_0(src, dst)?;
+        }
+        KvCachePrecision::Q4_0 => {
+            quantize_f32_to_q4_0(src, dst)?;
         }
     }
     Ok(())
@@ -917,5 +989,422 @@ fn accumulate_weighted_head(
                 }
             }
         }
+        KvCachePrecision::Q4_0 => {
+            // GGML Q4_0 layout: 2-byte F16 scale + 16 packed nibble bytes (lo -> 0..16, hi -> 16..32).
+            for (blk, out_blk) in v_bytes.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * weight;
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let lo = ((b & 0x0F) as i32 - 8) as f32;
+                    let hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    out_blk[j] += lo * scale;
+                    out_blk[j + 16] += hi * scale;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Paged KV-Cache Block & SGLang-Style Radix Prefix KV-Cache Tree
+// ============================================================================
+
+/// Fixed-size (`KV_PAGE_TOKENS = 16`) packed KV-cache page storing Keys and Values across all layers.
+#[derive(Debug, Clone)]
+pub struct KvPage {
+    k_bytes: Vec<u8>,
+    v_bytes: Vec<u8>,
+    n_layers: usize,
+    pos_stride_bytes: usize,
+}
+
+impl KvPage {
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        self.k_bytes.len() + self.v_bytes.len()
+    }
+}
+
+/// Telemetry counters for [`RadixPrefixKvCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RadixCacheStats {
+    pub cached_pages: usize,
+    pub resident_bytes: usize,
+    pub max_budget_bytes: usize,
+    pub page_hits: u64,
+    pub evictions: u64,
+}
+
+struct RadixNode {
+    parent: Option<usize>,
+    edge_key: [u32; KV_PAGE_TOKENS],
+    page: Option<KvPage>,
+    children: HashMap<[u32; KV_PAGE_TOKENS], usize>,
+    last_used: u64,
+}
+
+/// **SGLang-style Radix Prefix KV-Cache Tree** backed by fixed-size 16-token [`KvPage`] blocks
+/// with strict LRU leaf eviction under a configurable memory budget.
+///
+/// Enables instant multi-session / multi-project KV prefix sharing: switching between chats or
+/// Studio projects that share system prompts or RAG context restores exact KV pages in microseconds
+/// without re-running prefill GEMMs.
+pub struct RadixPrefixKvCache {
+    nodes: Vec<Option<RadixNode>>,
+    free_list: Vec<usize>,
+    max_budget_bytes: usize,
+    resident_bytes: usize,
+    cached_pages: usize,
+    clock: u64,
+    page_hits: u64,
+    evictions: u64,
+}
+
+impl RadixPrefixKvCache {
+    /// Creates an empty Radix Prefix KV-Cache Tree bounded to `max_budget_bytes`.
+    pub fn new(max_budget_bytes: usize) -> Self {
+        let root = RadixNode {
+            parent: None,
+            edge_key: [0u32; KV_PAGE_TOKENS],
+            page: None,
+            children: HashMap::new(),
+            last_used: 0,
+        };
+        Self {
+            nodes: vec![Some(root)],
+            free_list: Vec::new(),
+            max_budget_bytes,
+            resident_bytes: 0,
+            cached_pages: 0,
+            clock: 1,
+            page_hits: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Clears all cached prefix pages while preserving the configured byte budget.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.free_list.clear();
+        self.nodes.push(Some(RadixNode {
+            parent: None,
+            edge_key: [0u32; KV_PAGE_TOKENS],
+            page: None,
+            children: HashMap::new(),
+            last_used: 0,
+        }));
+        self.resident_bytes = 0;
+        self.cached_pages = 0;
+    }
+
+    pub fn stats(&self) -> RadixCacheStats {
+        RadixCacheStats {
+            cached_pages: self.cached_pages,
+            resident_bytes: self.resident_bytes,
+            max_budget_bytes: self.max_budget_bytes,
+            page_hits: self.page_hits,
+            evictions: self.evictions,
+        }
+    }
+
+    /// Commits all complete `KV_PAGE_TOKENS`-sized pages of `tokens` from `kv_cache` into the
+    /// Radix Prefix Tree, evicting least-recently-used leaf pages if the byte budget is exceeded.
+    pub fn commit_from_kv(&mut self, tokens: &[u32], kv_cache: &KvCache) -> usize {
+        if self.max_budget_bytes == 0 || tokens.len() < KV_PAGE_TOKENS {
+            return 0;
+        }
+        let n_pages = tokens.len() / KV_PAGE_TOKENS;
+        let mut cur = 0usize;
+        let mut newly_stored = 0usize;
+
+        for p in 0..n_pages {
+            let start = p * KV_PAGE_TOKENS;
+            let mut key = [0u32; KV_PAGE_TOKENS];
+            key.copy_from_slice(&tokens[start..start + KV_PAGE_TOKENS]);
+
+            self.clock = self.clock.saturating_add(1);
+            let tick = self.clock;
+
+            let existing_child = self.nodes[cur]
+                .as_ref()
+                .and_then(|n| n.children.get(&key).copied());
+
+            if let Some(child_id) = existing_child {
+                if let Some(child) = self.nodes[child_id].as_mut() {
+                    child.last_used = tick;
+                }
+                cur = child_id;
+                continue;
+            }
+
+            let Some(page) = kv_cache.export_page(start) else {
+                break;
+            };
+            let page_bytes = page.byte_size();
+            if page_bytes > self.max_budget_bytes {
+                break;
+            }
+            self.evict_until_fits(page_bytes, cur);
+            if self.resident_bytes.saturating_add(page_bytes) > self.max_budget_bytes {
+                break;
+            }
+
+            let new_node = RadixNode {
+                parent: Some(cur),
+                edge_key: key,
+                page: Some(page),
+                children: HashMap::new(),
+                last_used: tick,
+            };
+            let new_id = if let Some(slot) = self.free_list.pop() {
+                self.nodes[slot] = Some(new_node);
+                slot
+            } else {
+                self.nodes.push(Some(new_node));
+                self.nodes.len() - 1
+            };
+            if let Some(parent_node) = self.nodes[cur].as_mut() {
+                parent_node.children.insert(key, new_id);
+                parent_node.last_used = tick;
+            }
+            self.resident_bytes = self.resident_bytes.saturating_add(page_bytes);
+            self.cached_pages = self.cached_pages.saturating_add(1);
+            newly_stored += 1;
+            cur = new_id;
+        }
+
+        newly_stored
+    }
+
+    /// Returns the number of leading tokens in `tokens` that match complete cached pages in the tree.
+    pub fn match_prefix_len(&self, tokens: &[u32]) -> usize {
+        let n_pages = tokens.len() / KV_PAGE_TOKENS;
+        let mut cur = 0usize;
+        let mut matched_pages = 0usize;
+        for p in 0..n_pages {
+            let start = p * KV_PAGE_TOKENS;
+            let mut key = [0u32; KV_PAGE_TOKENS];
+            key.copy_from_slice(&tokens[start..start + KV_PAGE_TOKENS]);
+            let Some(child_id) = self.nodes[cur]
+                .as_ref()
+                .and_then(|n| n.children.get(&key).copied())
+            else {
+                break;
+            };
+            if self.nodes[child_id]
+                .as_ref()
+                .is_none_or(|n| n.page.is_none())
+            {
+                break;
+            }
+            cur = child_id;
+            matched_pages += 1;
+        }
+        matched_pages * KV_PAGE_TOKENS
+    }
+
+    /// Restores up to `max_tokens` (floored to `KV_PAGE_TOKENS`) matching prefix tokens from the
+    /// Radix Tree directly into `kv_cache`, returning the exact number of restored tokens.
+    pub fn restore_prefix_into_kv(
+        &mut self,
+        tokens: &[u32],
+        max_tokens: usize,
+        kv_cache: &mut KvCache,
+    ) -> usize {
+        let limit_pages = tokens.len().min(max_tokens) / KV_PAGE_TOKENS;
+        if limit_pages == 0 {
+            return 0;
+        }
+
+        // First walk to collect matching node IDs.
+        let mut path_ids = Vec::with_capacity(limit_pages);
+        let mut cur = 0usize;
+        for p in 0..limit_pages {
+            let start = p * KV_PAGE_TOKENS;
+            let mut key = [0u32; KV_PAGE_TOKENS];
+            key.copy_from_slice(&tokens[start..start + KV_PAGE_TOKENS]);
+            let Some(child_id) = self.nodes[cur]
+                .as_ref()
+                .and_then(|n| n.children.get(&key).copied())
+            else {
+                break;
+            };
+            path_ids.push(child_id);
+            cur = child_id;
+        }
+        if path_ids.is_empty() {
+            return 0;
+        }
+
+        kv_cache.clear();
+        let mut restored_pages = 0usize;
+        for (p, &nid) in path_ids.iter().enumerate() {
+            self.clock = self.clock.saturating_add(1);
+            let tick = self.clock;
+            let Some(node) = self.nodes[nid].as_mut() else {
+                break;
+            };
+            let Some(page) = node.page.as_ref() else {
+                break;
+            };
+            if !kv_cache.import_page(p * KV_PAGE_TOKENS, page) {
+                break;
+            }
+            node.last_used = tick;
+            restored_pages += 1;
+            self.page_hits = self.page_hits.saturating_add(1);
+        }
+        restored_pages * KV_PAGE_TOKENS
+    }
+
+    fn evict_until_fits(&mut self, incoming_bytes: usize, protected_ancestor: usize) {
+        while self.resident_bytes.saturating_add(incoming_bytes) > self.max_budget_bytes {
+            // Find the least-recently-used leaf node (excluding root `0` and `protected_ancestor`).
+            let mut victim: Option<(usize, u64)> = None;
+            for (id, slot) in self.nodes.iter().enumerate().skip(1) {
+                let Some(node) = slot.as_ref() else {
+                    continue;
+                };
+                if id == protected_ancestor || !node.children.is_empty() {
+                    continue;
+                }
+                if victim.is_none_or(|(_, ts)| node.last_used < ts) {
+                    victim = Some((id, node.last_used));
+                }
+            }
+            let Some((vid, _)) = victim else {
+                break;
+            };
+            if let Some(removed) = self.nodes[vid].take() {
+                if let Some(pid) = removed.parent
+                    && let Some(parent) = self.nodes[pid].as_mut()
+                {
+                    parent.children.remove(&removed.edge_key);
+                }
+                if let Some(page) = removed.page {
+                    self.resident_bytes = self.resident_bytes.saturating_sub(page.byte_size());
+                    self.cached_pages = self.cached_pages.saturating_sub(1);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+                self.free_list.push(vid);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_0_kv_cache_achieves_7x_compression_and_matches_f32_attention() {
+        let cfg_f32 = KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 32,
+            precision: KvCachePrecision::F32,
+        };
+        let cfg_q4 = KvCacheConfig {
+            precision: KvCachePrecision::Q4_0,
+            ..cfg_f32
+        };
+        let mut kv_f32 = KvCache::new(cfg_f32).unwrap();
+        let mut kv_q4 = KvCache::new(cfg_q4).unwrap();
+
+        assert!(
+            kv_f32.memory_bytes() / kv_q4.memory_bytes() >= 7,
+            "expected >=7x compression for Q4_0 KV-cache vs F32 ({} vs {})",
+            kv_f32.memory_bytes(),
+            kv_q4.memory_bytes()
+        );
+
+        let kv_dim = 2 * 64;
+        for pos in 0..16 {
+            let k: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 13 + i) as f32) * 0.17).sin() * 0.8)
+                .collect();
+            let v: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 17 + i) as f32) * 0.13).cos() * 0.8)
+                .collect();
+            kv_f32.append(0, pos, &k, &v).unwrap();
+            kv_q4.append(0, pos, &k, &v).unwrap();
+        }
+        let q: Vec<f32> = (0..4 * 64).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let mut out_f32 = vec![0.0f32; 4 * 64];
+        let mut out_q4 = vec![0.0f32; 4 * 64];
+        kv_f32
+            .compute_flash_attention_gqa(0, 15, &q, 4, None, None, 1, &mut out_f32)
+            .unwrap();
+        kv_q4
+            .compute_flash_attention_gqa(0, 15, &q, 4, None, None, 1, &mut out_q4)
+            .unwrap();
+
+        let mse: f32 = out_f32
+            .iter()
+            .zip(out_q4.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / out_f32.len() as f32;
+        assert!(mse < 0.02, "Q4_0 KV attention MSE too high: {mse}");
+    }
+
+    #[test]
+    fn radix_prefix_kv_tree_shares_multi_session_pages_and_enforces_lru_budget() {
+        let cfg = KvCacheConfig {
+            n_layers: 2,
+            n_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 64,
+            precision: KvCachePrecision::F16,
+        };
+        let mut kv = KvCache::new(cfg).unwrap();
+        let kv_dim = 2 * 32;
+
+        // Shared 16-token system prompt + Branch A (16 tokens) -> total 32 tokens (2 pages).
+        let sys: Vec<u32> = (100..116).collect();
+        let mut session_a = sys.clone();
+        session_a.extend(200..216);
+        let mut session_b = sys.clone();
+        session_b.extend(300..316);
+
+        for pos in 0..32 {
+            let k = vec![(pos as f32 + 1.0) * 0.05; kv_dim];
+            let v = vec![(pos as f32 + 1.0) * 0.03; kv_dim];
+            kv.append(0, pos, &k, &v).unwrap();
+            kv.append(1, pos, &k, &v).unwrap();
+        }
+        let expected_a_k0 = kv.layer_k_bytes(0, 32).unwrap().to_vec();
+
+        // Commit Session A into Radix Tree.
+        let page_bytes = kv.export_page(0).unwrap().byte_size();
+        let mut radix = RadixPrefixKvCache::new(page_bytes * 3); // Fits 3 pages (sys + A + B)
+        assert_eq!(radix.commit_from_kv(&session_a, &kv), 2);
+        assert_eq!(radix.match_prefix_len(&session_b), 16);
+
+        // Switch to Session B: restore shared 16-token system prefix, append B's 16 tokens, commit B.
+        kv.clear();
+        assert_eq!(radix.restore_prefix_into_kv(&session_b, 32, &mut kv), 16);
+        for pos in 16..32 {
+            let k = vec![(pos as f32 + 50.0) * 0.01; kv_dim];
+            let v = vec![(pos as f32 + 50.0) * 0.02; kv_dim];
+            kv.append(0, pos, &k, &v).unwrap();
+            kv.append(1, pos, &k, &v).unwrap();
+        }
+        assert_eq!(radix.commit_from_kv(&session_b, &kv), 1); // Only B's tail page is new!
+        assert_eq!(radix.stats().cached_pages, 3);
+
+        // Switch BACK to Session A -> restores all 32 tokens bit-for-bit!
+        kv.clear();
+        assert_eq!(radix.restore_prefix_into_kv(&session_a, 32, &mut kv), 32);
+        assert_eq!(kv.layer_k_bytes(0, 32).unwrap(), expected_a_k0.as_slice());
+
+        // Trigger LRU eviction by committing Session C (3rd branch, budget only fits 3 pages).
+        let mut session_c = sys;
+        session_c.extend(400..416);
+        assert_eq!(radix.commit_from_kv(&session_c, &kv), 1);
+        assert!(radix.stats().evictions >= 1);
+        assert!(radix.stats().resident_bytes <= page_bytes * 3);
     }
 }

@@ -895,7 +895,7 @@ impl ComputeEngine {
                     attend_len,
                     out,
                 ),
-                KvCachePrecision::Q8_0 => unreachable!(),
+                KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => unreachable!(),
             };
             if gpu_res.is_ok() {
                 self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
@@ -919,7 +919,11 @@ impl ComputeEngine {
     }
 
     /// Executes extended GQA/MLA FlashAttention supporting variable per-layer KV head counts,
-    /// distinct Key/Value head dimensions, and optional per-head learned attention sinks (`gpt-oss`).
+    /// distinct Key/Value head dimensions (`k_head_dim != v_head_dim`), Gemma 2/4 soft-capping,
+    /// sliding-window masking, and optional per-head learned attention sinks (`gpt-oss`).
+    ///
+    /// Automatically dispatches long `F16` contexts (`active_len >= 4096`) to the fused CUDA PTX
+    /// kernel (`cipanion_flash_attn_nextgen_f16`) when an NVIDIA GPU is active.
     #[allow(clippy::too_many_arguments)]
     pub fn flash_attention_gqa_ext(
         &self,
@@ -937,6 +941,52 @@ impl ComputeEngine {
         sinks: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<()> {
+        let cfg = kv_cache.config();
+        let attend_len = pos + 1;
+        let start_t = match sliding_window {
+            Some(w) if w > 0 => pos.saturating_sub(w - 1),
+            _ => 0,
+        };
+        let active_len = attend_len.saturating_sub(start_t);
+        let scale = match attn_scale {
+            Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0 / (k_head_dim.max(1) as f32).sqrt(),
+        };
+
+        if self.use_gpu
+            && cfg.precision == KvCachePrecision::F16
+            && k_head_dim <= 640
+            && v_head_dim <= 640
+            && active_len >= 4096
+            && let Some(cuda) = &self.cuda
+            && let (Some(k_bytes), Some(v_bytes)) = (
+                kv_cache.layer_k_bytes(layer_idx, attend_len),
+                kv_cache.layer_v_bytes(layer_idx, attend_len),
+            )
+            && cuda
+                .flash_attention_nextgen_f16(
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    n_kv_heads,
+                    k_head_dim,
+                    v_head_dim,
+                    cfg.n_kv_heads * cfg.head_dim,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    scale,
+                    logit_softcap,
+                    sinks,
+                    out,
+                )
+                .is_ok()
+        {
+            self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
         kv_cache.compute_flash_attention_gqa_ext(
             layer_idx,
             pos,

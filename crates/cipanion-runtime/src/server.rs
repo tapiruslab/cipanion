@@ -729,6 +729,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("POST", "/api/studio/memory/recall") | ("POST", "/v1/memory/retrieve") => {
             handle_studio_memory_recall(stream, shared, &req.body)?;
         }
+        ("POST", "/api/studio/memory/sleep") | ("POST", "/v1/memory/sleep") => {
+            handle_studio_memory_sleep(stream, shared, &req.body)?;
+        }
         ("POST", "/api/studio/memory/delete") => {
             handle_studio_memory_delete(stream, shared, &req.body)?;
         }
@@ -3543,6 +3546,121 @@ fn handle_studio_memory_recall(
             let body = format!(
                 r#"{{"available":true,"results":[{}]}}"#,
                 format_memory_items_json(&hits)
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_memory_sleep(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Memory Bank backend unavailable","type":"memory_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = if body.trim().is_empty() {
+        JsonValue::Null
+    } else {
+        parse_json(body).unwrap_or(JsonValue::Null)
+    };
+    let mut cfg = crate::memory_bank::SleepConsolidationConfig::default();
+    if let Some(s) = json
+        .get("scope")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        cfg.scope = Some(normalize_scope(s));
+    }
+    if let Some(d) = json.get("half_life_days").and_then(JsonValue::as_f64) {
+        cfg.half_life_days = (d as f32).clamp(1.0, 3650.0);
+    }
+    if let Some(r) = json.get("min_retention_score").and_then(JsonValue::as_f64) {
+        cfg.min_retention_score = (r as f32).clamp(0.01, 0.90);
+    }
+    let use_llm = json
+        .get("use_llm")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let now = crate::rag::unix_timestamp_secs();
+
+    // If `use_llm: true`, opportunistically acquire the runtime via non-blocking `try_lock` so
+    // sleep-time distillation NEVER stalls an active user chat request!
+    let res = if use_llm && !shared.generating.load(Ordering::Relaxed) {
+        match &shared.slot {
+            RuntimeSlot::Fixed(m) => {
+                if let Ok(mut rt) = m.try_lock() {
+                    let mut llm_fn = |prompt: &str| -> Option<String> {
+                        let params = GenerationParams {
+                            max_tokens: 48,
+                            sampling: SamplingParams::greedy(),
+                            stop_sequences: vec!["\n".to_owned()],
+                            ..GenerationParams::default()
+                        };
+                        rt.generate(prompt, &params, |_| true).ok().map(|s| s.text)
+                    };
+                    crate::memory_bank::run_sleep_time_consolidation(
+                        mem.as_ref(),
+                        &cfg,
+                        now,
+                        Some(&mut llm_fn),
+                    )
+                } else {
+                    crate::memory_bank::run_sleep_time_consolidation(mem.as_ref(), &cfg, now, None)
+                }
+            }
+            RuntimeSlot::Optional(m) => {
+                if let Ok(mut guard) = m.try_lock()
+                    && let Some(rt) = guard.as_mut()
+                {
+                    let mut llm_fn = |prompt: &str| -> Option<String> {
+                        let params = GenerationParams {
+                            max_tokens: 48,
+                            sampling: SamplingParams::greedy(),
+                            stop_sequences: vec!["\n".to_owned()],
+                            ..GenerationParams::default()
+                        };
+                        rt.generate(prompt, &params, |_| true).ok().map(|s| s.text)
+                    };
+                    crate::memory_bank::run_sleep_time_consolidation(
+                        mem.as_ref(),
+                        &cfg,
+                        now,
+                        Some(&mut llm_fn),
+                    )
+                } else {
+                    crate::memory_bank::run_sleep_time_consolidation(mem.as_ref(), &cfg, now, None)
+                }
+            }
+        }
+    } else {
+        crate::memory_bank::run_sleep_time_consolidation(mem.as_ref(), &cfg, now, None)
+    };
+
+    match res {
+        Ok(report) => {
+            let body = format!(
+                r#"{{"ok":true,"report":{}}}"#,
+                crate::memory_bank::format_sleep_report_json(&report)
             );
             write_json_response(stream, 200, "OK", &body)?;
         }

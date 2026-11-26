@@ -8,12 +8,13 @@ use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 use crate::backend::ComputeEngine;
 use crate::cuda::{CudaMatmulTask, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef};
 use crate::engines::{
-    LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, can_use_nextgen_dense_batch,
-    dequantize_1d_into, find_1d_tensor, find_2d_tensor, forward_deepseek_mla_attention,
-    forward_gated_delta_net_attention, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
-    forward_mamba2_or_nemotron_layer, forward_nextgen_dense_layer_batch, is_deepseek_mla_layer,
-    is_gated_delta_net_layer, is_mamba_or_nemotron_arch, rope_scaling_for_arch,
-    uses_nextgen_layer_path,
+    LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, can_use_gated_deltanet_batch,
+    can_use_mamba2_ssd_batch, can_use_nextgen_dense_batch, dequantize_1d_into, find_1d_tensor,
+    find_2d_tensor, forward_deepseek_mla_attention, forward_gated_delta_net_attention,
+    forward_gated_deltanet_layer_batch, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
+    forward_mamba2_or_nemotron_layer, forward_mamba2_ssd_layer_batch,
+    forward_nextgen_dense_layer_batch, is_deepseek_mla_layer, is_gated_delta_net_layer,
+    is_mamba_or_nemotron_arch, rope_scaling_for_arch, uses_nextgen_layer_path,
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
@@ -818,6 +819,34 @@ pub fn forward_layer_batch_ex(
             batch_size,
             hidden_batch,
             kv_cache,
+            ctx,
+            scratch,
+        );
+    }
+
+    // Fast Chunked Parallel WY-Form Gated DeltaNet prefill (`qwen35` recurrent dense layers).
+    if can_use_gated_deltanet_batch(index, arch, layer) {
+        return forward_gated_deltanet_layer_batch(
+            engine,
+            index,
+            arch,
+            layer,
+            batch_size,
+            hidden_batch,
+            ctx,
+            scratch,
+        );
+    }
+
+    // Fast Chunked Parallel Mamba-2 SSD & dense ReLU² prefill (`mamba2`, `nemotron_h`, `nemotron_h_moe`).
+    if can_use_mamba2_ssd_batch(index, arch, layer) {
+        return forward_mamba2_ssd_layer_batch(
+            engine,
+            index,
+            arch,
+            layer,
+            batch_size,
+            hidden_batch,
             ctx,
             scratch,
         );

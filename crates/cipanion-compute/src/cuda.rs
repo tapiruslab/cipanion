@@ -2651,6 +2651,251 @@ L_fa_store:
     bra L_fa_store;
 }
 
+.visible .entry cipanion_flash_attn_nextgen_f16(
+    .param .u64 param_q,
+    .param .u64 param_k,
+    .param .u64 param_v,
+    .param .u64 param_out,
+    .param .u64 param_sinks,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_k_hd,
+    .param .u32 param_v_hd,
+    .param .u32 param_kv_pos_stride,
+    .param .u32 param_kv_head_stride,
+    .param .u32 param_start_t,
+    .param .u32 param_attend_len,
+    .param .f32 param_scale,
+    .param .f32 param_softcap
+)
+{
+    .shared .align 4 .f32 smem_q_ng[640];
+    .shared .align 4 .f32 smem_o_ng[640];
+
+    .reg .pred %p_oob, %p_d, %p_t, %p_norm, %p_lpos, %p_cap, %p_sink;
+    .reg .u32 %h, %lane, %n_heads, %n_kv_heads, %k_hd, %v_hd, %kv_pos_stride, %kv_head_stride, %start_t, %attend_len;
+    .reg .u32 %kv_group, %kv_h, %d, %t, %kv_off;
+    .reg .b16 %kh, %vh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %k_base, %v_base, %out_base, %sinks_base;
+    .reg .u64 %sq_base, %so_base, %tmp64, %d_bytes, %d_bytes2, %h_off, %kv_bytes, %ptr;
+    .reg .f32 %scale, %softcap, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %qv, %kv, %vv, %ov, %inv_l, %x_cap, %ex_v, %num_v, %den_v, %s_sink;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %k_base, [param_k];
+    ld.param.u64 %v_base, [param_v];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u64 %sinks_base, [param_sinks];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %k_hd, [param_k_hd];
+    ld.param.u32 %v_hd, [param_v_hd];
+    ld.param.u32 %kv_pos_stride, [param_kv_pos_stride];
+    ld.param.u32 %kv_head_stride, [param_kv_head_stride];
+    ld.param.u32 %start_t, [param_start_t];
+    ld.param.u32 %attend_len, [param_attend_len];
+    ld.param.f32 %scale, [param_scale];
+    ld.param.f32 %softcap, [param_softcap];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+
+    mov.u64 %sq_base, smem_q_ng;
+    mov.u64 %so_base, smem_o_ng;
+
+    cvt.u64.u32 %tmp64, %h;
+    cvt.u64.u32 %h_off, %k_hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+
+    cvt.u64.u32 %h_off, %v_hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %out_base, %out_base, %h_off;
+
+    // Load Q[h, 0..k_hd] into shared SRAM.
+    mov.u32 %d, %lane;
+L_fang_init_q:
+    setp.lt.u32 %p_d, %d, %k_hd;
+    @!%p_d bra L_fang_init_o_start;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %q_base, %d_bytes;
+    ld.global.f32 %qv, [%ptr];
+    add.u64 %ptr, %sq_base, %d_bytes;
+    st.shared.f32 [%ptr], %qv;
+    add.u32 %d, %d, 32;
+    bra L_fang_init_q;
+
+L_fang_init_o_start:
+    mov.u32 %d, %lane;
+L_fang_init_o:
+    setp.lt.u32 %p_d, %d, %v_hd;
+    @!%p_d bra L_fang_init_done;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %so_base, %d_bytes;
+    st.shared.f32 [%ptr], 0f00000000;
+    add.u32 %d, %d, 32;
+    bra L_fang_init_o;
+
+L_fang_init_done:
+    setp.gt.f32 %p_cap, %softcap, 0f00000000;
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    mov.u32 %t, %start_t;
+
+L_fang_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_fang_check_sink;
+
+    mul.lo.u32 %kv_off, %t, %kv_pos_stride;
+    mad.lo.u32 %kv_off, %kv_h, %kv_head_stride, %kv_off;
+    cvt.u64.u32 %kv_bytes, %kv_off;
+    shl.b64 %kv_bytes, %kv_bytes, 1;
+
+    mov.f32 %dot, 0f00000000;
+    mov.u32 %d, %lane;
+L_fang_dot_loop:
+    setp.lt.u32 %p_d, %d, %k_hd;
+    @!%p_d bra L_fang_dot_reduce;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes2, %d_bytes, 1;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %sq_base, %d_bytes;
+    ld.shared.f32 %qv, [%ptr];
+    add.u64 %ptr, %k_base, %kv_bytes;
+    add.u64 %ptr, %ptr, %d_bytes2;
+    ld.global.b16 %kh, [%ptr];
+    cvt.f32.f16 %kv, %kh;
+    fma.rn.f32 %dot, %qv, %kv, %dot;
+    add.u32 %d, %d, 32;
+    bra L_fang_dot_loop;
+
+L_fang_dot_reduce:
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot;
+    shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff;
+    mov.b32 %shfl_v, %shfl_b;
+    add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    @!%p_cap bra L_fang_softmax;
+    div.rn.f32 %x_cap, %score, %softcap;
+    max.f32 %x_cap, %x_cap, 0fc1200000;
+    min.f32 %x_cap, %x_cap, 0f41200000;
+    mul.f32 %diff, %x_cap, 0f4038aa3b;
+    ex2.approx.f32 %ex_v, %diff;
+    sub.f32 %num_v, %ex_v, 0f3f800000;
+    add.f32 %den_v, %ex_v, 0f3f800000;
+    div.rn.f32 %x_cap, %num_v, %den_v;
+    mul.f32 %score, %softcap, %x_cap;
+
+L_fang_softmax:
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    mov.u32 %d, %lane;
+L_fang_acc_loop:
+    setp.lt.u32 %p_d, %d, %v_hd;
+    @!%p_d bra L_fang_next_t;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes2, %d_bytes, 1;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %so_base, %d_bytes;
+    ld.shared.f32 %ov, [%ptr];
+    mul.f32 %ov, %ov, %alpha;
+    add.u64 %ptr, %v_base, %kv_bytes;
+    add.u64 %ptr, %ptr, %d_bytes2;
+    ld.global.b16 %vh, [%ptr];
+    cvt.f32.f16 %vv, %vh;
+    fma.rn.f32 %ov, %p_val, %vv, %ov;
+    add.u64 %ptr, %so_base, %d_bytes;
+    st.shared.f32 [%ptr], %ov;
+    add.u32 %d, %d, 32;
+    bra L_fang_acc_loop;
+
+L_fang_next_t:
+    add.u32 %t, %t, 1;
+    bra L_fang_t_loop;
+
+L_fang_check_sink:
+    setp.ne.u64 %p_sink, %sinks_base, 0;
+    @!%p_sink bra L_fang_finalize;
+    cvt.u64.u32 %tmp64, %h;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sinks_base, %tmp64;
+    ld.global.f32 %s_sink, [%ptr];
+    max.f32 %m_new, %m_i, %s_sink;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %s_sink, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.u32 %d, %lane;
+L_fang_sink_scale:
+    setp.lt.u32 %p_d, %d, %v_hd;
+    @!%p_d bra L_fang_finalize;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %so_base, %d_bytes;
+    ld.shared.f32 %ov, [%ptr];
+    mul.f32 %ov, %ov, %alpha;
+    st.shared.f32 [%ptr], %ov;
+    add.u32 %d, %d, 32;
+    bra L_fang_sink_scale;
+
+L_fang_finalize:
+    setp.gt.f32 %p_lpos, %l_i, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_i;
+
+    mov.u32 %d, %lane;
+L_fang_store:
+    setp.lt.u32 %p_norm, %d, %v_hd;
+    @!%p_norm ret;
+    cvt.u64.u32 %d_bytes, %d;
+    shl.b64 %d_bytes, %d_bytes, 2;
+    add.u64 %ptr, %so_base, %d_bytes;
+    ld.shared.f32 %ov, [%ptr];
+    mul.f32 %ov, %ov, %inv_l;
+    add.u64 %ptr, %out_base, %d_bytes;
+    st.global.f32 [%ptr], %ov;
+    add.u32 %d, %d, 32;
+    bra L_fang_store;
+}
+
 .visible .entry cipanion_flash_attn_f16(
     .param .u64 param_q,
     .param .u64 param_k,
@@ -3712,6 +3957,7 @@ pub struct CudaAccelerator {
     fn_matmul_q6_k_b16: CUfunction,
     fn_flash_attn_f32: CUfunction,
     fn_flash_attn_f16: CUfunction,
+    fn_flash_attn_nextgen_f16: CUfunction,
     fn_rmsnorm_f32: CUfunction,
     fn_rmsnorm_heads_f32: CUfunction,
     fn_rope_f32: CUfunction,
@@ -3934,6 +4180,7 @@ impl CudaAccelerator {
             let mut fn_matmul_q6_k_b16: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_f32: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_flash_attn_nextgen_f16: CUfunction = std::ptr::null_mut();
             let mut fn_rmsnorm_f32: CUfunction = std::ptr::null_mut();
             let mut fn_rmsnorm_heads_f32: CUfunction = std::ptr::null_mut();
             let mut fn_rope_f32: CUfunction = std::ptr::null_mut();
@@ -4064,6 +4311,16 @@ impl CudaAccelerator {
                 return Err(format!("cuModuleGetFunction flash_attn_f16 failed: {rc}"));
             }
             let rc = cu_module_get_function(
+                &mut fn_flash_attn_nextgen_f16,
+                module,
+                b"cipanion_flash_attn_nextgen_f16\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction flash_attn_nextgen_f16 failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
                 &mut fn_rmsnorm_f32,
                 module,
                 b"cipanion_rmsnorm_f32\0".as_ptr(),
@@ -4179,6 +4436,7 @@ impl CudaAccelerator {
                 fn_matmul_q6_k_b16,
                 fn_flash_attn_f32,
                 fn_flash_attn_f16,
+                fn_flash_attn_nextgen_f16,
                 fn_rmsnorm_f32,
                 fn_rmsnorm_heads_f32,
                 fn_rope_f32,
@@ -4799,6 +5057,231 @@ impl CudaAccelerator {
             {
                 return Err(ComputeError::InvalidConfig(
                     "CUDA cuMemcpyDtoHAsync failed for flash_attention_f32",
+                ));
+            }
+            let _ = (self.fns.cu_stream_synchronize)(ws.stream);
+        }
+
+        Ok(())
+    }
+
+    /// Executes the fused **Next-Gen FlashAttention-2 FP16 CUDA PTX kernel**
+    /// (`cipanion_flash_attn_nextgen_f16`) supporting:
+    /// - Arbitrary `k_head_dim != v_head_dim` up to 640 (DeepSeek V3/R1 Absorbed MLA `576/512`, Gemma 4 Global `512`)
+    /// - Variable KV-cache strides (`kv_pos_stride_elems`, `kv_head_stride_elems`) with zero host repacking
+    /// - Fused Gemma 2/4 logit soft-capping (`cap * tanh(score / cap)`)
+    /// - Sliding-window attention (`start_t..attend_len`)
+    /// - Optional OpenAI `gpt-oss` per-head learned attention sinks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_nextgen_f16(
+        &self,
+        q: &[f32],
+        k_layer_bytes: &[u8],
+        v_layer_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        kv_pos_stride_elems: usize,
+        kv_head_stride_elems: usize,
+        start_t: usize,
+        attend_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        sinks: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if k_head_dim == 0
+            || v_head_dim == 0
+            || k_head_dim > 640
+            || v_head_dim > 640
+            || n_heads == 0
+            || n_kv_heads == 0
+            || n_heads % n_kv_heads != 0
+            || attend_len == 0
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::flash_attention_nextgen_f16 invalid dimensions",
+            ));
+        }
+        let q_bytes = std::mem::size_of_val(q);
+        let sinks_bytes = sinks.map_or(0, std::mem::size_of_val);
+        let x_total_bytes = q_bytes.saturating_add(sinks_bytes);
+        let out_bytes = std::mem::size_of_val(out);
+        let expected_kv = attend_len
+            .saturating_mul(kv_pos_stride_elems)
+            .saturating_mul(2);
+        if q.len() != n_heads * k_head_dim
+            || out.len() != n_heads * v_head_dim
+            || k_layer_bytes.len() < expected_kv
+            || v_layer_bytes.len() < expected_kv
+            || sinks.is_some_and(|s| s.len() != n_heads)
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::flash_attention_nextgen_f16 buffer mismatch",
+            ));
+        }
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed for flash_attention_nextgen_f16",
+                ));
+            }
+            if ws.x_cap < x_total_bytes {
+                if ws.d_x != 0 {
+                    let _ = (self.fns.cu_mem_free)(ws.d_x);
+                    ws.d_x = 0;
+                    ws.x_cap = 0;
+                }
+                let alloc = x_total_bytes.next_multiple_of(4096);
+                if (self.fns.cu_mem_alloc)(&mut ws.d_x, alloc) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_x failed"));
+                }
+                ws.x_cap = alloc;
+            }
+            if ws.y_cap < out_bytes {
+                if ws.d_y != 0 {
+                    let _ = (self.fns.cu_mem_free)(ws.d_y);
+                    ws.d_y = 0;
+                    ws.y_cap = 0;
+                }
+                let alloc = out_bytes.next_multiple_of(4096);
+                if (self.fns.cu_mem_alloc)(&mut ws.d_y, alloc) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_y failed"));
+                }
+                ws.y_cap = alloc;
+            }
+            if ws.kv_k_cap < expected_kv {
+                if ws.d_kv_k != 0 {
+                    let _ = (self.fns.cu_mem_free)(ws.d_kv_k);
+                    ws.d_kv_k = 0;
+                    ws.kv_k_cap = 0;
+                }
+                let alloc = expected_kv.next_multiple_of(65_536);
+                if (self.fns.cu_mem_alloc)(&mut ws.d_kv_k, alloc) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_kv_k failed"));
+                }
+                ws.kv_k_cap = alloc;
+            }
+            if ws.kv_v_cap < expected_kv {
+                if ws.d_kv_v != 0 {
+                    let _ = (self.fns.cu_mem_free)(ws.d_kv_v);
+                    ws.d_kv_v = 0;
+                    ws.kv_v_cap = 0;
+                }
+                let alloc = expected_kv.next_multiple_of(65_536);
+                if (self.fns.cu_mem_alloc)(&mut ws.d_kv_v, alloc) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_kv_v failed"));
+                }
+                ws.kv_v_cap = alloc;
+            }
+
+            if (self.fns.cu_memcpy_htod_async)(
+                ws.d_x,
+                q.as_ptr() as *const c_void,
+                q_bytes,
+                ws.stream,
+            ) != CUDA_SUCCESS
+                || (self.fns.cu_memcpy_htod_async)(
+                    ws.d_kv_k,
+                    k_layer_bytes.as_ptr() as *const c_void,
+                    expected_kv,
+                    ws.stream,
+                ) != CUDA_SUCCESS
+                || (self.fns.cu_memcpy_htod_async)(
+                    ws.d_kv_v,
+                    v_layer_bytes.as_ptr() as *const c_void,
+                    expected_kv,
+                    ws.stream,
+                ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuMemcpyHtoDAsync failed for flash_attention_nextgen_f16",
+                ));
+            }
+            let mut arg_sinks: CUdeviceptr = 0;
+            if let Some(sk) = sinks {
+                let d_sinks = ws.d_x + q_bytes as u64;
+                if (self.fns.cu_memcpy_htod_async)(
+                    d_sinks,
+                    sk.as_ptr() as *const c_void,
+                    sinks_bytes,
+                    ws.stream,
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemcpyHtoDAsync sinks failed",
+                    ));
+                }
+                arg_sinks = d_sinks;
+            }
+
+            let mut arg_q: CUdeviceptr = ws.d_x;
+            let mut arg_k: CUdeviceptr = ws.d_kv_k;
+            let mut arg_v: CUdeviceptr = ws.d_kv_v;
+            let mut arg_out: CUdeviceptr = ws.d_y;
+            let mut arg_n_heads: u32 = n_heads as u32;
+            let mut arg_n_kv_heads: u32 = n_kv_heads as u32;
+            let mut arg_k_hd: u32 = k_head_dim as u32;
+            let mut arg_v_hd: u32 = v_head_dim as u32;
+            let mut arg_pos_stride: u32 = kv_pos_stride_elems as u32;
+            let mut arg_head_stride: u32 = kv_head_stride_elems as u32;
+            let mut arg_start_t: u32 = start_t as u32;
+            let mut arg_attend_len: u32 = attend_len as u32;
+            let mut arg_scale: f32 = scale;
+            let mut arg_softcap: f32 = logit_softcap.unwrap_or(0.0);
+
+            let mut params: [*mut c_void; 15] = [
+                (&mut arg_q as *mut CUdeviceptr) as *mut c_void,
+                (&mut arg_k as *mut CUdeviceptr) as *mut c_void,
+                (&mut arg_v as *mut CUdeviceptr) as *mut c_void,
+                (&mut arg_out as *mut CUdeviceptr) as *mut c_void,
+                (&mut arg_sinks as *mut CUdeviceptr) as *mut c_void,
+                (&mut arg_n_heads as *mut u32) as *mut c_void,
+                (&mut arg_n_kv_heads as *mut u32) as *mut c_void,
+                (&mut arg_k_hd as *mut u32) as *mut c_void,
+                (&mut arg_v_hd as *mut u32) as *mut c_void,
+                (&mut arg_pos_stride as *mut u32) as *mut c_void,
+                (&mut arg_head_stride as *mut u32) as *mut c_void,
+                (&mut arg_start_t as *mut u32) as *mut c_void,
+                (&mut arg_attend_len as *mut u32) as *mut c_void,
+                (&mut arg_scale as *mut f32) as *mut c_void,
+                (&mut arg_softcap as *mut f32) as *mut c_void,
+            ];
+
+            let rc = (self.fns.cu_launch_kernel)(
+                self.fn_flash_attn_nextgen_f16,
+                n_heads as u32,
+                1,
+                1,
+                32,
+                1,
+                1,
+                0,
+                ws.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel flash_attn_nextgen_f16 failed",
+                ));
+            }
+            if (self.fns.cu_memcpy_dtoh_async)(
+                out.as_mut_ptr() as *mut c_void,
+                ws.d_y,
+                out_bytes,
+                ws.stream,
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuMemcpyDtoHAsync failed for flash_attention_nextgen_f16",
                 ));
             }
             let _ = (self.fns.cu_stream_synchronize)(ws.stream);

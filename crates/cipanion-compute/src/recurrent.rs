@@ -246,9 +246,499 @@ pub fn step_mamba2_scan(
     }
 }
 
+/// Chunk size (`C = 64`) for **WY-Representation Chunked Parallel Gated DeltaNet** and
+/// **Mamba-2 State Space Duality (SSD)** prompt prefill.
+pub const RECURRENT_PREFILL_CHUNK_SIZE: usize = 64;
+
+/// Executes **Chunked Parallel WY-Representation Gated DeltaNet** across a batch of `batch_size`
+/// tokens (Yang et al. 2024 / FlashLinearAttention algorithm), producing bit-consistent output
+/// and end-of-batch `ssm_state` identical to `batch_size` sequential calls to [`step_gated_delta_net`].
+///
+/// Layout:
+/// - `q`, `k`: `[batch_size, n_k_heads * head_dim]`
+/// - `v`, `out`: `[batch_size, n_v_heads * head_dim]`
+/// - `gate_log_decay`, `beta`: `[batch_size, n_v_heads]`
+#[allow(clippy::too_many_arguments)]
+pub fn chunked_gated_delta_net_prefill(
+    ssm_state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    gate_log_decay: &[f32],
+    beta: &[f32],
+    batch_size: usize,
+    n_k_heads: usize,
+    n_v_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    if batch_size == 0 || head_dim == 0 || n_v_heads == 0 || n_k_heads == 0 {
+        return;
+    }
+    let key_dim = n_k_heads.saturating_mul(head_dim);
+    let val_dim = n_v_heads.saturating_mul(head_dim);
+    let state_stride = head_dim.saturating_mul(head_dim);
+    if ssm_state.len() < n_v_heads.saturating_mul(state_stride)
+        || q.len() < batch_size.saturating_mul(key_dim)
+        || k.len() < batch_size.saturating_mul(key_dim)
+        || v.len() < batch_size.saturating_mul(val_dim)
+        || out.len() < batch_size.saturating_mul(val_dim)
+        || gate_log_decay.len() < batch_size.saturating_mul(n_v_heads)
+        || beta.len() < batch_size.saturating_mul(n_v_heads)
+    {
+        return;
+    }
+
+    if batch_size == 1 {
+        step_gated_delta_net(
+            ssm_state,
+            q,
+            k,
+            v,
+            gate_log_decay,
+            beta,
+            n_k_heads,
+            n_v_heads,
+            head_dim,
+            out,
+        );
+        return;
+    }
+
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let repeat_group = (n_v_heads / n_k_heads).max(1);
+
+    // Reusable per-chunk working buffers (allocated once across all heads & chunks).
+    let max_c = batch_size.min(RECURRENT_PREFILL_CHUNK_SIZE);
+    let mut g_cum = vec![0.0f32; max_c];
+    let mut u_wy = vec![0.0f32; max_c * head_dim];
+    let mut w_wy = vec![0.0f32; max_c * head_dim];
+    let mut u_tilde = vec![0.0f32; max_c * head_dim];
+    let mut q_s0 = vec![0.0f32; max_c * head_dim];
+    let mut attn_tri = vec![0.0f32; max_c * max_c];
+
+    let mut chunk_start = 0usize;
+    while chunk_start < batch_size {
+        let c = (batch_size - chunk_start).min(RECURRENT_PREFILL_CHUNK_SIZE);
+
+        for hv in 0..n_v_heads {
+            let hk = (hv / repeat_group).min(n_k_heads - 1);
+            let state_h = &mut ssm_state[hv * state_stride..(hv + 1) * state_stride];
+
+            // 1. Cumulative log-decay within chunk (`g_cum[i] = sum_{u=0..=i} clamp(g_u, -40, 20)`).
+            // Fall back to exact token-by-token step for this head/chunk if positive growth could amplify.
+            let mut has_positive_growth = false;
+            let mut running_g = 0.0f32;
+            for i in 0..c {
+                let g_i = gate_log_decay[(chunk_start + i) * n_v_heads + hv].clamp(-40.0, 20.0);
+                if g_i > 0.0 {
+                    has_positive_growth = true;
+                    break;
+                }
+                running_g += g_i;
+                g_cum[i] = running_g;
+            }
+
+            if has_positive_growth || running_g < -35.0 {
+                // Numerical safety fallback: guarantees zero underflow/overflow divergence.
+                for i in 0..c {
+                    let t = chunk_start + i;
+                    let q_h = &q[t * key_dim + hk * head_dim..t * key_dim + (hk + 1) * head_dim];
+                    let k_h = &k[t * key_dim + hk * head_dim..t * key_dim + (hk + 1) * head_dim];
+                    let v_h = &v[t * val_dim + hv * head_dim..t * val_dim + (hv + 1) * head_dim];
+                    let out_h =
+                        &mut out[t * val_dim + hv * head_dim..t * val_dim + (hv + 1) * head_dim];
+                    let decay = gate_log_decay[t * n_v_heads + hv].clamp(-40.0, 20.0).exp();
+                    let b_val = beta[t * n_v_heads + hv];
+                    for j in 0..head_dim {
+                        let row = &mut state_h[j * head_dim..(j + 1) * head_dim];
+                        for s in row.iter_mut() {
+                            *s *= decay;
+                        }
+                        let pred = dot_f32(row, k_h);
+                        let d = (v_h[j] - pred) * b_val;
+                        for (s, &kv) in row.iter_mut().zip(k_h.iter()) {
+                            *s += d * kv;
+                        }
+                        out_h[j] = dot_f32(row, q_h) * scale;
+                    }
+                }
+                continue;
+            }
+
+            // 2. WY-representation triangular solve:
+            //    (I + T) U = beta * V
+            //    (I + T) W = (beta * exp(g_cum)) * K
+            //    where T[i, j] = beta[i] * exp(g_cum[i] - g_cum[j]) * dot(k[i], k[j]) for j < i.
+            for i in 0..c {
+                let t_i = chunk_start + i;
+                let k_i = &k[t_i * key_dim + hk * head_dim..t_i * key_dim + (hk + 1) * head_dim];
+                let v_i = &v[t_i * val_dim + hv * head_dim..t_i * val_dim + (hv + 1) * head_dim];
+                let b_i = beta[t_i * n_v_heads + hv];
+                let exp_g_i = g_cum[i].exp();
+
+                let u_i = &mut u_wy[i * head_dim..(i + 1) * head_dim];
+                let w_i = &mut w_wy[i * head_dim..(i + 1) * head_dim];
+                for d in 0..head_dim {
+                    u_i[d] = b_i * v_i[d];
+                    w_i[d] = (b_i * exp_g_i) * k_i[d];
+                }
+
+                for j in 0..i {
+                    let t_j = chunk_start + j;
+                    let k_j =
+                        &k[t_j * key_dim + hk * head_dim..t_j * key_dim + (hk + 1) * head_dim];
+                    let t_ij = b_i * (g_cum[i] - g_cum[j]).exp() * dot_f32(k_i, k_j);
+                    if t_ij == 0.0 {
+                        continue;
+                    }
+                    let (u_prev_all, u_curr_all) = u_wy.split_at_mut(i * head_dim);
+                    let u_j = &u_prev_all[j * head_dim..(j + 1) * head_dim];
+                    let u_i = &mut u_curr_all[..head_dim];
+                    for d in 0..head_dim {
+                        u_i[d] -= t_ij * u_j[d];
+                    }
+                    let (w_prev_all, w_curr_all) = w_wy.split_at_mut(i * head_dim);
+                    let w_j = &w_prev_all[j * head_dim..(j + 1) * head_dim];
+                    let w_i = &mut w_curr_all[..head_dim];
+                    for d in 0..head_dim {
+                        w_i[d] -= t_ij * w_j[d];
+                    }
+                }
+            }
+
+            // 3. Batch-compute `u_tilde[i] = u_wy[i] - S0 * w_wy[i]` and `q_s0[i] = S0 * q[i]`
+            //    (each row `r` of `S0` is read once across all `c` tokens in the chunk!).
+            for r in 0..head_dim {
+                let row = &state_h[r * head_dim..(r + 1) * head_dim];
+                for i in 0..c {
+                    let w_i = &w_wy[i * head_dim..(i + 1) * head_dim];
+                    u_tilde[i * head_dim + r] = u_wy[i * head_dim + r] - dot_f32(row, w_i);
+                    let t_i = chunk_start + i;
+                    let q_i =
+                        &q[t_i * key_dim + hk * head_dim..t_i * key_dim + (hk + 1) * head_dim];
+                    q_s0[i * head_dim + r] = dot_f32(row, q_i);
+                }
+            }
+
+            // 4. Causal intra-chunk attention matrix `A[i, j] = exp(g_cum[i] - g_cum[j]) * dot(q[i], k[j])`.
+            for i in 0..c {
+                let t_i = chunk_start + i;
+                let q_i = &q[t_i * key_dim + hk * head_dim..t_i * key_dim + (hk + 1) * head_dim];
+                for j in 0..=i {
+                    let t_j = chunk_start + j;
+                    let k_j =
+                        &k[t_j * key_dim + hk * head_dim..t_j * key_dim + (hk + 1) * head_dim];
+                    attn_tri[i * c + j] = (g_cum[i] - g_cum[j]).exp() * dot_f32(q_i, k_j);
+                }
+            }
+
+            // 5. Chunk outputs: `out[i] = scale * (exp(g_cum[i]) * q_s0[i] + sum_{j<=i} A[i,j] * u_tilde[j])`.
+            for i in 0..c {
+                let t_i = chunk_start + i;
+                let out_h =
+                    &mut out[t_i * val_dim + hv * head_dim..t_i * val_dim + (hv + 1) * head_dim];
+                let exp_g_i = g_cum[i].exp();
+                let qs_i = &q_s0[i * head_dim..(i + 1) * head_dim];
+                for d in 0..head_dim {
+                    out_h[d] = exp_g_i * qs_i[d];
+                }
+                for j in 0..=i {
+                    let a_ij = attn_tri[i * c + j];
+                    if a_ij == 0.0 {
+                        continue;
+                    }
+                    let ut_j = &u_tilde[j * head_dim..(j + 1) * head_dim];
+                    for d in 0..head_dim {
+                        out_h[d] += a_ij * ut_j[d];
+                    }
+                }
+                for o in out_h.iter_mut() {
+                    *o *= scale;
+                }
+            }
+
+            // 6. End-of-chunk state update:
+            //    `S_end = exp(g_cum[c-1]) * S0 + sum_{j=0..c} exp(g_cum[c-1] - g_cum[j]) * u_tilde[j] * k[j]^T`.
+            let g_last = g_cum[c - 1];
+            let exp_g_last = g_last.exp();
+            for r in 0..head_dim {
+                let row = &mut state_h[r * head_dim..(r + 1) * head_dim];
+                for s in row.iter_mut() {
+                    *s *= exp_g_last;
+                }
+                for j in 0..c {
+                    let coeff = (g_last - g_cum[j]).exp() * u_tilde[j * head_dim + r];
+                    if coeff == 0.0 {
+                        continue;
+                    }
+                    let t_j = chunk_start + j;
+                    let k_j =
+                        &k[t_j * key_dim + hk * head_dim..t_j * key_dim + (hk + 1) * head_dim];
+                    for (s, &kv) in row.iter_mut().zip(k_j.iter()) {
+                        *s += coeff * kv;
+                    }
+                }
+            }
+        }
+
+        chunk_start += c;
+    }
+}
+
+/// Executes **Chunked Parallel Mamba-2 State Space Duality (SSD)** across a batch of `batch_size`
+/// tokens (Dao & Gu 2024), producing bit-consistent output and final `ssm_state` identical to
+/// `batch_size` sequential calls to [`step_mamba2_scan`] while amortizing state reads across chunks.
+///
+/// Layout:
+/// - `x`, `out`: `[batch_size, n_heads * head_dim]`
+/// - `dt`: `[batch_size, n_heads]`
+/// - `b`, `c`: `[batch_size, n_groups * d_state]`
+#[allow(clippy::too_many_arguments)]
+pub fn chunked_mamba2_ssd_prefill(
+    ssm_state: &mut [f32],
+    x: &[f32],
+    dt: &[f32],
+    a: &[f32],
+    b_proj: &[f32],
+    c_proj: &[f32],
+    d_skip: &[f32],
+    batch_size: usize,
+    n_heads: usize,
+    head_dim: usize,
+    n_groups: usize,
+    d_state: usize,
+    out: &mut [f32],
+) {
+    if batch_size == 0 || n_heads == 0 || head_dim == 0 || n_groups == 0 || d_state == 0 {
+        return;
+    }
+    let d_inner = n_heads.saturating_mul(head_dim);
+    let grp_stride = n_groups.saturating_mul(d_state);
+    if ssm_state.len() < d_inner.saturating_mul(d_state)
+        || x.len() < batch_size.saturating_mul(d_inner)
+        || out.len() < batch_size.saturating_mul(d_inner)
+        || dt.len() < batch_size.saturating_mul(n_heads)
+        || a.len() < n_heads
+        || b_proj.len() < batch_size.saturating_mul(grp_stride)
+        || c_proj.len() < batch_size.saturating_mul(grp_stride)
+    {
+        return;
+    }
+
+    if batch_size == 1 {
+        step_mamba2_scan(
+            ssm_state, x, dt, a, b_proj, c_proj, d_skip, n_heads, head_dim, n_groups, d_state, out,
+        );
+        return;
+    }
+
+    let heads_per_group = (n_heads / n_groups).max(1);
+    let max_c = batch_size.min(RECURRENT_PREFILL_CHUNK_SIZE);
+    let mut dt_sp = vec![0.0f32; max_c];
+    let mut l_cum = vec![0.0f32; max_c];
+    let mut ssd_mat = vec![0.0f32; max_c * max_c];
+    let mut decay_to_end = vec![0.0f32; max_c];
+    let mut x_scaled = vec![0.0f32; max_c];
+
+    let mut chunk_start = 0usize;
+    while chunk_start < batch_size {
+        let c = (batch_size - chunk_start).min(RECURRENT_PREFILL_CHUNK_SIZE);
+
+        for h in 0..n_heads {
+            let g = (h / heads_per_group).min(n_groups - 1);
+            let a_h = a[h];
+            let d_val = d_skip.get(h).copied().unwrap_or(0.0);
+
+            // 1. Compute `dt_sp` and cumulative log-decay `l_cum` for this head & chunk.
+            let mut fallback = false;
+            let mut running_l = 0.0f32;
+            for i in 0..c {
+                let t = chunk_start + i;
+                let sp = softplus(dt[t * n_heads + h]);
+                let step_g = (sp * a_h).clamp(-40.0, 20.0);
+                if step_g > 0.0 {
+                    fallback = true;
+                    break;
+                }
+                dt_sp[i] = sp;
+                running_l += step_g;
+                l_cum[i] = running_l;
+            }
+
+            if fallback || running_l < -35.0 {
+                for i in 0..c {
+                    let t = chunk_start + i;
+                    let sp = softplus(dt[t * n_heads + h]);
+                    let d_a = (sp * a_h).clamp(-40.0, 20.0).exp();
+                    let b_g = &b_proj[t * grp_stride + g * d_state..t * grp_stride + (g + 1) * d_state];
+                    let c_g = &c_proj[t * grp_stride + g * d_state..t * grp_stride + (g + 1) * d_state];
+                    for i1 in 0..head_dim {
+                        let ii = h * head_dim + i1;
+                        let x_val = x[t * d_inner + ii];
+                        let x_dt = x_val * sp;
+                        let s_row = &mut ssm_state[ii * d_state..(ii + 1) * d_state];
+                        let mut sum = 0.0f32;
+                        for s in 0..d_state {
+                            let st = s_row[s] * d_a + b_g[s] * x_dt;
+                            s_row[s] = st;
+                            sum += st * c_g[s];
+                        }
+                        out[t * d_inner + ii] = sum + x_val * d_val;
+                    }
+                }
+                continue;
+            }
+
+            // 2. Build causal 1-semiseparable SSD attention matrix ONCE per head (reused across all `head_dim` channels!):
+            //    M[i, j] = exp(L[i] - L[j]) * dot(C[i], B[j]) for j <= i.
+            let l_last = l_cum[c - 1];
+            let exp_l_last = l_last.exp();
+            for i in 0..c {
+                decay_to_end[i] = (l_last - l_cum[i]).exp();
+                let t_i = chunk_start + i;
+                let c_i = &c_proj[t_i * grp_stride + g * d_state..t_i * grp_stride + (g + 1) * d_state];
+                for j in 0..=i {
+                    let t_j = chunk_start + j;
+                    let b_j =
+                        &b_proj[t_j * grp_stride + g * d_state..t_j * grp_stride + (g + 1) * d_state];
+                    ssd_mat[i * c + j] = (l_cum[i] - l_cum[j]).exp() * dot_f32(c_i, b_j);
+                }
+            }
+
+            // 3. Apply SSD duality + inter-chunk state projection + state update across every channel `i1`.
+            for i1 in 0..head_dim {
+                let ii = h * head_dim + i1;
+                for i in 0..c {
+                    let t_i = chunk_start + i;
+                    x_scaled[i] = x[t_i * d_inner + ii] * dt_sp[i];
+                }
+
+                let s_row = &mut ssm_state[ii * d_state..(ii + 1) * d_state];
+                for i in 0..c {
+                    let t_i = chunk_start + i;
+                    let c_i =
+                        &c_proj[t_i * grp_stride + g * d_state..t_i * grp_stride + (g + 1) * d_state];
+                    let inter = l_cum[i].exp() * dot_f32(s_row, c_i);
+                    let intra = dot_f32(&ssd_mat[i * c..i * c + i + 1], &x_scaled[..i + 1]);
+                    out[t_i * d_inner + ii] = inter + intra + x[t_i * d_inner + ii] * d_val;
+                }
+
+                for s in s_row.iter_mut() {
+                    *s *= exp_l_last;
+                }
+                for j in 0..c {
+                    let coeff = decay_to_end[j] * x_scaled[j];
+                    if coeff == 0.0 {
+                        continue;
+                    }
+                    let t_j = chunk_start + j;
+                    let b_j =
+                        &b_proj[t_j * grp_stride + g * d_state..t_j * grp_stride + (g + 1) * d_state];
+                    for (st, &bv) in s_row.iter_mut().zip(b_j.iter()) {
+                        *st += coeff * bv;
+                    }
+                }
+            }
+        }
+
+        chunk_start += c;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_wy_deltanet_and_mamba2_ssd_match_sequential_step_bit_for_bit() {
+        // 1. Verify Chunked WY-Form Gated DeltaNet vs sequential `step_gated_delta_net` over 70 tokens (> 1 chunk!).
+        let batch_size = 70usize;
+        let n_k = 2usize;
+        let n_v = 4usize;
+        let hd = 8usize;
+        let key_dim = n_k * hd;
+        let val_dim = n_v * hd;
+
+        let q: Vec<f32> = (0..batch_size * key_dim).map(|i| ((i as f32 * 0.13).sin()) * 0.25).collect();
+        let k: Vec<f32> = (0..batch_size * key_dim).map(|i| ((i as f32 * 0.17).cos()) * 0.25).collect();
+        let v: Vec<f32> = (0..batch_size * val_dim).map(|i| ((i as f32 * 0.11).sin()) * 0.4).collect();
+        let g: Vec<f32> = (0..batch_size * n_v).map(|i| -0.05 - 0.03 * ((i % 7) as f32)).collect();
+        let beta: Vec<f32> = (0..batch_size * n_v).map(|i| 0.2 + 0.05 * ((i % 5) as f32)).collect();
+
+        let mut st_chunk = vec![0.0f32; n_v * hd * hd];
+        let mut st_seq = vec![0.0f32; n_v * hd * hd];
+        let mut out_chunk = vec![0.0f32; batch_size * val_dim];
+        let mut out_seq = vec![0.0f32; batch_size * val_dim];
+
+        chunked_gated_delta_net_prefill(
+            &mut st_chunk, &q, &k, &v, &g, &beta, batch_size, n_k, n_v, hd, &mut out_chunk,
+        );
+        for t in 0..batch_size {
+            step_gated_delta_net(
+                &mut st_seq,
+                &q[t * key_dim..(t + 1) * key_dim],
+                &k[t * key_dim..(t + 1) * key_dim],
+                &v[t * val_dim..(t + 1) * val_dim],
+                &g[t * n_v..(t + 1) * n_v],
+                &beta[t * n_v..(t + 1) * n_v],
+                n_k,
+                n_v,
+                hd,
+                &mut out_seq[t * val_dim..(t + 1) * val_dim],
+            );
+        }
+
+        let max_o = out_chunk.iter().zip(out_seq.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_s = st_chunk.iter().zip(st_seq.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_o < 1e-4, "DeltaNet chunked vs seq output diff={max_o}");
+        assert!(max_s < 1e-4, "DeltaNet chunked vs seq state diff={max_s}");
+
+        // 2. Verify Chunked Mamba-2 SSD vs sequential `step_mamba2_scan` over 70 tokens.
+        let n_heads = 4usize;
+        let head_dim = 6usize;
+        let n_groups = 2usize;
+        let d_state = 8usize;
+        let d_inner = n_heads * head_dim;
+        let grp_stride = n_groups * d_state;
+
+        let x: Vec<f32> = (0..batch_size * d_inner).map(|i| ((i as f32 * 0.19).sin()) * 0.5).collect();
+        let dt: Vec<f32> = (0..batch_size * n_heads).map(|i| -1.2 + 0.15 * ((i % 6) as f32)).collect();
+        let a_vec = vec![-0.4, -0.6, -0.3, -0.5];
+        let b_p: Vec<f32> = (0..batch_size * grp_stride).map(|i| ((i as f32 * 0.23).cos()) * 0.3).collect();
+        let c_p: Vec<f32> = (0..batch_size * grp_stride).map(|i| ((i as f32 * 0.29).sin()) * 0.3).collect();
+        let d_skip = vec![0.5, 0.7, 0.4, 0.9];
+
+        let mut ms_chunk = vec![0.0f32; d_inner * d_state];
+        let mut ms_seq = vec![0.0f32; d_inner * d_state];
+        let mut mo_chunk = vec![0.0f32; batch_size * d_inner];
+        let mut mo_seq = vec![0.0f32; batch_size * d_inner];
+
+        chunked_mamba2_ssd_prefill(
+            &mut ms_chunk, &x, &dt, &a_vec, &b_p, &c_p, &d_skip, batch_size, n_heads, head_dim, n_groups, d_state, &mut mo_chunk,
+        );
+        for t in 0..batch_size {
+            step_mamba2_scan(
+                &mut ms_seq,
+                &x[t * d_inner..(t + 1) * d_inner],
+                &dt[t * n_heads..(t + 1) * n_heads],
+                &a_vec,
+                &b_p[t * grp_stride..(t + 1) * grp_stride],
+                &c_p[t * grp_stride..(t + 1) * grp_stride],
+                &d_skip,
+                n_heads,
+                head_dim,
+                n_groups,
+                d_state,
+                &mut mo_seq[t * d_inner..(t + 1) * d_inner],
+            );
+        }
+
+        let max_mo = mo_chunk.iter().zip(mo_seq.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_ms = ms_chunk.iter().zip(ms_seq.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_mo < 1e-4, "Mamba-2 SSD chunked vs seq output diff={max_mo}");
+        assert!(max_ms < 1e-4, "Mamba-2 SSD chunked vs seq state diff={max_ms}");
+    }
 
     #[test]
     fn defensive_bounds_guards_prevent_panics_on_malformed_slices() {

@@ -1768,7 +1768,9 @@ impl StudioMemoryBackend for LocalJsonMemoryBank {
         if stored.created_at == 0 {
             stored.created_at = now;
         }
-        stored.updated_at = now;
+        if stored.updated_at == 0 {
+            stored.updated_at = now;
+        }
         if stored.revision == 0 {
             stored.revision = 1;
         }
@@ -2045,6 +2047,300 @@ pub fn format_consolidation_report_json(rep: &ConsolidationReport) -> String {
     )
 }
 
+// ============================================================================
+// 6. Sleep-Time Episodic -> Semantic Memory Consolidation & Decay Pruning
+// ============================================================================
+
+/// Configuration for Letta/MemGPT-style **Sleep-Time Memory Consolidation** & temporal decay pruning.
+#[derive(Debug, Clone)]
+pub struct SleepConsolidationConfig {
+    /// Optional scope filter (`None` consolidates every scope independently).
+    pub scope: Option<String>,
+    /// Exponential half-life (in days) for temporal decay scoring (default: `45.0` days).
+    pub half_life_days: f32,
+    /// Minimum decayed retention score (`importance * decay`) below which stale low-importance
+    /// episodic items are archived/pruned (default: `0.12`). Items with `importance >= 0.85` or
+    /// `topic == "constraint" | "profile" | "hardware" | "preference"` are strictly protected.
+    pub min_retention_score: f32,
+    /// Minimum hybrid vector+lexical cohesion to cluster fragmented episodic memories (default: `0.48`).
+    pub cluster_similarity_threshold: f32,
+    /// Minimum episodes required in a cluster before distilling into a compact semantic summary (default: `2`).
+    pub min_cluster_size: usize,
+}
+
+impl Default for SleepConsolidationConfig {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            half_life_days: 45.0,
+            min_retention_score: 0.12,
+            cluster_similarity_threshold: 0.48,
+            min_cluster_size: 2,
+        }
+    }
+}
+
+/// Summary report emitted by [`run_sleep_time_consolidation`].
+#[derive(Debug, Clone, Default)]
+pub struct SleepConsolidationReport {
+    pub scanned: usize,
+    pub clusters_distilled: usize,
+    pub episodes_merged: usize,
+    pub decayed_pruned: usize,
+    pub created_ids: Vec<u64>,
+    pub pruned_ids: Vec<u64>,
+    pub used_llm: bool,
+}
+
+/// Builds a concise prompt for optional idle-time local LLM synthesis of an episodic memory cluster.
+pub fn build_sleep_consolidation_prompt(cluster: &[StudioMemoryItem]) -> String {
+    let mut prompt = String::from(
+        "Distill the following related episodic memory notes into ONE concise, factual semantic memory sentence (max 28 words, preserving exact technical names/numbers, no preamble):\n",
+    );
+    for m in cluster {
+        prompt.push_str("- ");
+        prompt.push_str(m.content.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str("Semantic summary:");
+    prompt
+}
+
+/// Optional local-LLM distillation callback used during idle sleep-time consolidation.
+pub type SleepLlmSummarizer<'a> = &'a mut dyn FnMut(&str) -> Option<String>;
+
+/// Executes **Sleep-Time Episodic → Semantic Memory Consolidation & Decay Pruning** on `backend`:
+///
+/// 1. **Decay Pruning**: Archives stale, low-importance episodic fragments whose decayed retention
+///    score drops below `cfg.min_retention_score` (while strictly protecting high-importance rules,
+///    hardware specs, constraints, and user profile facts).
+/// 2. **Episodic → Semantic Distillation**: Clusters active memories within the same `(scope, topic)`
+///    that share an entity or exceed `cfg.cluster_similarity_threshold`, distilling each cluster into
+///    a single compact semantic record (via optional local-LLM summarizer or deterministic clause
+///    fusion) and superseding the fragmented episodes while preserving full audit lineage.
+pub fn run_sleep_time_consolidation(
+    backend: &dyn StudioMemoryBackend,
+    cfg: &SleepConsolidationConfig,
+    now_ts: u64,
+    mut llm_summarizer: Option<SleepLlmSummarizer<'_>>,
+) -> Result<SleepConsolidationReport> {
+    let active = backend.list_scoped(cfg.scope.as_deref(), false)?;
+    let mut report = SleepConsolidationReport {
+        scanned: active.len(),
+        ..SleepConsolidationReport::default()
+    };
+    if active.is_empty() {
+        return Ok(report);
+    }
+
+    let half_life_secs = (cfg.half_life_days.max(1.0)) * 86400.0;
+    let mut survivors: Vec<StudioMemoryItem> = Vec::with_capacity(active.len());
+
+    // Pass 1: Temporal Decay Pruning (strictly protecting core profile/hardware/constraint facts).
+    for item in active {
+        let protected = item.importance >= 0.85
+            || matches!(
+                item.topic.as_str(),
+                "constraint" | "profile" | "hardware" | "preference"
+            );
+        let age_secs = now_ts.saturating_sub(item.updated_at) as f32;
+        let decay = (-std::f32::consts::LN_2 * age_secs / half_life_secs).exp();
+        let retention = item.importance.clamp(0.0, 1.0) * decay;
+        if !protected && retention < cfg.min_retention_score {
+            if backend.forget(item.id)? {
+                report.decayed_pruned += 1;
+                report.pruned_ids.push(item.id);
+            }
+        } else {
+            survivors.push(item);
+        }
+    }
+
+    // Pass 2: Group survivors by `(scope, topic)` and cluster cohesive episodic fragments.
+    let mut groups: HashMap<(String, String), Vec<StudioMemoryItem>> = HashMap::new();
+    for item in survivors {
+        if item.structured_key().is_some() {
+            continue;
+        }
+        groups
+            .entry((item.scope.clone(), item.topic.clone()))
+            .or_default()
+            .push(item);
+    }
+
+    let min_cluster = cfg.min_cluster_size.max(2);
+    for ((scope, topic), items) in groups {
+        if items.len() < min_cluster {
+            continue;
+        }
+        let vecs: Vec<Vec<f32>> = items
+            .iter()
+            .map(|m| hash_embed_text(&m.content, DEFAULT_EMEANS_DIMS))
+            .collect();
+        let toks: Vec<HashSet<String>> = items
+            .iter()
+            .map(|m| tokenize_keywords(&m.content))
+            .collect();
+
+        let mut visited = vec![false; items.len()];
+        for i in 0..items.len() {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            let mut cluster_idx = vec![i];
+            for j in (i + 1)..items.len() {
+                if visited[j] {
+                    continue;
+                }
+                let same_entity = items[i].entity.is_some()
+                    && items[i]
+                        .entity
+                        .as_deref()
+                        .zip(items[j].entity.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                let cos = cosine_sim(&vecs[i], &vecs[j]);
+                let jac = jaccard_similarity(&toks[i], &toks[j]);
+                let cohesion = 0.65 * cos + 0.35 * jac;
+                if same_entity || cohesion >= cfg.cluster_similarity_threshold {
+                    visited[j] = true;
+                    cluster_idx.push(j);
+                }
+            }
+
+            if cluster_idx.len() < min_cluster {
+                continue;
+            }
+
+            let cluster: Vec<StudioMemoryItem> =
+                cluster_idx.iter().map(|&idx| items[idx].clone()).collect();
+            let llm_distilled = if let Some(ref mut summarizer) = llm_summarizer {
+                let prompt = build_sleep_consolidation_prompt(&cluster);
+                summarizer(&prompt)
+                    .map(|s| s.trim().trim_matches('"').to_owned())
+                    .filter(|s| s.len() >= 12 && s.len() <= 320)
+            } else {
+                None
+            };
+            let distilled_text = if let Some(s) = llm_distilled {
+                report.used_llm = true;
+                s
+            } else {
+                deterministic_distill_cluster(&cluster)
+            };
+
+            let max_imp = cluster
+                .iter()
+                .map(|m| m.importance)
+                .fold(0.75f32, f32::max);
+            let max_rev = cluster.iter().map(|m| m.revision).max().unwrap_or(1);
+            let mut tags: Vec<String> = Vec::new();
+            for m in &cluster {
+                for t in &m.tags {
+                    push_unique_tag(&mut tags, t.clone());
+                }
+            }
+            push_unique_tag(&mut tags, "sleep-consolidated".to_owned());
+
+            let prev_summary = cluster
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let semantic_item = StudioMemoryItem {
+                id: 0,
+                content: distilled_text,
+                importance: (max_imp + 0.05).min(0.95),
+                score: None,
+                tags,
+                created_at: now_ts,
+                scope: scope.clone(),
+                topic: topic.clone(),
+                entity: cluster[0].entity.clone(),
+                attribute: None,
+                revision: max_rev.saturating_add(1),
+                updated_at: now_ts,
+                active: true,
+                superseded_by: None,
+                previous_content: Some(prev_summary),
+            };
+            let new_id = backend.remember_structured(&semantic_item)?;
+            for old in &cluster {
+                let _ = backend.mark_superseded(old.id, new_id)?;
+            }
+            report.clusters_distilled += 1;
+            report.episodes_merged += cluster.len();
+            report.created_ids.push(new_id);
+        }
+    }
+
+    Ok(report)
+}
+
+/// Deterministic zero-LLM episodic-to-semantic clause fusion: extracts the shared stem once
+/// and appends unique non-redundant clauses separated by `; `, capped cleanly to 320 chars.
+fn deterministic_distill_cluster(cluster: &[StudioMemoryItem]) -> String {
+    if cluster.is_empty() {
+        return String::new();
+    }
+    let first = cluster[0].content.trim().trim_end_matches('.');
+    let first_words: Vec<&str> = first.split_whitespace().collect();
+    let mut parts: Vec<String> = vec![first.to_owned()];
+
+    for m in cluster.iter().skip(1) {
+        let txt = m.content.trim().trim_end_matches('.');
+        let words: Vec<&str> = txt.split_whitespace().collect();
+        let common = first_words
+            .iter()
+            .zip(words.iter())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        let suffix = if common >= 3 && common < words.len() {
+            words[common..].join(" ")
+        } else {
+            txt.to_owned()
+        };
+        let norm_suf = normalize_compare_text(&suffix);
+        if !norm_suf.is_empty()
+            && !parts
+                .iter()
+                .any(|p| normalize_compare_text(p).contains(&norm_suf))
+        {
+            parts.push(suffix);
+        }
+    }
+    let mut joined = parts.join("; ");
+    if joined.len() > 320 {
+        joined.truncate(317);
+        joined.push_str("...");
+    }
+    joined
+}
+
+/// Formats a [`SleepConsolidationReport`] as JSON for `/v1/memory/sleep`.
+pub fn format_sleep_report_json(report: &SleepConsolidationReport) -> String {
+    let created = report
+        .created_ids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let pruned = report
+        .pruned_ids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"scanned":{},"clusters_distilled":{},"episodes_merged":{},"decayed_pruned":{},"used_llm":{},"created_ids":[{created}],"pruned_ids":[{pruned}]}}"#,
+        report.scanned,
+        report.clusters_distilled,
+        report.episodes_merged,
+        report.decayed_pruned,
+        report.used_llm,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2301,6 +2597,103 @@ mod tests {
         assert!(
             elapsed_ms < 250,
             "expected fast precomputed RAM recall, took {elapsed_ms}ms"
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.bak"));
+    }
+
+    #[test]
+    fn sleep_time_consolidation_distills_episodic_clusters_and_prunes_decayed_entries() {
+        let path = temp_bank_path("sleep_consolidation");
+        let bank = LocalJsonMemoryBank::open(&path).unwrap();
+        let now = unix_timestamp_secs();
+
+        // 1. Add 3 fragmented episodic memories on the same topic/project -> should distill into 1 semantic summary!
+        for content in [
+            "Project Tapirus uses Rust storage engine with 4KB aligned pages",
+            "Project Tapirus uses Rust storage engine with Clock-Pro buffer pool",
+            "Project Tapirus uses Rust storage engine with IVF-EMEANS vector index",
+        ] {
+            let item = StudioMemoryItem {
+                id: 0,
+                content: content.to_owned(),
+                importance: 0.72,
+                score: None,
+                tags: vec!["episodic".to_owned()],
+                created_at: now.saturating_sub(3600),
+                scope: "project:tapirus".to_owned(),
+                topic: "project_decision".to_owned(),
+                entity: Some("tapirus".to_owned()),
+                attribute: None,
+                revision: 1,
+                updated_at: now.saturating_sub(3600),
+                active: true,
+                superseded_by: None,
+                previous_content: None,
+            };
+            bank.remember_structured(&item).unwrap();
+        }
+
+        // 2. Add 1 very old low-importance memory (180 days old) -> should be decay-pruned!
+        let stale = StudioMemoryItem {
+            id: 0,
+            content: "Temporary scratch note from half a year ago".to_owned(),
+            importance: 0.25,
+            score: None,
+            tags: vec!["temp".to_owned()],
+            created_at: now.saturating_sub(180 * 86400),
+            scope: "project:tapirus".to_owned(),
+            topic: "fact".to_owned(),
+            entity: None,
+            attribute: None,
+            revision: 1,
+            updated_at: now.saturating_sub(180 * 86400),
+            active: true,
+            superseded_by: None,
+            previous_content: None,
+        };
+        let stale_id = bank.remember_structured(&stale).unwrap();
+
+        // 3. Add 1 old high-importance core rule -> MUST BE PROTECTED from decay pruning!
+        let core_rule = StudioMemoryItem {
+            id: 0,
+            content: "Never drop production database tables without explicit confirmation".to_owned(),
+            importance: 0.92,
+            score: None,
+            tags: vec!["rule".to_owned()],
+            created_at: now.saturating_sub(200 * 86400),
+            scope: "project:tapirus".to_owned(),
+            topic: "constraint".to_owned(),
+            entity: Some("assistant".to_owned()),
+            attribute: Some("rule".to_owned()),
+            revision: 1,
+            updated_at: now.saturating_sub(200 * 86400),
+            active: true,
+            superseded_by: None,
+            previous_content: None,
+        };
+        let core_id = bank.remember_structured(&core_rule).unwrap();
+
+        let cfg = SleepConsolidationConfig {
+            scope: Some("project:tapirus".to_owned()),
+            ..SleepConsolidationConfig::default()
+        };
+        let report = run_sleep_time_consolidation(&bank, &cfg, now, None).unwrap();
+        assert_eq!(report.clusters_distilled, 1, "report={report:?}");
+        assert_eq!(report.episodes_merged, 3, "report={report:?}");
+        assert_eq!(report.decayed_pruned, 1, "report={report:?}");
+        assert!(report.pruned_ids.contains(&stale_id));
+        assert!(!report.pruned_ids.contains(&core_id));
+
+        let active = bank.list_scoped(Some("project:tapirus"), false).unwrap();
+        assert_eq!(active.len(), 2, "expected 1 distilled semantic memory + 1 protected core rule");
+        assert!(
+            active
+                .iter()
+                .any(|m| m.tags.iter().any(|t| t == "sleep-consolidated")
+                    && m.content.contains("Clock-Pro")
+                    && m.content.contains("IVF-EMEANS"))
         );
 
         let _ = fs::remove_file(&path);

@@ -24,9 +24,11 @@ pub use json::{JsonValue, json_string, parse_json};
 pub use memory_bank::{
     AsyncMemoryBankWorker, CandidateFact, ConsolidationActionRecord, ConsolidationJobSnapshot,
     ConsolidationReport, DEFAULT_MEMORY_SCOPE, LocalJsonMemoryBank, MemoryBankStats,
-    MemoryConsolidationOp, StudioMemoryBackend, StudioMemoryItem, classify_fact_structure,
-    consolidate_facts, extract_candidate_facts, format_consolidation_report_json, normalize_scope,
-    parse_candidate_facts_json, rank_memory_candidates, rerank_with_mmr,
+    MemoryConsolidationOp, SleepConsolidationConfig, SleepConsolidationReport, StudioMemoryBackend,
+    StudioMemoryItem, build_sleep_consolidation_prompt, classify_fact_structure, consolidate_facts,
+    extract_candidate_facts, format_consolidation_report_json, format_sleep_report_json,
+    normalize_scope, parse_candidate_facts_json, rank_memory_candidates, rerank_with_mmr,
+    run_sleep_time_consolidation,
 };
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,

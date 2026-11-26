@@ -1153,6 +1153,7 @@ fn parse_kv_precision(raw: &str) -> Option<KvCachePrecision> {
         "f32" => Some(KvCachePrecision::F32),
         "f16" => Some(KvCachePrecision::F16),
         "q8" | "q8_0" => Some(KvCachePrecision::Q8_0),
+        "q4" | "q4_0" => Some(KvCachePrecision::Q4_0),
         _ => None,
     }
 }
