@@ -3,8 +3,9 @@
 //!
 //! Discovers Vulkan-capable GPUs (AMD Radeon, Intel Arc/Iris, NVIDIA, Apple MoltenVK, Qualcomm Adreno),
 //! initializes a logical compute device + command pool + SPIR-V 1.0 compute pipelines generated in
-//! pure Rust ([`crate::spirv`]), and executes quantized `F32` and `Q8_0` matrix-vector products
-//! directly on the Vulkan GPU with **zero external crates and zero Vulkan SDK dependencies**.
+//! pure Rust ([`crate::spirv`]), and executes quantized `F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`,
+//! `Q6_K`, and `IQ4_NL` matrix-vector products directly on the Vulkan GPU with **zero external crates
+//! and zero Vulkan SDK dependencies**.
 
 #![allow(clippy::manual_c_str_literals, clippy::missing_transmute_annotations)]
 
@@ -16,8 +17,9 @@ use cipanion_core::GgmlType;
 use crate::error::{ComputeError, Result};
 use crate::quant::row_byte_size;
 use crate::spirv::{
-    build_spirv_matvec_f32, build_spirv_matvec_q4_0, build_spirv_matvec_q4_k,
-    build_spirv_matvec_q8_0,
+    build_spirv_matvec_f16, build_spirv_matvec_f32, build_spirv_matvec_iq4_nl,
+    build_spirv_matvec_q4_0, build_spirv_matvec_q4_k, build_spirv_matvec_q5_k,
+    build_spirv_matvec_q6_k, build_spirv_matvec_q8_0,
 };
 
 type VkResult = i32;
@@ -436,9 +438,13 @@ struct VkComputeState {
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
     pipe_f32: VkPipeline,
+    pipe_f16: VkPipeline,
     pipe_q8_0: VkPipeline,
     pipe_q4_0: VkPipeline,
     pipe_q4_k: VkPipeline,
+    pipe_q5_k: VkPipeline,
+    pipe_q6_k: VkPipeline,
+    pipe_iq4_nl: VkPipeline,
     mem_props: VkPhysicalDeviceMemoryProperties,
     buf_w: VkBufferAlloc,
     buf_x: VkBufferAlloc,
@@ -461,17 +467,19 @@ impl Drop for VkComputeState {
                     (self.fns.vk_free_memory)(self.device, b.mem, std::ptr::null());
                 }
             }
-            if self.pipe_f32 != 0 {
-                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_f32, std::ptr::null());
-            }
-            if self.pipe_q8_0 != 0 {
-                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q8_0, std::ptr::null());
-            }
-            if self.pipe_q4_0 != 0 {
-                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q4_0, std::ptr::null());
-            }
-            if self.pipe_q4_k != 0 {
-                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q4_k, std::ptr::null());
+            for pipe in [
+                self.pipe_f32,
+                self.pipe_f16,
+                self.pipe_q8_0,
+                self.pipe_q4_0,
+                self.pipe_q4_k,
+                self.pipe_q5_k,
+                self.pipe_q6_k,
+                self.pipe_iq4_nl,
+            ] {
+                if pipe != 0 {
+                    (self.fns.vk_destroy_pipeline)(self.device, pipe, std::ptr::null());
+                }
             }
             if self.pipe_layout != 0 {
                 (self.fns.vk_destroy_pipeline_layout)(self.device, self.pipe_layout, std::ptr::null());
@@ -704,12 +712,19 @@ impl VulkanAccelerator {
     pub const fn supports_type(&self, ty: GgmlType) -> bool {
         matches!(
             ty,
-            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Q8_0
+                | GgmlType::Q4_0
+                | GgmlType::Q4_K
+                | GgmlType::Q5_K
+                | GgmlType::Q6_K
+                | GgmlType::IQ4_NL
         )
     }
 
     /// Executes `out = W * x` directly on the Vulkan GPU using pure-Rust SPIR-V compute shaders
-    /// (`F32`, `Q8_0`, `Q4_0`, and `Q4_K`).
+    /// (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_NL`).
     pub fn matvec(
         &self,
         weight_bytes: &[u8],
@@ -863,9 +878,13 @@ impl VulkanAccelerator {
 
             let pipe = match weight_type {
                 GgmlType::F32 => st.pipe_f32,
+                GgmlType::F16 => st.pipe_f16,
                 GgmlType::Q8_0 => st.pipe_q8_0,
                 GgmlType::Q4_0 => st.pipe_q4_0,
                 GgmlType::Q4_K => st.pipe_q4_k,
+                GgmlType::Q5_K => st.pipe_q5_k,
+                GgmlType::Q6_K => st.pipe_q6_k,
+                GgmlType::IQ4_NL => st.pipe_iq4_nl,
                 other => return Err(ComputeError::UnsupportedQuantType(other)),
             };
 
@@ -1274,52 +1293,46 @@ unsafe fn init_vulkan_compute(
             }
         };
 
-        let spv_f32 = build_spirv_matvec_f32();
-        let spv_q8 = build_spirv_matvec_q8_0();
-        let spv_q4_0 = build_spirv_matvec_q4_0();
-        let spv_q4_k = build_spirv_matvec_q4_k();
-        let pipe_f32 = match create_pipe(&spv_f32) {
-            Some(p) => p,
-            None => {
-                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
-                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
-                vk_destroy_device(device, std::ptr::null());
-                return None;
+        let spvs = [
+            build_spirv_matvec_f32(),
+            build_spirv_matvec_f16(),
+            build_spirv_matvec_q8_0(),
+            build_spirv_matvec_q4_0(),
+            build_spirv_matvec_q4_k(),
+            build_spirv_matvec_q5_k(),
+            build_spirv_matvec_q6_k(),
+            build_spirv_matvec_iq4_nl(),
+        ];
+        let mut pipes = [0u64; 8];
+        let destroy_pipes = |created: &[VkPipeline]| {
+            for &p in created {
+                if p != 0 {
+                    vk_destroy_pipeline(device, p, std::ptr::null());
+                }
             }
         };
-        let pipe_q8_0 = match create_pipe(&spv_q8) {
-            Some(p) => p,
-            None => {
-                vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
-                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
-                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
-                vk_destroy_device(device, std::ptr::null());
-                return None;
+        for (idx, spv) in spvs.iter().enumerate() {
+            match create_pipe(spv) {
+                Some(p) => pipes[idx] = p,
+                None => {
+                    destroy_pipes(&pipes[..idx]);
+                    vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
+                    vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
+                    vk_destroy_device(device, std::ptr::null());
+                    return None;
+                }
             }
-        };
-        let pipe_q4_0 = match create_pipe(&spv_q4_0) {
-            Some(p) => p,
-            None => {
-                vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-                vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
-                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
-                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
-                vk_destroy_device(device, std::ptr::null());
-                return None;
-            }
-        };
-        let pipe_q4_k = match create_pipe(&spv_q4_k) {
-            Some(p) => p,
-            None => {
-                vk_destroy_pipeline(device, pipe_q4_0, std::ptr::null());
-                vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-                vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
-                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
-                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
-                vk_destroy_device(device, std::ptr::null());
-                return None;
-            }
-        };
+        }
+        let [
+            pipe_f32,
+            pipe_f16,
+            pipe_q8_0,
+            pipe_q4_0,
+            pipe_q4_k,
+            pipe_q5_k,
+            pipe_q6_k,
+            pipe_iq4_nl,
+        ] = pipes;
 
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1335,8 +1348,7 @@ unsafe fn init_vulkan_compute(
         };
         let mut desc_pool: VkDescriptorPool = 0;
         if vk_create_desc_pool(device, &dpci, std::ptr::null(), &mut desc_pool) != VK_SUCCESS {
-            vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+            destroy_pipes(&pipes);
             vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
             vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
             vk_destroy_device(device, std::ptr::null());
@@ -1352,8 +1364,7 @@ unsafe fn init_vulkan_compute(
         let mut desc_set: VkDescriptorSet = 0;
         if vk_alloc_desc_sets(device, &dsai, &mut desc_set) != VK_SUCCESS {
             vk_destroy_descriptor_pool(device, desc_pool, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+            destroy_pipes(&pipes);
             vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
             vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
             vk_destroy_device(device, std::ptr::null());
@@ -1369,8 +1380,7 @@ unsafe fn init_vulkan_compute(
         let mut cmd_pool: VkCommandPool = std::ptr::null_mut();
         if vk_create_cmd_pool(device, &cpci, std::ptr::null(), &mut cmd_pool) != VK_SUCCESS {
             vk_destroy_descriptor_pool(device, desc_pool, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+            destroy_pipes(&pipes);
             vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
             vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
             vk_destroy_device(device, std::ptr::null());
@@ -1387,8 +1397,7 @@ unsafe fn init_vulkan_compute(
         if vk_alloc_cmd_bufs(device, &cbai, &mut cmd_buf) != VK_SUCCESS {
             vk_destroy_command_pool(device, cmd_pool, std::ptr::null());
             vk_destroy_descriptor_pool(device, desc_pool, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
-            vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+            destroy_pipes(&pipes);
             vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
             vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
             vk_destroy_device(device, std::ptr::null());
@@ -1406,9 +1415,13 @@ unsafe fn init_vulkan_compute(
             desc_pool,
             desc_set,
             pipe_f32,
+            pipe_f16,
             pipe_q8_0,
             pipe_q4_0,
             pipe_q4_k,
+            pipe_q5_k,
+            pipe_q6_k,
+            pipe_iq4_nl,
             mem_props,
             buf_w: VkBufferAlloc::default(),
             buf_x: VkBufferAlloc::default(),

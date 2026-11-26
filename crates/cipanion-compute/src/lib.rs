@@ -2146,6 +2146,161 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff_q4k < 5e-3, "Vulkan Q4_K mismatch: {diff_q4k}");
+
+        // F16 SPIR-V matvec parity vs CPU (including negative, zero, and subnormal f16 values)
+        let mut w_f16 = Vec::with_capacity(rows * cols * 2);
+        for (idx, &v) in w_f32.iter().enumerate() {
+            let bits = if idx % 17 == 0 {
+                0x0001u16 // smallest positive f16 subnormal (2^-24)
+            } else if idx % 19 == 0 {
+                0x8003u16 // negative f16 subnormal
+            } else if idx % 23 == 0 {
+                0x0000u16 // +0.0
+            } else {
+                f32_to_f16(v)
+            };
+            w_f16.extend_from_slice(&bits.to_le_bytes());
+        }
+        let mut cpu_f16 = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_f16[r] = vec_dot_row(
+                &w_f16[r * cols * 2..(r + 1) * cols * 2],
+                GgmlType::F16,
+                &x,
+            )
+            .unwrap();
+        }
+        let mut vk_f16 = vec![0.0f32; rows];
+        vk.matvec(&w_f16, GgmlType::F16, rows, cols, &x, &mut vk_f16)
+            .expect("Vulkan SPIR-V F16 matvec succeeds");
+        let diff_f16 = cpu_f16
+            .iter()
+            .zip(vk_f16.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_f16 < 1e-3, "Vulkan F16 mismatch: {diff_f16}");
+
+        // Q5_K SPIR-V matvec parity vs CPU (2 super-blocks = 512 cols to test multi-block indexing)
+        let cols_k2 = 512usize;
+        let x_k2: Vec<f32> = (0..cols_k2).map(|i| ((i as f32) * 0.037).sin()).collect();
+        let row_q5k = row_byte_size(GgmlType::Q5_K, cols_k2).unwrap();
+        let mut w_q5k = vec![0u8; rows * row_q5k];
+        for r in 0..rows {
+            for blk in 0..2 {
+                let off = r * row_q5k + blk * 176;
+                let d = f32_to_f16(0.012 * (((r + blk) % 5 + 1) as f32)).to_le_bytes();
+                let dmin = f32_to_f16(0.007 * (((r + blk) % 3 + 1) as f32)).to_le_bytes();
+                w_q5k[off] = d[0];
+                w_q5k[off + 1] = d[1];
+                w_q5k[off + 2] = dmin[0];
+                w_q5k[off + 3] = dmin[1];
+                for s in 0..12 {
+                    w_q5k[off + 4 + s] = (((r * 19 + blk * 11 + s * 31 + 3) & 0xFF) as u8).max(1);
+                }
+                for h in 0..32 {
+                    w_q5k[off + 16 + h] = ((r * 23 + blk * 37 + h * 13) & 0xFF) as u8;
+                }
+                for q in 0..128 {
+                    w_q5k[off + 48 + q] = ((r * 11 + blk * 7 + q * 5) & 0xFF) as u8;
+                }
+            }
+        }
+        let mut cpu_q5k = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_q5k[r] = vec_dot_row(
+                &w_q5k[r * row_q5k..(r + 1) * row_q5k],
+                GgmlType::Q5_K,
+                &x_k2,
+            )
+            .unwrap();
+        }
+        let mut vk_q5k = vec![0.0f32; rows];
+        vk.matvec(&w_q5k, GgmlType::Q5_K, rows, cols_k2, &x_k2, &mut vk_q5k)
+            .expect("Vulkan SPIR-V Q5_K matvec succeeds");
+        let diff_q5k = cpu_q5k
+            .iter()
+            .zip(vk_q5k.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_q5k < 5e-3, "Vulkan Q5_K mismatch: {diff_q5k}");
+
+        // Q6_K SPIR-V matvec parity vs CPU (2 super-blocks = 512 cols, signed i8 scales, 210B stride)
+        let row_q6k = row_byte_size(GgmlType::Q6_K, cols_k2).unwrap();
+        let mut w_q6k = vec![0u8; rows * row_q6k];
+        for r in 0..rows {
+            for blk in 0..2 {
+                let off = r * row_q6k + blk * 210;
+                for i in 0..128 {
+                    w_q6k[off + i] = ((r * 17 + blk * 29 + i * 9) & 0xFF) as u8;
+                }
+                for i in 0..64 {
+                    w_q6k[off + 128 + i] = ((r * 31 + blk * 13 + i * 7) & 0xFF) as u8;
+                }
+                for i in 0..16 {
+                    // Mix positive and negative signed i8 scales
+                    let sc = ((r * 13 + blk * 7 + i * 19) % 63) as i8 - 31;
+                    w_q6k[off + 192 + i] = sc as u8;
+                }
+                let d = f32_to_f16(0.005 * (((r + blk) % 4 + 1) as f32)).to_le_bytes();
+                w_q6k[off + 208] = d[0];
+                w_q6k[off + 209] = d[1];
+            }
+        }
+        let mut cpu_q6k = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_q6k[r] = vec_dot_row(
+                &w_q6k[r * row_q6k..(r + 1) * row_q6k],
+                GgmlType::Q6_K,
+                &x_k2,
+            )
+            .unwrap();
+        }
+        let mut vk_q6k = vec![0.0f32; rows];
+        vk.matvec(&w_q6k, GgmlType::Q6_K, rows, cols_k2, &x_k2, &mut vk_q6k)
+            .expect("Vulkan SPIR-V Q6_K matvec succeeds");
+        let diff_q6k = cpu_q6k
+            .iter()
+            .zip(vk_q6k.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_q6k < 5e-3, "Vulkan Q6_K mismatch: {diff_q6k}");
+
+        // IQ4_NL SPIR-V matvec parity vs CPU (non-linear KVALUES_IQ4NL LUT, 18B blocks)
+        let row_iq4 = row_byte_size(GgmlType::IQ4_NL, cols).unwrap();
+        let mut w_iq4 = vec![0u8; rows * row_iq4];
+        let blocks_per_row = cols / 32;
+        for r in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = r * row_iq4 + blk * 18;
+                let d = f32_to_f16(0.004 * (((r + blk) % 5 + 1) as f32)).to_le_bytes();
+                w_iq4[off] = d[0];
+                w_iq4[off + 1] = d[1];
+                for j in 0..16 {
+                    // Cover all 16 LUT entries across lo & hi nibbles
+                    let lo = ((r + blk + j) & 0x0F) as u8;
+                    let hi = ((r * 3 + blk * 5 + 15 - j) & 0x0F) as u8;
+                    w_iq4[off + 2 + j] = lo | (hi << 4);
+                }
+            }
+        }
+        let mut cpu_iq4 = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_iq4[r] = vec_dot_row(
+                &w_iq4[r * row_iq4..(r + 1) * row_iq4],
+                GgmlType::IQ4_NL,
+                &x,
+            )
+            .unwrap();
+        }
+        let mut vk_iq4 = vec![0.0f32; rows];
+        vk.matvec(&w_iq4, GgmlType::IQ4_NL, rows, cols, &x, &mut vk_iq4)
+            .expect("Vulkan SPIR-V IQ4_NL matvec succeeds");
+        let diff_iq4 = cpu_iq4
+            .iter()
+            .zip(vk_iq4.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_iq4 < 2e-3, "Vulkan IQ4_NL mismatch: {diff_iq4}");
     }
 
     #[test]
