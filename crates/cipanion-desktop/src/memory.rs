@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use cipanion_runtime::{
     DEFAULT_MEMORY_SCOPE, JsonValue, Result, RuntimeError, StudioMemoryBackend, StudioMemoryItem,
-    json_string, normalize_scope, parse_json, rank_memory_candidates, unix_timestamp_secs,
+    json_string, normalize_scope, parse_json, rank_memory_candidates, rerank_with_mmr,
+    unix_timestamp_secs,
 };
 use tapirus::{
     Connection, DeterministicHashEmbedder, EmbeddingEngine, MemoryDocument, MemoryFusion,
@@ -403,15 +404,8 @@ impl StudioMemoryBackend for TapirusStudioMemory {
             ));
         }
 
-        let mut results: Vec<StudioMemoryItem> = merged.into_values().collect();
-        results.sort_by(|a, b| {
-            b.score
-                .unwrap_or(0.0)
-                .total_cmp(&a.score.unwrap_or(0.0))
-                .then_with(|| b.importance.total_cmp(&a.importance))
-        });
-        results.truncate(k);
-        Ok(results)
+        let results: Vec<StudioMemoryItem> = merged.into_values().collect();
+        Ok(rerank_with_mmr(results, k))
     }
 
     fn forget(&self, id: u64) -> Result<bool> {

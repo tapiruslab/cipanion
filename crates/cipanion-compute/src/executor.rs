@@ -8,11 +8,12 @@ use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 use crate::backend::ComputeEngine;
 use crate::cuda::{CudaMatmulTask, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef};
 use crate::engines::{
-    LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, dequantize_1d_into, find_1d_tensor,
-    find_2d_tensor, forward_deepseek_mla_attention, forward_gated_delta_net_attention,
-    forward_gemma4_dual_moe_ffn, forward_general_moe_ffn, forward_mamba2_or_nemotron_layer,
-    is_deepseek_mla_layer, is_gated_delta_net_layer, is_mamba_or_nemotron_arch,
-    rope_scaling_for_arch, uses_nextgen_layer_path,
+    LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, can_use_nextgen_dense_batch,
+    dequantize_1d_into, find_1d_tensor, find_2d_tensor, forward_deepseek_mla_attention,
+    forward_gated_delta_net_attention, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
+    forward_mamba2_or_nemotron_layer, forward_nextgen_dense_layer_batch, is_deepseek_mla_layer,
+    is_gated_delta_net_layer, is_mamba_or_nemotron_arch, rope_scaling_for_arch,
+    uses_nextgen_layer_path,
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
@@ -60,6 +61,12 @@ pub struct TransformerScratch {
     pub ssm_conv_out: Vec<f32>,
     pub gate_attn: Vec<f32>,
     pub exp_bias: Vec<f32>,
+    pub aux_a: Vec<f32>,
+    pub aux_b: Vec<f32>,
+    pub aux_c: Vec<f32>,
+    pub aux_d: Vec<f32>,
+    pub aux_e: Vec<f32>,
+    pub aux_f: Vec<f32>,
 }
 
 impl TransformerScratch {
@@ -94,6 +101,12 @@ impl TransformerScratch {
             ssm_conv_out: Vec::new(),
             gate_attn: Vec::new(),
             exp_bias: Vec::new(),
+            aux_a: Vec::new(),
+            aux_b: Vec::new(),
+            aux_c: Vec::new(),
+            aux_d: Vec::new(),
+            aux_e: Vec::new(),
+            aux_f: Vec::new(),
         }
     }
 }
@@ -793,9 +806,25 @@ pub fn forward_layer_batch_ex(
         });
     }
 
-    // For MoE, fused QKV, or any next-gen architecture (Llama 4, gpt-oss, Gemma 4, DeepSeek MLA,
-    // Qwen 3.5 / Qwen3-Next, Nemotron-H / Mamba-2), run token-by-token on the ALREADY-STREAMED
-    // `layer` in RAM (still just 1 single NVMe read across all `batch_size` tokens!).
+    // Fast Batched Prefill GEMM path for dense next-gen layers (Gemma 4 dense, Qwen 3.5 full-attn,
+    // Llama 4 dense) — keeps full batched GEMM throughput during prompt prefill!
+    if can_use_nextgen_dense_batch(index, arch, layer) {
+        return forward_nextgen_dense_layer_batch(
+            engine,
+            index,
+            arch,
+            layer,
+            start_pos,
+            batch_size,
+            hidden_batch,
+            kv_cache,
+            ctx,
+            scratch,
+        );
+    }
+
+    // For MoE, fused QKV, MLA, or recurrent SSM / DeltaNet layers, run token-by-token on the
+    // ALREADY-STREAMED `layer` in RAM (still just 1 single NVMe read across all `batch_size` tokens!).
     if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
         || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some()
         || uses_nextgen_layer_path(index, arch, layer)

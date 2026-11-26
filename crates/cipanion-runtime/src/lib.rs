@@ -26,7 +26,7 @@ pub use memory_bank::{
     ConsolidationReport, DEFAULT_MEMORY_SCOPE, LocalJsonMemoryBank, MemoryBankStats,
     MemoryConsolidationOp, StudioMemoryBackend, StudioMemoryItem, classify_fact_structure,
     consolidate_facts, extract_candidate_facts, format_consolidation_report_json, normalize_scope,
-    parse_candidate_facts_json, rank_memory_candidates,
+    parse_candidate_facts_json, rank_memory_candidates, rerank_with_mmr,
 };
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
@@ -2845,6 +2845,274 @@ mod tests {
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
         let _ = fs::remove_file(&bank_path);
+    }
+
+    #[test]
+    fn batched_nextgen_dense_prefill_matches_sequential_token_by_token_parity() {
+        use cipanion_compute::{
+            ComputeConfig, ComputeEngine, ForwardLayerContext, KvCache, KvCacheConfig,
+            KvCachePrecision, TransformerScratch, forward_layer_batch_ex, forward_layer_ex,
+        };
+        use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
+        use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
+
+        let hidden = 32usize;
+        let ffn = 32usize;
+        let ple_dim = 16usize;
+        let n_heads = 2usize;
+        let vocab = 8usize;
+        let batch_size = 4usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        // Case 1: Gemma 4 dense layers (layer 0 = SWA own KV, layer 1 = Global no-wv K-reuse,
+        // layer 2 = SWA shared KV from layer 0) + Per-Layer Embeddings + layer_output_scale!
+        let path_g4 = temp_gguf_path("parity_gemma4_batch");
+        let mut g4_tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.1),
+        )];
+        for l in 0..3usize {
+            let is_swa = l != 1;
+            let hd = if is_swa { 8usize } else { 16usize };
+            let n_kv = if is_swa { 2usize } else { 1usize };
+            let q_dim = n_heads * hd;
+            let kv_dim = n_kv * hd;
+            let s = (l + 1) as f32 * 0.17;
+            g4_tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            g4_tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, q_dim as u64], GgmlType::F32, f32_matrix(q_dim, hidden, s)));
+            g4_tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+            if l < 2 {
+                g4_tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.05)));
+                g4_tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])));
+                if l == 0 {
+                    g4_tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, s + 0.09)));
+                }
+            }
+            g4_tensors.push((format!("blk.{l}.attn_output.weight"), vec![q_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, q_dim, s + 0.12)));
+            g4_tensors.push((format!("blk.{l}.attn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            g4_tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            g4_tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.15)));
+            g4_tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.18)));
+            g4_tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.21)));
+            g4_tensors.push((format!("blk.{l}.ffn_post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            g4_tensors.push((format!("blk.{l}.inp_gate.weight"), vec![hidden as u64, ple_dim as u64], GgmlType::F32, f32_matrix(ple_dim, hidden, s + 0.25)));
+            g4_tensors.push((format!("blk.{l}.proj.weight"), vec![ple_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ple_dim, s + 0.28)));
+            g4_tensors.push((format!("blk.{l}.post_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            g4_tensors.push((format!("blk.{l}.layer_output_scale.weight"), vec![1], GgmlType::F32, f32_bytes(&[0.92f32])));
+        }
+        build_custom_gguf(
+            &path_g4,
+            "gemma4",
+            15,
+            |buf| {
+                write_kv_u32(buf, "gemma4.block_count", 3);
+                write_kv_u32(buf, "gemma4.context_length", 32);
+                write_kv_u32(buf, "gemma4.embedding_length", hidden as u32);
+                write_kv_u32(buf, "gemma4.embedding_length_per_layer_input", ple_dim as u32);
+                write_kv_u32(buf, "gemma4.attention.head_count", n_heads as u32);
+                write_kv_u32_array(buf, "gemma4.attention.head_count_kv", &[2, 1, 2]);
+                write_kv_bool_array(buf, "gemma4.attention.sliding_window_pattern", &[true, false, true]);
+                write_kv_u32(buf, "gemma4.attention.sliding_window", 16);
+                write_kv_u32(buf, "gemma4.attention.shared_kv_layers", 1);
+                write_kv_u32(buf, "gemma4.attention.key_length", 16);
+                write_kv_u32(buf, "gemma4.attention.key_length_swa", 8);
+                write_kv_u32(buf, "gemma4.feed_forward_length", ffn as u32);
+                write_kv_f32(buf, "gemma4.rope.freq_base", 1_000_000.0);
+                write_kv_f32(buf, "gemma4.rope.freq_base_swa", 10_000.0);
+                write_kv_f32(buf, "gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &g4_tensors,
+        );
+
+        let index = GgufIndex::from_file(&path_g4, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+        let arch = &layout.arch;
+        let mut prefetcher =
+            LayerPrefetcher::open(&path_g4, &index, &layout, PrefetchConfig::default()).unwrap();
+        let engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+
+        let init_hidden: Vec<f32> = (0..batch_size * hidden)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
+            .collect();
+        let ple_batch: Vec<f32> = (0..batch_size * ple_dim)
+            .map(|i| ((i as f32 * 0.53).cos()) * 0.4)
+            .collect();
+
+        let mut h_batch = init_hidden.clone();
+        let mut h_seq = init_hidden;
+        let kv_cfg_g4 = KvCacheConfig {
+            n_layers: 3,
+            n_kv_heads: 2,
+            head_dim: 16,
+            max_seq_len: 32,
+            precision: KvCachePrecision::F32,
+        };
+        let mut kv_batch = KvCache::new(kv_cfg_g4).unwrap();
+        let mut kv_seq = KvCache::new(kv_cfg_g4).unwrap();
+        let mut scratch_b = TransformerScratch::for_arch(arch, 32);
+        let mut scratch_s = TransformerScratch::for_arch(arch, 32);
+
+        for l in 0..3u32 {
+            let loaded = prefetcher.take_layer(l).unwrap();
+            let mut ctx_b = ForwardLayerContext {
+                recurrent: None,
+                ple_input: Some(&ple_batch),
+            };
+            forward_layer_batch_ex(
+                &engine,
+                &index,
+                arch,
+                &loaded,
+                0,
+                batch_size,
+                &mut h_batch,
+                &mut kv_batch,
+                None,
+                &mut ctx_b,
+                &mut scratch_b,
+            )
+            .unwrap();
+
+            for t in 0..batch_size {
+                let mut ctx_s = ForwardLayerContext {
+                    recurrent: None,
+                    ple_input: Some(&ple_batch[t * ple_dim..(t + 1) * ple_dim]),
+                };
+                forward_layer_ex(
+                    &engine,
+                    &index,
+                    arch,
+                    &loaded,
+                    t,
+                    &mut h_seq[t * hidden..(t + 1) * hidden],
+                    &mut kv_seq,
+                    None,
+                    &mut ctx_s,
+                    &mut scratch_s,
+                )
+                .unwrap();
+            }
+            prefetcher.release_layer(loaded, false).unwrap();
+        }
+
+        let max_diff = h_batch
+            .iter()
+            .zip(h_seq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "Gemma 4 batched vs sequential parity mismatch: max_diff={max_diff}"
+        );
+        drop(prefetcher);
+        let _ = fs::remove_file(&path_g4);
+
+        // Case 2: Qwen 3.5 dense full-attention layer (gated 2*q_dim Q + attn_post_norm as Pre-FFN).
+        let path_q35 = temp_gguf_path("parity_qwen35_batch");
+        let hd = 16usize;
+        let q_dim = n_heads * hd;
+        let kv_dim = hd;
+        let q35_tensors = vec![
+            ("token_embd.weight".to_owned(), vec![hidden as u64, vocab as u64], GgmlType::F32, f32_matrix(vocab, hidden, 0.1)),
+            ("blk.0.attn_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()),
+            ("blk.0.attn_q.weight".to_owned(), vec![hidden as u64, (2 * q_dim) as u64], GgmlType::F32, f32_matrix(2 * q_dim, hidden, 0.2)),
+            ("blk.0.attn_k.weight".to_owned(), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, 0.3)),
+            ("blk.0.attn_v.weight".to_owned(), vec![hidden as u64, kv_dim as u64], GgmlType::F32, f32_matrix(kv_dim, hidden, 0.4)),
+            ("blk.0.attn_q_norm.weight".to_owned(), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])),
+            ("blk.0.attn_k_norm.weight".to_owned(), vec![hd as u64], GgmlType::F32, f32_bytes(&vec![1.0f32; hd])),
+            ("blk.0.attn_output.weight".to_owned(), vec![q_dim as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, q_dim, 0.5)),
+            ("blk.0.post_attention_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()),
+            ("blk.0.ffn_gate.weight".to_owned(), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, 0.6)),
+            ("blk.0.ffn_up.weight".to_owned(), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, 0.7)),
+            ("blk.0.ffn_down.weight".to_owned(), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, 0.8)),
+        ];
+        build_custom_gguf(
+            &path_q35,
+            "qwen35",
+            9,
+            |buf| {
+                write_kv_u32(buf, "qwen35.block_count", 1);
+                write_kv_u32(buf, "qwen35.context_length", 32);
+                write_kv_u32(buf, "qwen35.embedding_length", hidden as u32);
+                write_kv_u32(buf, "qwen35.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "qwen35.attention.head_count_kv", 1);
+                write_kv_u32(buf, "qwen35.attention.key_length", hd as u32);
+                write_kv_u32(buf, "qwen35.feed_forward_length", ffn as u32);
+                write_kv_u32(buf, "qwen35.full_attention_interval", 1);
+                write_kv_f32(buf, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &q35_tensors,
+        );
+
+        let idx_q = GgufIndex::from_file(&path_q35, &ParseOptions::default()).unwrap();
+        let lay_q = ModelLayout::from_gguf(&idx_q);
+        let arch_q = &lay_q.arch;
+        let mut pref_q =
+            LayerPrefetcher::open(&path_q35, &idx_q, &lay_q, PrefetchConfig::default()).unwrap();
+        let loaded_q = pref_q.take_layer(0).unwrap();
+        let init_q: Vec<f32> = (0..batch_size * hidden)
+            .map(|i| ((i as f32 * 0.29).cos()) * 0.5)
+            .collect();
+        let mut h_qb = init_q.clone();
+        let mut h_qs = init_q;
+        let kv_cfg_q = KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads: 1,
+            head_dim: hd,
+            max_seq_len: 32,
+            precision: KvCachePrecision::F32,
+        };
+        let mut kv_qb = KvCache::new(kv_cfg_q).unwrap();
+        let mut kv_qs = KvCache::new(kv_cfg_q).unwrap();
+        let mut sc_qb = TransformerScratch::for_arch(arch_q, 32);
+        let mut sc_qs = TransformerScratch::for_arch(arch_q, 32);
+        let mut ctx_empty = ForwardLayerContext::default();
+        forward_layer_batch_ex(
+            &engine,
+            &idx_q,
+            arch_q,
+            &loaded_q,
+            0,
+            batch_size,
+            &mut h_qb,
+            &mut kv_qb,
+            None,
+            &mut ctx_empty,
+            &mut sc_qb,
+        )
+        .unwrap();
+        for t in 0..batch_size {
+            forward_layer_ex(
+                &engine,
+                &idx_q,
+                arch_q,
+                &loaded_q,
+                t,
+                &mut h_qs[t * hidden..(t + 1) * hidden],
+                &mut kv_qs,
+                None,
+                &mut ctx_empty,
+                &mut sc_qs,
+            )
+            .unwrap();
+        }
+        pref_q.release_layer(loaded_q, false).unwrap();
+        let max_diff_q = h_qb
+            .iter()
+            .zip(h_qs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_q < 1e-4,
+            "Qwen 3.5 batched vs sequential parity mismatch: max_diff={max_diff_q}"
+        );
+        drop(pref_q);
+        let _ = fs::remove_file(&path_q35);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

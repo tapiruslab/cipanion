@@ -262,6 +262,675 @@ pub(crate) fn uses_nextgen_layer_path(
         || find_2d_tensor(index, layer, LayerTensorRole::PerLayerInpGate).is_some()
 }
 
+/// Returns `true` if `layer` is a dense full-attention next-generation layer (`gemma4`,
+/// `gemma4-assistant`, `qwen35`, `llama4`) that can execute through the fast Batched Prefill
+/// GEMM path (`forward_nextgen_dense_layer_batch`) instead of falling back to token-by-token
+/// execution during prompt prefill.
+pub(crate) fn can_use_nextgen_dense_batch(
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+) -> bool {
+    if !matches!(
+        arch.architecture.as_str(),
+        "gemma4" | "gemma4-assistant" | "qwen35" | "qwen35moe" | "qwen3next" | "llama4"
+    ) {
+        return false;
+    }
+    if is_deepseek_mla_layer(index, layer)
+        || is_gated_delta_net_layer(index, arch, layer)
+        || is_mamba_or_nemotron_arch(arch)
+    {
+        return false;
+    }
+    find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_none()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_none()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnQ).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnGate).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnUp).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnDown).is_some()
+}
+
+/// Batched Prefill GEMM executor for dense next-generation layers (`gemma4`, `gemma4-assistant`,
+/// `qwen35` full-attention layers, and `llama4` dense layers).
+///
+/// Produces bit-consistent results with token-by-token `forward_layer_ex` while executing all
+/// linear projections (`Q/K/V`, `Wo`, `FfnGate/Up/Down`, and Gemma 4 `PerLayerInpGate/Proj`)
+/// as batched `engine.matmul` / `engine.matmul_group` GEMMs across all `batch_size` tokens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_nextgen_dense_layer_batch(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+    hidden_batch: &mut [f32],
+    kv_cache: &mut KvCache,
+    ctx: &mut ForwardLayerContext<'_>,
+    scratch: &mut TransformerScratch,
+) -> Result<LayerForwardReport> {
+    let hidden_dim = arch
+        .embedding_length
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing embedding_length",
+        ))? as usize;
+    let n_heads = arch
+        .head_count
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing head_count",
+        ))? as usize;
+    if n_heads == 0 {
+        return Err(ComputeError::InvalidConfig("head_count must be > 0"));
+    }
+    let layer_idx = layer.layer_index;
+    let arch_name = arch.architecture.as_str();
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+    let n_kv_heads = arch
+        .layer_head_count_kv(layer_idx)
+        .filter(|&v| v > 0)
+        .unwrap_or(n_heads);
+    let head_dim = arch.layer_head_dim(layer_idx).ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
+    let rope_scaling = rope_scaling_for_arch(arch);
+    let rope_dim = arch.layer_rope_dim(layer_idx, head_dim);
+    let rope_style = RopeStyle::for_architecture(&arch.architecture);
+    let use_rope = arch.layer_uses_rope(layer_idx);
+    let use_v_norm = matches!(arch_name, "gemma4" | "gemma4-assistant" | "gemma-embedding2");
+    let kv_src_layer = arch.kv_source_layer(layer_idx) as usize;
+    let has_own_kv = arch.layer_has_own_kv(layer_idx)
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnK).is_some();
+
+    // -----------------------------------------------------------------------
+    // 1. Batched Pre-Attention RMSNorm + Batched Q/K/V GEMM
+    // -----------------------------------------------------------------------
+    let attn_start = Instant::now();
+    let attn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnNorm,
+        },
+    )?;
+    dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
+    scratch.normed.resize(batch_size * hidden_dim, 0.0);
+    for b in 0..batch_size {
+        rms_norm(
+            &mut scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+            &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim],
+            &scratch.tmp_1d,
+            eps,
+        )?;
+    }
+
+    let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnQ,
+        },
+    )?;
+    let is_gated_q = wq.n_rows == 2 * q_dim;
+    scratch.q.resize(batch_size * q_dim, 0.0);
+    if has_own_kv {
+        scratch.k.resize(batch_size * kv_dim, 0.0);
+        scratch.v.resize(batch_size * kv_dim, 0.0);
+    }
+
+    if is_gated_q {
+        scratch.qkv_fused.resize(batch_size * 2 * q_dim, 0.0);
+        engine.matmul(
+            wq.bytes,
+            wq.ggml_type,
+            wq.n_rows,
+            wq.n_cols,
+            &scratch.normed,
+            batch_size,
+            &mut scratch.qkv_fused,
+        )?;
+        if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
+            dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
+            let row_len = 2 * q_dim;
+            for b in 0..batch_size {
+                add_assign(
+                    &mut scratch.qkv_fused[b * row_len..(b + 1) * row_len],
+                    &scratch.tmp_1d,
+                )?;
+            }
+        }
+        scratch.gate_attn.resize(batch_size * q_dim, 0.0);
+        for b in 0..batch_size {
+            let src_b = &scratch.qkv_fused[b * 2 * q_dim..(b + 1) * 2 * q_dim];
+            let q_b = &mut scratch.q[b * q_dim..(b + 1) * q_dim];
+            let g_b = &mut scratch.gate_attn[b * q_dim..(b + 1) * q_dim];
+            for h in 0..n_heads {
+                let base = h * 2 * head_dim;
+                q_b[h * head_dim..(h + 1) * head_dim]
+                    .copy_from_slice(&src_b[base..base + head_dim]);
+                g_b[h * head_dim..(h + 1) * head_dim]
+                    .copy_from_slice(&src_b[base + head_dim..base + 2 * head_dim]);
+            }
+        }
+        if has_own_kv {
+            let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::AttnK,
+                },
+            )?;
+            if let Some(wv) = find_2d_tensor(index, layer, LayerTensorRole::AttnV) {
+                let mut kv_tasks = [
+                    CudaMatmulTask {
+                        weight_bytes: wk.bytes,
+                        weight_type: wk.ggml_type,
+                        n_rows: wk.n_rows,
+                        out_batch: &mut scratch.k,
+                    },
+                    CudaMatmulTask {
+                        weight_bytes: wv.bytes,
+                        weight_type: wv.ggml_type,
+                        n_rows: wv.n_rows,
+                        out_batch: &mut scratch.v,
+                    },
+                ];
+                engine.matmul_group(wk.n_cols, &scratch.normed, batch_size, &mut kv_tasks)?;
+            } else {
+                engine.matmul(
+                    wk.bytes,
+                    wk.ggml_type,
+                    wk.n_rows,
+                    wk.n_cols,
+                    &scratch.normed,
+                    batch_size,
+                    &mut scratch.k,
+                )?;
+                scratch.v.copy_from_slice(&scratch.k);
+            }
+            if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
+                dequantize_1d_into(bk, &mut scratch.tmp_1d)?;
+                for b in 0..batch_size {
+                    add_assign(
+                        &mut scratch.k[b * kv_dim..(b + 1) * kv_dim],
+                        &scratch.tmp_1d,
+                    )?;
+                }
+            }
+            if let Some(bv) = find_1d_tensor(index, layer, LayerTensorRole::AttnV, true) {
+                dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
+                for b in 0..batch_size {
+                    add_assign(
+                        &mut scratch.v[b * kv_dim..(b + 1) * kv_dim],
+                        &scratch.tmp_1d,
+                    )?;
+                }
+            }
+        }
+    } else if has_own_kv {
+        let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::AttnK,
+            },
+        )?;
+        if let Some(wv) = find_2d_tensor(index, layer, LayerTensorRole::AttnV) {
+            let mut qkv_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: wq.bytes,
+                    weight_type: wq.ggml_type,
+                    n_rows: wq.n_rows,
+                    out_batch: &mut scratch.q,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wk.bytes,
+                    weight_type: wk.ggml_type,
+                    n_rows: wk.n_rows,
+                    out_batch: &mut scratch.k,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wv.bytes,
+                    weight_type: wv.ggml_type,
+                    n_rows: wv.n_rows,
+                    out_batch: &mut scratch.v,
+                },
+            ];
+            engine.matmul_group(wq.n_cols, &scratch.normed, batch_size, &mut qkv_tasks)?;
+        } else {
+            let mut qk_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: wq.bytes,
+                    weight_type: wq.ggml_type,
+                    n_rows: wq.n_rows,
+                    out_batch: &mut scratch.q,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wk.bytes,
+                    weight_type: wk.ggml_type,
+                    n_rows: wk.n_rows,
+                    out_batch: &mut scratch.k,
+                },
+            ];
+            engine.matmul_group(wq.n_cols, &scratch.normed, batch_size, &mut qk_tasks)?;
+            scratch.v.copy_from_slice(&scratch.k);
+        }
+        if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
+            dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
+            for b in 0..batch_size {
+                add_assign(&mut scratch.q[b * q_dim..(b + 1) * q_dim], &scratch.tmp_1d)?;
+            }
+        }
+        if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
+            dequantize_1d_into(bk, &mut scratch.tmp_1d)?;
+            for b in 0..batch_size {
+                add_assign(
+                    &mut scratch.k[b * kv_dim..(b + 1) * kv_dim],
+                    &scratch.tmp_1d,
+                )?;
+            }
+        }
+        if let Some(bv) = find_1d_tensor(index, layer, LayerTensorRole::AttnV, true) {
+            dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
+            for b in 0..batch_size {
+                add_assign(
+                    &mut scratch.v[b * kv_dim..(b + 1) * kv_dim],
+                    &scratch.tmp_1d,
+                )?;
+            }
+        }
+    } else {
+        // Gemma 4 KV-shared layer: only project Q across the batch!
+        engine.matmul(
+            wq.bytes,
+            wq.ggml_type,
+            wq.n_rows,
+            wq.n_cols,
+            &scratch.normed,
+            batch_size,
+            &mut scratch.q,
+        )?;
+        if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
+            dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
+            for b in 0..batch_size {
+                add_assign(&mut scratch.q[b * q_dim..(b + 1) * q_dim], &scratch.tmp_1d)?;
+            }
+        }
+    }
+
+    // QK-Norm & optional Gemma 4 unweighted V-RMSNorm.
+    if let Some(q_norm_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnQNorm, false) {
+        dequantize_1d_into(q_norm_w, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            rms_norm_heads_inplace(
+                &mut scratch.q[b * q_dim..(b + 1) * q_dim],
+                n_heads,
+                head_dim,
+                &scratch.tmp_1d,
+                eps,
+            )?;
+        }
+    }
+    if has_own_kv {
+        if let Some(k_norm_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnKNorm, false) {
+            dequantize_1d_into(k_norm_w, &mut scratch.tmp_1d)?;
+            for b in 0..batch_size {
+                rms_norm_heads_inplace(
+                    &mut scratch.k[b * kv_dim..(b + 1) * kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    &scratch.tmp_1d,
+                    eps,
+                )?;
+            }
+        }
+        if use_v_norm {
+            for b in 0..batch_size {
+                rms_norm_heads_unweighted_inplace(
+                    &mut scratch.v[b * kv_dim..(b + 1) * kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    eps,
+                )?;
+            }
+        }
+    }
+
+    let sinks_opt =
+        if let Some(s_t) = find_1d_tensor(index, layer, LayerTensorRole::AttnSinks, false) {
+            dequantize_1d_into(s_t, &mut scratch.sinks)?;
+            Some(scratch.sinks.as_slice())
+        } else {
+            None
+        };
+
+    // Per-token RoPE / Llama 4 NoPE temp scaling + KV append + FlashAttention.
+    scratch.attn_out.resize(batch_size * q_dim, 0.0);
+    let attn_scale = Some(arch.effective_attn_scale(head_dim));
+    let swa = arch.layer_sliding_window(layer_idx);
+    for b in 0..batch_size {
+        let pos = start_pos + b;
+        let q_b = &mut scratch.q[b * q_dim..(b + 1) * q_dim];
+
+        if use_rope {
+            apply_rope_yarn_inplace(
+                q_b,
+                n_heads,
+                head_dim,
+                rope_dim,
+                pos,
+                freq_base,
+                rope_scaling,
+                rope_style,
+            )?;
+            if has_own_kv {
+                let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                apply_rope_yarn_inplace(
+                    k_b,
+                    n_kv_heads,
+                    head_dim,
+                    rope_dim,
+                    pos,
+                    freq_base,
+                    rope_scaling,
+                    rope_style,
+                )?;
+            }
+            if arch_name == "llama4" && arch.expert_count != Some(128) {
+                rms_norm_heads_unweighted_inplace(q_b, n_heads, head_dim, eps)?;
+                if has_own_kv {
+                    let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                    rms_norm_heads_unweighted_inplace(k_b, n_kv_heads, head_dim, eps)?;
+                }
+            }
+        } else if arch_name == "llama4" {
+            let temp_scale = arch.attn_temp_scale.unwrap_or(0.1);
+            let temp_len = arch.attn_temp_length.unwrap_or(8192).max(1) as f32;
+            let attn_temp =
+                (((pos as f32 + 1.0) / temp_len).floor() + 1.0).ln() * temp_scale + 1.0;
+            for qv in q_b.iter_mut() {
+                *qv *= attn_temp;
+            }
+        }
+
+        if has_own_kv {
+            let k_b = &scratch.k[b * kv_dim..(b + 1) * kv_dim];
+            let v_b = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
+            kv_cache.append_variable(
+                layer_idx as usize,
+                pos,
+                k_b,
+                v_b,
+                n_kv_heads,
+                head_dim,
+                head_dim,
+            )?;
+        }
+
+        engine.flash_attention_gqa_ext(
+            kv_cache,
+            kv_src_layer,
+            pos,
+            q_b,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            head_dim,
+            arch.attn_logit_softcapping,
+            swa,
+            attn_scale,
+            sinks_opt,
+            &mut scratch.attn_out[b * q_dim..(b + 1) * q_dim],
+        )?;
+    }
+
+    if is_gated_q {
+        for (o, &g) in scratch
+            .attn_out
+            .iter_mut()
+            .zip(scratch.gate_attn.iter())
+        {
+            *o *= sigmoid(g);
+        }
+    }
+
+    let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnOutput,
+        },
+    )?;
+    scratch.proj_out.resize(batch_size * hidden_dim, 0.0);
+    engine.matmul(
+        wo.bytes,
+        wo.ggml_type,
+        wo.n_rows,
+        wo.n_cols,
+        &scratch.attn_out,
+        batch_size,
+        &mut scratch.proj_out,
+    )?;
+    if let Some(bo) = find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true) {
+        dequantize_1d_into(bo, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(
+                &mut scratch.proj_out[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.tmp_1d,
+            )?;
+        }
+    }
+
+    let ffn_norm_opt = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false);
+    let attn_post_norm_opt = find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false);
+    if ffn_norm_opt.is_some()
+        && let Some(post_attn_w) = attn_post_norm_opt
+    {
+        dequantize_1d_into(post_attn_w, &mut scratch.tmp_1d)?;
+        scratch.normed.copy_from_slice(&scratch.proj_out);
+        for b in 0..batch_size {
+            rms_norm(
+                &mut scratch.proj_out[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.tmp_1d,
+                eps,
+            )?;
+        }
+    }
+
+    add_assign(hidden_batch, &scratch.proj_out)?;
+    let attn_duration = attn_start.elapsed();
+
+    // -----------------------------------------------------------------------
+    // 2. Batched Pre-FFN RMSNorm + Batched Dense SwiGLU/GeGLU GEMM
+    // -----------------------------------------------------------------------
+    let ffn_start = Instant::now();
+    let pre_ffn_norm_w = ffn_norm_opt.or(attn_post_norm_opt).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnNorm,
+        },
+    )?;
+    dequantize_1d_into(pre_ffn_norm_w, &mut scratch.tmp_1d)?;
+    for b in 0..batch_size {
+        rms_norm(
+            &mut scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+            &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim],
+            &scratch.tmp_1d,
+            eps,
+        )?;
+    }
+
+    let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnGate,
+        },
+    )?;
+    let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnUp,
+        },
+    )?;
+    let w_down = find_2d_tensor(index, layer, LayerTensorRole::FfnDown).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnDown,
+        },
+    )?;
+
+    let ffn_dim = w_gate.n_rows;
+    scratch.gate.resize(batch_size * ffn_dim, 0.0);
+    scratch.up.resize(batch_size * ffn_dim, 0.0);
+    scratch.ffn_out.resize(batch_size * hidden_dim, 0.0);
+
+    let mut ffn_gu_tasks = [
+        CudaMatmulTask {
+            weight_bytes: w_gate.bytes,
+            weight_type: w_gate.ggml_type,
+            n_rows: w_gate.n_rows,
+            out_batch: &mut scratch.gate,
+        },
+        CudaMatmulTask {
+            weight_bytes: w_up.bytes,
+            weight_type: w_up.ggml_type,
+            n_rows: w_up.n_rows,
+            out_batch: &mut scratch.up,
+        },
+    ];
+    engine.matmul_group(w_gate.n_cols, &scratch.normed, batch_size, &mut ffn_gu_tasks)?;
+    if let Some(bg) = find_1d_tensor(index, layer, LayerTensorRole::FfnGate, true) {
+        dequantize_1d_into(bg, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(
+                &mut scratch.gate[b * ffn_dim..(b + 1) * ffn_dim],
+                &scratch.tmp_1d,
+            )?;
+        }
+    }
+    if let Some(bu) = find_1d_tensor(index, layer, LayerTensorRole::FfnUp, true) {
+        dequantize_1d_into(bu, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(
+                &mut scratch.up[b * ffn_dim..(b + 1) * ffn_dim],
+                &scratch.tmp_1d,
+            )?;
+        }
+    }
+
+    if arch.uses_geglu() {
+        geglu_inplace(&mut scratch.gate, &scratch.up)?;
+    } else {
+        swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+    }
+    engine.matmul(
+        w_down.bytes,
+        w_down.ggml_type,
+        w_down.n_rows,
+        w_down.n_cols,
+        &scratch.gate,
+        batch_size,
+        &mut scratch.ffn_out,
+    )?;
+    if let Some(bd) = find_1d_tensor(index, layer, LayerTensorRole::FfnDown, true) {
+        dequantize_1d_into(bd, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(
+                &mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.tmp_1d,
+            )?;
+        }
+    }
+    if let Some(post_ffn_w) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false) {
+        dequantize_1d_into(post_ffn_w, &mut scratch.tmp_1d)?;
+        scratch.normed.copy_from_slice(&scratch.ffn_out);
+        for b in 0..batch_size {
+            rms_norm(
+                &mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.tmp_1d,
+                eps,
+            )?;
+        }
+    }
+    add_assign(hidden_batch, &scratch.ffn_out)?;
+
+    // -----------------------------------------------------------------------
+    // 3. Batched Gemma 4 Per-Layer Embedding (PLE) + Layer Output Scale
+    // -----------------------------------------------------------------------
+    if let (Some(ple_all), Some(w_ple_gate), Some(w_ple_proj)) = (
+        ctx.ple_input,
+        find_2d_tensor(index, layer, LayerTensorRole::PerLayerInpGate),
+        find_2d_tensor(index, layer, LayerTensorRole::PerLayerProj),
+    ) {
+        let ple_dim = w_ple_gate.n_rows;
+        if ple_all.len() >= batch_size.saturating_mul(ple_dim) {
+            scratch.ple_buf.resize(batch_size * ple_dim, 0.0);
+            engine.matmul(
+                w_ple_gate.bytes,
+                w_ple_gate.ggml_type,
+                w_ple_gate.n_rows,
+                w_ple_gate.n_cols,
+                hidden_batch,
+                batch_size,
+                &mut scratch.ple_buf,
+            )?;
+            for (g, &p) in scratch
+                .ple_buf
+                .iter_mut()
+                .zip(ple_all[..batch_size * ple_dim].iter())
+            {
+                *g = gelu_tanh(*g) * p;
+            }
+            scratch.proj_out.resize(batch_size * hidden_dim, 0.0);
+            engine.matmul(
+                w_ple_proj.bytes,
+                w_ple_proj.ggml_type,
+                w_ple_proj.n_rows,
+                w_ple_proj.n_cols,
+                &scratch.ple_buf,
+                batch_size,
+                &mut scratch.proj_out,
+            )?;
+            if let Some(post_norm) =
+                find_1d_tensor(index, layer, LayerTensorRole::PerLayerPostNorm, false)
+            {
+                dequantize_1d_into(post_norm, &mut scratch.tmp_1d)?;
+                scratch.normed.copy_from_slice(&scratch.proj_out);
+                for b in 0..batch_size {
+                    rms_norm(
+                        &mut scratch.proj_out[b * hidden_dim..(b + 1) * hidden_dim],
+                        &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+                        &scratch.tmp_1d,
+                        eps,
+                    )?;
+                }
+            }
+            add_assign(hidden_batch, &scratch.proj_out)?;
+        }
+    }
+
+    if let Some(scale_t) = find_any_vector_tensor(index, layer, LayerTensorRole::LayerOutScale, None)
+    {
+        dequantize_1d_into(scale_t, &mut scratch.tmp_1d)?;
+        if let Some(&s) = scratch.tmp_1d.first() {
+            for v in hidden_batch.iter_mut() {
+                *v *= s;
+            }
+        }
+    }
+
+    let ffn_duration = ffn_start.elapsed();
+    Ok(LayerForwardReport {
+        layer_index: layer_idx,
+        used_moe: false,
+        selected_experts: Vec::new(),
+        moe_cache_hits: 0,
+        moe_cache_misses: 0,
+        attn_duration,
+        ffn_duration,
+    })
+}
+
 /// Returns `true` if this architecture uses `nemotron_h` / `mamba2` single-sublayer blocks.
 #[inline]
 pub(crate) fn is_mamba_or_nemotron_arch(arch: &ModelArchMeta) -> bool {
@@ -396,10 +1065,36 @@ pub(crate) fn forward_deepseek_mla_attention(
         .key_length_mla
         .map(|v| v as usize)
         .unwrap_or(q_total_dim / n_heads.max(1));
-    let n_nope = n_embd_head_k_mla.saturating_sub(n_rot);
+    if n_heads == 0 || n_embd_head_k_mla == 0 || kv_lora_rank == 0 {
+        return Err(ComputeError::InvalidConfig(
+            "DeepSeek MLA requires non-zero head_count, key_length_mla, and kv_lora_rank",
+        ));
+    }
+    if n_rot > n_embd_head_k_mla {
+        return Err(ComputeError::DimensionMismatch {
+            context: "MLA rope_dimension_count exceeds key_length_mla",
+            expected: n_embd_head_k_mla,
+            actual: n_rot,
+        });
+    }
+    if n_heads.saturating_mul(n_embd_head_k_mla) > scratch.q.len() {
+        return Err(ComputeError::DimensionMismatch {
+            context: "MLA q projection length",
+            expected: n_heads.saturating_mul(n_embd_head_k_mla),
+            actual: scratch.q.len(),
+        });
+    }
+    let n_nope = n_embd_head_k_mla - n_rot;
 
     // 2. Compressed KV + K_pe projection (`wkv_a_mqa`).
     let kv_a_out_len = wkv_a.n_rows;
+    if kv_lora_rank.saturating_add(n_rot) > kv_a_out_len {
+        return Err(ComputeError::DimensionMismatch {
+            context: "MLA wkv_a_mqa rows",
+            expected: kv_lora_rank.saturating_add(n_rot),
+            actual: kv_a_out_len,
+        });
+    }
     scratch.mla_buf.resize(kv_a_out_len, 0.0);
     engine.matvec(
         wkv_a.bytes,
@@ -410,29 +1105,34 @@ pub(crate) fn forward_deepseek_mla_attention(
         &mut scratch.mla_buf,
     )?;
 
-    let mut kv_cmpr = vec![0.0f32; kv_lora_rank];
+    // Zero-alloc reusable buffers: aux_a = kv_cmpr, aux_b = k_pe, aux_c = q_pe.
+    scratch.aux_a.resize(kv_lora_rank, 0.0);
     dequantize_1d_into(kv_a_norm, &mut scratch.tmp_1d)?;
     rms_norm(
-        &mut kv_cmpr,
+        &mut scratch.aux_a,
         &scratch.mla_buf[..kv_lora_rank],
         &scratch.tmp_1d,
         eps,
     )?;
 
-    let mut k_pe = scratch.mla_buf[kv_lora_rank..kv_lora_rank + n_rot].to_vec();
+    scratch.aux_b.resize(n_rot, 0.0);
+    scratch
+        .aux_b
+        .copy_from_slice(&scratch.mla_buf[kv_lora_rank..kv_lora_rank + n_rot]);
 
     // 3. Decoupled Interleaved RoPE on trailing `q_pe` (`[n_heads, n_rot]`) and `k_pe` (`[1, n_rot]`).
     let freq_base = arch.layer_rope_freq_base(layer_idx);
     let rope_scaling = rope_scaling_for_arch(arch);
     let rope_style = RopeStyle::for_architecture(&arch.architecture);
 
-    let mut q_pe = vec![0.0f32; n_heads * n_rot];
+    scratch.aux_c.resize(n_heads * n_rot, 0.0);
     for h in 0..n_heads {
-        let src = &scratch.q[h * n_embd_head_k_mla + n_nope..h * n_embd_head_k_mla + n_embd_head_k_mla];
-        q_pe[h * n_rot..(h + 1) * n_rot].copy_from_slice(src);
+        let src =
+            &scratch.q[h * n_embd_head_k_mla + n_nope..h * n_embd_head_k_mla + n_embd_head_k_mla];
+        scratch.aux_c[h * n_rot..(h + 1) * n_rot].copy_from_slice(src);
     }
     apply_rope_yarn_inplace(
-        &mut q_pe,
+        &mut scratch.aux_c,
         n_heads,
         n_rot,
         n_rot,
@@ -442,7 +1142,7 @@ pub(crate) fn forward_deepseek_mla_attention(
         rope_style,
     )?;
     apply_rope_yarn_inplace(
-        &mut k_pe,
+        &mut scratch.aux_b,
         1,
         n_rot,
         n_rot,
@@ -495,40 +1195,62 @@ pub(crate) fn forward_deepseek_mla_attention(
         let n_v = wv_b.dim1;
 
         let wk_row_bytes = row_byte_size(wk_b.ggml_type, wk_b.dim0)?;
-        let wk_head_bytes = wk_row_bytes * wk_b.dim1;
+        let wk_head_bytes = wk_row_bytes.saturating_mul(wk_b.dim1);
         let wv_row_bytes = row_byte_size(wv_b.ggml_type, wv_b.dim0)?;
-        let wv_head_bytes = wv_row_bytes * wv_b.dim1;
+        let wv_head_bytes = wv_row_bytes.saturating_mul(wv_b.dim1);
+        if wk_b.dim0 != n_nope || wk_b.dim1 != kv_lora_rank {
+            return Err(ComputeError::DimensionMismatch {
+                context: "MLA wk_b shape",
+                expected: n_nope.saturating_mul(kv_lora_rank),
+                actual: wk_b.dim0.saturating_mul(wk_b.dim1),
+            });
+        }
+        if n_heads.saturating_mul(wk_head_bytes) > wk_b.bytes.len() {
+            return Err(ComputeError::DimensionMismatch {
+                context: "MLA wk_b byte size",
+                expected: n_heads.saturating_mul(wk_head_bytes),
+                actual: wk_b.bytes.len(),
+            });
+        }
+        if n_heads.saturating_mul(wv_head_bytes) > wv_b.bytes.len() {
+            return Err(ComputeError::DimensionMismatch {
+                context: "MLA wv_b byte size",
+                expected: n_heads.saturating_mul(wv_head_bytes),
+                actual: wv_b.bytes.len(),
+            });
+        }
 
-        let mut q_absorbed = vec![0.0f32; n_heads * k_head_dim];
+        // aux_d = q_absorbed, scratch.k = k_cached, aux_e = attn_latent.
+        scratch.aux_d.resize(n_heads * k_head_dim, 0.0);
         for h in 0..n_heads {
             let q_nope_h = &scratch.q[h * n_embd_head_k_mla..h * n_embd_head_k_mla + n_nope];
             let wk_h = &wk_b.bytes[h * wk_head_bytes..(h + 1) * wk_head_bytes];
-            let dst = &mut q_absorbed[h * k_head_dim..h * k_head_dim + kv_lora_rank];
+            let dst = &mut scratch.aux_d[h * k_head_dim..h * k_head_dim + kv_lora_rank];
             engine.matvec(wk_h, wk_b.ggml_type, wk_b.dim1, wk_b.dim0, q_nope_h, dst)?;
-            q_absorbed[h * k_head_dim + kv_lora_rank..(h + 1) * k_head_dim]
-                .copy_from_slice(&q_pe[h * n_rot..(h + 1) * n_rot]);
+            scratch.aux_d[h * k_head_dim + kv_lora_rank..(h + 1) * k_head_dim]
+                .copy_from_slice(&scratch.aux_c[h * n_rot..(h + 1) * n_rot]);
         }
 
         // Cache K = [kv_cmpr, k_pe] (1 MQA head) and V = kv_cmpr (1 MQA head).
-        let mut k_cached = Vec::with_capacity(k_head_dim);
-        k_cached.extend_from_slice(&kv_cmpr);
-        k_cached.extend_from_slice(&k_pe);
+        scratch.k.resize(k_head_dim, 0.0);
+        scratch.k[..kv_lora_rank].copy_from_slice(&scratch.aux_a);
+        scratch.k[kv_lora_rank..k_head_dim].copy_from_slice(&scratch.aux_b);
         kv_cache.append_variable(
             layer_idx as usize,
             pos,
-            &k_cached,
-            &kv_cmpr,
+            &scratch.k,
+            &scratch.aux_a,
             1,
             k_head_dim,
             v_head_dim,
         )?;
 
-        let mut attn_latent = vec![0.0f32; n_heads * v_head_dim];
+        scratch.aux_e.resize(n_heads * v_head_dim, 0.0);
         engine.flash_attention_gqa_ext(
             kv_cache,
             layer_idx as usize,
             pos,
-            &q_absorbed,
+            &scratch.aux_d,
             n_heads,
             1,
             k_head_dim,
@@ -537,13 +1259,13 @@ pub(crate) fn forward_deepseek_mla_attention(
             arch.layer_sliding_window(layer_idx),
             Some(kq_scale),
             None,
-            &mut attn_latent,
+            &mut scratch.aux_e,
         )?;
 
         // Decompress V output per head via `wv_b[h]` (`kv_lora_rank -> n_v`).
         scratch.attn_out.resize(n_heads * n_v, 0.0);
         for h in 0..n_heads {
-            let lat_h = &attn_latent[h * v_head_dim..(h + 1) * v_head_dim];
+            let lat_h = &scratch.aux_e[h * v_head_dim..(h + 1) * v_head_dim];
             let wv_h = &wv_b.bytes[h * wv_head_bytes..(h + 1) * wv_head_bytes];
             let out_h = &mut scratch.attn_out[h * n_v..(h + 1) * n_v];
             engine.matvec(wv_h, wv_b.ggml_type, wv_b.dim1, wv_b.dim0, lat_h, out_h)?;
@@ -555,37 +1277,46 @@ pub(crate) fn forward_deepseek_mla_attention(
             .value_length_mla
             .map(|v| v as usize)
             .unwrap_or_else(|| per_head.saturating_sub(n_nope));
-        let mut kv_decompressed = vec![0.0f32; wkv_b.n_rows];
+        if n_v == 0 || n_heads.saturating_mul(n_nope + n_v) > wkv_b.n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "MLA wkv_b rows",
+                expected: n_heads.saturating_mul(n_nope + n_v),
+                actual: wkv_b.n_rows,
+            });
+        }
+        // aux_d = kv_decompressed, aux_e = q_full, scratch.k = k_full, scratch.v = v_full.
+        scratch.aux_d.resize(wkv_b.n_rows, 0.0);
         engine.matvec(
             wkv_b.bytes,
             wkv_b.ggml_type,
             wkv_b.n_rows,
             wkv_b.n_cols,
-            &kv_cmpr,
-            &mut kv_decompressed,
+            &scratch.aux_a,
+            &mut scratch.aux_d,
         )?;
 
         let k_head_dim = n_nope + n_rot;
-        let mut q_full = vec![0.0f32; n_heads * k_head_dim];
-        let mut k_full = vec![0.0f32; n_heads * k_head_dim];
-        let mut v_full = vec![0.0f32; n_heads * n_v];
+        scratch.aux_e.resize(n_heads * k_head_dim, 0.0);
+        scratch.k.resize(n_heads * k_head_dim, 0.0);
+        scratch.v.resize(n_heads * n_v, 0.0);
         for h in 0..n_heads {
-            q_full[h * k_head_dim..h * k_head_dim + n_nope]
+            scratch.aux_e[h * k_head_dim..h * k_head_dim + n_nope]
                 .copy_from_slice(&scratch.q[h * n_embd_head_k_mla..h * n_embd_head_k_mla + n_nope]);
-            q_full[h * k_head_dim + n_nope..(h + 1) * k_head_dim]
-                .copy_from_slice(&q_pe[h * n_rot..(h + 1) * n_rot]);
+            scratch.aux_e[h * k_head_dim + n_nope..(h + 1) * k_head_dim]
+                .copy_from_slice(&scratch.aux_c[h * n_rot..(h + 1) * n_rot]);
 
-            let src_kv = &kv_decompressed[h * (n_nope + n_v)..(h + 1) * (n_nope + n_v)];
-            k_full[h * k_head_dim..h * k_head_dim + n_nope].copy_from_slice(&src_kv[..n_nope]);
-            k_full[h * k_head_dim + n_nope..(h + 1) * k_head_dim].copy_from_slice(&k_pe);
-            v_full[h * n_v..(h + 1) * n_v].copy_from_slice(&src_kv[n_nope..n_nope + n_v]);
+            let src_kv = &scratch.aux_d[h * (n_nope + n_v)..(h + 1) * (n_nope + n_v)];
+            scratch.k[h * k_head_dim..h * k_head_dim + n_nope].copy_from_slice(&src_kv[..n_nope]);
+            scratch.k[h * k_head_dim + n_nope..(h + 1) * k_head_dim]
+                .copy_from_slice(&scratch.aux_b);
+            scratch.v[h * n_v..(h + 1) * n_v].copy_from_slice(&src_kv[n_nope..n_nope + n_v]);
         }
 
         kv_cache.append_variable(
             layer_idx as usize,
             pos,
-            &k_full,
-            &v_full,
+            &scratch.k,
+            &scratch.v,
             n_heads,
             k_head_dim,
             n_v,
@@ -595,7 +1326,7 @@ pub(crate) fn forward_deepseek_mla_attention(
             kv_cache,
             layer_idx as usize,
             pos,
-            &q_full,
+            &scratch.aux_e,
             n_heads,
             n_heads,
             k_head_dim,
@@ -656,20 +1387,33 @@ pub(crate) fn forward_gated_delta_net_attention(
     let n_k_heads = arch.ssm_group_count.unwrap_or(16) as usize;
     let n_v_heads = arch.ssm_time_step_rank.unwrap_or(32) as usize;
     let d_conv = arch.ssm_conv_kernel.unwrap_or(4) as usize;
-    let key_dim = head_dim * n_k_heads;
+    let key_dim = head_dim.saturating_mul(n_k_heads);
     let value_dim = arch
         .ssm_inner_size
         .map(|v| v as usize)
-        .unwrap_or(head_dim * n_v_heads);
+        .unwrap_or(head_dim.saturating_mul(n_v_heads));
     let head_v_dim = value_dim / n_v_heads.max(1);
     let conv_dim = 2 * key_dim + value_dim;
+    if head_dim == 0 || n_k_heads == 0 || n_v_heads == 0 || head_v_dim == 0 {
+        return Err(ComputeError::InvalidConfig(
+            "Gated DeltaNet dimensions must be > 0",
+        ));
+    }
 
     // 1. Project `(qkv_mixed, z)` via fused `attn_qkv_gate`, separate `(attn_qkv, attn_gate)`, or `ssm_in`.
-    let mut qkv_mixed = vec![0.0f32; conv_dim];
-    let mut z = vec![0.0f32; value_dim];
+    // Zero-alloc mapping: aux_a = qkv_mixed, aux_b = z, aux_c = beta, aux_d = alpha / gate_log_decay.
+    scratch.aux_a.resize(conv_dim, 0.0);
+    scratch.aux_b.resize(value_dim, 0.0);
     if let Some(wqkv_z) = find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
         .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn))
     {
+        if conv_dim.saturating_add(value_dim) > wqkv_z.n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "DeltaNet fused qkv_z rows",
+                expected: conv_dim.saturating_add(value_dim),
+                actual: wqkv_z.n_rows,
+            });
+        }
         scratch.ssm_buf.resize(wqkv_z.n_rows, 0.0);
         engine.matvec(
             wqkv_z.bytes,
@@ -679,8 +1423,10 @@ pub(crate) fn forward_gated_delta_net_attention(
             &scratch.normed,
             &mut scratch.ssm_buf,
         )?;
-        qkv_mixed.copy_from_slice(&scratch.ssm_buf[..conv_dim]);
-        z.copy_from_slice(&scratch.ssm_buf[conv_dim..conv_dim + value_dim]);
+        scratch.aux_a.copy_from_slice(&scratch.ssm_buf[..conv_dim]);
+        scratch
+            .aux_b
+            .copy_from_slice(&scratch.ssm_buf[conv_dim..conv_dim + value_dim]);
     } else {
         let wqkv = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).ok_or(
             ComputeError::MissingTensor {
@@ -700,7 +1446,7 @@ pub(crate) fn forward_gated_delta_net_attention(
             wqkv.n_rows,
             wqkv.n_cols,
             &scratch.normed,
-            &mut qkv_mixed,
+            &mut scratch.aux_a,
         )?;
         engine.matvec(
             wgate.bytes,
@@ -708,25 +1454,34 @@ pub(crate) fn forward_gated_delta_net_attention(
             wgate.n_rows,
             wgate.n_cols,
             &scratch.normed,
-            &mut z,
+            &mut scratch.aux_b,
         )?;
     }
 
     // 2. Project `(beta, alpha)` via fused `ssm_ba` / `ssm_beta_alpha` or separate `(ssm_beta, ssm_alpha)`.
-    let mut beta = vec![0.0f32; n_v_heads];
-    let mut alpha = vec![0.0f32; n_v_heads];
+    scratch.aux_c.resize(n_v_heads, 0.0);
+    scratch.aux_d.resize(n_v_heads, 0.0);
     if let Some(wba) = find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha) {
-        let mut ba = vec![0.0f32; wba.n_rows];
+        if 2 * n_v_heads > wba.n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "DeltaNet ssm_ba rows",
+                expected: 2 * n_v_heads,
+                actual: wba.n_rows,
+            });
+        }
+        scratch.aux_e.resize(wba.n_rows, 0.0);
         engine.matvec(
             wba.bytes,
             wba.ggml_type,
             wba.n_rows,
             wba.n_cols,
             &scratch.normed,
-            &mut ba,
+            &mut scratch.aux_e,
         )?;
-        beta.copy_from_slice(&ba[..n_v_heads]);
-        alpha.copy_from_slice(&ba[n_v_heads..2 * n_v_heads]);
+        scratch.aux_c.copy_from_slice(&scratch.aux_e[..n_v_heads]);
+        scratch
+            .aux_d
+            .copy_from_slice(&scratch.aux_e[n_v_heads..2 * n_v_heads]);
     } else {
         let wbeta = find_2d_tensor(index, layer, LayerTensorRole::SsmBeta).ok_or(
             ComputeError::MissingTensor {
@@ -746,7 +1501,7 @@ pub(crate) fn forward_gated_delta_net_attention(
             wbeta.n_rows,
             wbeta.n_cols,
             &scratch.normed,
-            &mut beta,
+            &mut scratch.aux_c,
         )?;
         engine.matvec(
             walpha.bytes,
@@ -754,11 +1509,11 @@ pub(crate) fn forward_gated_delta_net_attention(
             walpha.n_rows,
             walpha.n_cols,
             &scratch.normed,
-            &mut alpha,
+            &mut scratch.aux_d,
         )?;
     }
 
-    for b in &mut beta {
+    for b in &mut scratch.aux_c {
         *b = sigmoid(*b);
     }
 
@@ -774,33 +1529,37 @@ pub(crate) fn forward_gated_delta_net_attention(
             role: LayerTensorRole::SsmA,
         },
     )?;
-    let mut dt_vec = Vec::new();
-    let mut a_vec = Vec::new();
-    dequantize_1d_into(dt_bias, &mut dt_vec)?;
-    dequantize_1d_into(ssm_a, &mut a_vec)?;
-
-    let mut gate_log_decay = vec![0.0f32; n_v_heads];
-    for h in 0..n_v_heads {
-        gate_log_decay[h] = softplus(alpha[h] + dt_vec[h]) * a_vec[h];
+    dequantize_1d_into(dt_bias, &mut scratch.aux_e)?;
+    dequantize_1d_into(ssm_a, &mut scratch.aux_f)?;
+    if scratch.aux_e.len() < n_v_heads || scratch.aux_f.len() < n_v_heads {
+        return Err(ComputeError::DimensionMismatch {
+            context: "DeltaNet dt_bias / ssm_a length",
+            expected: n_v_heads,
+            actual: scratch.aux_e.len().min(scratch.aux_f.len()),
+        });
     }
 
-    // 3. Causal depthwise 1D convolution + SiLU.
+    // Compute `gate_log_decay` in-place inside `scratch.aux_d`.
+    for h in 0..n_v_heads {
+        scratch.aux_d[h] = softplus(scratch.aux_d[h] + scratch.aux_e[h]) * scratch.aux_f[h];
+    }
+
+    // 3. Causal depthwise 1D convolution + SiLU (reuse aux_e = conv_w, aux_f = conv_b).
     let conv_w_t = find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, Some(".weight"))
         .or_else(|| find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, None))
         .ok_or(ComputeError::MissingTensor {
             layer_index: layer_idx,
             role: LayerTensorRole::SsmConv1d,
         })?;
-    let mut conv_w = Vec::new();
-    dequantize_1d_into(conv_w_t, &mut conv_w)?;
+    dequantize_1d_into(conv_w_t, &mut scratch.aux_e)?;
 
-    let conv_b = if let Some(cb) = find_1d_tensor(index, layer, LayerTensorRole::SsmConv1d, true) {
-        let mut v = Vec::new();
-        dequantize_1d_into(cb, &mut v)?;
-        Some(v)
-    } else {
-        None
-    };
+    let has_conv_b =
+        if let Some(cb) = find_1d_tensor(index, layer, LayerTensorRole::SsmConv1d, true) {
+            dequantize_1d_into(cb, &mut scratch.aux_f)?;
+            true
+        } else {
+            false
+        };
 
     let recurrent = ctx.recurrent.as_deref_mut().ok_or(ComputeError::InvalidConfig(
         "Gated DeltaNet layer requires an active RecurrentStateCache in ForwardLayerContext",
@@ -812,28 +1571,38 @@ pub(crate) fn forward_gated_delta_net_attention(
     scratch.ssm_conv_out.resize(conv_dim, 0.0);
     step_causal_conv1d_silu(
         conv_hist,
-        &qkv_mixed,
-        &conv_w,
-        conv_b.as_deref(),
+        &scratch.aux_a,
+        &scratch.aux_e,
+        if has_conv_b {
+            Some(scratch.aux_f.as_slice())
+        } else {
+            None
+        },
         d_conv,
         &mut scratch.ssm_conv_out,
     );
 
-    // 4. Split `(Q, K, V)`, L2-normalize `Q` & `K` per head, and step Gated DeltaNet recurrence.
-    let mut q_conv = scratch.ssm_conv_out[..key_dim].to_vec();
-    let mut k_conv = scratch.ssm_conv_out[key_dim..2 * key_dim].to_vec();
-    let v_conv = &scratch.ssm_conv_out[2 * key_dim..2 * key_dim + value_dim];
-    l2_norm_heads_inplace(&mut q_conv, n_k_heads, head_dim, eps)?;
-    l2_norm_heads_inplace(&mut k_conv, n_k_heads, head_dim, eps)?;
+    // 4. Split `(Q, K, V)` directly in-place inside `scratch.ssm_conv_out` (zero copy/alloc!).
+    l2_norm_heads_inplace(&mut scratch.ssm_conv_out[..key_dim], n_k_heads, head_dim, eps)?;
+    l2_norm_heads_inplace(
+        &mut scratch.ssm_conv_out[key_dim..2 * key_dim],
+        n_k_heads,
+        head_dim,
+        eps,
+    )?;
+
+    let (q_conv, kv_rest) = scratch.ssm_conv_out.split_at(key_dim);
+    let (k_conv, v_rest) = kv_rest.split_at(key_dim);
+    let v_conv = &v_rest[..value_dim];
 
     scratch.attn_out.resize(value_dim, 0.0);
     step_gated_delta_net(
         ssm_state,
-        &q_conv,
-        &k_conv,
+        q_conv,
+        k_conv,
         v_conv,
-        &gate_log_decay,
-        &beta,
+        &scratch.aux_d,
+        &scratch.aux_c,
         n_k_heads,
         n_v_heads,
         head_v_dim,
@@ -844,13 +1613,20 @@ pub(crate) fn forward_gated_delta_net_attention(
     if let Some(norm_t) = find_any_vector_tensor(index, layer, LayerTensorRole::SsmNorm, None) {
         dequantize_1d_into(norm_t, &mut scratch.tmp_1d)?;
         if scratch.tmp_1d.len() == head_v_dim {
-            rms_norm_heads_inplace(&mut scratch.attn_out, n_v_heads, head_v_dim, &scratch.tmp_1d, eps)?;
+            rms_norm_heads_inplace(
+                &mut scratch.attn_out,
+                n_v_heads,
+                head_v_dim,
+                &scratch.tmp_1d,
+                eps,
+            )?;
         } else if scratch.tmp_1d.len() == value_dim {
-            let copy = scratch.attn_out.clone();
-            rms_norm(&mut scratch.attn_out, &copy, &scratch.tmp_1d, eps)?;
+            scratch.aux_a.resize(value_dim, 0.0);
+            scratch.aux_a.copy_from_slice(&scratch.attn_out);
+            rms_norm(&mut scratch.attn_out, &scratch.aux_a, &scratch.tmp_1d, eps)?;
         }
     }
-    for (o, &zv) in scratch.attn_out.iter_mut().zip(z.iter()) {
+    for (o, &zv) in scratch.attn_out.iter_mut().zip(scratch.aux_b.iter()) {
         *o *= silu(zv);
     }
 
@@ -925,6 +1701,21 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         let n_group = arch.ssm_group_count.unwrap_or(8) as usize;
         let head_dim = d_inner / n_ssm_head.max(1);
         let conv_channels = d_inner + 2 * n_group * d_state;
+        if n_ssm_head == 0 || n_group == 0 || head_dim == 0 || d_state == 0 {
+            return Err(ComputeError::InvalidConfig(
+                "Mamba-2 SSM dimensions must be > 0",
+            ));
+        }
+        let min_ssm_in_rows = d_inner
+            .saturating_add(conv_channels)
+            .saturating_add(n_ssm_head);
+        if min_ssm_in_rows > ssm_in.n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "Mamba-2 ssm_in rows",
+                expected: min_ssm_in_rows,
+                actual: ssm_in.n_rows,
+            });
+        }
 
         scratch.ssm_buf.resize(ssm_in.n_rows, 0.0);
         engine.matvec(
@@ -940,14 +1731,16 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
             add_assign(&mut scratch.ssm_buf, &scratch.tmp_1d)?;
         }
 
-        let z = scratch.ssm_buf[..d_inner].to_vec();
-        let xbc_in = scratch.ssm_buf[d_inner..d_inner + conv_channels].to_vec();
-        let mut dt = scratch.ssm_buf[d_inner + conv_channels..d_inner + conv_channels + n_ssm_head]
-            .to_vec();
+        // Zero-alloc layout: borrow z & xbc_in directly from `scratch.ssm_buf`;
+        // aux_a = dt, aux_b = conv_w, aux_c = conv_b, aux_d = a_vec, aux_e = d_vec.
+        scratch.aux_a.resize(n_ssm_head, 0.0);
+        scratch.aux_a.copy_from_slice(
+            &scratch.ssm_buf[d_inner + conv_channels..d_inner + conv_channels + n_ssm_head],
+        );
 
         if let Some(dt_b) = find_any_vector_tensor(index, layer, LayerTensorRole::SsmDt, None) {
             dequantize_1d_into(dt_b, &mut scratch.tmp_1d)?;
-            add_assign(&mut dt, &scratch.tmp_1d)?;
+            add_assign(&mut scratch.aux_a, &scratch.tmp_1d)?;
         }
 
         let conv_w_t =
@@ -957,15 +1750,13 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
                     layer_index: layer_idx,
                     role: LayerTensorRole::SsmConv1d,
                 })?;
-        let mut conv_w = Vec::new();
-        dequantize_1d_into(conv_w_t, &mut conv_w)?;
-        let conv_b =
+        dequantize_1d_into(conv_w_t, &mut scratch.aux_b)?;
+        let has_conv_b =
             if let Some(cb) = find_1d_tensor(index, layer, LayerTensorRole::SsmConv1d, true) {
-                let mut v = Vec::new();
-                dequantize_1d_into(cb, &mut v)?;
-                Some(v)
+                dequantize_1d_into(cb, &mut scratch.aux_c)?;
+                true
             } else {
-                None
+                false
             };
 
         let a_t = find_any_vector_tensor(index, layer, LayerTensorRole::SsmA, None).ok_or(
@@ -974,11 +1765,10 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
                 role: LayerTensorRole::SsmA,
             },
         )?;
-        let mut a_vec = Vec::new();
-        dequantize_1d_into(a_t, &mut a_vec)?;
-        let mut d_vec = Vec::new();
+        dequantize_1d_into(a_t, &mut scratch.aux_d)?;
+        scratch.aux_e.clear();
         if let Some(d_t) = find_any_vector_tensor(index, layer, LayerTensorRole::SsmD, None) {
-            dequantize_1d_into(d_t, &mut d_vec)?;
+            dequantize_1d_into(d_t, &mut scratch.aux_e)?;
         }
 
         let recurrent = ctx.recurrent.as_deref_mut().ok_or(ComputeError::InvalidConfig(
@@ -993,9 +1783,13 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         scratch.ssm_conv_out.resize(conv_channels, 0.0);
         step_causal_conv1d_silu(
             conv_hist,
-            &xbc_in,
-            &conv_w,
-            conv_b.as_deref(),
+            &scratch.ssm_buf[d_inner..d_inner + conv_channels],
+            &scratch.aux_b,
+            if has_conv_b {
+                Some(scratch.aux_c.as_slice())
+            } else {
+                None
+            },
             d_conv,
             &mut scratch.ssm_conv_out,
         );
@@ -1008,11 +1802,11 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         step_mamba2_scan(
             ssm_state,
             x,
-            &dt,
-            &a_vec,
+            &scratch.aux_a,
+            &scratch.aux_d,
             b_proj,
             c_proj,
-            &d_vec,
+            &scratch.aux_e,
             n_ssm_head,
             head_dim,
             n_group,
@@ -1021,18 +1815,23 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         );
 
         // `y = y * silu(z)` then grouped RMSNorm (`mamba-base.cpp:274-284`).
-        for (y, &zv) in scratch.attn_out.iter_mut().zip(z.iter()) {
+        for (y, &zv) in scratch
+            .attn_out
+            .iter_mut()
+            .zip(scratch.ssm_buf[..d_inner].iter())
+        {
             *y *= silu(zv);
         }
         if let Some(norm_t) = find_any_vector_tensor(index, layer, LayerTensorRole::SsmNorm, None) {
             dequantize_1d_into(norm_t, &mut scratch.tmp_1d)?;
             let group_size = d_inner / n_group.max(1);
             if scratch.tmp_1d.len() == d_inner {
+                scratch.aux_f.resize(group_size, 0.0);
                 for g in 0..n_group {
                     let slice = &mut scratch.attn_out[g * group_size..(g + 1) * group_size];
                     let w_g = &scratch.tmp_1d[g * group_size..(g + 1) * group_size];
-                    let copy = slice.to_vec();
-                    rms_norm(slice, &copy, w_g, eps)?;
+                    scratch.aux_f.copy_from_slice(slice);
+                    rms_norm(slice, &scratch.aux_f, w_g, eps)?;
                 }
             } else if scratch.tmp_1d.len() == group_size {
                 rms_norm_heads_inplace(
@@ -1230,23 +2029,24 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
 
         let latent_down = find_2d_tensor(index, layer, LayerTensorRole::FfnLatentDown);
         let latent_up = find_2d_tensor(index, layer, LayerTensorRole::FfnLatentUp);
-        let moe_input: Vec<f32> = if let Some(ld) = latent_down {
-            let mut lat = vec![0.0f32; ld.n_rows];
+        if let Some(ld) = latent_down {
+            scratch.aux_a.resize(ld.n_rows, 0.0);
             engine.matvec(
                 ld.bytes,
                 ld.ggml_type,
                 ld.n_rows,
                 ld.n_cols,
                 &scratch.normed,
-                &mut lat,
+                &mut scratch.aux_a,
             )?;
-            lat
         } else {
-            scratch.normed.clone()
-        };
-        let moe_dim = moe_input.len();
+            scratch.aux_a.resize(scratch.normed.len(), 0.0);
+            scratch.aux_a.copy_from_slice(&scratch.normed);
+        }
+        let moe_dim = scratch.aux_a.len();
 
-        let mut moe_accum = vec![0.0f32; moe_dim];
+        scratch.aux_b.resize(moe_dim, 0.0);
+        scratch.aux_b.fill(0.0);
         scratch.expert_out.resize(moe_dim, 0.0);
         for sel in &selected_experts {
             let loaded_exp = store.load_expert(layer_idx, sel.expert_id)?;
@@ -1262,7 +2062,7 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
                 exp_w.up.ggml_type,
                 exp_w.up.n_rows,
                 exp_w.up.n_cols,
-                &moe_input,
+                &scratch.aux_a,
                 &mut scratch.up,
             )?;
             relu_sqr_inplace(&mut scratch.up);
@@ -1274,7 +2074,7 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
                 &scratch.up,
                 &mut scratch.expert_out,
             )?;
-            add_scaled_assign(&mut moe_accum, &scratch.expert_out, sel.weight)?;
+            add_scaled_assign(&mut scratch.aux_b, &scratch.expert_out, sel.weight)?;
         }
 
         scratch.ffn_out.resize(hidden_dim, 0.0);
@@ -1284,11 +2084,11 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
                 lu.ggml_type,
                 lu.n_rows,
                 lu.n_cols,
-                &moe_accum,
+                &scratch.aux_b,
                 &mut scratch.ffn_out,
             )?;
         } else {
-            scratch.ffn_out.copy_from_slice(&moe_accum);
+            scratch.ffn_out.copy_from_slice(&scratch.aux_b);
         }
 
         if let Some((_, su, sd)) = find_shared_expert_tensors(index, layer) {
@@ -1502,19 +2302,21 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut gu_tasks)?;
     geglu_inplace(&mut scratch.gate, &scratch.up)?;
 
-    let mut cur_mlp = vec![0.0f32; hidden_dim];
+    // Zero-alloc mapping: aux_a = cur_mlp, aux_b = tmp/router_in, aux_c = cur_moe.
+    scratch.aux_a.resize(hidden_dim, 0.0);
     engine.matvec(
         w_down.bytes,
         w_down.ggml_type,
         w_down.n_rows,
         w_down.n_cols,
         &scratch.gate,
-        &mut cur_mlp,
+        &mut scratch.aux_a,
     )?;
     if let Some(pn1) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm1, false) {
         dequantize_1d_into(pn1, &mut scratch.tmp_1d)?;
-        let copy = cur_mlp.clone();
-        rms_norm(&mut cur_mlp, &copy, &scratch.tmp_1d, eps)?;
+        scratch.aux_b.resize(hidden_dim, 0.0);
+        scratch.aux_b.copy_from_slice(&scratch.aux_a);
+        rms_norm(&mut scratch.aux_a, &scratch.aux_b, &scratch.tmp_1d, eps)?;
     }
 
     // Branch 2: Expert FFN (`pre_ffw_norm_2` -> custom router on `attn_out` -> GeGLU MoE -> `post_ffw_norm_2`).
@@ -1528,17 +2330,18 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
 
     // Custom Gemma 4 router input: `rms_norm_unweighted(attn_out) / sqrt(n_embd) * ffn_gate_inp.scale`.
-    let mut router_in = hidden.to_vec();
-    rms_norm_unweighted_inplace(&mut router_in, eps);
+    scratch.aux_b.resize(hidden_dim, 0.0);
+    scratch.aux_b.copy_from_slice(hidden);
+    rms_norm_unweighted_inplace(&mut scratch.aux_b, eps);
     let inv_sqrt = 1.0 / (hidden_dim.max(1) as f32).sqrt();
-    for v in &mut router_in {
+    for v in &mut scratch.aux_b {
         *v *= inv_sqrt;
     }
     if let Some(scale_t) =
         find_any_vector_tensor(index, layer, LayerTensorRole::FfnGateInp, Some(".scale"))
     {
         dequantize_1d_into(scale_t, &mut scratch.tmp_1d)?;
-        for (v, &s) in router_in.iter_mut().zip(scratch.tmp_1d.iter()) {
+        for (v, &s) in scratch.aux_b.iter_mut().zip(scratch.tmp_1d.iter()) {
             *v *= s;
         }
     }
@@ -1555,7 +2358,7 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
         router_w.ggml_type,
         router_w.n_rows,
         router_w.n_cols,
-        &router_in,
+        &scratch.aux_b,
         &mut scratch.router_logits,
     )?;
 
@@ -1569,7 +2372,8 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
         1.0,
     );
 
-    let mut cur_moe = vec![0.0f32; hidden_dim];
+    scratch.aux_c.resize(hidden_dim, 0.0);
+    scratch.aux_c.fill(0.0);
     scratch.expert_out.resize(hidden_dim, 0.0);
     let mut hits = 0usize;
     let mut misses = 0usize;
@@ -1613,18 +2417,19 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
             &scratch.gate,
             &mut scratch.expert_out,
         )?;
-        add_scaled_assign(&mut cur_moe, &scratch.expert_out, sel.weight)?;
+        add_scaled_assign(&mut scratch.aux_c, &scratch.expert_out, sel.weight)?;
     }
 
     if let Some(pn2) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm2, false) {
         dequantize_1d_into(pn2, &mut scratch.tmp_1d)?;
-        let copy = cur_moe.clone();
-        rms_norm(&mut cur_moe, &copy, &scratch.tmp_1d, eps)?;
+        scratch.aux_b.resize(hidden_dim, 0.0);
+        scratch.aux_b.copy_from_slice(&scratch.aux_c);
+        rms_norm(&mut scratch.aux_c, &scratch.aux_b, &scratch.tmp_1d, eps)?;
     }
 
     scratch.ffn_out.resize(hidden_dim, 0.0);
     for i in 0..hidden_dim {
-        scratch.ffn_out[i] = cur_mlp[i] + cur_moe[i];
+        scratch.ffn_out[i] = scratch.aux_a[i] + scratch.aux_c[i];
     }
     if let Some(post_ffn_w) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false) {
         dequantize_1d_into(post_ffn_w, &mut scratch.tmp_1d)?;
@@ -1736,7 +2541,6 @@ pub(crate) fn forward_general_moe_ffn(
     scratch.expert_out.resize(hidden_dim, 0.0);
     let mut hits = 0usize;
     let mut misses = 0usize;
-    let mut scaled_in = Vec::new();
 
     for sel in &selected_experts {
         let loaded_exp = moe_store.load_expert(layer_idx, sel.expert_id)?;
@@ -1747,11 +2551,11 @@ pub(crate) fn forward_general_moe_ffn(
         }
         let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
         let inp: &[f32] = if weight_before_ffn {
-            scaled_in.resize(hidden_dim, 0.0);
-            for (d, &s) in scaled_in.iter_mut().zip(scratch.normed.iter()) {
+            scratch.aux_a.resize(hidden_dim, 0.0);
+            for (d, &s) in scratch.aux_a.iter_mut().zip(scratch.normed.iter()) {
                 *d = s * sel.weight;
             }
-            &scaled_in
+            &scratch.aux_a
         } else {
             &scratch.normed
         };

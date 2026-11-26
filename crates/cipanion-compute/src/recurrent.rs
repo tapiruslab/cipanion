@@ -80,10 +80,16 @@ pub fn step_causal_conv1d_silu(
     out: &mut [f32],
 ) {
     let channels = input.len();
+    if channels == 0 || d_conv == 0 {
+        return;
+    }
     let hist_w = d_conv.saturating_sub(1);
-    debug_assert_eq!(out.len(), channels);
-    debug_assert_eq!(weight.len(), channels * d_conv);
-    debug_assert_eq!(conv_history.len(), channels * hist_w);
+    if out.len() < channels
+        || weight.len() < channels * d_conv
+        || conv_history.len() < channels * hist_w
+    {
+        return;
+    }
 
     for ch in 0..channels {
         let w = &weight[ch * d_conv..(ch + 1) * d_conv];
@@ -102,8 +108,10 @@ pub fn step_causal_conv1d_silu(
         } else {
             acc = input[ch] * w[0];
         }
-        if let Some(b) = bias {
-            acc += b[ch];
+        if let Some(b) = bias
+            && let Some(&bv) = b.get(ch)
+        {
+            acc += bv;
         }
         out[ch] = silu(acc);
     }
@@ -111,11 +119,12 @@ pub fn step_causal_conv1d_silu(
 
 /// Executes one autoregressive step of **Qwen 3.5 / Qwen3-Next Gated DeltaNet** across all `n_v_heads`:
 ///
-/// Matches GGML `ggml_compute_forward_gated_delta_net_one_chunk` (`ops.cpp:11416-11459`):
+/// Zero heap allocations (row-fused single-pass state update with high L1 cache locality),
+/// matching GGML `ggml_compute_forward_gated_delta_net_one_chunk` (`ops.cpp:11416-11459`):
 /// - State `M` per V-head is stored transposed as `[S_v, S_v]` (`M[j * S_v + i] = S[i][j]`)
 /// - `M *= exp(g[h])`
-/// - `delta[j] = (v[h, j] - dot(M[j], k[h_k])) * beta[h]`
-/// - `M[j] += delta[j] * k[h_k]`
+/// - `delta = (v[h, j] - dot(M[j], k[h_k])) * beta[h]`
+/// - `M[j] += delta * k[h_k]`
 /// - `out[h, j] = dot(M[j], q[h_k]) / sqrt(S_v)`
 #[allow(clippy::too_many_arguments)]
 pub fn step_gated_delta_net(
@@ -130,33 +139,43 @@ pub fn step_gated_delta_net(
     head_dim: usize,
     out: &mut [f32],
 ) {
-    let scale = 1.0 / (head_dim.max(1) as f32).sqrt();
-    let repeat_group = (n_v_heads / n_k_heads.max(1)).max(1);
-    let mut delta = vec![0.0f32; head_dim];
+    if head_dim == 0 || n_v_heads == 0 || n_k_heads == 0 {
+        return;
+    }
+    let state_stride = head_dim.saturating_mul(head_dim);
+    if ssm_state.len() < n_v_heads.saturating_mul(state_stride)
+        || q.len() < n_k_heads.saturating_mul(head_dim)
+        || k.len() < n_k_heads.saturating_mul(head_dim)
+        || v.len() < n_v_heads.saturating_mul(head_dim)
+        || out.len() < n_v_heads.saturating_mul(head_dim)
+        || gate_log_decay.len() < n_v_heads
+        || beta.len() < n_v_heads
+    {
+        return;
+    }
+
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let repeat_group = (n_v_heads / n_k_heads).max(1);
 
     for hv in 0..n_v_heads {
-        let hk = hv / repeat_group;
+        let hk = (hv / repeat_group).min(n_k_heads - 1);
         let q_h = &q[hk * head_dim..(hk + 1) * head_dim];
         let k_h = &k[hk * head_dim..(hk + 1) * head_dim];
         let v_h = &v[hv * head_dim..(hv + 1) * head_dim];
         let out_h = &mut out[hv * head_dim..(hv + 1) * head_dim];
 
-        let state_h = &mut ssm_state[hv * head_dim * head_dim..(hv + 1) * head_dim * head_dim];
-        let decay = gate_log_decay[hv].exp();
-        for s in state_h.iter_mut() {
-            *s *= decay;
-        }
-
+        let state_h = &mut ssm_state[hv * state_stride..(hv + 1) * state_stride];
+        let decay = gate_log_decay[hv].clamp(-40.0, 20.0).exp();
         let b_val = beta[hv];
-        for j in 0..head_dim {
-            let row = &state_h[j * head_dim..(j + 1) * head_dim];
-            let pred = dot_f32(row, k_h);
-            delta[j] = (v_h[j] - pred) * b_val;
-        }
 
+        // Single-pass row-fused decay + delta rank-1 update + query projection (0 heap allocs!).
         for j in 0..head_dim {
-            let d = delta[j];
             let row = &mut state_h[j * head_dim..(j + 1) * head_dim];
+            for s in row.iter_mut() {
+                *s *= decay;
+            }
+            let pred = dot_f32(row, k_h);
+            let d = (v_h[j] - pred) * b_val;
             for (s, &kv) in row.iter_mut().zip(k_h.iter()) {
                 *s += d * kv;
             }
@@ -187,11 +206,26 @@ pub fn step_mamba2_scan(
     d_state: usize,
     out: &mut [f32],
 ) {
-    let heads_per_group = (n_heads / n_groups.max(1)).max(1);
+    if n_heads == 0 || head_dim == 0 || n_groups == 0 || d_state == 0 {
+        return;
+    }
+    let d_inner = n_heads.saturating_mul(head_dim);
+    if ssm_state.len() < d_inner.saturating_mul(d_state)
+        || x.len() < d_inner
+        || out.len() < d_inner
+        || dt.len() < n_heads
+        || a.len() < n_heads
+        || b.len() < n_groups.saturating_mul(d_state)
+        || c.len() < n_groups.saturating_mul(d_state)
+    {
+        return;
+    }
+
+    let heads_per_group = (n_heads / n_groups).max(1);
     for h in 0..n_heads {
         let dt_sp = softplus(dt[h]);
-        let d_a = (dt_sp * a[h]).exp();
-        let g = h / heads_per_group;
+        let d_a = (dt_sp * a[h]).clamp(-40.0, 20.0).exp();
+        let g = (h / heads_per_group).min(n_groups - 1);
         let b_g = &b[g * d_state..(g + 1) * d_state];
         let c_g = &c[g * d_state..(g + 1) * d_state];
         let d_val = d_skip.get(h).copied().unwrap_or(0.0);
@@ -209,5 +243,42 @@ pub fn step_mamba2_scan(
             }
             out[ii] = sum + x_val * d_val;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defensive_bounds_guards_prevent_panics_on_malformed_slices() {
+        let mut hist = vec![0.0f32; 2];
+        let mut out = vec![0.0f32; 2];
+        // Short weights / zero kernel should safely no-op without panicking.
+        step_causal_conv1d_silu(&mut hist, &[1.0, 2.0, 3.0], &[1.0], None, 4, &mut out);
+        step_causal_conv1d_silu(&mut hist, &[1.0, 2.0], &[1.0, 1.0], None, 0, &mut out);
+
+        // Short state & extreme decay exponents must never panic or yield NaN/Inf.
+        let mut ssm = vec![0.0f32; 4];
+        step_gated_delta_net(&mut ssm, &[1.0], &[1.0], &[1.0], &[1000.0], &[0.5], 2, 2, 4, &mut out);
+        step_mamba2_scan(&mut ssm, &[1.0], &[1000.0], &[1000.0], &[1.0], &[1.0], &[], 2, 4, 2, 4, &mut out);
+
+        // Valid tiny Gated DeltaNet step with extreme positive/negative decay stays finite.
+        let mut state = vec![0.0f32; 4]; // 1 head, 2x2
+        let mut y = vec![0.0f32; 2];
+        step_gated_delta_net(
+            &mut state,
+            &[0.5, -0.5],
+            &[0.3, 0.7],
+            &[1.0, -1.0],
+            &[1000.0],
+            &[0.5],
+            1,
+            1,
+            2,
+            &mut y,
+        );
+        assert!(y.iter().all(|v| v.is_finite()), "y={y:?}");
+        assert!(state.iter().all(|v| v.is_finite()), "state={state:?}");
     }
 }
