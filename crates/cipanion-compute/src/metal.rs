@@ -10,7 +10,8 @@ use cipanion_core::GgmlType;
 use crate::error::{ComputeError, Result};
 
 /// Embedded Apple Metal Shading Language (MSL 2.4+) compute kernel library supporting
-/// simdgroup-parallel (`simd_sum`) quantized inference across Apple Silicon GPUs.
+/// portable 32-thread threadgroup-parallel quantized inference across all Metal GPUs
+/// (Apple Silicon, Intel, AMD, and paravirtual devices with any SIMD width: 8/16/32/64).
 pub const CIPANION_METAL_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -24,22 +25,37 @@ constant int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+inline float reduce_tg32(threadgroup float* smem, uint tid, float val) {
+    smem[tid] = val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16) smem[tid] += smem[tid + 16];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 8)  smem[tid] += smem[tid + 8];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4)  smem[tid] += smem[tid + 4];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 2)  smem[tid] += smem[tid + 2];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return smem[0] + smem[1];
+}
+
 kernel void cipanion_metal_matvec_f32(
     device const float* W [[buffer(0)]],
     device const float* X [[buffer(1)]],
     device float* Y [[buffer(2)]],
     constant MatvecParams& P [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     if (row >= P.rows) return;
+    threadgroup float smem[32];
     device const float* wr = W + (ulong)row * (ulong)P.cols;
     float acc = 0.0f;
-    for (uint c = lane; c < P.cols; c += 32) {
+    for (uint c = tid; c < P.cols; c += 32) {
         acc = fma(wr[c], X[c], acc);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) Y[row] = acc;
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
 }
 
 kernel void cipanion_metal_matvec_f16(
@@ -48,16 +64,17 @@ kernel void cipanion_metal_matvec_f16(
     device float* Y [[buffer(2)]],
     constant MatvecParams& P [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     if (row >= P.rows) return;
+    threadgroup float smem[32];
     device const half* wr = W + (ulong)row * (ulong)P.cols;
     float acc = 0.0f;
-    for (uint c = lane; c < P.cols; c += 32) {
+    for (uint c = tid; c < P.cols; c += 32) {
         acc = fma(float(wr[c]), X[c], acc);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) Y[row] = acc;
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
 }
 
 struct BlockQ8_0 {
@@ -71,19 +88,20 @@ kernel void cipanion_metal_matvec_q8_0(
     device float* Y [[buffer(2)]],
     constant MatvecParams& P [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     if (row >= P.rows) return;
+    threadgroup float smem[32];
     uint nb = P.cols >> 5;
     device const BlockQ8_0* wr = W + (ulong)row * (ulong)nb;
     float acc = 0.0f;
     for (uint b = 0; b < nb; ++b) {
         float d = float(wr[b].d);
-        float q = float(wr[b].qs[lane]);
-        acc = fma(q * X[(b << 5) + lane], d, acc);
+        float q = float(wr[b].qs[tid]);
+        acc = fma(q * X[(b << 5) + tid], d, acc);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) Y[row] = acc;
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
 }
 
 struct BlockQ4_0 {
@@ -97,21 +115,22 @@ kernel void cipanion_metal_matvec_q4_0(
     device float* Y [[buffer(2)]],
     constant MatvecParams& P [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     if (row >= P.rows) return;
+    threadgroup float smem[32];
     uint nb = P.cols >> 5;
     device const BlockQ4_0* wr = W + (ulong)row * (ulong)nb;
-    uint byte_idx = lane & 15;
-    uint shift = (lane >> 4) << 2;
+    uint byte_idx = tid & 15;
+    uint shift = (tid >> 4) << 2;
     float acc = 0.0f;
     for (uint b = 0; b < nb; ++b) {
         float d = float(wr[b].d);
         int q = int((wr[b].qs[byte_idx] >> shift) & 0x0F) - 8;
-        acc = fma(float(q) * X[(b << 5) + lane], d, acc);
+        acc = fma(float(q) * X[(b << 5) + tid], d, acc);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) Y[row] = acc;
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
 }
 
 kernel void cipanion_metal_matvec_iq4_nl(
@@ -120,21 +139,22 @@ kernel void cipanion_metal_matvec_iq4_nl(
     device float* Y [[buffer(2)]],
     constant MatvecParams& P [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     if (row >= P.rows) return;
+    threadgroup float smem[32];
     uint nb = P.cols >> 5;
     device const BlockQ4_0* wr = W + (ulong)row * (ulong)nb;
-    uint byte_idx = lane & 15;
-    uint shift = (lane >> 4) << 2;
+    uint byte_idx = tid & 15;
+    uint shift = (tid >> 4) << 2;
     float acc = 0.0f;
     for (uint b = 0; b < nb; ++b) {
         float d = float(wr[b].d);
         uint nib = (wr[b].qs[byte_idx] >> shift) & 0x0F;
-        acc = fma(float(KVALUES_IQ4NL[nib]) * X[(b << 5) + lane], d, acc);
+        acc = fma(float(KVALUES_IQ4NL[nib]) * X[(b << 5) + tid], d, acc);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) Y[row] = acc;
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
 }
 "#;
 
@@ -510,7 +530,7 @@ mod tests {
             "cipanion_metal_matvec_q8_0",
             "cipanion_metal_matvec_q4_0",
             "cipanion_metal_matvec_iq4_nl",
-            "simd_sum",
+            "threadgroup_barrier",
         ] {
             assert!(
                 CIPANION_METAL_MSL.contains(sym),
