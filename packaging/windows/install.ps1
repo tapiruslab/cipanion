@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:CIPANION_REPO) { $env:CIPANION_REPO } else { "tapiruslab/cipanion" }
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.2.0" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.2.1" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
 $BuildFromSource = ($env:CIPANION_FROM_SOURCE -eq "1")
 $FallbackSiteZipUrl = "https://tapirusdb.com/downloads/Cipanion-Studio-$Version-Windows-x64.zip"
