@@ -40,7 +40,7 @@ Before submitting to the Store, you can test installing Cipanion as an MSIX app 
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\msix\build-msix.ps1 -Mode LocalDev
-Add-AppxPackage -Path .\dist\Cipanion-Studio-0.1.0-Windows-x64.msix -AllowUnsigned
+Add-AppxPackage -Path .\dist\Cipanion-Studio-0.2.0-Windows-x64.msix -AllowUnsigned
 ```
 
 Note: Enable **Developer Mode** under Windows Settings -> Privacy & security -> For developers for `-AllowUnsigned` sideloading.

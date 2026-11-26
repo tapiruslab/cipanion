@@ -9,11 +9,11 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:CIPANION_REPO) { $env:CIPANION_REPO } else { "tapiruslab/cipanion" }
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.1.0" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.2.0" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
 $BuildFromSource = ($env:CIPANION_FROM_SOURCE -eq "1")
 $FallbackSiteZipUrl = "https://tapirusdb.com/downloads/Cipanion-Studio-$Version-Windows-x64.zip"
-$FallbackSiteSha256 = "A11C3C8444A7EDD773AF3714EAA95CE59759C5BFE2460C97CE89974462245DA9"
+$FallbackSiteSha256 = "CEED2A890693F87740BF7EB616BA4BF3C155EFCF49CC65A1DEC09CA3CBFC48CB"
 
 Write-Host "`n==> Cipanion Windows Installer (v$Version)" -ForegroundColor Cyan
 Write-Host "Zero-dependency local & 3-tier NVMe AI engine + Cipanion Studio Desktop.`n"

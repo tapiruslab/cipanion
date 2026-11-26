@@ -1,7 +1,7 @@
 # Cipanion
 
 **Zero-Config Rust LLM Inference Engine & Local AI Studio for Consumer Hardware and Large MoE Models**  
-*Part of [Tapirus Tech Lab](https://tapirusdb.com/cipanion) · Current Release: `v0.1.0` Public Beta (`Apache-2.0`)*
+*Part of [Tapirus Tech Lab](https://tapirusdb.com/cipanion) · Current Release: `v0.2.0` (`Apache-2.0`)*
 
 Website & Downloads: **[tapirusdb.com/cipanion](https://tapirusdb.com/cipanion)** · Prebuilt Binaries & Installer: **[GitHub Releases](https://github.com/tapiruslab/cipanion/releases)**
 
@@ -10,7 +10,7 @@ Cipanion is a modular, pure-Rust LLM runtime designed to run dense and Mixture-o
 - **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~3.2 MiB):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`), including a built-in pure-Rust `/FlateDecode` + `/ToUnicode` CMap PDF extractor, E-Means IVF topic clustering, and embedded Studio Web UI.
 - **Cipanion Studio Desktop (`cipanion-studio.exe`, ~8.5 MiB on Windows x64):** Native standalone Win32 WebView2 desktop window bundling the 1-Click Model Hub, Project Folders + PDF/Web-URL/Vision attachment chat, live indexing progress bar, and embedded **TapirusDB** `.tapir` hybrid BM25/Vector memory & RAG. On **macOS and Linux**, `cipanion ui` launches the identical Studio Web UI directly in your default browser.
 
-> **Supported GGUF Model Families (`v0.1.0`):** Llama / Llama 3.x, Qwen 2 / 2.5 / 3 / MoE, Gemma 1 / 2 / 3 (+ Vision `mmproj`), SmolLM2 / SmolVLM2, DeepSeek-R1-Qwen distillations, Phi-3, StarCoder2, and OLMo2 (`31` GGML quantization types including `Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`). CUDA PTX accelerates `F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`; Vulkan provides cross-platform GPU discovery.
+> **Supported Model Families & Capabilities (`v0.2.0`):** Unified Dual-System AI runtime combining **System-1 TAP Decision Engine** (`POST /v1/systemone`, JEV & Laya wire-compatible, BitNet 1.58-bit ternary, `<0.15ms` / `22,000+ decisions/sec`) with **System-2 Generative GGUF** (Llama 3/4, Qwen 2/2.5/3/3.5 + MoE, Gemma 1–4 + Vision `mmproj`, DeepSeek-V2/V3/R1 MLA, OpenAI GPT-OSS, Nemotron-H Mamba-2, SmolLM2/SmolVLM2, Phi-3, StarCoder2, OLMo2 — `31` GGML quantization types). Accelerated by CUDA Tensor Core WMMA PTX, Multi-GPU VRAM splitting, Live Vulkan SPIR-V, Apple Metal, AVX2/FMA/NEON SIMD, Radix Paged Q4_0 KV-Cache, Strict JSON Schema Grammar, Real-Time Tool Call Streaming, Multi-Model Pool, Enterprise RBAC + SHA-256 Audit Logs, Runtime GGUF LoRA, and `Modelfile` CLI (`pull`/`list`/`ps`/`rm`/`create`/`run`/`systemone`).
 
 ## Quick Install
 
@@ -19,7 +19,7 @@ Cipanion is a modular, pure-Rust LLM runtime designed to run dense and Mixture-o
   irm https://tapirusdb.com/cipanion/install.ps1 | iex
   cipanion ui
   ```
-  Or download `Cipanion-Studio-0.1.0-Windows-x64.zip` from [tapirusdb.com/cipanion](https://tapirusdb.com/cipanion) or run the Inno Setup `-setup.exe` installer from [GitHub Releases](https://github.com/tapiruslab/cipanion/releases). See [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md) for SHA-256 verification and SmartScreen instructions on unsigned open-source builds.
+  Or download `Cipanion-Studio-0.2.0-Windows-x64.zip` from [tapirusdb.com/cipanion](https://tapirusdb.com/cipanion) or run the Inno Setup `-setup.exe` installer from [GitHub Releases](https://github.com/tapiruslab/cipanion/releases). See [packaging/windows/SIGNING.md](packaging/windows/SIGNING.md) for SHA-256 verification and SmartScreen instructions on unsigned open-source builds.
 - **macOS (`arm64` / Intel) & Linux (`x86_64` / `aarch64`):**
   ```sh
   curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh
