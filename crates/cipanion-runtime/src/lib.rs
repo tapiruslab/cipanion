@@ -3,6 +3,7 @@
 pub mod emeans;
 pub mod error;
 pub mod json;
+pub mod memory_bank;
 pub mod model_hub;
 pub mod pdf;
 pub mod rag;
@@ -20,6 +21,13 @@ pub use emeans::{
 };
 pub use error::{Result, RuntimeError};
 pub use json::{JsonValue, json_string, parse_json};
+pub use memory_bank::{
+    AsyncMemoryBankWorker, CandidateFact, ConsolidationActionRecord, ConsolidationJobSnapshot,
+    ConsolidationReport, DEFAULT_MEMORY_SCOPE, LocalJsonMemoryBank, MemoryBankStats,
+    MemoryConsolidationOp, StudioMemoryBackend, StudioMemoryItem, classify_fact_structure,
+    consolidate_facts, extract_candidate_facts, format_consolidation_report_json, normalize_scope,
+    parse_candidate_facts_json, rank_memory_candidates,
+};
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
     OffloadReport, evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json,
@@ -39,9 +47,8 @@ pub use rag::{
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{
-    ServerConfig, StudioMemoryBackend, StudioMemoryItem, serve_http, serve_http_optional,
-    serve_on_listener, serve_on_listener_optional, serve_on_listener_optional_with_backends,
-    serve_on_listener_optional_with_memory,
+    ServerConfig, serve_http, serve_http_optional, serve_on_listener, serve_on_listener_optional,
+    serve_on_listener_optional_with_backends, serve_on_listener_optional_with_memory,
 };
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RagRewriteOutcome,
@@ -2733,6 +2740,111 @@ mod tests {
             .unwrap();
         assert_eq!(stats1.text, stats2.text);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn local_memory_bank_http_endpoints_consolidate_resolve_conflicts_and_isolate_scopes() {
+        let bank_path = temp_gguf_path("memory_bank_http").with_extension("json");
+        let bank: Arc<dyn StudioMemoryBackend> =
+            Arc::new(LocalJsonMemoryBank::open(&bank_path).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let slot: Arc<Mutex<Option<CipanionRuntime>>> = Arc::new(Mutex::new(None));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(std::time::Duration::from_secs(5)),
+            api_key: None,
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_memory(
+                listener,
+                slot,
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+                Some(bank),
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(40));
+
+        // 1. Sync Vertex-style `/v1/memory/generate`: extract GPU + name from Bahasa Melayu turn.
+        let body1 = r#"{"user_text":"Nama saya Ahmad Faiz. Saya guna RTX 3050 6GB.","scope":"global","async":false}"#;
+        let req1 = format!(
+            "POST /v1/memory/generate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body1.len(),
+            body1
+        );
+        let resp1 = http_exchange(addr, &req1);
+        assert!(resp1.contains("200 OK"), "resp1={resp1}");
+        assert!(resp1.contains("\"added\":2"), "resp1={resp1}");
+
+        // 2. Async `/v1/memory/generate`: GPU upgrade conflict resolution in background!
+        let body2 = r#"{"user_text":"Sekarang saya sudah naik taraf ke RTX 4090 24GB.","scope":"global","async":true}"#;
+        let req2 = format!(
+            "POST /v1/memory/generate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body2.len(),
+            body2
+        );
+        let resp2 = http_exchange(addr, &req2);
+        assert!(resp2.contains("202 Accepted"), "resp2={resp2}");
+        assert!(resp2.contains("\"status\":\"queued\""), "resp2={resp2}");
+        thread::sleep(std::time::Duration::from_millis(120));
+
+        // 3. Verify conflict resolved: RTX 4090 is active rev 2, RTX 3050 is superseded in history.
+        let list_active = http_exchange(
+            addr,
+            "GET /v1/memory?scope=global&history=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(list_active.contains("RTX 4090"), "list_active={list_active}");
+        assert!(list_active.contains("\"revision\":2"), "list_active={list_active}");
+        assert!(
+            list_active.contains("\"conflicts_resolved\":1"),
+            "list_active={list_active}"
+        );
+
+        let list_hist = http_exchange(
+            addr,
+            "GET /v1/memory?scope=global&history=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(list_hist.contains("\"active\":false"), "list_hist={list_hist}");
+        assert!(list_hist.contains("RTX 3050"), "list_hist={list_hist}");
+
+        // 4. Scoped project fact + `/v1/memory/retrieve` isolation.
+        let body_p = r#"{"facts":[{"content":"Project Alpha uses TapirusDB v1.3","scope":"project:alpha","topic":"project_decision","entity":"project","attribute":"database"}],"scope":"project:alpha","async":false}"#;
+        let req_p = format!(
+            "POST /v1/memory/generate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_p.len(),
+            body_p
+        );
+        assert!(http_exchange(addr, &req_p).contains("\"added\":1"));
+
+        let ret_body = r#"{"query":"TapirusDB GPU","scope":"project:alpha","include_global":true,"limit":4}"#;
+        let req_ret = format!(
+            "POST /v1/memory/retrieve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ret_body.len(),
+            ret_body
+        );
+        let resp_ret = http_exchange(addr, &req_ret);
+        assert!(resp_ret.contains("Project Alpha uses TapirusDB v1.3"), "resp_ret={resp_ret}");
+        assert!(resp_ret.contains("RTX 4090"), "resp_ret={resp_ret}");
+
+        let ret_other = r#"{"query":"TapirusDB","scope":"project:beta","include_global":false,"limit":4}"#;
+        let req_other = format!(
+            "POST /v1/memory/retrieve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ret_other.len(),
+            ret_other
+        );
+        let resp_other = http_exchange(addr, &req_other);
+        assert!(!resp_other.contains("Project Alpha"), "resp_other={resp_other}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+        let _ = fs::remove_file(&bank_path);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

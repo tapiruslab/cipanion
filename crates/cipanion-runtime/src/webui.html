@@ -594,15 +594,15 @@ body.is-desktop .main{height:100%;min-height:0}
 
 <!-- TapirusDB Persistent Studio Memory Modal -->
 <div class="modal-backdrop" id="memModal">
-  <div class="modal" role="dialog" aria-modal="true" style="width:min(720px,100%)">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,100%)">
     <div class="modal-head">
       <div>
-        <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Studio Long-Term Memory</strong>
-        <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)" id="memBackendLabel">Powered by TapirusDB AI Brain</div>
+        <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Local Memory Bank</strong>
+        <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)" id="memBackendLabel">Powered by Cipanion Local Memory Bank</div>
       </div>
       <div style="display:flex;gap:12px;align-items:center">
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)" title="Automatically learn your language, answer style, and recurring topics into TapirusDB">
-          <span>Auto-Learn</span>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)" title="Asynchronously extract, deduplicate, and resolve conflicting facts in background">
+          <span>Auto-Consolidate</span>
           <button class="switch on" id="swAutoLearn" role="switch" aria-checked="true"></button>
         </label>
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)">
@@ -614,17 +614,27 @@ body.is-desktop .main{height:100%;min-height:0}
     </div>
     <div class="modal-body">
       <div style="font-size:12px;color:var(--text-muted);line-height:1.55">
-        Stored locally in a single <code>.tapir</code> database via embedded <strong>TapirusDB</strong> (Hybrid BM25 + Vector RRF recall). Only injected in Studio chats — your OpenAI <code>/v1/*</code> API stays 100% stateless. Tip: type <code>Remember that ...</code> or <code>Ingat bahawa ...</code> in chat to auto-save!
+        <strong>Stateful Scoped Memory Bank</strong> (asynchronous extraction, automatic de-duplication &amp; conflict resolution with revision audit trail). Works locally via <strong>TapirusDB v1.3</strong> (Desktop) or zero-dep JSON store (CLI), and exposes <code>/v1/memory/generate</code> &amp; <code>/v1/memory/retrieve</code> for agents.
       </div>
       <div class="card">
-        <div class="card-title"><span>Save New Memory</span><span class="badge" id="memPathLabel">studio_memory.tapir</span></div>
-        <div style="display:flex;gap:8px">
-          <input type="text" id="inMemContent" style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)" placeholder="e.g. My name is Ahmad Faiz; I build Rust &amp; TapirusDB; prefer concise replies.">
+        <div class="card-title">
+          <span>Save / Consolidate Fact</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge green" id="memConflictsBadge">0 conflicts resolved</span>
+            <span class="badge" id="memPathLabel">memory_bank.json</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <select id="selMemScopeSave" style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+            <option value="global">Scope: Global</option>
+            <option value="project">Scope: Active Project</option>
+          </select>
+          <input type="text" id="inMemContent" style="flex:1;min-width:200px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)" placeholder="e.g. I upgraded to RTX 4090; prefer concise Bahasa Melayu replies.">
           <button class="btn btn-primary" id="btnAddMem">+ Save</button>
         </div>
       </div>
       <div class="card">
-        <div class="card-title"><span>Test Hybrid Recall (BM25 + Vector RRF)</span></div>
+        <div class="card-title"><span>Test Scoped Hybrid Recall (Vector + BM25 + Recency)</span></div>
         <div style="display:flex;gap:8px">
           <input type="text" id="inMemSearch" style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)" placeholder="Search memories semantically...">
           <button class="btn" id="btnTestRecall"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Recall</button>
@@ -632,9 +642,19 @@ body.is-desktop .main{height:100%;min-height:0}
         <div id="memRecallOut" style="display:none;flex-direction:column;gap:6px"></div>
       </div>
       <div>
-        <div class="card-title" style="margin-bottom:8px">
-          <span>Saved Memories (<span id="memTotalCount">0</span>)</span>
-          <button class="btn btn-sm" id="btnRefreshMem">Refresh</button>
+        <div class="card-title" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+          <span>Memories (<span id="memTotalCount">0</span>)</span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <select id="selMemScopeFilter" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px">
+              <option value="all">All Scopes</option>
+              <option value="global">Global Only</option>
+              <option value="project">Active Project</option>
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
+              <input type="checkbox" id="chkMemHistory"> History
+            </label>
+            <button class="btn btn-sm" id="btnRefreshMem">Refresh</button>
+          </div>
         </div>
         <div id="memList" style="display:flex;flex-direction:column;gap:8px"></div>
       </div>
@@ -2197,8 +2217,9 @@ body.is-desktop .main{height:100%;min-height:0}
       } catch (_) {}
     }
 
-    // Studio-only TapirusDB Long-Term Memory (auto-remember + adaptive pattern learning + hybrid BM25/Vector recall)
+    // Local Memory Bank (asynchronous extraction, dedup, conflict resolution & scoped hybrid recall)
     let memorySavedNote = "";
+    const activeMemScope = state.activeProjectId ? ("project:" + state.activeProjectId) : "global";
     if (memoryState.available && state.memoryEnabled && text) {
       const autoFact = extractAutoRememberFact(text);
       if (autoFact) {
@@ -2206,14 +2227,26 @@ body.is-desktop .main{height:100%;min-height:0}
           const r = await fetch("/api/studio/memory", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ content: autoFact, importance: 0.90, tags: ["auto"] })
+            body: JSON.stringify({ content: autoFact, scope: activeMemScope, importance: 0.92, tags: ["auto"], consolidate: true })
           });
           if (r.ok) {
-            memorySavedNote = `Saved to TapirusDB Memory: "${autoFact}"`;
+            const d = await r.json().catch(() => ({}));
+            const upd = d?.consolidation?.updated || 0;
+            memorySavedNote = upd > 0
+              ? `Updated conflicting memory in Memory Bank: "${autoFact}"`
+              : `Saved to Memory Bank: "${autoFact}"`;
             fetchStudioMemory();
           }
         } catch (_) {}
       } else if (state.autoLearnPatterns) {
+        // Non-blocking background Memory Bank consolidation (0 ms chat latency!)
+        fetch("/api/studio/memory/consolidate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_text: text, scope: activeMemScope, async: true })
+        }).then(r => r.ok ? r.json() : null).then(d => {
+          if (d && d.extracted > 0) setTimeout(fetchStudioMemory, 350);
+        }).catch(() => {});
         const learned = await learnUserPatternsFromMessage(text, currentAtts);
         if (learned) memorySavedNote = learned;
       }
@@ -2225,7 +2258,7 @@ body.is-desktop .main{height:100%;min-height:0}
           const rec = await fetch("/api/studio/memory/recall", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query: text, limit: 3 })
+            body: JSON.stringify({ query: text, scope: activeMemScope, include_global: true, limit: 4 })
           });
           const qWords = text.toLowerCase().split(/\W+/).filter(w => w.length >= 4);
           const recalled = [];
@@ -2743,13 +2776,20 @@ body.is-desktop .main{height:100%;min-height:0}
 
   async function fetchStudioMemory() {
     try {
-      const res = await fetch("/api/studio/memory", { cache: "no-store" });
+      const scopeSel = $("selMemScopeFilter")?.value || "all";
+      const scopeParam = scopeSel === "project" && state.activeProjectId
+        ? ("project:" + state.activeProjectId)
+        : (scopeSel === "global" ? "global" : "all");
+      const showHist = $("chkMemHistory")?.checked ? "1" : "0";
+      const url = `/api/studio/memory?scope=${encodeURIComponent(scopeParam)}&history=${showHist}`;
+      const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
       const d = await res.json();
       memoryState = d;
       const btn = $("btnOpenMemory");
       if (btn) btn.style.display = d.available ? "flex" : "none";
-      if ($("memCountBadge")) $("memCountBadge").textContent = String(d.count || 0);
+      const activeCnt = d.stats?.active_count ?? d.count ?? 0;
+      if ($("memCountBadge")) $("memCountBadge").textContent = String(activeCnt);
       if ($("memModal")?.classList.contains("open")) renderMemoryModal();
     } catch (_) {}
   }
@@ -2757,9 +2797,13 @@ body.is-desktop .main{height:100%;min-height:0}
   function renderMemoryModal() {
     $("memBackendLabel").textContent = memoryState.backend
       ? `Powered by ${memoryState.backend}`
-      : "TapirusDB AI Brain";
-    const shortPath = (memoryState.path || "studio_memory.tapir").split(/[\\/]/).pop();
-    $("memPathLabel").textContent = shortPath || "studio_memory.tapir";
+      : "Cipanion Local Memory Bank";
+    const shortPath = (memoryState.path || "memory_bank.json").split(/[\\/]/).pop();
+    $("memPathLabel").textContent = shortPath || "memory_bank.json";
+    if ($("memConflictsBadge")) {
+      const c = memoryState.stats?.conflicts_resolved || 0;
+      $("memConflictsBadge").textContent = `${c} conflict${c === 1 ? "" : "s"} resolved`;
+    }
     $("memTotalCount").textContent = String(memoryState.memories?.length || 0);
     $("swMemory").classList.toggle("on", !!state.memoryEnabled);
     $("swMemory").setAttribute("aria-checked", String(!!state.memoryEnabled));
@@ -2768,18 +2812,36 @@ body.is-desktop .main{height:100%;min-height:0}
 
     const listEl = $("memList");
     if (!memoryState.memories?.length) {
-      listEl.innerHTML = `<div class="card" style="color:var(--text-muted);font-size:12.5px">No memories saved yet. Add one above or type <code>Remember that ...</code> / <code>Ingat bahawa ...</code> in chat!</div>`;
+      listEl.innerHTML = `<div class="card" style="color:var(--text-muted);font-size:12.5px">No memories saved in this scope yet. Add one above or chat naturally (e.g. <code>Saya guna RTX 4090</code> / <code>Remember that ...</code>) to auto-consolidate!</div>`;
       return;
     }
-    listEl.innerHTML = memoryState.memories.map(m => `
-      <div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px">
+    listEl.innerHTML = memoryState.memories.map(m => {
+      const isActive = m.active !== false;
+      const scopeBadge = `<span class="badge" style="font-size:10px">${esc(m.scope || "global")}</span>`;
+      const topicBadge = `<span class="badge" style="font-size:10px">${esc(m.topic || "fact")}</span>`;
+      const keyBadge = m.entity && m.attribute
+        ? `<span class="badge green" style="font-size:10px">${esc(m.entity)}.${esc(m.attribute)}</span>`
+        : "";
+      const revBadge = (m.revision || 1) > 1
+        ? `<span class="badge amber" style="font-size:10px">rev v${m.revision}</span>`
+        : "";
+      const statusBadge = !isActive
+        ? `<span class="badge" style="font-size:10px;opacity:.75">superseded${m.superseded_by ? " → #" + m.superseded_by : ""}</span>`
+        : "";
+      const prevLine = m.previous_content
+        ? `<div style="font-size:11px;color:var(--text-dim);margin-top:4px;text-decoration:line-through;opacity:.78">Prev: ${esc(m.previous_content)}</div>`
+        : "";
+      return `
+      <div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;${isActive ? "" : "opacity:.62;border-style:dashed"}">
         <div style="min-width:0;flex:1">
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px">${scopeBadge}${topicBadge}${keyBadge}${revBadge}${statusBadge}</div>
           <div style="font-size:13px;word-wrap:break-word">${esc(m.content)}</div>
+          ${prevLine}
           <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);margin-top:3px">#${m.id} • importance ${Number(m.importance || 0.5).toFixed(2)}${m.tags?.length ? " • " + esc(m.tags.join(", ")) : ""}</div>
         </div>
         <button class="btn btn-sm btn-danger" data-mem-del="${m.id}" title="Forget memory">✕</button>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
     listEl.querySelectorAll("[data-mem-del]").forEach(btn => {
       btn.addEventListener("click", async () => {
         await fetch("/api/studio/memory/delete", {
@@ -2800,6 +2862,8 @@ body.is-desktop .main{height:100%;min-height:0}
   $("btnCloseMem")?.addEventListener("click", () => $("memModal").classList.remove("open"));
   $("memModal")?.addEventListener("click", e => { if (e.target === $("memModal")) $("memModal").classList.remove("open"); });
   $("btnRefreshMem")?.addEventListener("click", fetchStudioMemory);
+  $("selMemScopeFilter")?.addEventListener("change", fetchStudioMemory);
+  $("chkMemHistory")?.addEventListener("change", fetchStudioMemory);
   $("swMemory")?.addEventListener("click", () => {
     state.memoryEnabled = !state.memoryEnabled;
     saveState();
@@ -2813,10 +2877,14 @@ body.is-desktop .main{height:100%;min-height:0}
   $("btnAddMem")?.addEventListener("click", async () => {
     const val = $("inMemContent").value.trim();
     if (!val) return;
+    const scopeMode = $("selMemScopeSave")?.value || "global";
+    const scope = scopeMode === "project" && state.activeProjectId
+      ? ("project:" + state.activeProjectId)
+      : "global";
     const res = await fetch("/api/studio/memory", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: val, importance: 0.85, tags: ["manual"] })
+      body: JSON.stringify({ content: val, scope, importance: 0.85, tags: ["manual"], consolidate: true })
     });
     if (res.ok) {
       $("inMemContent").value = "";
@@ -2830,10 +2898,11 @@ body.is-desktop .main{height:100%;min-height:0}
     const q = $("inMemSearch").value.trim();
     const out = $("memRecallOut");
     if (!q) { out.style.display = "none"; return; }
+    const scope = state.activeProjectId ? ("project:" + state.activeProjectId) : "global";
     const res = await fetch("/api/studio/memory/recall", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q, limit: 5 })
+      body: JSON.stringify({ query: q, scope, include_global: true, limit: 5 })
     });
     const d = await res.json();
     out.style.display = "flex";
@@ -2841,7 +2910,7 @@ body.is-desktop .main{height:100%;min-height:0}
       out.innerHTML = `<div style="font-size:12px;color:var(--text-dim)">No matching memories recalled.</div>`;
     } else {
       out.innerHTML = d.results.map(r =>
-        `<div style="padding:7px 9px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-size:12px"><span class="badge green" style="margin-right:6px">score ${(r.score || 0).toFixed(2)}</span>${esc(r.content)}</div>`
+        `<div style="padding:7px 9px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);font-size:12px"><span class="badge green" style="margin-right:6px">score ${(r.score || 0).toFixed(2)}</span><span class="badge" style="margin-right:6px">${esc(r.scope || "global")}</span>${esc(r.content)}</div>`
       ).join("");
     }
   });

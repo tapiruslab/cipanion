@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod cuda;
+pub mod engines;
 pub mod error;
 pub mod executor;
 pub mod float16;
@@ -27,11 +28,12 @@ pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
     GpuVectorRef,
 };
+pub use engines::forward_bidirectional_layer;
 pub use error::{ComputeError, Result};
 pub use executor::{
-    LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer, forward_layer,
-    forward_layer_batch, forward_layer_gpu_resident, forward_lm_head,
-    forward_lm_head_with_softcap,
+    ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
+    forward_layer, forward_layer_batch, forward_layer_batch_ex, forward_layer_ex,
+    forward_layer_gpu_resident, forward_lm_head, forward_lm_head_with_softcap,
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{KvCache, KvCacheConfig, KvCachePrecision};

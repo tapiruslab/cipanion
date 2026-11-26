@@ -23,6 +23,12 @@ use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
 use crate::error::{Result, RuntimeError};
 use crate::json::{JsonValue, json_string, parse_json};
+use crate::memory_bank::{
+    AsyncMemoryBankWorker, CandidateFact, ConsolidationJobSnapshot, DEFAULT_MEMORY_SCOPE,
+    LocalJsonMemoryBank, StudioMemoryBackend, StudioMemoryItem, classify_fact_structure,
+    consolidate_facts, extract_candidate_facts, format_consolidation_report_json, normalize_scope,
+    parse_candidate_facts_json,
+};
 use crate::model_hub::{
     CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, offload_local_model,
     resolve_managed_model_files, scan_local_models,
@@ -44,27 +50,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 72 * 1024 * 1024;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Single persisted memory entry managed by a Studio-only memory backend (e.g., TapirusDB).
-#[derive(Debug, Clone)]
-pub struct StudioMemoryItem {
-    pub id: u64,
-    pub content: String,
-    pub importance: f32,
-    pub score: Option<f32>,
-    pub tags: Vec<String>,
-    pub created_at: u64,
-}
-
-/// Optional Studio-only persistent long-term memory backend (leaves `/v1/*` OpenAI APIs stateless).
-pub trait StudioMemoryBackend: Send + Sync {
-    fn backend_name(&self) -> &str;
-    fn storage_path(&self) -> &str;
-    fn list(&self) -> Result<Vec<StudioMemoryItem>>;
-    fn remember(&self, content: &str, importance: f32, tags: &[String]) -> Result<u64>;
-    fn recall(&self, query: &str, limit: usize) -> Result<Vec<StudioMemoryItem>>;
-    fn forget(&self, id: u64) -> Result<bool>;
-}
 
 /// Configuration for the local Universal AI Gateway HTTP server.
 #[derive(Debug, Clone)]
@@ -151,7 +136,10 @@ pub fn serve_on_listener(
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
-        memory: None,
+        memory: LocalJsonMemoryBank::open_default()
+            .ok()
+            .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>),
+        memory_worker: AsyncMemoryBankWorker::spawn(),
         rag: None,
         rag_jobs: Mutex::new(HashMap::new()),
         api_key: config.api_key.clone(),
@@ -236,12 +224,19 @@ pub fn serve_on_listener_optional_with_backends(
         }
     };
 
+    let resolved_memory = memory.or_else(|| {
+        LocalJsonMemoryBank::open_default()
+            .ok()
+            .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>)
+    });
+
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Optional(runtime),
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
-        memory,
+        memory: resolved_memory,
+        memory_worker: AsyncMemoryBankWorker::spawn(),
         rag,
         rag_jobs: Mutex::new(HashMap::new()),
         api_key: config.api_key.clone(),
@@ -307,6 +302,7 @@ struct ServerShared {
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
+    memory_worker: AsyncMemoryBankWorker,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
     rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     api_key: Option<String>,
@@ -718,17 +714,26 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("DELETE", "/api/delete") => {
             handle_ollama_delete(stream, shared, &req.body)?;
         }
-        ("GET", "/api/studio/memory") => {
-            handle_studio_memory_list(stream, shared)?;
+        ("GET", "/api/studio/memory") | ("GET", "/v1/memory") => {
+            handle_studio_memory_list(stream, shared, &req.path)?;
         }
         ("POST", "/api/studio/memory") => {
             handle_studio_memory_add(stream, shared, &req.body)?;
         }
-        ("POST", "/api/studio/memory/recall") => {
+        ("POST", "/api/studio/memory/consolidate") | ("POST", "/v1/memory/generate") => {
+            handle_studio_memory_consolidate(stream, shared, &req.body)?;
+        }
+        ("GET", "/api/studio/memory/jobs") | ("GET", "/v1/memory/jobs") => {
+            handle_studio_memory_jobs(stream, shared, &req.path)?;
+        }
+        ("POST", "/api/studio/memory/recall") | ("POST", "/v1/memory/retrieve") => {
             handle_studio_memory_recall(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/memory/delete") => {
             handle_studio_memory_delete(stream, shared, &req.body)?;
+        }
+        ("DELETE", p) if p.starts_with("/v1/memory/") => {
+            handle_v1_memory_delete(stream, shared, p)?;
         }
         ("GET", "/api/studio/projects") => {
             handle_studio_projects_list(stream, shared)?;
@@ -3065,6 +3070,21 @@ fn handle_ollama_delete(
     Ok(())
 }
 
+fn parse_query_param(path: &str, key: &str) -> Option<String> {
+    let (_, q) = path.split_once('?')?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.replace("%3A", ":").replace("%3a", ":"));
+            }
+        }
+    }
+    None
+}
+
 fn format_memory_items_json(items: &[StudioMemoryItem]) -> String {
     items
         .iter()
@@ -3079,35 +3099,108 @@ fn format_memory_items_json(items: &[StudioMemoryItem]) -> String {
                 Some(s) if s.is_finite() => format!("{s:.4}"),
                 _ => "null".to_owned(),
             };
+            let entity_json = m
+                .entity
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            let attr_json = m
+                .attribute
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            let sup_json = m
+                .superseded_by
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "null".to_owned());
+            let prev_json = m
+                .previous_content
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"id":{},"content":{},"importance":{:.2},"score":{score_json},"tags":[{tags_json}],"created_at":{}}}"#,
+                r#"{{"id":{},"content":{},"importance":{:.2},"score":{score_json},"tags":[{tags_json}],"created_at":{},"updated_at":{},"scope":{},"topic":{},"entity":{entity_json},"attribute":{attr_json},"revision":{},"active":{},"superseded_by":{sup_json},"previous_content":{prev_json}}}"#,
                 m.id,
                 json_string(&m.content),
                 m.importance,
                 m.created_at,
+                m.updated_at,
+                json_string(&m.scope),
+                json_string(&m.topic),
+                m.revision,
+                m.active,
             )
         })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-fn handle_studio_memory_list(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+fn format_consolidation_job_json(j: &ConsolidationJobSnapshot) -> String {
+    let fin_j = j
+        .finished_at
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_owned());
+    let rep_j = j
+        .report
+        .as_ref()
+        .map(format_consolidation_report_json)
+        .unwrap_or_else(|| "null".to_owned());
+    let err_j = j
+        .error
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    format!(
+        r#"{{"job_id":{},"scope":{},"status":{},"created_at":{},"finished_at":{fin_j},"report":{rep_j},"error":{err_j}}}"#,
+        json_string(&j.job_id),
+        json_string(&j.scope),
+        json_string(&j.status),
+        j.created_at,
+    )
+}
+
+fn handle_studio_memory_list(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
     let Some(ref mem) = shared.memory else {
         write_json_response(
             stream,
             200,
             "OK",
-            r#"{"available":false,"backend":"","path":"","count":0,"memories":[]}"#,
+            r#"{"available":false,"backend":"","path":"","count":0,"stats":{"active_count":0,"superseded_count":0,"conflicts_resolved":0,"scopes":[]},"memories":[],"recent_jobs":[]}"#,
         )?;
         return Ok(());
     };
-    match mem.list() {
+    let scope_param = parse_query_param(raw_path, "scope").filter(|s| !s.eq_ignore_ascii_case("all"));
+    let include_history = parse_query_param(raw_path, "history")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    match mem.list_scoped(scope_param.as_deref(), include_history) {
         Ok(items) => {
+            let stats = mem.stats().unwrap_or_default();
+            let scopes_json = stats
+                .scopes
+                .iter()
+                .map(|s| json_string(s))
+                .collect::<Vec<_>>()
+                .join(",");
+            let jobs_json = shared
+                .memory_worker
+                .recent_jobs(8)
+                .iter()
+                .map(format_consolidation_job_json)
+                .collect::<Vec<_>>()
+                .join(",");
             let body = format!(
-                r#"{{"available":true,"backend":{},"path":{},"count":{},"memories":[{}]}}"#,
+                r#"{{"available":true,"backend":{},"path":{},"count":{},"stats":{{"active_count":{},"superseded_count":{},"conflicts_resolved":{},"scopes":[{scopes_json}]}},"memories":[{}],"recent_jobs":[{jobs_json}]}}"#,
                 json_string(mem.backend_name()),
                 json_string(mem.storage_path()),
                 items.len(),
+                stats.active_count,
+                stats.superseded_count,
+                stats.conflicts_resolved,
                 format_memory_items_json(&items),
             );
             write_json_response(stream, 200, "OK", &body)?;
@@ -3137,7 +3230,7 @@ fn handle_studio_memory_add(
             stream,
             400,
             "Bad Request",
-            r#"{"error":{"message":"Studio TapirusDB memory is only active in Cipanion Studio Desktop","type":"memory_unavailable"}}"#,
+            r#"{"error":{"message":"Memory Bank backend is unavailable","type":"memory_unavailable"}}"#,
         )?;
         return Ok(());
     };
@@ -3174,7 +3267,7 @@ fn handle_studio_memory_add(
         .get("importance")
         .and_then(JsonValue::as_f64)
         .map(|v| v as f32)
-        .unwrap_or(0.75);
+        .unwrap_or(0.80);
     let tags: Vec<String> = json
         .get("tags")
         .and_then(JsonValue::as_array)
@@ -3185,10 +3278,182 @@ fn handle_studio_memory_add(
                 .collect()
         })
         .unwrap_or_default();
+    let scope = json
+        .get("scope")
+        .and_then(JsonValue::as_str)
+        .map(normalize_scope)
+        .unwrap_or_else(|| DEFAULT_MEMORY_SCOPE.to_owned());
+    let (inferred_topic, inferred_ent, inferred_attr) = classify_fact_structure(content, &scope);
+    let topic = json
+        .get("topic")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| inferred_topic.to_owned());
+    let entity = json
+        .get("entity")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(inferred_ent);
+    let attribute = json
+        .get("attribute")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(inferred_attr);
+    let run_consolidate = json
+        .get("consolidate")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
 
-    match mem.remember(content, importance, &tags) {
-        Ok(id) => {
-            write_json_response(stream, 200, "OK", &format!(r#"{{"ok":true,"id":{id}}}"#))?;
+    if run_consolidate {
+        let fact = CandidateFact {
+            content: content.to_owned(),
+            scope: scope.clone(),
+            topic,
+            entity,
+            attribute,
+            importance,
+            tags,
+        };
+        match consolidate_facts(mem.as_ref(), &[fact], &scope) {
+            Ok(rep) => {
+                let first_id = rep.actions.first().and_then(|a| a.memory_id).unwrap_or(0);
+                let body = format!(
+                    r#"{{"ok":true,"id":{first_id},"consolidation":{}}}"#,
+                    format_consolidation_report_json(&rep)
+                );
+                write_json_response(stream, 200, "OK", &body)?;
+            }
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                        json_string(&e.to_string())
+                    ),
+                )?;
+            }
+        }
+    } else {
+        match mem.remember(content, importance, &tags) {
+            Ok(id) => {
+                write_json_response(stream, 200, "OK", &format!(r#"{{"ok":true,"id":{id}}}"#))?;
+            }
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                        json_string(&e.to_string())
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_memory_consolidate(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Memory Bank backend is unavailable","type":"memory_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let scope = json
+        .get("scope")
+        .and_then(JsonValue::as_str)
+        .map(normalize_scope)
+        .unwrap_or_else(|| DEFAULT_MEMORY_SCOPE.to_owned());
+    let run_async = json
+        .get("async")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+
+    // Collect candidate facts from:
+    // 1. Pre-extracted `facts` array (Vertex AI Memory Bank pre-extracted ingestion),
+    // 2. `user_text` / `assistant_text` turn payload,
+    // 3. `messages` / `conversation` array (`[{role, content}, ...]`).
+    let mut facts: Vec<CandidateFact> = Vec::new();
+    if json.get("facts").is_some() {
+        facts.extend(parse_candidate_facts_json(body_str, &scope));
+    }
+    if let Some(user_text) = json.get("user_text").and_then(JsonValue::as_str) {
+        let asst_text = json.get("assistant_text").and_then(JsonValue::as_str);
+        facts.extend(extract_candidate_facts(user_text, asst_text, &scope));
+    }
+    if let Some(msgs) = json
+        .get("messages")
+        .or_else(|| json.get("conversation"))
+        .and_then(JsonValue::as_array)
+    {
+        for msg in msgs {
+            let role = msg
+                .get("role")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("user");
+            if !role.eq_ignore_ascii_case("user") {
+                continue;
+            }
+            if let Some(txt) = msg.get("content").and_then(JsonValue::as_str) {
+                facts.extend(extract_candidate_facts(txt, None, &scope));
+            }
+        }
+    }
+
+    if run_async {
+        let extracted = facts.len();
+        let job_id = shared
+            .memory_worker
+            .enqueue(Arc::clone(mem), &scope, facts);
+        let body = format!(
+            r#"{{"ok":true,"status":"queued","job_id":{},"scope":{},"extracted":{extracted}}}"#,
+            json_string(&job_id),
+            json_string(&scope),
+        );
+        write_json_response(stream, 202, "Accepted", &body)?;
+        return Ok(());
+    }
+
+    match consolidate_facts(mem.as_ref(), &facts, &scope) {
+        Ok(rep) => {
+            let body = format!(
+                r#"{{"ok":true,"status":"done","report":{}}}"#,
+                format_consolidation_report_json(&rep)
+            );
+            write_json_response(stream, 200, "OK", &body)?;
         }
         Err(e) => {
             write_json_response(
@@ -3202,6 +3467,35 @@ fn handle_studio_memory_add(
             )?;
         }
     }
+    Ok(())
+}
+
+fn handle_studio_memory_jobs(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    if let Some(job_id) = parse_query_param(raw_path, "id") {
+        if let Some(snap) = shared.memory_worker.job_status(&job_id) {
+            write_json_response(stream, 200, "OK", &format_consolidation_job_json(&snap))?;
+        } else {
+            write_json_response(
+                stream,
+                404,
+                "Not Found",
+                r#"{"error":{"message":"consolidation job not found","type":"not_found"}}"#,
+            )?;
+        }
+        return Ok(());
+    }
+    let jobs_json = shared
+        .memory_worker
+        .recent_jobs(16)
+        .iter()
+        .map(format_consolidation_job_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    write_json_response(stream, 200, "OK", &format!(r#"{{"jobs":[{jobs_json}]}}"#))?;
     Ok(())
 }
 
@@ -3230,19 +3524,75 @@ fn handle_studio_memory_recall(
         }
     };
     let query = json.get("query").and_then(JsonValue::as_str).unwrap_or("");
+    let scope = json
+        .get("scope")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"));
+    let include_global = json
+        .get("include_global")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
     let limit = json
         .get("limit")
         .and_then(JsonValue::as_u64)
         .map(|v| v as usize)
         .unwrap_or(5);
 
-    match mem.recall(query, limit) {
+    match mem.recall_scoped(query, scope, include_global, limit) {
         Ok(hits) => {
             let body = format!(
                 r#"{{"available":true,"results":[{}]}}"#,
                 format_memory_items_json(&hits)
             );
             write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"memory_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_v1_memory_delete(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    path: &str,
+) -> Result<()> {
+    let Some(ref mem) = shared.memory else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Memory Bank backend unavailable","type":"memory_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let id_str = path.trim_start_matches("/v1/memory/").split('?').next().unwrap_or("");
+    let Ok(id) = id_str.parse::<u64>() else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"invalid numeric memory id","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    match mem.forget(id) {
+        Ok(deleted) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"id":{id},"deleted":{deleted}}}"#),
+            )?;
         }
         Err(e) => {
             write_json_response(
