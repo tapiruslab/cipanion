@@ -1532,6 +1532,12 @@ fn handle_chat_completions(
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if guard.is_embedding_only() {
+            return Err(RuntimeError::Http(format!(
+                "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
+                guard.model_id()
+            )));
+        }
         if has_images && !guard.has_vision() {
             return Err(RuntimeError::Http(
                 "Active model is text-only (no mmproj vision projector). Switch to a Vision model (SmolVLM 256M/500M or Gemma 3 4B Vision) in Model Hub to analyze images."
@@ -2041,6 +2047,12 @@ fn handle_anthropic_messages(
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if guard.is_embedding_only() {
+            return Err(RuntimeError::Http(format!(
+                "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
+                guard.model_id()
+            )));
+        }
         if has_images && !guard.has_vision() {
             return Err(RuntimeError::Http(
                 "Active model is text-only (no mmproj vision projector). Load a Vision model in Cipanion Studio."
@@ -2983,6 +2995,12 @@ fn handle_ollama_chat(
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+        if guard.is_embedding_only() {
+            return Err(RuntimeError::Http(format!(
+                "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
+                guard.model_id()
+            )));
+        }
         if has_images && !guard.has_vision() {
             return Err(RuntimeError::Http(
                 "Active model is text-only (no mmproj vision projector).".to_owned(),
@@ -6444,6 +6462,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .join(",");
 
     let vision_ready = rt.has_vision();
+    let embedding_only = rt.is_embedding_only();
     let vision_proj = rt
         .vision_meta()
         .map(|v| format!("{} ({} • {}px)", v.name, v.kind.as_str(), v.image_size))
@@ -6454,7 +6473,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let draft_tokens = rt.draft_tokens();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),

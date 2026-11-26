@@ -538,6 +538,7 @@ pub struct LocalModelInfo {
     pub shard_count: usize,
     pub is_moe: bool,
     pub has_vision: bool,
+    pub is_embedding_only: bool,
     pub mmproj_path: Option<String>,
     pub mmproj_size_bytes: u64,
     pub managed: bool,
@@ -640,11 +641,43 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Returns `true` if `name` or `arch` identifies a dedicated vector-embedding encoder model
+/// (e.g., `EmbeddingGemma`, `Qwen3-Embedding`, `Nomic-Embed`, `BGE`, `E5`, `MiniLM`) that is
+/// intended for `POST /v1/embeddings` rather than conversational chat generation.
+pub fn is_embedding_only_model(name: &str, arch: &str) -> bool {
+    let a = arch.trim().to_ascii_lowercase();
+    if matches!(
+        a.as_str(),
+        "gemma-embedding"
+            | "gemma-embedding2"
+            | "bert"
+            | "nomic-bert"
+            | "jina-bert-v2"
+            | "xlm-roberta"
+    ) || a.contains("embedding")
+        || a.contains("embed")
+    {
+        return true;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("embedding")
+        || n.contains("embed-")
+        || n.contains("-embed")
+        || n.contains("_embed")
+        || n.starts_with("bge-")
+        || n.contains("/bge-")
+        || n.starts_with("e5-")
+        || n.contains("-e5-")
+        || n.contains("minilm")
+        || n.starts_with("gte-")
+        || n.contains("mxbai-embed")
+}
+
 /// Infers the model's multilingual & Bahasa Melayu capability from its family and parameter size.
 pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'static str {
     let lower = format!("{name} {arch}").to_ascii_lowercase();
-    if lower.contains("embedding") {
-        "Vector Embedding • 100+ Langs (BM & EN)"
+    if is_embedding_only_model(name, arch) {
+        "Vector Embedding Only • RAG & Search (POST /v1/embeddings)"
     } else if lower.contains("smolvlm") {
         "Vision Multimodal (SigLIP) • EN Image Q&A & OCR"
     } else if lower.contains("smollm") || size_bytes < 220 * MIB {
@@ -756,6 +789,8 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| filename.clone());
                 let is_moe = layout.layers.iter().any(|l| l.has_moe_experts());
+                let is_embedding_only = layout.arch.is_bidirectional_embedding()
+                    || is_embedding_only_model(&name, &layout.arch.architecture);
                 let recommended_profile = recommend_profile(size_bytes, hw);
                 let lang_badge =
                     infer_language_capability(&name, &layout.arch.architecture, size_bytes);
@@ -769,6 +804,7 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     shard_count,
                     is_moe,
                     has_vision,
+                    is_embedding_only,
                     mmproj_path,
                     mmproj_size_bytes,
                     managed,
@@ -785,6 +821,7 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
                     .sum::<u64>()
                     .max(single_file_bytes);
+                let is_embedding_only = is_embedding_only_model(&filename, "gguf");
                 let recommended_profile = recommend_profile(size_bytes, hw);
                 let lang_badge = infer_language_capability(&filename, "gguf", size_bytes);
                 out.push(LocalModelInfo {
@@ -797,6 +834,7 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
                     shard_count,
                     is_moe: false,
                     has_vision,
+                    is_embedding_only,
                     mmproj_path,
                     mmproj_size_bytes,
                     managed,
@@ -1427,7 +1465,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -1437,6 +1475,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 m.shard_count,
                 m.is_moe,
                 m.has_vision,
+                m.is_embedding_only,
                 m.mmproj_size_bytes,
                 m.managed,
                 json_string(&m.strategy),
@@ -1502,4 +1541,22 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
         catalog_json,
         downloader.snapshot_json()
     )
+}
+
+#[cfg(test)]
+mod embedding_guard_tests {
+    use super::is_embedding_only_model;
+
+    #[test]
+    fn detects_embedding_models_without_false_positives_on_chat_llms() {
+        assert!(is_embedding_only_model("Embeddinggemma 300m", "gemma-embedding"));
+        assert!(is_embedding_only_model("embeddinggemma-2-Q8_0.gguf", "gemma-embedding2"));
+        assert!(is_embedding_only_model("Qwen3-Embedding-0.6B-Q8_0.gguf", "qwen3"));
+        assert!(is_embedding_only_model("nomic-embed-text-v1.5.gguf", "nomic-bert"));
+        assert!(is_embedding_only_model("bge-m3-Q8_0.gguf", "bert"));
+
+        assert!(!is_embedding_only_model("Qwen3-8B-Instruct-Q4_K_M.gguf", "qwen3"));
+        assert!(!is_embedding_only_model("gemma-3-4b-it-Q4_K_M.gguf", "gemma3"));
+        assert!(!is_embedding_only_model("Llama-3.2-3B-Instruct.gguf", "llama"));
+    }
 }

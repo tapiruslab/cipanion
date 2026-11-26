@@ -44,8 +44,8 @@ pub use memory_bank::{
 pub use model_hub::{
     CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
     OffloadReport, evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json,
-    models_dir, offload_local_model, recommend_profile, resolve_managed_model_files,
-    scan_local_models,
+    is_embedding_only_model, models_dir, offload_local_model, recommend_profile,
+    resolve_managed_model_files, scan_local_models,
 };
 pub use modelfile::{
     ModelAlias, Modelfile, aliases_dir, copy_model_alias, delete_model_alias, list_model_aliases,

@@ -911,6 +911,15 @@ impl CipanionRuntime {
         self.globals.tied_embeddings
     }
 
+    /// Returns `true` if this loaded model is a dedicated vector-embedding encoder (not a Chat LLM).
+    pub fn is_embedding_only(&self) -> bool {
+        self.layout.arch.is_bidirectional_embedding()
+            || crate::model_hub::is_embedding_only_model(
+                &self.model_id,
+                &self.layout.arch.architecture,
+            )
+    }
+
     pub fn keep_layers_warm(&self) -> bool {
         self.keep_layers_warm
     }

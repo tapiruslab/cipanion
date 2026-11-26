@@ -408,6 +408,7 @@ body.is-desktop .main{height:100%;min-height:0}
           <span class="model-name" id="modelName">Connecting...</span>
           <span class="badge" id="strategyBadge">--</span>
           <span class="badge green" id="visionBadge" style="display:none"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>Vision</span>
+          <span class="badge amber" id="embedBadge" style="display:none" title="Dedicated vector embedding model — not a Chat LLM">Embedding Only</span>
         </button>
         <div class="seg" id="profileSeg" title="Hardware Edition Profile">
           <button data-prof="eco" title="Low-RAM 4-8 GB PCs (Q8_0 KV + 2-slot NVMe ring)">Eco</button>
@@ -1483,7 +1484,9 @@ body.is-desktop .main{height:100%;min-height:0}
       $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
       $("strategyBadge").textContent = d.plan?.strategy || "Standby";
       const visionReady = !!(loaded && d.model?.vision_ready);
+      const embedOnly = !!(loaded && d.model?.embedding_only);
       $("visionBadge").style.display = visionReady ? "inline-flex" : "none";
+      if ($("embedBadge")) $("embedBadge").style.display = embedOnly ? "inline-flex" : "none";
       $("statVision").textContent = visionReady ? (d.model.vision_projector || "SigLIP Ready") : "Text-only";
       $("statSpec").textContent = (loaded && d.model?.speculative_active)
         ? `${d.model.draft_model || "Draft"} (K=${d.model.draft_tokens || 5})`
@@ -1655,7 +1658,7 @@ body.is-desktop .main{height:100%;min-height:0}
         return `<div class="hub-card">
           <div>
             <div class="hub-card-top">
-              <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}</strong>
+              <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_embedding_only ? ` <span class="badge amber" style="margin-left:4px" title="Vector embedding model only (POST /v1/embeddings), not for chat">Embedding Only</span>` : ""}</strong>
               <span class="badge ${isCurrent ? "green" : (m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : ""))}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
             </div>
             <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L${shardMeta} • ${fmtBytes(totalSize)}${visionSizeNote}</div>
@@ -2040,6 +2043,18 @@ body.is-desktop .main{height:100%;min-height:0}
   async function sendMessage() {
     if (isBusy) return;
     if (statusData?.loaded === false) {
+      openHubModal();
+      return;
+    }
+    if (statusData?.model?.embedding_only) {
+      const mName = statusData.model.id || "Embedding Model";
+      const chat = activeChat();
+      const notice = state.lang === "bm"
+        ? `⚠️ **${mName}** ialah **Model Embedding** (khusus untuk carian vektor / RAG melalui \`POST /v1/embeddings\`), **bukan model Chat / Instruct**.\n\nSila klik **Model Hub & Switcher** untuk menukar kepada model sembang (contoh: **Qwen2.5 / Qwen3 Instruct**, **Gemma 3 / 4 Instruct**, atau **Llama 3**).`
+        : `⚠️ **${mName}** is an **Embedding-Only model** (designed for vector search & RAG via \`POST /v1/embeddings\`), **not a conversational Chat/Instruct LLM**.\n\nPlease open **Model Hub & Switcher** to load a Chat/Instruct model (e.g. **Qwen2.5 / Qwen3 Instruct**, **Gemma 3 / 4 Instruct**, or **Llama 3**).`;
+      chat.messages.push({ role: "assistant", content: notice, streaming: false, isError: true, stats: null });
+      saveState();
+      renderMessages();
       openHubModal();
       return;
     }
