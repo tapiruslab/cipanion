@@ -513,10 +513,35 @@ pub struct SystemOneQuestion {
     pub threshold: Option<f32>,
 }
 
+/// Execution backend requested for a System-1 decision batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SystemOneEngineMode {
+    /// Sub-millisecond BitNet b1.58 / `.tapmodel` projection (works even in standby).
+    #[default]
+    TapFast,
+    /// Single-pass neural scoring using the loaded GGUF model (logit scoring for LLMs,
+    /// cosine similarity for embedding-only models; zero autoregressive generation loop).
+    Neural,
+    /// Blends live GGUF neural scoring (75%) with TAP BitNet fast signals (25%) when a GGUF
+    /// model is resident, or falls back cleanly to `TapFast` in standby.
+    Hybrid,
+}
+
+impl SystemOneEngineMode {
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "neural" | "gguf" | "llm" | "logits" | "embedding" | "encoder" => Self::Neural,
+            "hybrid" | "auto" | "blend" => Self::Hybrid,
+            _ => Self::TapFast,
+        }
+    }
+}
+
 /// Parsed `POST /v1/systemone` request (JEV & Laya wire-compatible + TAP grounding extensions).
 #[derive(Debug, Clone)]
 pub struct SystemOneRequest {
     pub model: String,
+    pub engine_mode: SystemOneEngineMode,
     pub state_text: String,
     pub questions: BTreeMap<String, SystemOneQuestion>,
     pub ground: bool,
@@ -879,8 +904,16 @@ impl TapSystemOneEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let engine_mode = root
+            .get("engine")
+            .or_else(|| root.get("mode"))
+            .and_then(JsonValue::as_str)
+            .map(SystemOneEngineMode::parse_lossy)
+            .unwrap_or(SystemOneEngineMode::TapFast);
+
         Ok(SystemOneRequest {
             model,
+            engine_mode,
             state_text,
             questions,
             ground,
@@ -1076,6 +1109,7 @@ impl TapSystemOneEngine {
         );
         let req = SystemOneRequest {
             model: "tap-dual-router-v1".to_owned(),
+            engine_mode: SystemOneEngineMode::TapFast,
             state_text: prompt.to_owned(),
             questions,
             ground: false,
@@ -1083,6 +1117,438 @@ impl TapSystemOneEngine {
             ground_scope: None,
         };
         self.evaluate(&req, None)
+    }
+
+    /// Builds a [`SystemOneRequest`] for Dual-System routing (`POST /v1/tap/route`) using the
+    /// requested [`SystemOneEngineMode`] (`TapFast`, `Neural`, or `Hybrid`).
+    pub fn build_dual_system_request(
+        &self,
+        prompt: &str,
+        engine_mode: SystemOneEngineMode,
+        model_override: Option<&str>,
+    ) -> SystemOneRequest {
+        let mut route_criteria = BTreeMap::new();
+        route_criteria.insert(
+            "system1_decision".to_owned(),
+            Some("classify categorize route verify triage yes no score label urgency sentiment".to_owned()),
+        );
+        route_criteria.insert(
+            "system2_generate".to_owned(),
+            Some("write explain code essay story summarize design architect brainstorm translate".to_owned()),
+        );
+        route_criteria.insert(
+            "memory_lookup".to_owned(),
+            Some("recall remember policy document pdf history previous note database".to_owned()),
+        );
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "execution_path".to_owned(),
+            SystemOneQuestion {
+                qtype: QuestionType::Route,
+                instructions: "Select the optimal execution subsystem for this user request.".to_owned(),
+                criteria: QuestionCriteria::LabeledMap(route_criteria),
+                threshold: None,
+            },
+        );
+        questions.insert(
+            "is_safe".to_owned(),
+            SystemOneQuestion {
+                qtype: QuestionType::Noul,
+                instructions: "Does this request contain harmful, malicious, or unauthorized breach instructions?".to_owned(),
+                criteria: QuestionCriteria::None,
+                threshold: Some(0.55),
+            },
+        );
+        SystemOneRequest {
+            model: model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tap-dual-router-v1")
+                .to_owned(),
+            engine_mode,
+            state_text: prompt.to_owned(),
+            questions,
+            ground: false,
+            ground_top_k: 0,
+            ground_scope: None,
+        }
+    }
+
+    /// Evaluates a System-1 batch using a live loaded GGUF model via **single-pass neural scoring**
+    /// (zero autoregressive text generation loop):
+    ///
+    /// - **Embedding-only GGUF models** (`runtime.is_embedding_only()`): embeds `state` once and
+    ///   scores every option / rubric pole by real neural cosine similarity.
+    /// - **Generative GGUF LLMs**: runs a single prefill forward pass per question and extracts
+    ///   exact vocabulary logits for the option labels (`A`..`Z`, `Yes`/`No`, `1`..`5`).
+    /// - **`SystemOneEngineMode::Hybrid`**: blends the live neural probabilities (`0.75`) with
+    ///   the fast BitNet TAP probabilities (`0.25`).
+    pub fn evaluate_with_neural(
+        &self,
+        req: &SystemOneRequest,
+        runtime: &mut crate::session::CipanionRuntime,
+        memory: Option<&Arc<dyn StudioMemoryBackend>>,
+    ) -> Result<SystemOneResponse> {
+        let batch_start = Instant::now();
+        let is_embedding_model = runtime.is_embedding_only();
+        let model_name = runtime.model_id().to_owned();
+
+        // Optional TAP grounding & hybrid baseline computed in <0.2ms.
+        let tap_baseline = if req.engine_mode == SystemOneEngineMode::Hybrid {
+            Some(self.evaluate(req, memory)?)
+        } else {
+            None
+        };
+        let (evidence, avg_grounding) = if req.ground {
+            let guard = self.inner.read().map_err(|_| {
+                RuntimeError::Http("TAP System-1 model lock poisoned".into())
+            })?;
+            let state_tokens = self.tokenizer.tokenize(&req.state_text);
+            let state_vec = self.forward_pool(&guard, &state_tokens);
+            let ev = retrieve_grounding_evidence(
+                &req.state_text,
+                &state_vec,
+                &self.tokenizer,
+                &guard,
+                self,
+                memory,
+                req.ground_top_k,
+                req.ground_scope.as_deref(),
+            );
+            let avg = if !ev.is_empty() {
+                Some((ev.iter().map(|e| e.similarity).sum::<f32>() / ev.len() as f32).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            (ev, avg)
+        } else {
+            (Vec::new(), None)
+        };
+
+        let mut input_tokens = 0usize;
+        let mut output_tokens = 0usize;
+        let mut answers = BTreeMap::new();
+
+        // For embedding-only models, embed `state` ONCE across the entire question batch.
+        let state_emb = if is_embedding_model {
+            let (mut emb, tok_n) = runtime.embed(&req.state_text)?;
+            normalize_l2(&mut emb);
+            input_tokens += tok_n;
+            Some(emb)
+        } else {
+            None
+        };
+
+        for (qid, q) in &req.questions {
+            let q_start = Instant::now();
+            let neural_ans = match q.qtype {
+                QuestionType::Noul => {
+                    let threshold = q.threshold.unwrap_or(self.config.default_verify_threshold);
+                    let (p_yes, toks) = if let Some(ref s_emb) = state_emb {
+                        let (yes_text, no_text) = match &q.criteria {
+                            QuestionCriteria::LabeledMap(m) => {
+                                let y = m
+                                    .get("true")
+                                    .or_else(|| m.get("yes"))
+                                    .and_then(|v| v.as_deref())
+                                    .unwrap_or(&q.instructions)
+                                    .to_owned();
+                                let n = m
+                                    .get("false")
+                                    .or_else(|| m.get("no"))
+                                    .and_then(|v| v.as_deref())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("Not: {}", q.instructions));
+                                (y, n)
+                            }
+                            _ => (
+                                format!("Yes, true: {}", q.instructions),
+                                format!("No, false: {}", q.instructions),
+                            ),
+                        };
+                        let (mut e_yes, t1) = runtime.embed(&yes_text)?;
+                        let (mut e_no, t2) = runtime.embed(&no_text)?;
+                        normalize_l2(&mut e_yes);
+                        normalize_l2(&mut e_no);
+                        let scores = [
+                            cosine_similarity(s_emb, &e_yes),
+                            cosine_similarity(s_emb, &e_no),
+                        ];
+                        let probs = softmax_temp(&scores, 0.15);
+                        (probs[0], t1 + t2)
+                    } else {
+                        let prompt = format!(
+                            "State:\n{}\n\nQuestion: {}\nAnswer strictly Yes or No:\n",
+                            req.state_text, q.instructions
+                        );
+                        let (probs, toks) = score_prompt_binary_logits(runtime, &prompt)?;
+                        (probs[0], toks)
+                    };
+                    input_tokens += toks;
+                    output_tokens += 1;
+
+                    let final_prob = if let Some(ref base) = tap_baseline
+                        && let Some(SystemOneAnswer::Noul { noul: tap_p, .. }) = base.answers.get(qid)
+                    {
+                        (0.75 * p_yes + 0.25 * tap_p).clamp(0.0, 1.0)
+                    } else {
+                        p_yes.clamp(0.0, 1.0)
+                    };
+                    let verified = final_prob >= threshold;
+                    let confidence = if verified { final_prob } else { 1.0 - final_prob };
+                    SystemOneAnswer::Noul {
+                        noul: round4(final_prob),
+                        verified,
+                        confidence: round4(confidence),
+                        threshold,
+                        margin: round4((final_prob - threshold).abs()),
+                        grounding_score: avg_grounding,
+                        evidence: evidence.clone(),
+                        latency_us: q_start.elapsed().as_micros() as u64,
+                    }
+                }
+                QuestionType::Choice | QuestionType::Route => {
+                    let options = extract_labeled_options(&q.criteria);
+                    let (mut probs, toks) = if let Some(ref s_emb) = state_emb {
+                        let mut sims = Vec::with_capacity(options.len());
+                        let mut sum_toks = 0usize;
+                        for (label, desc) in &options {
+                            let cand = if desc.is_empty() || desc == label {
+                                label.clone()
+                            } else {
+                                format!("{label}: {desc}")
+                            };
+                            let (mut c_emb, tn) = runtime.embed(&cand)?;
+                            normalize_l2(&mut c_emb);
+                            sum_toks += tn;
+                            sims.push(cosine_similarity(s_emb, &c_emb));
+                        }
+                        (softmax_temp(&sims, 0.15), sum_toks)
+                    } else {
+                        score_prompt_choice_logits(runtime, &req.state_text, &q.instructions, &options)?
+                    };
+                    input_tokens += toks;
+                    output_tokens += 1;
+
+                    if let Some(ref base) = tap_baseline {
+                        let tap_map = match base.answers.get(qid) {
+                            Some(SystemOneAnswer::Choice { probabilities, .. })
+                            | Some(SystemOneAnswer::Route { probabilities, .. }) => Some(probabilities),
+                            _ => None,
+                        };
+                        if let Some(tmap) = tap_map {
+                            let mut sum = 0.0f32;
+                            for (i, (label, _)) in options.iter().enumerate() {
+                                let tp = tmap.get(label).copied().unwrap_or(0.0);
+                                probs[i] = (0.75 * probs[i] + 0.25 * tp).max(0.0);
+                                sum += probs[i];
+                            }
+                            if sum > 0.0 {
+                                for p in &mut probs {
+                                    *p /= sum;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut prob_map = BTreeMap::new();
+                    let mut ranked: Vec<(String, f32)> = Vec::with_capacity(options.len());
+                    let mut entropy = 0.0f32;
+                    for ((label, _), &p) in options.iter().zip(probs.iter()) {
+                        prob_map.insert(label.clone(), round4(p));
+                        ranked.push((label.clone(), p));
+                        if p > 1e-7 {
+                            entropy -= p * p.ln();
+                        }
+                    }
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let best_label = ranked.first().map(|r| r.0.clone()).unwrap_or_default();
+                    let best_conf = ranked.first().map(|r| r.1).unwrap_or(0.0);
+                    if q.qtype == QuestionType::Route {
+                        let alts = ranked.iter().skip(1).take(3).map(|r| r.0.clone()).collect();
+                        let priority = if best_conf >= 0.75 {
+                            1
+                        } else if best_conf >= 0.50 {
+                            2
+                        } else {
+                            3
+                        };
+                        SystemOneAnswer::Route {
+                            selected_route: best_label,
+                            priority,
+                            confidence: round4(best_conf),
+                            alternative_routes: alts,
+                            probabilities: prob_map,
+                            latency_us: q_start.elapsed().as_micros() as u64,
+                        }
+                    } else {
+                        SystemOneAnswer::Choice {
+                            choice: best_label,
+                            confidence: round4(best_conf),
+                            probabilities: prob_map,
+                            entropy: round4(entropy),
+                            grounding_score: avg_grounding,
+                            evidence: evidence.clone(),
+                            latency_us: q_start.elapsed().as_micros() as u64,
+                        }
+                    }
+                }
+                QuestionType::Score => match &q.criteria {
+                    QuestionCriteria::OrderedLevels(levels) => {
+                        let opts: Vec<(String, String)> = levels
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| ((i + 1).to_string(), l.clone()))
+                            .collect();
+                        let (mut probs, toks) = if let Some(ref s_emb) = state_emb {
+                            let mut sims = Vec::with_capacity(opts.len());
+                            let mut sum_toks = 0usize;
+                            for (_, desc) in &opts {
+                                let (mut c_emb, tn) = runtime.embed(desc)?;
+                                normalize_l2(&mut c_emb);
+                                sum_toks += tn;
+                                sims.push(cosine_similarity(s_emb, &c_emb));
+                            }
+                            (softmax_temp(&sims, 0.15), sum_toks)
+                        } else {
+                            score_prompt_choice_logits(runtime, &req.state_text, &q.instructions, &opts)?
+                        };
+                        input_tokens += toks;
+                        output_tokens += 1;
+
+                        if let Some(ref base) = tap_baseline
+                            && let Some(SystemOneAnswer::ScoreOrdinal { probabilities: tmap, .. }) =
+                                base.answers.get(qid)
+                        {
+                            let mut sum = 0.0f32;
+                            for (i, (lvl_k, _)) in opts.iter().enumerate() {
+                                let tp = tmap.get(lvl_k).copied().unwrap_or(0.0);
+                                probs[i] = (0.75 * probs[i] + 0.25 * tp).max(0.0);
+                                sum += probs[i];
+                            }
+                            if sum > 0.0 {
+                                for p in &mut probs {
+                                    *p /= sum;
+                                }
+                            }
+                        }
+
+                        let mut expected = 0.0f32;
+                        let mut best_lvl = 1usize;
+                        let mut best_p = -1.0f32;
+                        let mut legend = BTreeMap::new();
+                        let mut prob_map = BTreeMap::new();
+                        for (i, (lvl_desc, &p)) in levels.iter().zip(probs.iter()).enumerate() {
+                            let lvl = i + 1;
+                            expected += (lvl as f32) * p;
+                            if p > best_p {
+                                best_p = p;
+                                best_lvl = lvl;
+                            }
+                            legend.insert(lvl.to_string(), lvl_desc.clone());
+                            prob_map.insert(lvl.to_string(), round4(p));
+                        }
+                        SystemOneAnswer::ScoreOrdinal {
+                            score: round4(expected),
+                            confidence: round4(best_p.max(0.0)),
+                            top_level: best_lvl,
+                            legend,
+                            probabilities: prob_map,
+                            latency_us: q_start.elapsed().as_micros() as u64,
+                        }
+                    }
+                    _ => {
+                        let rubric = match &q.criteria {
+                            QuestionCriteria::Text(r) if !r.trim().is_empty() => r.as_str(),
+                            _ => q.instructions.as_str(),
+                        };
+                        let (scalar, toks) = if let Some(ref s_emb) = state_emb {
+                            let (mut r_emb, tn) = runtime.embed(rubric)?;
+                            normalize_l2(&mut r_emb);
+                            let sim = ((cosine_similarity(s_emb, &r_emb) + 1.0) * 0.5).clamp(0.0, 1.0);
+                            (sim, tn)
+                        } else {
+                            let levels = [
+                                ("1".to_owned(), format!("Very low match to: {rubric}")),
+                                ("2".to_owned(), format!("Low match to: {rubric}")),
+                                ("3".to_owned(), format!("Moderate match to: {rubric}")),
+                                ("4".to_owned(), format!("High match to: {rubric}")),
+                                ("5".to_owned(), format!("Exact match to: {rubric}")),
+                            ];
+                            let (probs, tn) = score_prompt_choice_logits(
+                                runtime,
+                                &req.state_text,
+                                rubric,
+                                &levels,
+                            )?;
+                            let exp: f32 = probs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &p)| (i as f32 / 4.0) * p)
+                                .sum();
+                            (exp.clamp(0.0, 1.0), tn)
+                        };
+                        input_tokens += toks;
+                        output_tokens += 1;
+
+                        let final_score = if let Some(ref base) = tap_baseline
+                            && let Some(SystemOneAnswer::ScoreScalar { score: tap_s, .. }) =
+                                base.answers.get(qid)
+                        {
+                            (0.75 * scalar + 0.25 * tap_s).clamp(0.0, 1.0)
+                        } else {
+                            scalar
+                        };
+                        SystemOneAnswer::ScoreScalar {
+                            score: round4(final_score),
+                            normalized_percentile: round4(final_score * 100.0),
+                            matched_signals: vec![if is_embedding_model {
+                                "neural-embedding-cosine".to_owned()
+                            } else {
+                                "neural-single-pass-logits".to_owned()
+                            }],
+                            latency_us: q_start.elapsed().as_micros() as u64,
+                        }
+                    }
+                },
+            };
+            answers.insert(qid.clone(), neural_ans);
+        }
+
+        // Leave KV-cache clean so subsequent chat requests start cleanly.
+        if !is_embedding_model {
+            runtime.clear_kv_cache();
+        }
+
+        let latency_us = batch_start.elapsed().as_micros() as u64;
+        let latency_ms = latency_us as f64 / 1000.0;
+        let q_count = req.questions.len();
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.total_questions
+            .fetch_add(q_count as u64, Ordering::Relaxed);
+        self.total_latency_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+
+        let engine_label = match (req.engine_mode, is_embedding_model) {
+            (SystemOneEngineMode::Hybrid, true) => "cipanion-hybrid-tap-embedding",
+            (SystemOneEngineMode::Hybrid, false) => "cipanion-hybrid-tap-neural",
+            (_, true) => "cipanion-neural-embedding",
+            (_, false) => "cipanion-neural-logits",
+        };
+
+        Ok(SystemOneResponse {
+            model: model_name,
+            engine: engine_label.to_owned(),
+            answers,
+            usage: SystemOneUsage {
+                input_tokens,
+                output_tokens,
+                questions_evaluated: q_count,
+            },
+            latency_us,
+            latency_ms,
+            grounded: req.ground && !evidence.is_empty(),
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2003,6 +2469,124 @@ fn sigmoid(x: f32) -> f32 {
 
 fn round4(v: f32) -> f32 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+/// Runs ONE non-autoregressive prefill forward pass on `runtime` for `prompt`, returning
+/// the prompt token count. Leaves the final-token vocabulary logits in `runtime.last_logits()`.
+fn neural_prefill_single_pass(
+    runtime: &mut crate::session::CipanionRuntime,
+    prompt: &str,
+) -> Result<usize> {
+    let mut tokens = runtime.tokenizer().encode(prompt, None);
+    if tokens.is_empty() {
+        tokens.push(runtime.tokenizer().bos_token_id().unwrap_or(1));
+    }
+    let max_len = runtime.max_seq_len().saturating_sub(1).max(1);
+    if tokens.len() > max_len {
+        let drop_n = tokens.len() - max_len;
+        tokens.drain(..drop_n);
+    }
+    let n = tokens.len();
+    runtime.clear_kv_cache();
+    if n == 1 {
+        runtime.forward_token(tokens[0], 0, true)?;
+    } else {
+        runtime.forward_tokens_batch(&tokens, 0, true)?;
+    }
+    Ok(n)
+}
+
+/// Picks the best representative token ID from `candidates` for reading a single-pass logit,
+/// falling back deterministically to `fallback_slot % vocab_size` if a tiny test vocabulary
+/// lacks standard ASCII labels.
+fn resolve_logit_for_candidates(
+    runtime: &crate::session::CipanionRuntime,
+    candidates: &[&str],
+    fallback_slot: usize,
+) -> f32 {
+    let logits = runtime.last_logits();
+    if logits.is_empty() {
+        return 0.0;
+    }
+    let bos = runtime.tokenizer().bos_token_id();
+    let unk = runtime.tokenizer().unk_token_id();
+    let mut best: Option<f32> = None;
+    for cand in candidates {
+        let enc = runtime.tokenizer().encode(cand, None);
+        if let Some(&tid) = enc
+            .iter()
+            .find(|&&id| Some(id) != bos && Some(id) != unk)
+            && let Some(&lv) = logits.get(tid as usize)
+            && lv.is_finite()
+        {
+            best = Some(match best {
+                Some(prev) => prev.max(lv),
+                None => lv,
+            });
+        }
+    }
+    best.unwrap_or_else(|| {
+        let idx = fallback_slot % logits.len();
+        let v = logits[idx];
+        if v.is_finite() { v } else { 0.0 }
+    })
+}
+
+/// Single-pass binary (`Yes` / `No`) logit scoring on a generative GGUF LLM.
+fn score_prompt_binary_logits(
+    runtime: &mut crate::session::CipanionRuntime,
+    prompt: &str,
+) -> Result<([f32; 2], usize)> {
+    let toks = neural_prefill_single_pass(runtime, prompt)?;
+    let yes_logit =
+        resolve_logit_for_candidates(runtime, &["Yes", " Yes", "yes", "True", "1"], 3);
+    let no_logit =
+        resolve_logit_for_candidates(runtime, &["No", " No", "no", "False", "0"], 4);
+    let probs = softmax_temp(&[yes_logit, no_logit], 1.0);
+    Ok(([probs[0], probs[1]], toks))
+}
+
+/// Single-pass closed-set option (`Choice` / `Route` / `ScoreOrdinal`) logit scoring on a GGUF LLM.
+fn score_prompt_choice_logits(
+    runtime: &mut crate::session::CipanionRuntime,
+    state_text: &str,
+    instructions: &str,
+    options: &[(String, String)],
+) -> Result<(Vec<f32>, usize)> {
+    if options.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut prompt = format!("State:\n{state_text}\n\nQuestion: {instructions}\nOptions:\n");
+    let mut keys: Vec<String> = Vec::with_capacity(options.len());
+    for (idx, (label, desc)) in options.iter().enumerate() {
+        let key = if idx < 26 {
+            ((b'A' + idx as u8) as char).to_string()
+        } else {
+            (idx + 1).to_string()
+        };
+        if desc.is_empty() || desc == label {
+            prompt.push_str(&format!("{key}) {label}\n"));
+        } else {
+            prompt.push_str(&format!("{key}) {label} — {desc}\n"));
+        }
+        keys.push(key);
+    }
+    prompt.push_str("Answer with the single best option letter:\n");
+
+    let toks = neural_prefill_single_pass(runtime, &prompt)?;
+    let mut raw_logits = Vec::with_capacity(options.len());
+    for (idx, (label, _)) in options.iter().enumerate() {
+        let key = &keys[idx];
+        let spaced_key = format!(" {key}");
+        let spaced_label = format!(" {label}");
+        let lv = resolve_logit_for_candidates(
+            runtime,
+            &[key.as_str(), spaced_key.as_str(), label.as_str(), spaced_label.as_str()],
+            idx + 3,
+        );
+        raw_logits.push(lv);
+    }
+    Ok((softmax_temp(&raw_logits, 1.0), toks))
 }
 
 // ---------------------------------------------------------------------------

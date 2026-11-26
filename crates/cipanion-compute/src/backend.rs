@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use cipanion_core::GgmlType;
 
-use crate::cuda::{CudaAccelerator, CudaMatmulTask, GpuDenseLayerParams, GpuLmHeadParams};
+use crate::cuda::{
+    CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
+};
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::{KvCache, KvCachePrecision};
 use crate::metal::MetalAccelerator;
@@ -425,7 +427,7 @@ pub struct ComputeEngine {
     gpu_min_ops: usize,
     simd_isa: SimdIsa,
     pool: Option<PersistentWorkerPool>,
-    cuda: Option<CudaAccelerator>,
+    cuda_pool: Option<CudaMultiGpuPool>,
     vulkan: Option<VulkanAccelerator>,
     metal: Option<MetalAccelerator>,
     matvec_calls: AtomicU64,
@@ -455,8 +457,8 @@ impl ComputeEngine {
             None
         };
 
-        let cuda = if cfg.use_gpu {
-            CudaAccelerator::try_init()
+        let cuda_pool = if cfg.use_gpu {
+            CudaAccelerator::try_init().map(CudaMultiGpuPool::from_primary_and_probe_extras)
         } else {
             None
         };
@@ -478,7 +480,7 @@ impl ComputeEngine {
             gpu_min_ops: cfg.gpu_min_ops,
             simd_isa: SimdIsa::detect(),
             pool,
-            cuda,
+            cuda_pool,
             vulkan,
             metal,
             matvec_calls: AtomicU64::new(0),
@@ -498,16 +500,22 @@ impl ComputeEngine {
         self.simd_isa
     }
 
-    /// Returns a reference to the live NVIDIA CUDA PTX GPU accelerator if available on this host.
+    /// Returns a reference to the primary live NVIDIA CUDA PTX GPU accelerator if available.
     #[inline]
     pub fn cuda_accelerator(&self) -> Option<&CudaAccelerator> {
-        self.cuda.as_ref()
+        self.cuda_pool.as_ref().and_then(|p| p.devices().first())
+    }
+
+    /// Returns a reference to the live multi-GPU CUDA pool (1..N GPUs with VRAM-proportional splitting).
+    #[inline]
+    pub fn cuda_multi_gpu(&self) -> Option<&CudaMultiGpuPool> {
+        self.cuda_pool.as_ref()
     }
 
     /// Returns `true` if a live NVIDIA CUDA GPU driver and PTX JIT context are active.
     #[inline]
     pub fn has_cuda_gpu(&self) -> bool {
-        self.cuda.is_some()
+        self.cuda_accelerator().is_some()
     }
 
     /// Returns a reference to the live Vulkan Compute accelerator (AMD/Intel/NVIDIA/Apple).
@@ -619,7 +627,7 @@ impl ComputeEngine {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
-        if let Some(cuda) = &self.cuda
+        if let Some(cuda) = self.cuda_accelerator()
             && cuda.supports_type(weight_type)
         {
             let start = Instant::now();
@@ -745,7 +753,7 @@ impl ComputeEngine {
 
         if self.use_gpu
             && matrix_ops >= self.gpu_min_ops
-            && let Some(cuda) = &self.cuda
+            && let Some(cuda) = self.cuda_accelerator()
             && cuda.supports_type(weight_type)
         {
             cuda.matmul(
@@ -757,6 +765,29 @@ impl ComputeEngine {
                 batch_size,
                 out_batch,
             )?;
+        } else if self.use_gpu
+            && matrix_ops >= self.gpu_min_ops
+            && let Some(metal) = &self.metal
+            && metal.supports_type(weight_type)
+        {
+            for b in 0..batch_size {
+                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
+                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
+                metal.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)?;
+            }
+        } else if self.use_gpu
+            && matrix_ops >= self.gpu_min_ops
+            && let Some(vk) = &self.vulkan
+            && vk.has_compute_pipeline()
+            && vk.supports_type(weight_type)
+            && (0..batch_size).all(|b| {
+                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
+                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
+                vk.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)
+                    .is_ok()
+            })
+        {
+            // Dispatched live via Vulkan 1.1+ SPIR-V compute pipeline.
         } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops
@@ -814,7 +845,7 @@ impl ComputeEngine {
             return Ok(());
         }
         if self.use_gpu
-            && let Some(cuda) = &self.cuda
+            && let Some(cuda) = self.cuda_accelerator()
             && tasks.iter().all(|t| {
                 t.n_rows.saturating_mul(n_cols) >= self.gpu_min_ops
                     && cuda.supports_type(t.weight_type)
@@ -913,7 +944,7 @@ impl ComputeEngine {
             && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
             && cfg.head_dim <= 256
             && active_len >= 8192
-            && let Some(cuda) = &self.cuda
+            && let Some(cuda) = self.cuda_accelerator()
             && let (Some(k_bytes), Some(v_bytes)) = (
                 kv_cache.layer_k_bytes(layer_idx, attend_len),
                 kv_cache.layer_v_bytes(layer_idx, attend_len),
@@ -1005,7 +1036,7 @@ impl ComputeEngine {
             && k_head_dim <= 640
             && v_head_dim <= 640
             && active_len >= 4096
-            && let Some(cuda) = &self.cuda
+            && let Some(cuda) = self.cuda_accelerator()
             && let (Some(k_bytes), Some(v_bytes)) = (
                 kv_cache.layer_k_bytes(layer_idx, attend_len),
                 kv_cache.layer_v_bytes(layer_idx, attend_len),
@@ -1053,14 +1084,20 @@ impl ComputeEngine {
         Ok(())
     }
 
-    /// Returns `true` if `ty` has a native CUDA PTX kernel available on this engine.
+    /// Returns `true` if `ty` has a native GPU compute kernel (CUDA, Metal, or Vulkan) available on this engine.
     #[inline]
     pub fn supports_gpu_type(&self, ty: GgmlType) -> bool {
-        self.use_gpu
-            && self
-                .cuda
-                .as_ref()
-                .is_some_and(|c| c.supports_type(ty))
+        if !self.use_gpu {
+            return false;
+        }
+        if self.cuda_accelerator().is_some_and(|c| c.supports_type(ty)) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.metal.as_ref().is_some_and(|m| m.supports_type(ty)) {
+            return true;
+        }
+        self.vulkan.as_ref().is_some_and(|v| v.supports_type(ty))
     }
 
     /// Allocates GPU-resident FP16 KV-cache buffers in physical VRAM for zero-sync Transformer execution.
@@ -1074,20 +1111,21 @@ impl ComputeEngine {
         if !self.use_gpu {
             return false;
         }
-        self.cuda
-            .as_ref()
+        self.cuda_accelerator()
             .is_some_and(|c| c.init_gpu_resident_kv(n_layers, n_kv_heads, head_dim, max_seq_len))
     }
 
     /// Returns `true` if GPU-resident FP16 KV-cache is active on this engine.
     pub fn has_gpu_resident_kv(&self) -> bool {
-        self.use_gpu && self.cuda.as_ref().is_some_and(|c| c.has_gpu_resident_kv())
+        self.use_gpu
+            && self
+                .cuda_accelerator()
+                .is_some_and(|c| c.has_gpu_resident_kv())
     }
 
     /// Total bytes allocated in VRAM for the GPU-resident FP16 KV-cache.
     pub fn gpu_resident_kv_bytes(&self) -> usize {
-        self.cuda
-            .as_ref()
+        self.cuda_accelerator()
             .map_or(0, |c| c.gpu_resident_kv_bytes())
     }
 
@@ -1098,7 +1136,7 @@ impl ComputeEngine {
         batch_size: usize,
         hidden_dim: usize,
     ) -> Result<()> {
-        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
             "GPU-resident forward requires active CUDA accelerator",
         ))?;
         cuda.gpu_begin_forward(hidden_batch, batch_size, hidden_dim)
@@ -1106,7 +1144,7 @@ impl ComputeEngine {
 
     /// Queues a full dense Transformer decoder layer directly in GPU VRAM with zero stream syncs.
     pub fn gpu_forward_dense_layer(&self, params: &GpuDenseLayerParams<'_>) -> Result<()> {
-        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
             "GPU-resident forward requires active CUDA accelerator",
         ))?;
         let start = Instant::now();
@@ -1138,7 +1176,7 @@ impl ComputeEngine {
         hidden_out: &mut [f32],
         lm_head: Option<GpuLmHeadParams<'_>>,
     ) -> Result<()> {
-        let cuda = self.cuda.as_ref().ok_or(ComputeError::InvalidConfig(
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
             "GPU-resident forward requires active CUDA accelerator",
         ))?;
         let lm_ops = lm_head

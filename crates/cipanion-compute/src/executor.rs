@@ -18,6 +18,7 @@ use crate::engines::{
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
+use crate::lora::LoraAdapterStack;
 use crate::moe::SelectedExpert;
 use crate::ops::{
     RopeStyle, add_assign, apply_rope_yarn_inplace, geglu_inplace, rms_norm,
@@ -36,6 +37,50 @@ pub struct ForwardLayerContext<'a> {
     /// Pre-projected Gemma 4 / EmbeddingGemma 2 per-layer embedding vector(s) for this layer:
     /// `[embedding_length_per_layer]` for single-token forward or `[batch_size * embedding_length_per_layer]` for batch forward.
     pub ple_input: Option<&'a [f32]>,
+    /// Optional hot-swappable runtime GGUF LoRA adapter stack applied to every linear projection.
+    pub lora: Option<&'a LoraAdapterStack>,
+}
+
+#[inline]
+fn apply_lora_1d(
+    lora: Option<&LoraAdapterStack>,
+    layer_idx: u32,
+    suffix: &str,
+    x: &[f32],
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    if let Some(stack) = lora
+        && !stack.is_empty()
+    {
+        let name = format!("blk.{layer_idx}.{suffix}");
+        stack.apply_all(&name, x, out, scratch);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_lora_batch(
+    lora: Option<&LoraAdapterStack>,
+    layer_idx: u32,
+    suffix: &str,
+    x_batch: &[f32],
+    in_dim: usize,
+    out_batch: &mut [f32],
+    out_dim: usize,
+    batch_size: usize,
+    scratch: &mut Vec<f32>,
+) {
+    if let Some(stack) = lora
+        && !stack.is_empty()
+    {
+        let name = format!("blk.{layer_idx}.{suffix}");
+        for b in 0..batch_size {
+            let xb = &x_batch[b * in_dim..(b + 1) * in_dim];
+            let ob = &mut out_batch[b * out_dim..(b + 1) * out_dim];
+            stack.apply_all(&name, xb, ob, scratch);
+        }
+    }
 }
 
 /// Reusable scratchpad buffers for zero-allocation Transformer & Hybrid-SSM forward passes.
@@ -251,6 +296,14 @@ pub fn forward_layer_ex(
                     &scratch.normed,
                     &mut scratch.qkv_fused,
                 )?;
+                apply_lora_1d(
+                    ctx.lora,
+                    layer_idx,
+                    "attn_qkv.weight",
+                    &scratch.normed,
+                    &mut scratch.qkv_fused,
+                    &mut scratch.aux_f,
+                );
                 if let Some(bias) = find_1d_tensor(index, layer, LayerTensorRole::AttnQkv, true) {
                     dequantize_1d_into(bias, &mut scratch.tmp_1d)?;
                     add_assign(&mut scratch.qkv_fused, &scratch.tmp_1d)?;
@@ -286,6 +339,14 @@ pub fn forward_layer_ex(
                     &scratch.normed,
                     &mut scratch.qkv_fused,
                 )?;
+                apply_lora_1d(
+                    ctx.lora,
+                    layer_idx,
+                    "attn_qkv.weight",
+                    &scratch.normed,
+                    &mut scratch.qkv_fused,
+                    &mut scratch.aux_f,
+                );
                 if let Some(bias) = find_1d_tensor(index, layer, LayerTensorRole::AttnQkv, true) {
                     dequantize_1d_into(bias, &mut scratch.tmp_1d)?;
                     add_assign(&mut scratch.qkv_fused, &scratch.tmp_1d)?;
@@ -427,6 +488,9 @@ pub fn forward_layer_ex(
                     dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
                     add_assign(&mut scratch.v, &scratch.tmp_1d)?;
                 }
+                apply_lora_1d(ctx.lora, layer_idx, "attn_q.weight", &scratch.normed, &mut scratch.q, &mut scratch.aux_f);
+                apply_lora_1d(ctx.lora, layer_idx, "attn_k.weight", &scratch.normed, &mut scratch.k, &mut scratch.aux_f);
+                apply_lora_1d(ctx.lora, layer_idx, "attn_v.weight", &scratch.normed, &mut scratch.v, &mut scratch.aux_f);
             } else {
                 // Gemma 4 KV-shared layer: only project `Q` and read earlier layer's KV-cache.
                 engine.matvec(
@@ -437,6 +501,7 @@ pub fn forward_layer_ex(
                     &scratch.normed,
                     &mut scratch.q,
                 )?;
+                apply_lora_1d(ctx.lora, layer_idx, "attn_q.weight", &scratch.normed, &mut scratch.q, &mut scratch.aux_f);
                 if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
                     dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
                     add_assign(&mut scratch.q, &scratch.tmp_1d)?;
@@ -558,6 +623,14 @@ pub fn forward_layer_ex(
             &scratch.attn_out,
             &mut scratch.proj_out,
         )?;
+        apply_lora_1d(
+            ctx.lora,
+            layer_idx,
+            "attn_output.weight",
+            &scratch.attn_out,
+            &mut scratch.proj_out,
+            &mut scratch.aux_f,
+        );
         if let Some(bo) = find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true) {
             dequantize_1d_into(bo, &mut scratch.tmp_1d)?;
             add_assign(&mut scratch.proj_out, &scratch.tmp_1d)?;
@@ -665,6 +738,8 @@ pub fn forward_layer_ex(
                 },
             ];
             engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut ffn_gu_tasks)?;
+            apply_lora_1d(ctx.lora, layer_idx, "ffn_gate.weight", &scratch.normed, &mut scratch.gate, &mut scratch.aux_f);
+            apply_lora_1d(ctx.lora, layer_idx, "ffn_up.weight", &scratch.normed, &mut scratch.up, &mut scratch.aux_f);
             if let Some(bg) = find_1d_tensor(index, layer, LayerTensorRole::FfnGate, true) {
                 dequantize_1d_into(bg, &mut scratch.tmp_1d)?;
                 add_assign(&mut scratch.gate, &scratch.tmp_1d)?;
@@ -687,6 +762,7 @@ pub fn forward_layer_ex(
                 &scratch.gate,
                 &mut scratch.ffn_out,
             )?;
+            apply_lora_1d(ctx.lora, layer_idx, "ffn_down.weight", &scratch.gate, &mut scratch.ffn_out, &mut scratch.aux_f);
             if let Some(bd) = find_1d_tensor(index, layer, LayerTensorRole::FfnDown, true) {
                 dequantize_1d_into(bd, &mut scratch.tmp_1d)?;
                 add_assign(&mut scratch.ffn_out, &scratch.tmp_1d)?;
@@ -807,9 +883,11 @@ pub fn forward_layer_batch_ex(
         });
     }
 
+    let has_active_lora = ctx.lora.is_some_and(|l| !l.is_empty());
+
     // Fast Batched Prefill GEMM path for dense next-gen layers (Gemma 4 dense, Qwen 3.5 full-attn,
-    // Llama 4 dense) — keeps full batched GEMM throughput during prompt prefill!
-    if can_use_nextgen_dense_batch(index, arch, layer) {
+    // Llama 4 dense) — bypassed when a runtime LoRA is attached so per-layer deltas are exact.
+    if !has_active_lora && can_use_nextgen_dense_batch(index, arch, layer) {
         return forward_nextgen_dense_layer_batch(
             engine,
             index,
@@ -877,6 +955,7 @@ pub fn forward_layer_batch_ex(
             let mut token_ctx = ForwardLayerContext {
                 recurrent: ctx.recurrent.as_deref_mut(),
                 ple_input: ple_slice,
+                lora: ctx.lora,
             };
             let rep = forward_layer_ex(
                 engine,
@@ -988,6 +1067,9 @@ pub fn forward_layer_batch_ex(
         },
     ];
     engine.matmul_group(wq.n_cols, &scratch.normed, batch_size, &mut qkv_batch_tasks)?;
+    apply_lora_batch(ctx.lora, layer_idx, "attn_q.weight", &scratch.normed, hidden_dim, &mut scratch.q, q_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(ctx.lora, layer_idx, "attn_k.weight", &scratch.normed, hidden_dim, &mut scratch.k, kv_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(ctx.lora, layer_idx, "attn_v.weight", &scratch.normed, hidden_dim, &mut scratch.v, kv_dim, batch_size, &mut scratch.aux_f);
     if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
         dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
@@ -1090,6 +1172,7 @@ pub fn forward_layer_batch_ex(
         batch_size,
         &mut scratch.proj_out,
     )?;
+    apply_lora_batch(ctx.lora, layer_idx, "attn_output.weight", &scratch.attn_out, q_dim, &mut scratch.proj_out, hidden_dim, batch_size, &mut scratch.aux_f);
     if let Some(bo) = find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true) {
         dequantize_1d_into(bo, &mut scratch.tmp_1d)?;
         for b in 0..batch_size {
@@ -1174,6 +1257,8 @@ pub fn forward_layer_batch_ex(
         },
     ];
     engine.matmul_group(w_gate.n_cols, &scratch.normed, batch_size, &mut ffn_gu_batch_tasks)?;
+    apply_lora_batch(ctx.lora, layer_idx, "ffn_gate.weight", &scratch.normed, hidden_dim, &mut scratch.gate, ffn_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(ctx.lora, layer_idx, "ffn_up.weight", &scratch.normed, hidden_dim, &mut scratch.up, ffn_dim, batch_size, &mut scratch.aux_f);
     if arch.uses_geglu() {
         geglu_inplace(&mut scratch.gate, &scratch.up)?;
     } else {
@@ -1188,6 +1273,7 @@ pub fn forward_layer_batch_ex(
         batch_size,
         &mut scratch.ffn_out,
     )?;
+    apply_lora_batch(ctx.lora, layer_idx, "ffn_down.weight", &scratch.gate, ffn_dim, &mut scratch.ffn_out, hidden_dim, batch_size, &mut scratch.aux_f);
 
     if let Some(post_ffn_w) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false) {
         dequantize_1d_into(post_ffn_w, &mut scratch.tmp_1d)?;

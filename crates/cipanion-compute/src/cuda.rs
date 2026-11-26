@@ -5210,6 +5210,46 @@ impl CudaAccelerator {
         batch_size: usize,
         out_batch: &mut [f32],
     ) -> Result<()> {
+        // Hardware Tensor Core WMMA acceleration (`wmma.mma.sync.aligned.m16n16k16`)
+        // for F16 batched prefill whenever batch_size >= 16 and matrix dims are multiples of 16.
+        if weight_type == GgmlType::F16
+            && batch_size >= 16
+            && n_rows >= 16
+            && n_cols >= 16
+            && n_rows % 16 == 0
+            && n_cols % 16 == 0
+        {
+            let aligned_m = (batch_size / 16) * 16;
+            if self
+                .tensor_core_gemm_f16(
+                    weight_bytes,
+                    n_rows,
+                    n_cols,
+                    &x_batch[..aligned_m * n_cols],
+                    aligned_m,
+                    &mut out_batch[..aligned_m * n_rows],
+                )
+                .is_ok()
+            {
+                let rem = batch_size - aligned_m;
+                if rem == 0 {
+                    return Ok(());
+                }
+                let mut tail_tasks = [CudaMatmulTask {
+                    weight_bytes,
+                    weight_type,
+                    n_rows,
+                    out_batch: &mut out_batch[aligned_m * n_rows..],
+                }];
+                return self.matmul_group(
+                    n_cols,
+                    &x_batch[aligned_m * n_cols..],
+                    rem,
+                    &mut tail_tasks,
+                );
+            }
+        }
+
         let mut tasks = [CudaMatmulTask {
             weight_bytes,
             weight_type,
@@ -7357,6 +7397,19 @@ impl CudaMultiGpuPool {
         } else {
             Some(Self { devices })
         }
+    }
+
+    /// Wraps an already-initialized primary GPU `0` and appends any additional CUDA GPUs (`1..N`)
+    /// without creating a duplicate context on device `0`.
+    pub fn from_primary_and_probe_extras(primary: CudaAccelerator) -> Self {
+        let mut devices = vec![primary];
+        for ord in 1..16i32 {
+            match CudaAccelerator::try_init_device_diagnostic(ord) {
+                Ok(acc) => devices.push(acc),
+                Err(_) => break,
+            }
+        }
+        Self { devices }
     }
 
     pub fn device_count(&self) -> usize {

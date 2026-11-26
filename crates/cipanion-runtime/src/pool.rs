@@ -94,7 +94,13 @@ impl MultiModelPool {
     /// idle model if capacity (`max_loaded_models`) is exceeded.
     pub fn insert(&self, runtime: CipanionRuntime, path: Option<PathBuf>, make_primary: bool) -> String {
         let model_id = runtime.model_id().to_owned();
-        let key = normalize_model_key(&model_id);
+        let key = path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(normalize_model_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| normalize_model_key(&model_id));
         let now = now_ms();
         let entry = Arc::new(PooledModelEntry {
             model_id: model_id.clone(),
@@ -152,7 +158,16 @@ impl MultiModelPool {
                 map.values()
                     .find(|e| {
                         let ek = normalize_model_key(&e.model_id);
-                        ek.contains(&needle) || needle.contains(&ek)
+                        let pk = e
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            .map(normalize_model_key)
+                            .unwrap_or_default();
+                        ek.contains(&needle)
+                            || needle.contains(&ek)
+                            || (!pk.is_empty() && (pk.contains(&needle) || needle.contains(&pk)))
                     })
                     .cloned()
             })
@@ -170,6 +185,28 @@ impl MultiModelPool {
         } else {
             None
         }
+    }
+
+    /// Evicts the least-recently-used idle model from the pool when enforcing a combined cap.
+    pub fn evict_lru_if_over(&self, max_entries: usize) -> usize {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        while map.len() > max_entries {
+            let victim = map
+                .iter()
+                .filter(|(_, v)| v.runtime.try_lock().is_ok())
+                .min_by_key(|(_, v)| v.last_used_ms.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(vk) => {
+                    map.remove(&vk);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                    removed += 1;
+                }
+                None => break,
+            }
+        }
+        removed
     }
 
     /// Unloads a specific model by name (or all models if `model_id` is `None`).

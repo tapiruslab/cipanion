@@ -312,6 +312,11 @@ impl Tokenizer {
     }
 
     #[inline]
+    pub fn unk_token_id(&self) -> Option<u32> {
+        self.unk_token_id
+    }
+
+    #[inline]
     pub fn is_stop_token(&self, token_id: u32) -> bool {
         self.stop_token_ids.contains(&token_id)
     }

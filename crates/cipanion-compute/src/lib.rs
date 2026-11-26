@@ -2089,4 +2089,83 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(diff_q8 < 1e-3, "Vulkan Q8_0 mismatch: {diff_q8}");
     }
+
+    #[test]
+    fn compute_engine_matmul_wmma_multi_gpu_and_vulkan_dispatch() {
+        let gpu_engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: true,
+            gpu_min_ops: 1,
+            ..ComputeConfig::default()
+        });
+        let cpu_engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+
+        // 1. Multi-GPU pool sanity check when CUDA is available (no duplicate GPU 0 init).
+        if let Some(cuda) = gpu_engine.cuda_accelerator() {
+            let pool = gpu_engine
+                .cuda_multi_gpu()
+                .expect("cuda_multi_gpu pool must be wired whenever CUDA is active");
+            assert!(pool.device_count() >= 1);
+            assert_eq!(pool.devices()[0].device_name(), cuda.device_name());
+        }
+
+        // 2. ComputeEngine::matmul F16 with batch_size=20 (16 WMMA tile + 4 unaligned tail)
+        // exercises live Tensor Core WMMA routing on CUDA hosts and clean CPU fallback otherwise.
+        let rows = 32usize;
+        let cols = 32usize;
+        let batch = 20usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| ((i as f32) * 0.041).sin() * 0.5)
+            .collect();
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.067).cos() * 0.5)
+            .collect();
+        let mut w_f16 = Vec::with_capacity(rows * cols * 2);
+        for &v in &w_f32 {
+            w_f16.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        }
+        let mut out_gpu_f16 = vec![0.0f32; batch * rows];
+        let mut out_cpu_f16 = vec![0.0f32; batch * rows];
+        gpu_engine
+            .matmul(&w_f16, GgmlType::F16, rows, cols, &x, batch, &mut out_gpu_f16)
+            .expect("ComputeEngine::matmul F16 GPU path succeeds");
+        cpu_engine
+            .matmul(&w_f16, GgmlType::F16, rows, cols, &x, batch, &mut out_cpu_f16)
+            .expect("ComputeEngine::matmul F16 CPU path succeeds");
+        let diff_f16 = out_gpu_f16
+            .iter()
+            .zip(out_cpu_f16.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_f16 < 5e-3,
+            "ComputeEngine::matmul F16 (16 WMMA + 4 tail) mismatch vs CPU: {diff_f16}"
+        );
+
+        // 3. ComputeEngine::matmul Q8_0 across batch=4 exercises CUDA/Metal/Vulkan dispatch cleanly.
+        let batch_q8 = 4usize;
+        let x_q8 = &x[..batch_q8 * cols];
+        let row_q8 = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+        let mut w_q8 = vec![0u8; rows * row_q8];
+        quantize_f32_to_q8_0(&w_f32, &mut w_q8).unwrap();
+        let mut out_gpu_q8 = vec![0.0f32; batch_q8 * rows];
+        let mut out_cpu_q8 = vec![0.0f32; batch_q8 * rows];
+        gpu_engine
+            .matmul(&w_q8, GgmlType::Q8_0, rows, cols, x_q8, batch_q8, &mut out_gpu_q8)
+            .expect("ComputeEngine::matmul Q8_0 GPU path succeeds");
+        cpu_engine
+            .matmul(&w_q8, GgmlType::Q8_0, rows, cols, x_q8, batch_q8, &mut out_cpu_q8)
+            .expect("ComputeEngine::matmul Q8_0 CPU path succeeds");
+        let diff_q8_mm = out_gpu_q8
+            .iter()
+            .zip(out_cpu_q8.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_q8_mm < 2e-3,
+            "ComputeEngine::matmul Q8_0 mismatch vs CPU: {diff_q8_mm}"
+        );
+    }
 }

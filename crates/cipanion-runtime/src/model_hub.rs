@@ -1392,8 +1392,8 @@ impl DownloadManager {
         Ok(dest)
     }
 
-    /// Returns a live snapshot of current download progress (polling `.part` file size on disk).
-    pub fn snapshot_json(&self) -> String {
+    /// Returns a cloned live snapshot of current download progress (polling `.part` file size).
+    pub fn snapshot(&self) -> DownloadProgress {
         let mut guard = self
             .state
             .lock()
@@ -1403,6 +1403,12 @@ impl DownloadManager {
                 guard.downloaded_bytes = guard.completed_base_bytes.saturating_add(meta.len());
             }
         }
+        guard.clone()
+    }
+
+    /// Returns a live snapshot of current download progress (polling `.part` file size on disk).
+    pub fn snapshot_json(&self) -> String {
+        let guard = self.snapshot();
         let err_json = guard
             .error
             .as_deref()

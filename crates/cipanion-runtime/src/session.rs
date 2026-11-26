@@ -918,6 +918,16 @@ impl CipanionRuntime {
                 &self.model_id,
                 &self.layout.arch.architecture,
             )
+            || self
+                .model_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|fname| {
+                    crate::model_hub::is_embedding_only_model(
+                        fname,
+                        &self.layout.arch.architecture,
+                    )
+                })
     }
 
     pub fn keep_layers_warm(&self) -> bool {
@@ -926,6 +936,12 @@ impl CipanionRuntime {
 
     pub fn stream_telemetry(&self) -> StreamTelemetry {
         self.prefetcher.telemetry()
+    }
+
+    /// Returns the most recently computed vocabulary logit vector from [`Self::forward_token`]
+    /// or [`Self::forward_tokens_batch`].
+    pub fn last_logits(&self) -> &[f32] {
+        &self.logits
     }
 
     /// Number of token positions currently resident in the prefix KV-cache.
@@ -1152,7 +1168,7 @@ impl CipanionRuntime {
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
 
-        if self.gpu_resident_active {
+        if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
             self.engine.gpu_begin_forward(&self.hidden, 1, hidden_dim)?;
 
@@ -1210,6 +1226,7 @@ impl CipanionRuntime {
                         .as_ref()
                         .and_then(|p| p.get(layer_id as usize))
                         .map(Vec::as_slice),
+                    lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                 };
                 let res = forward_layer_ex(
                     &self.engine,
@@ -1244,6 +1261,14 @@ impl CipanionRuntime {
                     &mut self.scratch,
                     &mut self.logits,
                 )?;
+                if !self.lora_adapters.is_empty() {
+                    self.lora_adapters.apply_all(
+                        "output.weight",
+                        &self.scratch.normed,
+                        &mut self.logits,
+                        &mut self.scratch.aux_f,
+                    );
+                }
             }
         }
 
@@ -1395,7 +1420,7 @@ impl CipanionRuntime {
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
 
-        if self.gpu_resident_active {
+        if self.gpu_resident_active && self.lora_adapters.is_empty() {
             self.engine
                 .gpu_begin_forward(hidden_batch, batch_size, hidden_dim)?;
 
@@ -1462,6 +1487,7 @@ impl CipanionRuntime {
                         .as_ref()
                         .and_then(|p| p.get(layer_id as usize))
                         .map(Vec::as_slice),
+                    lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                 };
                 let res = forward_layer_batch_ex(
                     &self.engine,
@@ -1500,6 +1526,14 @@ impl CipanionRuntime {
                     &mut self.scratch,
                     &mut self.logits,
                 )?;
+                if !self.lora_adapters.is_empty() {
+                    self.lora_adapters.apply_all(
+                        "output.weight",
+                        &self.scratch.normed,
+                        &mut self.logits,
+                        &mut self.scratch.aux_f,
+                    );
+                }
             }
         }
 
@@ -2153,12 +2187,12 @@ impl CipanionRuntime {
         &self.lora_adapters
     }
 
-    /// Executes `N` independent generation requests using multi-slot isolated KV caches
-    /// sharing the same loaded weights, prefetcher, and compute engine (`NUM_PARALLEL`).
+    /// Executes `N` independent generation requests in true lock-step multi-slot continuous batching
+    /// with isolated per-slot KV & recurrent caches while sharing the loaded Transformer weights
+    /// (1 single layer load per decode step across all active slots!) and [`RadixPrefixKvCache`].
     ///
-    /// Each slot maintains its own KV-cache prefix, token sequence, sampler, and stop condition
-    /// while sharing the resident weight cache and Radix Prefix KV Tree so common system prompts
-    /// across concurrent users are computed once and reused instantly across all slots.
+    /// For NVMe-streamed or MoE models, this reduces layer I/O bandwidth by up to `N×` compared to
+    /// serial execution, while producing bit-identical greedy outputs per slot.
     pub fn generate_batch_concurrent(
         &mut self,
         requests: &[(&[u32], GenerationParams)],
@@ -2166,10 +2200,420 @@ impl CipanionRuntime {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let mut results = Vec::with_capacity(requests.len());
-        for (prompt_tokens, params) in requests {
-            let stats = self.generate_from_tokens(prompt_tokens, params, |_| true)?;
-            results.push(stats);
+        if requests.len() == 1 {
+            let (prompt_tokens, params) = &requests[0];
+            return Ok(vec![self.generate_from_tokens(prompt_tokens, params, |_| true)?]);
+        }
+
+        let total_start = Instant::now();
+        let io_before = self.prefetcher.telemetry().total_bytes_read;
+        let base_kv_cfg = self.kv_cache.config();
+        let hidden_dim = self.globals.hidden_dim;
+        let vocab_size = self.globals.vocab_size;
+        let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
+        let scales_embd = self.layout.arch.scales_embeddings();
+        let final_softcap = self.layout.arch.final_logit_softcapping;
+
+        struct BatchSlot {
+            kv_cache: KvCache,
+            recurrent: RecurrentStateCache,
+            sampler: Sampler,
+            decoder: Utf8StreamDecoder,
+            json_constraint: Option<StructuredOutputConstraint>,
+            all_tokens: Vec<u32>,
+            prompt_tokens: usize,
+            prefix_reuse: usize,
+            pos: usize,
+            hidden: Vec<f32>,
+            logits: Vec<f32>,
+            text: String,
+            generated_tokens: usize,
+            stop_reason: StopReason,
+            prefill_duration: Duration,
+            done: bool,
+        }
+
+        // 1. Allocate isolated per-slot state & run Radix-shared prefill for each slot.
+        let mut slots = Vec::with_capacity(requests.len());
+        for (raw_prompt, params) in requests {
+            let slot_prefill_start = Instant::now();
+            if raw_prompt.is_empty() {
+                return Err(RuntimeError::InvalidConfig(
+                    "prompt produced zero tokens for batch slot",
+                ));
+            }
+            let prompt_len = raw_prompt.len().min(self.max_seq_len.saturating_sub(1).max(1));
+            let prompt_slice = &raw_prompt[raw_prompt.len() - prompt_len..];
+            let slot_max_seq = (prompt_len + params.max_tokens + 1)
+                .min(self.max_seq_len)
+                .max(prompt_len + 1);
+            let mut slot_kv = KvCache::new(KvCacheConfig {
+                max_seq_len: slot_max_seq,
+                ..base_kv_cfg
+            })?;
+            let mut slot_rec = RecurrentStateCache::new();
+
+            // Attempt shared prefix KV reuse from RadixPrefixKvCache across concurrent slots.
+            let has_recurrent = self
+                .layer_ids
+                .iter()
+                .any(|&l| self.layout.arch.is_recurrent_layer(l));
+            let max_reusable = prompt_slice.len().saturating_sub(1);
+            let mut prefix_reuse = 0usize;
+            if max_reusable > 0 && !has_recurrent {
+                let r_match = self.radix_kv.match_prefix_len(prompt_slice).min(max_reusable);
+                if r_match > 0 {
+                    prefix_reuse =
+                        self.radix_kv
+                            .restore_prefix_into_kv(prompt_slice, r_match, &mut slot_kv);
+                }
+            }
+
+            let mut slot_hidden = vec![0.0f32; hidden_dim];
+            let mut slot_logits = vec![0.0f32; vocab_size];
+
+            // Prefill remaining uncached prompt suffix into `slot_kv`.
+            let suffix = &prompt_slice[prefix_reuse..];
+            for (i, &tid) in suffix.iter().enumerate() {
+                let pos = prefix_reuse + i;
+                let clamped = (tid as usize).min(vocab_size.saturating_sub(1));
+                dequantize_embedding_row(
+                    &self.globals.token_embd_bytes,
+                    self.globals.token_embd_type,
+                    hidden_dim,
+                    clamped,
+                    &mut slot_hidden,
+                )?;
+                if scales_embd {
+                    let s = (hidden_dim as f32).sqrt();
+                    for v in &mut slot_hidden {
+                        *v *= s;
+                    }
+                }
+                let ple = self.compute_ple_inputs(&slot_hidden, Some(&[clamped as u32]), 1)?;
+                if let Some(&first_l) = self.layer_ids.first() {
+                    let _ = self.prefetcher.prefetch_layer(first_l)?;
+                }
+                for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                    let loaded = self.prefetcher.take_layer(layer_id)?;
+                    if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                        let _ = self.prefetcher.prefetch_layer(next_id)?;
+                    }
+                    let mut ctx = ForwardLayerContext {
+                        recurrent: Some(&mut slot_rec),
+                        ple_input: ple
+                            .as_ref()
+                            .and_then(|p| p.get(layer_id as usize))
+                            .map(Vec::as_slice),
+                        lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                    };
+                    let res = forward_layer_ex(
+                        &self.engine,
+                        &self.index,
+                        &self.layout.arch,
+                        &loaded,
+                        pos,
+                        &mut slot_hidden,
+                        &mut slot_kv,
+                        self.moe_store.as_mut(),
+                        &mut ctx,
+                        &mut self.scratch,
+                    );
+                    let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                    let rel = self.prefetcher.release_layer(loaded, keep_warm);
+                    res?;
+                    rel?;
+                }
+            }
+
+            // Commit this slot's prefix pages to RadixPrefixKvCache so subsequent slots reuse them!
+            if !has_recurrent {
+                self.radix_kv.commit_from_kv(prompt_slice, &slot_kv);
+            }
+
+            forward_lm_head_with_softcap(
+                &self.engine,
+                &slot_hidden,
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                vocab_size,
+                eps,
+                final_softcap,
+                &mut self.scratch,
+                &mut slot_logits,
+            )?;
+            if !self.lora_adapters.is_empty() {
+                self.lora_adapters.apply_all(
+                    "output.weight",
+                    &self.scratch.normed,
+                    &mut slot_logits,
+                    &mut self.scratch.aux_f,
+                );
+            }
+
+            let json_constraint = if let Some(ref schema) = params.json_schema {
+                Some(StructuredOutputConstraint::JsonSchema(Box::new(
+                    JsonSchemaConstraint::from_schema(schema, params.allow_thinking_in_schema),
+                )))
+            } else if params.json_mode {
+                Some(StructuredOutputConstraint::JsonObject(JsonConstraint::new()))
+            } else {
+                None
+            };
+
+            slots.push(BatchSlot {
+                kv_cache: slot_kv,
+                recurrent: slot_rec,
+                sampler: Sampler::new(params.sampling),
+                decoder: Utf8StreamDecoder::new(),
+                json_constraint,
+                all_tokens: prompt_slice.to_vec(),
+                prompt_tokens: prompt_slice.len(),
+                prefix_reuse,
+                pos: prompt_slice.len(),
+                hidden: slot_hidden,
+                logits: slot_logits,
+                text: String::new(),
+                generated_tokens: 0,
+                stop_reason: StopReason::MaxTokens,
+                prefill_duration: slot_prefill_start.elapsed(),
+                done: params.max_tokens == 0,
+            });
+        }
+
+        // 2. True Layer-Major Interleaved Multi-Slot Decode Loop:
+        //    Each Transformer layer is loaded ONCE per decode step and applied to ALL active slots!
+        let decode_start = Instant::now();
+        let mut masked_logits = Vec::new();
+        let mut active_indices: Vec<usize> = Vec::with_capacity(slots.len());
+        let mut active_ple: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(slots.len());
+
+        loop {
+            active_indices.clear();
+            active_ple.clear();
+
+            for (si, (slot, (_, params))) in slots.iter_mut().zip(requests.iter()).enumerate() {
+                if slot.done {
+                    continue;
+                }
+                if slot.generated_tokens >= params.max_tokens {
+                    slot.stop_reason = StopReason::MaxTokens;
+                    slot.done = true;
+                    continue;
+                }
+                if slot.pos >= slot.kv_cache.config().max_seq_len {
+                    slot.stop_reason = StopReason::ContextLimit;
+                    slot.done = true;
+                    continue;
+                }
+
+                let next_tok = if let Some(ref jc) = slot.json_constraint {
+                    if jc.is_complete() {
+                        slot.stop_reason = StopReason::EndOfSequence;
+                        slot.done = true;
+                        continue;
+                    }
+                    masked_logits.resize(slot.logits.len(), f32::NEG_INFINITY);
+                    let mut any_valid = false;
+                    for (tid, (&l, dst)) in
+                        slot.logits.iter().zip(masked_logits.iter_mut()).enumerate()
+                    {
+                        let tid_u32 = tid as u32;
+                        if self.tokenizer.is_stop_token(tid_u32) {
+                            *dst = if jc.is_complete() { l } else { f32::NEG_INFINITY };
+                        } else {
+                            let bytes = self.tokenizer.token_to_bytes(tid_u32, true);
+                            if !bytes.is_empty() && jc.accepts_bytes(&bytes) {
+                                *dst = l;
+                                any_valid = true;
+                            } else {
+                                *dst = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    if any_valid {
+                        slot.sampler.sample(&masked_logits, &slot.all_tokens)
+                    } else {
+                        slot.sampler.sample(&slot.logits, &slot.all_tokens)
+                    }
+                } else {
+                    slot.sampler.sample(&slot.logits, &slot.all_tokens)
+                };
+
+                if self.tokenizer.is_stop_token(next_tok) {
+                    slot.stop_reason = StopReason::EndOfSequence;
+                    slot.done = true;
+                    continue;
+                }
+
+                let raw_bytes = self.tokenizer.token_to_bytes(next_tok, true);
+                if let Some(ref mut jc) = slot.json_constraint {
+                    jc.advance(&raw_bytes);
+                }
+                let mut delta = slot.decoder.push_bytes(&raw_bytes);
+                let mut matched_stop = false;
+                if !params.stop_sequences.is_empty() && !delta.is_empty() {
+                    let cand = format!("{}{delta}", slot.text);
+                    for stop in &params.stop_sequences {
+                        if !stop.is_empty() && cand.ends_with(stop.as_str()) {
+                            let keep = cand.len().saturating_sub(stop.len());
+                            delta = if keep >= slot.text.len() {
+                                cand[slot.text.len()..keep].to_owned()
+                            } else {
+                                String::new()
+                            };
+                            matched_stop = true;
+                            break;
+                        }
+                    }
+                }
+                slot.text.push_str(&delta);
+                slot.all_tokens.push(next_tok);
+                slot.generated_tokens += 1;
+
+                if matched_stop
+                    || slot.json_constraint.as_ref().is_some_and(|jc| jc.is_complete())
+                    || slot.generated_tokens >= params.max_tokens
+                {
+                    slot.stop_reason = if matched_stop {
+                        StopReason::StopSequence
+                    } else if slot.generated_tokens >= params.max_tokens {
+                        StopReason::MaxTokens
+                    } else {
+                        StopReason::EndOfSequence
+                    };
+                    slot.done = true;
+                    continue;
+                }
+
+                // Embed `next_tok` for this slot so it participates in the shared layer sweep.
+                let clamped = (next_tok as usize).min(vocab_size.saturating_sub(1));
+                dequantize_embedding_row(
+                    &self.globals.token_embd_bytes,
+                    self.globals.token_embd_type,
+                    hidden_dim,
+                    clamped,
+                    &mut slot.hidden,
+                )?;
+                if scales_embd {
+                    let s = (hidden_dim as f32).sqrt();
+                    for v in &mut slot.hidden {
+                        *v *= s;
+                    }
+                }
+                let ple = self.compute_ple_inputs(&slot.hidden, Some(&[clamped as u32]), 1)?;
+                active_indices.push(si);
+                active_ple.push(ple);
+            }
+
+            if active_indices.is_empty() {
+                break;
+            }
+
+            // Load EVERY layer ONCE and run forward across all active slots in lock-step!
+            if let Some(&first_l) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_l)?;
+            }
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+                let mut step_err: Option<RuntimeError> = None;
+                for (ai, &si) in active_indices.iter().enumerate() {
+                    let slot = &mut slots[si];
+                    let mut ctx = ForwardLayerContext {
+                        recurrent: Some(&mut slot.recurrent),
+                        ple_input: active_ple[ai]
+                            .as_ref()
+                            .and_then(|p| p.get(layer_id as usize))
+                            .map(Vec::as_slice),
+                        lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                    };
+                    if let Err(e) = forward_layer_ex(
+                        &self.engine,
+                        &self.index,
+                        &self.layout.arch,
+                        &loaded,
+                        slot.pos,
+                        &mut slot.hidden,
+                        &mut slot.kv_cache,
+                        self.moe_store.as_mut(),
+                        &mut ctx,
+                        &mut self.scratch,
+                    ) {
+                        step_err = Some(e.into());
+                        break;
+                    }
+                }
+                let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                let rel = self.prefetcher.release_layer(loaded, keep_warm);
+                if let Some(e) = step_err {
+                    return Err(e);
+                }
+                rel?;
+            }
+
+            for &si in &active_indices {
+                let slot = &mut slots[si];
+                forward_lm_head_with_softcap(
+                    &self.engine,
+                    &slot.hidden,
+                    &self.globals.output_norm_bytes,
+                    self.globals.output_norm_type,
+                    self.globals.lm_head_bytes(),
+                    self.globals.output_type,
+                    vocab_size,
+                    eps,
+                    final_softcap,
+                    &mut self.scratch,
+                    &mut slot.logits,
+                )?;
+                if !self.lora_adapters.is_empty() {
+                    self.lora_adapters.apply_all(
+                        "output.weight",
+                        &self.scratch.normed,
+                        &mut slot.logits,
+                        &mut self.scratch.aux_f,
+                    );
+                }
+                slot.pos += 1;
+            }
+        }
+
+        let decode_duration = decode_start.elapsed();
+        let total_duration = total_start.elapsed();
+        let io_delta = self
+            .prefetcher
+            .telemetry()
+            .total_bytes_read
+            .saturating_sub(io_before);
+        let per_slot_io = io_delta / slots.len().max(1) as u64;
+
+        let mut results = Vec::with_capacity(slots.len());
+        for mut slot in slots {
+            let tail = slot.decoder.flush();
+            if !tail.is_empty() {
+                slot.text.push_str(&tail);
+            }
+            results.push(GenerationStats {
+                text: slot.text,
+                prompt_tokens: slot.prompt_tokens,
+                prefix_cache_tokens: slot.prefix_reuse,
+                generated_tokens: slot.generated_tokens,
+                stop_reason: slot.stop_reason,
+                prefill_duration: slot.prefill_duration,
+                decode_duration,
+                total_duration,
+                nvme_bytes_read: per_slot_io,
+                moe_cache_hits: 0,
+                moe_cache_misses: 0,
+                speculative_rounds: 0,
+                speculative_drafted: 0,
+                speculative_accepted: 0,
+            });
         }
         Ok(results)
     }

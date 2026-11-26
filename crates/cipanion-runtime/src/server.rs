@@ -41,7 +41,8 @@ use crate::model_hub::{
     resolve_managed_model_files, scan_local_models,
 };
 use crate::modelfile::{
-    Modelfile, copy_model_alias, list_model_aliases, save_model_alias,
+    Modelfile, copy_model_alias, list_model_aliases, load_model_alias, resolve_local_model_spec,
+    save_model_alias,
 };
 use crate::rag::{
     FolderSyncReport, LocalJsonProjectRagStore, RagHit, RagProgressSnapshot, StudioDocument,
@@ -62,6 +63,51 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 72 * 1024 * 1024;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct RequestAuditTelemetry {
+    status: u16,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    model: Option<String>,
+}
+
+thread_local! {
+    static REQ_AUDIT_TELEMETRY: std::cell::RefCell<RequestAuditTelemetry> =
+        std::cell::RefCell::new(RequestAuditTelemetry::default());
+}
+
+fn reset_request_telemetry() {
+    REQ_AUDIT_TELEMETRY.with(|cell| {
+        *cell.borrow_mut() = RequestAuditTelemetry {
+            status: 200,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            model: None,
+        };
+    });
+}
+
+fn record_http_status(status: u16) {
+    REQ_AUDIT_TELEMETRY.with(|cell| {
+        cell.borrow_mut().status = status;
+    });
+}
+
+fn record_request_usage(model_id: &str, prompt_tokens: usize, completion_tokens: usize) {
+    REQ_AUDIT_TELEMETRY.with(|cell| {
+        let mut t = cell.borrow_mut();
+        t.prompt_tokens = t.prompt_tokens.saturating_add(prompt_tokens);
+        t.completion_tokens = t.completion_tokens.saturating_add(completion_tokens);
+        if !model_id.is_empty() {
+            t.model = Some(model_id.to_owned());
+        }
+    });
+}
+
+fn take_request_telemetry() -> RequestAuditTelemetry {
+    REQ_AUDIT_TELEMETRY.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
 
 /// Configuration for the local Universal AI Gateway HTTP server.
 #[derive(Debug, Clone)]
@@ -550,6 +596,40 @@ impl ServerShared {
         }
     }
 
+    /// Acquires the specific co-resident model matching `requested` from [`MultiModelPool`]
+    /// (without contending on the primary slot's mutex!), or falls back to the primary runtime.
+    fn with_target_model_mut<F, R>(&self, requested: Option<&str>, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&mut CipanionRuntime) -> R,
+    {
+        if let Some(req) = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_suffix(":latest").unwrap_or(s))
+        {
+            let resolved_name = load_model_alias(req)
+                .map(|a| a.modelfile.from)
+                .unwrap_or_else(|| req.to_owned());
+            if let Some(arc_rt) = self.pool.acquire(Some(&resolved_name)) {
+                let mut g = Self::lock_fixed_recover(&arc_rt);
+                return Ok(Some(f(&mut g)));
+            }
+        }
+        self.with_runtime_mut(f)
+    }
+
+    /// Total number of resident models across both the primary slot and [`MultiModelPool`].
+    fn total_loaded_models(&self) -> usize {
+        let primary_loaded = match &self.slot {
+            RuntimeSlot::Fixed(_) => 1,
+            RuntimeSlot::Optional(m) => match m.try_lock() {
+                Ok(g) => usize::from(g.is_some()),
+                Err(_) => 1,
+            },
+        };
+        primary_loaded + self.pool.telemetry().loaded_models
+    }
+
     fn install_runtime(&self, new_rt: CipanionRuntime) -> Result<()> {
         let profile = new_rt.profile();
         let fresh_status = format_status_inner(&new_rt);
@@ -561,6 +641,18 @@ impl ServerShared {
             }
             RuntimeSlot::Optional(m) => {
                 let mut g = Self::lock_optional_recover(m);
+                // Preserve outgoing model in MultiModelPool when max_loaded_models > 1.
+                if self.pool.max_loaded_models() > 1
+                    && let Some(prev_rt) = g.take()
+                {
+                    let same_file = prev_rt.model_path() == new_rt.model_path();
+                    let prev_path = Some(prev_rt.model_path().to_path_buf());
+                    if !same_file {
+                        self.pool.insert(prev_rt, prev_path, false);
+                        self.pool
+                            .evict_lru_if_over(self.pool.max_loaded_models().saturating_sub(1));
+                    }
+                }
                 *g = Some(new_rt);
             }
         }
@@ -651,6 +743,7 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
     }
 
     let req_started = std::time::Instant::now();
+    reset_request_telemetry();
     let client_ip = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
@@ -716,11 +809,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
     match (req.method.as_str(), path) {
         ("GET", "/v1/admin/governance") => {
             let pool_t = shared.pool.telemetry();
+            let total_loaded = shared.total_loaded_models();
             let body = format!(
                 r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{}}},"audit_enabled":{}}}"#,
                 shared.rbac.format_status_json(),
                 pool_t.max_loaded_models,
-                pool_t.loaded_models,
+                total_loaded,
                 pool_t.num_parallel,
                 pool_t.active_slots,
                 pool_t.total_evictions,
@@ -847,8 +941,25 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             handle_model_load(stream, shared, &req.body)?;
         }
         ("POST", "/api/models/unload") => {
-            let _ = shared.unload_runtime()?;
-            write_json_response(stream, 200, "OK", r#"{"ok":true,"loaded":false}"#)?;
+            let target_model = parse_json(&req.body)
+                .ok()
+                .and_then(|v| v.get("model").and_then(JsonValue::as_str).map(str::to_owned));
+            if let Some(ref target) = target_model {
+                let removed = shared.pool.unload(Some(target));
+                if removed == 0 {
+                    let _ = shared.unload_runtime()?;
+                }
+            } else {
+                let _ = shared.pool.unload(None);
+                let _ = shared.unload_runtime()?;
+            }
+            let remaining = shared.total_loaded_models();
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"loaded":{},"loaded_models":{remaining}}}"#, remaining > 0),
+            )?;
         }
         ("POST", "/api/models/offload") => {
             handle_model_offload(stream, shared, &req.body)?;
@@ -1117,6 +1228,14 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
     }
 
+    let tel = take_request_telemetry();
+    let total_tokens = tel.prompt_tokens.saturating_add(tel.completion_tokens) as u64;
+    if total_tokens > 0 {
+        shared
+            .rbac
+            .record_token_usage(&principal.key_id, total_tokens);
+    }
+
     if let Some(ref audit) = shared.audit
         && (path.starts_with("/v1/") || path.starts_with("/api/"))
     {
@@ -1126,30 +1245,98 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             client_ip,
             method: req.method,
             path: path.to_owned(),
-            model: requested_model_hint.unwrap_or_default(),
-            prompt_tokens: 0,
-            completion_tokens: 0,
+            model: tel.model.or(requested_model_hint).unwrap_or_default(),
+            prompt_tokens: tel.prompt_tokens,
+            completion_tokens: tel.completion_tokens,
             latency_ms: req_started.elapsed().as_millis() as u64,
-            status: 200,
+            status: tel.status,
         });
     }
 
     Ok(())
 }
 
-/// Checks whether `requested` matches the currently loaded model, or automatically loads
-/// a matching local `.gguf` from `~/.cipanion/models` (Ollama / OpenRouter style).
-/// If `requested` does not match any different local `.gguf` and a model is already loaded
-/// (e.g. Claude Code sending `"claude-sonnet-..."` or VS Code sending `"gpt-4o"`), keeps
-/// the currently active model seamlessly.
+/// Applies default `SYSTEM` prompt and `PARAMETER` values from a resolved `Modelfile` alias
+/// when the caller did not supply explicit overrides.
+fn apply_modelfile_defaults(
+    mf: &Modelfile,
+    messages: &mut Vec<MultimodalMessage>,
+    params: &mut GenerationParams,
+) {
+    if let Some(ref sys) = mf.system {
+        let trimmed = sys.trim();
+        if !trimmed.is_empty() && !messages.iter().any(|m| m.role == ChatRole::System) {
+            messages.insert(
+                0,
+                MultimodalMessage {
+                    role: ChatRole::System,
+                    content: trimmed.to_owned(),
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
+    if let Some(t) = mf.temperature {
+        params.sampling.temperature = t.clamp(0.0, 2.0);
+    }
+    if let Some(tp) = mf.top_p {
+        params.sampling.top_p = tp.clamp(0.05, 1.0);
+    }
+    if let Some(tk) = mf.top_k {
+        params.sampling.top_k = tk;
+    }
+    if let Some(rp) = mf.repeat_penalty {
+        params.sampling.repeat_penalty = rp.clamp(1.0, 2.0);
+    }
+    if let Some(mp) = mf.num_predict {
+        params.max_tokens = mp.clamp(1, 32_768);
+    }
+    if let Some(seed) = mf.seed {
+        params.sampling.seed = seed;
+    }
+    if params.stop_sequences.is_empty() && !mf.stop.is_empty() {
+        params.stop_sequences = mf.stop.clone();
+    }
+}
+
+/// Resolves any `Modelfile` alias, checks whether `requested` is already resident in either
+/// the primary slot or [`MultiModelPool`], and otherwise auto-loads the matching local `.gguf`
+/// (preserving co-resident models in [`MultiModelPool`] up to `max_loaded_models`).
 fn ensure_model_loaded_for_request(
     shared: &Arc<ServerShared>,
     requested: Option<&str>,
-) -> Result<()> {
-    let req = requested
+) -> Result<Option<Modelfile>> {
+    let raw_req = requested
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.strip_suffix(":latest").unwrap_or(s));
+
+    // Resolve saved `Modelfile` alias first (`cipanion create` / `POST /api/create`).
+    let (req_owned, alias_mf): (Option<String>, Option<Modelfile>) = match raw_req {
+        Some(r) => {
+            if let Some(alias) = load_model_alias(r) {
+                (Some(alias.modelfile.from.clone()), Some(alias.modelfile))
+            } else {
+                (Some(r.to_owned()), None)
+            }
+        }
+        None => (None, None),
+    };
+    let req = req_owned.as_deref();
+
+    let is_generic = req.is_none_or(|r| {
+        r.eq_ignore_ascii_case("cipanion")
+            || r.eq_ignore_ascii_case("default")
+            || r.eq_ignore_ascii_case("local")
+            || r.eq_ignore_ascii_case("auto")
+    });
+
+    // Fast path 1: already co-resident in MultiModelPool!
+    if let Some(r) = req.filter(|_| !is_generic)
+        && shared.pool.acquire(Some(r)).is_some()
+    {
+        return Ok(alias_mf);
+    }
 
     let active_info: Option<(String, String)> = shared.with_runtime_mut(|rt| {
         let stem = rt
@@ -1161,13 +1348,6 @@ fn ensure_model_loaded_for_request(
         (rt.model_id().to_owned(), stem)
     })?;
 
-    let is_generic = req.is_none_or(|r| {
-        r.eq_ignore_ascii_case("cipanion")
-            || r.eq_ignore_ascii_case("default")
-            || r.eq_ignore_ascii_case("local")
-            || r.eq_ignore_ascii_case("auto")
-    });
-
     if let (Some((active_id, active_stem)), Some(r)) = (&active_info, req) {
         let r_lower = r.to_ascii_lowercase();
         let active_matches = is_generic
@@ -1177,61 +1357,81 @@ fn ensure_model_loaded_for_request(
                 && (active_id.to_ascii_lowercase().contains(&r_lower)
                     || active_stem.to_ascii_lowercase().contains(&r_lower)));
         if active_matches {
-            return Ok(());
+            return Ok(alias_mf);
         }
     }
     if active_info.is_some() && is_generic {
-        return Ok(());
+        return Ok(alias_mf);
     }
 
     // Only attempt auto-load when running with a hot-swappable Optional slot.
     if matches!(shared.slot, RuntimeSlot::Fixed(_)) {
-        return Ok(());
+        return Ok(alias_mf);
     }
 
-    let locals = scan_local_models(&shared.host_hw);
-    if locals.is_empty() {
-        return Ok(());
-    }
-
+    // Resolve either via `resolve_local_model_spec` (supports direct paths & aliases) or local hub scan.
     let target_path = if let Some(r) = req.filter(|_| !is_generic) {
-        let r_lower = r.to_ascii_lowercase();
-        let catalog_filename = CURATED_MODELS
-            .iter()
-            .find(|c| c.id.eq_ignore_ascii_case(r) || c.name.eq_ignore_ascii_case(r))
-            .map(|c| c.filename);
+        if let Some((p, _)) = resolve_local_model_spec(r) {
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            let locals = scan_local_models(&shared.host_hw);
+            let r_lower = r.to_ascii_lowercase();
+            let catalog_filename = CURATED_MODELS
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(r) || c.name.eq_ignore_ascii_case(r))
+                .map(|c| c.filename);
 
-        locals
-            .iter()
-            .find(|m| {
-                let stem = Path::new(&m.filename)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&m.filename);
-                m.filename.eq_ignore_ascii_case(r)
-                    || stem.eq_ignore_ascii_case(r)
-                    || m.name.eq_ignore_ascii_case(r)
-                    || catalog_filename.is_some_and(|cf| m.filename.eq_ignore_ascii_case(cf))
-                    || stem.to_ascii_lowercase().contains(&r_lower)
-            })
-            .map(|m| m.path.clone())
+            locals
+                .iter()
+                .find(|m| {
+                    let stem = Path::new(&m.filename)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&m.filename);
+                    m.filename.eq_ignore_ascii_case(r)
+                        || stem.eq_ignore_ascii_case(r)
+                        || m.name.eq_ignore_ascii_case(r)
+                        || catalog_filename.is_some_and(|cf| m.filename.eq_ignore_ascii_case(cf))
+                        || stem.to_ascii_lowercase().contains(&r_lower)
+                })
+                .map(|m| m.path.clone())
+        }
     } else if active_info.is_none() {
-        // Standby mode + generic model requested: pick the first available local GGUF.
-        locals.first().map(|m| m.path.clone())
+        scan_local_models(&shared.host_hw)
+            .first()
+            .map(|m| m.path.clone())
     } else {
         None
     };
 
     if let Some(path) = target_path {
-        // Release the previous model's VRAM & RAM first so `HardwareProfile::detect()` and CUDA
-        // see the true free memory budget instead of double-counting the outgoing model.
-        let _ = shared.unload_runtime();
-        let cfg = RuntimeConfig::for_profile(shared.current_profile());
-        let new_rt = CipanionRuntime::open(&path, cfg)?;
-        shared.install_runtime(new_rt)?;
+        let mut cfg = RuntimeConfig::for_profile(shared.current_profile());
+        if let Some(ref mf) = alias_mf
+            && let Some(nc) = mf.num_ctx
+        {
+            cfg.context_len = Some(nc.max(128));
+        }
+        let mut new_rt = CipanionRuntime::open(&path, cfg)?;
+        if let Some(ref mf) = alias_mf {
+            for adapter_path in &mf.adapters {
+                let _ = new_rt.attach_lora_adapter(adapter_path, 1.0);
+            }
+        }
+        if active_info.is_none() {
+            shared.install_runtime(new_rt)?;
+        } else if shared.pool.max_loaded_models() > 1 {
+            // True Multi-Model Co-Residency: keep primary model warm & insert new model into pool!
+            shared.pool.insert(new_rt, Some(PathBuf::from(&path)), false);
+            shared
+                .pool
+                .evict_lru_if_over(shared.pool.max_loaded_models().saturating_sub(1));
+        } else {
+            let _ = shared.unload_runtime();
+            shared.install_runtime(new_rt)?;
+        }
     }
 
-    Ok(())
+    Ok(alias_mf)
 }
 
 fn handle_openai_models(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
@@ -1297,13 +1497,18 @@ fn handle_completions(
         return Ok(());
     };
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let alias_mf = ensure_model_loaded_for_request(shared, req_model).ok().flatten();
 
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let gen_params = parse_generation_params(&json);
+    let mut gen_params = parse_generation_params(&json);
+    if let Some(ref mf) = alias_mf {
+        let mut dummy = Vec::new();
+        apply_modelfile_defaults(mf, &mut dummy, &mut gen_params);
+    }
 
     let req_id = format!("cmpl-cipanion-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
@@ -1311,7 +1516,7 @@ fn handle_completions(
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
-    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
         if is_stream {
             write_sse_headers(stream)?;
@@ -1325,6 +1530,7 @@ fn handle_completions(
                 );
                 stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
             })?;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
 
             let done_chunk = format!(
                 "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
@@ -1334,6 +1540,7 @@ fn handle_completions(
             let _ = stream.flush();
         } else {
             let stats = guard.generate(prompt, &gen_params, |_| true)?;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let resp_body = format!(
                 r#"{{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{"text":{},"index":0,"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
                 json_string(&req_id),
@@ -1513,13 +1720,17 @@ fn handle_chat_completions(
         inject_tools_into_messages(&mut messages, &tools);
     }
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let alias_mf = ensure_model_loaded_for_request(shared, req_model).ok().flatten();
 
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let gen_params = parse_generation_params(&json);
+    let mut gen_params = parse_generation_params(&json);
+    if let Some(ref mf) = alias_mf {
+        apply_modelfile_defaults(mf, &mut messages, &mut gen_params);
+    }
 
     let req_id = format!(
         "chatcmpl-cipanion-{}",
@@ -1531,7 +1742,7 @@ fn handle_chat_completions(
     let _busy = BusyGuard(&shared.generating);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
             return Err(RuntimeError::Http(format!(
                 "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
@@ -1626,6 +1837,7 @@ fn handle_chat_completions(
             let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
             let decode_tps = safe_f64(stats.decode_tok_per_sec());
             let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let done_chunk = format!(
                 "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
                 json_string(&finish_reason),
@@ -1643,6 +1855,7 @@ fn handle_chat_completions(
             let _ = stream.flush();
         } else {
             let stats = guard.generate_multimodal_chat(&messages, &gen_params, |_| true)?;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let (reasoning_text, visible_text) = split_reasoning_text(&stats.text);
             let (plain_text, calls) = extract_tool_calls(&visible_text, &tools, "call_cipanion");
             let reasoning_field = if reasoning_text.is_empty() {
@@ -1806,18 +2019,21 @@ fn handle_embeddings(
         return Ok(());
     }
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let _ = ensure_model_loaded_for_request(shared, req_model);
 
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
     type EmbeddingBatch = (String, Vec<(Vec<f32>, usize)>);
-    let ran = shared.with_runtime_mut(|guard| -> Result<EmbeddingBatch> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<EmbeddingBatch> {
         let model_id = guard.model_id().to_owned();
         let mut results = Vec::with_capacity(inputs.len());
         for text in &inputs {
             results.push(guard.embed(text)?);
         }
+        let total_toks: usize = results.iter().map(|(_, t)| *t).sum();
+        record_request_usage(&model_id, total_toks, 0);
         Ok((model_id, results))
     })?;
 
@@ -2033,20 +2249,24 @@ fn handle_anthropic_messages(
         inject_tools_into_messages(&mut messages, &tools);
     }
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let alias_mf = ensure_model_loaded_for_request(shared, req_model).ok().flatten();
 
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    let gen_params = parse_generation_params(&json);
+    let mut gen_params = parse_generation_params(&json);
+    if let Some(ref mf) = alias_mf {
+        apply_modelfile_defaults(mf, &mut messages, &mut gen_params);
+    }
     let msg_id = format!("msg_cipanion_{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
 
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
             return Err(RuntimeError::Http(format!(
                 "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
@@ -2209,6 +2429,7 @@ fn handle_anthropic_messages(
                 let _ = stream.flush();
             }
             let stop_reason = anthropic_stop_reason(stats.stop_reason, tool_parser.has_tool_calls());
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
 
             let msg_delta = format!(
                 "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
@@ -2243,6 +2464,7 @@ fn handle_anthropic_messages(
                 ));
             }
             let stop_reason = anthropic_stop_reason(stats.stop_reason, !calls.is_empty());
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let resp_body = format!(
                 r#"{{"id":{},"type":"message","role":"assistant","model":{},"content":[{}],"stop_reason":{},"stop_sequence":null,"usage":{{"input_tokens":{},"output_tokens":{}}}}}"#,
                 json_string(&msg_id),
@@ -2531,13 +2753,54 @@ fn handle_ollama_pull(
             json_string(&model_id)
         );
         let _ = stream.write_all(line1.as_bytes());
-        let line2 = format!(
-            "{{\"status\":\"downloading\",\"total\":{size_bytes},\"completed\":0}}\n{{\"status\":\"success\"}}\n"
-        );
-        let _ = stream.write_all(line2.as_bytes());
         let _ = stream.flush();
+
+        let mut last_done = u64::MAX;
+        loop {
+            let snap = shared.downloader.snapshot();
+            if snap.downloaded_bytes != last_done {
+                last_done = snap.downloaded_bytes;
+                let tot = snap.total_bytes.max(size_bytes);
+                let prog = format!(
+                    "{{\"status\":\"downloading\",\"digest\":{},\"total\":{tot},\"completed\":{}}}\n",
+                    json_string(&model_id),
+                    snap.downloaded_bytes
+                );
+                if stream.write_all(prog.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            if !snap.active {
+                if let Some(err) = snap.error {
+                    let err_line = format!("{{\"error\":{}}}\n", json_string(&err));
+                    let _ = stream.write_all(err_line.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"{\"status\":\"success\"}\n");
+                }
+                let _ = stream.flush();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     } else {
-        write_json_response(stream, 200, "OK", r#"{"status":"success"}"#)?;
+        loop {
+            let snap = shared.downloader.snapshot();
+            if !snap.active {
+                if let Some(err) = snap.error {
+                    write_json_response(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &format!(r#"{{"error":{}}}"#, json_string(&err)),
+                    )?;
+                } else {
+                    write_json_response(stream, 200, "OK", r#"{"status":"success"}"#)?;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     Ok(())
 }
@@ -2695,8 +2958,46 @@ fn handle_system_one(
             return Ok(());
         }
     };
-    match shared.tap_engine.evaluate(&req, shared.memory.as_ref()) {
+    let eval_res = match req.engine_mode {
+        crate::system_one::SystemOneEngineMode::TapFast => {
+            shared.tap_engine.evaluate(&req, shared.memory.as_ref())
+        }
+        crate::system_one::SystemOneEngineMode::Neural => {
+            let target = Some(req.model.as_str());
+            match shared.with_target_model_mut(target, |rt| {
+                shared
+                    .tap_engine
+                    .evaluate_with_neural(&req, rt, shared.memory.as_ref())
+            }) {
+                Ok(Some(res)) => res,
+                Ok(None) => {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"neural System-1 mode requires a loaded GGUF model; load a model first or omit `engine\":\"neural\"` for standby TAP fast mode","type":"no_model_loaded"}}"#,
+                    )?;
+                    return Ok(());
+                }
+                Err(e) => Err(e),
+            }
+        }
+        crate::system_one::SystemOneEngineMode::Hybrid => {
+            let target = Some(req.model.as_str());
+            match shared.with_target_model_mut(target, |rt| {
+                shared
+                    .tap_engine
+                    .evaluate_with_neural(&req, rt, shared.memory.as_ref())
+            }) {
+                Ok(Some(res)) => res,
+                Ok(None) => shared.tap_engine.evaluate(&req, shared.memory.as_ref()),
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match eval_res {
         Ok(resp) => {
+            record_request_usage(&resp.model, resp.usage.input_tokens, resp.usage.output_tokens);
             write_json_response(stream, 200, "OK", &resp.to_json_string())?;
         }
         Err(e) => {
@@ -2749,7 +3050,44 @@ fn handle_tap_dual_route(
         )?;
         return Ok(());
     }
-    let resp = shared.tap_engine.decide_dual_system_path(prompt)?;
+    let engine_mode = json
+        .get("engine")
+        .or_else(|| json.get("mode"))
+        .and_then(JsonValue::as_str)
+        .map(crate::system_one::SystemOneEngineMode::parse_lossy)
+        .unwrap_or(crate::system_one::SystemOneEngineMode::TapFast);
+    let model_override = json.get("model").and_then(JsonValue::as_str);
+    let req = shared
+        .tap_engine
+        .build_dual_system_request(prompt, engine_mode, model_override);
+    let resp = match engine_mode {
+        crate::system_one::SystemOneEngineMode::TapFast => shared.tap_engine.evaluate(&req, None)?,
+        crate::system_one::SystemOneEngineMode::Neural => {
+            match shared.with_target_model_mut(model_override, |rt| {
+                shared.tap_engine.evaluate_with_neural(&req, rt, None)
+            })? {
+                Some(res) => res?,
+                None => {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"neural routing mode requires a loaded GGUF model","type":"no_model_loaded"}}"#,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+        crate::system_one::SystemOneEngineMode::Hybrid => {
+            match shared.with_target_model_mut(model_override, |rt| {
+                shared.tap_engine.evaluate_with_neural(&req, rt, None)
+            })? {
+                Some(res) => res?,
+                None => shared.tap_engine.evaluate(&req, None)?,
+            }
+        }
+    };
+    record_request_usage(&resp.model, resp.usage.input_tokens, resp.usage.output_tokens);
     write_json_response(stream, 200, "OK", &resp.to_json_string())?;
     Ok(())
 }
@@ -2804,17 +3142,18 @@ fn handle_tap_load(
 
 fn handle_ollama_ps(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
     let mut entries = Vec::new();
-    let mut seen_ids = Vec::new();
-    if let Some((id, arch, total_sz, vram_sz)) = shared.with_runtime_mut(|rt| {
+    let mut seen_paths = Vec::new();
+    if let Some((id, path_str, arch, total_sz, vram_sz)) = shared.with_runtime_mut(|rt| {
         let plan = rt.execution_plan();
         (
             rt.model_id().to_owned(),
+            rt.model_path().to_string_lossy().to_ascii_lowercase(),
             rt.arch().architecture.clone(),
             plan.vram_used_bytes + plan.ram_used_bytes,
             plan.vram_used_bytes,
         )
     })? {
-        seen_ids.push(id.to_ascii_lowercase());
+        seen_paths.push(path_str);
         entries.push(format!(
             r#"{{"name":{},"model":{},"size":{total_sz},"digest":"cipanion-local","details":{{"format":"gguf","family":{},"families":[{}]}},"size_vram":{vram_sz}}}"#,
             json_string(&id),
@@ -2824,13 +3163,27 @@ fn handle_ollama_ps(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resul
         ));
     }
     for m in shared.pool.list_loaded() {
-        if seen_ids.iter().any(|s| s == &m.model_id.to_ascii_lowercase()) {
+        let p_low = m
+            .path
+            .as_deref()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !p_low.is_empty() && seen_paths.iter().any(|s| s == &p_low) {
             continue;
         }
-        seen_ids.push(m.model_id.to_ascii_lowercase());
+        if !p_low.is_empty() {
+            seen_paths.push(p_low);
+        }
+        let display_name = m
+            .path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&m.model_id);
         entries.push(format!(
             r#"{{"name":{},"model":{},"size":0,"digest":"cipanion-pool","details":{{"format":"gguf","family":"gguf","families":["gguf"]}},"size_vram":0}}"#,
-            json_string(&m.model_id),
+            json_string(display_name),
             json_string(&m.model_id),
         ));
     }
@@ -2981,20 +3334,24 @@ fn handle_ollama_chat(
         inject_tools_into_messages(&mut messages, &tools);
     }
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let alias_mf = ensure_model_loaded_for_request(shared, req_model).ok().flatten();
 
     // Per Ollama spec, `stream` defaults to `true`.
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
-    let gen_params = parse_ollama_generation_params(&json);
+    let mut gen_params = parse_ollama_generation_params(&json);
+    if let Some(ref mf) = alias_mf {
+        apply_modelfile_defaults(mf, &mut messages, &mut gen_params);
+    }
 
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
             return Err(RuntimeError::Http(format!(
                 "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
@@ -3077,6 +3434,7 @@ fn handle_ollama_chat(
             let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
             let eval_ns = stats.decode_duration.as_nanos() as u64;
             let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let done_line = format!(
                 "{{\"model\":{model_json},\"created_at\":{ts_json},\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":{},\"total_duration\":{total_ns},\"prompt_eval_count\":{},\"prompt_eval_duration\":{prompt_ns},\"eval_count\":{},\"eval_duration\":{eval_ns}}}\n",
                 json_string(done_reason),
@@ -3109,6 +3467,7 @@ fn handle_ollama_chat(
             let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
             let eval_ns = stats.decode_duration.as_nanos() as u64;
             let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let body = format!(
                 r#"{{"model":{},"created_at":{},"message":{msg_json},"done":true,"done_reason":{},"total_duration":{total_ns},"prompt_eval_count":{},"prompt_eval_duration":{prompt_ns},"eval_count":{},"eval_duration":{eval_ns}}}"#,
                 json_string(&model_id),
@@ -3195,25 +3554,31 @@ fn handle_ollama_generate(
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let alias_mf = ensure_model_loaded_for_request(shared, req_model).ok().flatten();
 
     let is_stream = json
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
-    let gen_params = parse_ollama_generation_params(&json);
+    let mut gen_params = parse_ollama_generation_params(&json);
+    let effective_system = system.or_else(|| alias_mf.as_ref().and_then(|mf| mf.system.as_deref()));
+    if let Some(ref mf) = alias_mf {
+        let mut dummy = Vec::new();
+        apply_modelfile_defaults(mf, &mut dummy, &mut gen_params);
+    }
 
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
-    let ran = shared.with_runtime_mut(|guard| -> Result<(String, String)> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
         let created_at = format_iso_utc_timestamp();
 
-        let use_chat_wrap = !raw_mode && (system.is_some() || !images.is_empty());
+        let use_chat_wrap = !raw_mode && (effective_system.is_some() || !images.is_empty());
         let mut wrapped_msgs = Vec::new();
         if use_chat_wrap {
-            if let Some(sys) = system {
+            if let Some(sys) = effective_system {
                 wrapped_msgs.push(MultimodalMessage {
                     role: ChatRole::System,
                     content: sys.to_owned(),
@@ -3253,6 +3618,7 @@ fn handle_ollama_generate(
             let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
             let eval_ns = stats.decode_duration.as_nanos() as u64;
             let prompt_ns = stats.prefill_duration.as_nanos() as u64;
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let done_line = format!(
                 "{{\"model\":{model_json},\"created_at\":{ts_json},\"response\":\"\",\"done\":true,\"done_reason\":{},\"total_duration\":{total_ns},\"prompt_eval_count\":{},\"prompt_eval_duration\":{prompt_ns},\"eval_count\":{},\"eval_duration\":{eval_ns}}}\n",
                 json_string(stats.stop_reason.as_openai_reason()),
@@ -3267,6 +3633,7 @@ fn handle_ollama_generate(
             } else {
                 guard.generate(prompt, &gen_params, |_| true)?
             };
+            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
             let total_ns = (stats.prefill_duration + stats.decode_duration).as_nanos() as u64;
             let eval_ns = stats.decode_duration.as_nanos() as u64;
             let prompt_ns = stats.prefill_duration.as_nanos() as u64;
@@ -3365,18 +3732,21 @@ fn handle_ollama_embed(
         return Ok(());
     }
 
-    let _ = ensure_model_loaded_for_request(shared, json.get("model").and_then(JsonValue::as_str));
+    let req_model = json.get("model").and_then(JsonValue::as_str);
+    let _ = ensure_model_loaded_for_request(shared, req_model);
 
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
     type EmbedOut = (String, Vec<(Vec<f32>, usize)>);
-    let ran = shared.with_runtime_mut(|guard| -> Result<EmbedOut> {
+    let ran = shared.with_target_model_mut(req_model, |guard| -> Result<EmbedOut> {
         let model_id = guard.model_id().to_owned();
         let mut results = Vec::with_capacity(inputs.len());
         for text in &inputs {
             results.push(guard.embed(text)?);
         }
+        let total_toks: usize = results.iter().map(|(_, t)| *t).sum();
+        record_request_usage(&model_id, total_toks, 0);
         Ok((model_id, results))
     })?;
 
@@ -3525,10 +3895,14 @@ fn handle_model_load(
         return Ok(());
     }
 
-    // Drop any previously loaded model BEFORE opening the new one so all CUDA VRAM weight caches,
-    // primary context allocations, KV-cache, and RAM ring slots are 100% freed before
-    // `HardwareProfile::detect()` plans the 3-tier layout for the new model!
-    if matches!(shared.slot, RuntimeSlot::Optional(_)) {
+    // Only evict the previous primary model eagerly when single-model mode is requested
+    // (`max_loaded_models <= 1` or `"keep_existing": false`); otherwise `install_runtime`
+    // moves the outgoing model into `MultiModelPool` for true multi-model co-residency.
+    let keep_existing = json
+        .get("keep_existing")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(shared.pool.max_loaded_models() > 1);
+    if matches!(shared.slot, RuntimeSlot::Optional(_)) && !keep_existing {
         let _ = shared.unload_runtime();
     }
 
@@ -6622,6 +6996,7 @@ fn write_text_response(
     content_type: &str,
     body: &str,
 ) -> io::Result<()> {
+    record_http_status(status_code);
     let header = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -6642,6 +7017,7 @@ fn write_html_response(
     reason: &str,
     body: &str,
 ) -> io::Result<()> {
+    record_http_status(status_code);
     let header = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
@@ -6661,6 +7037,7 @@ fn write_json_response(
     reason: &str,
     body: &str,
 ) -> io::Result<()> {
+    record_http_status(status_code);
     let resp = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: application/json\r\n\
@@ -6675,6 +7052,7 @@ fn write_json_response(
 }
 
 fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
+    record_http_status(200);
     let headers = "HTTP/1.1 200 OK\r\n\
         Content-Type: text/event-stream\r\n\
         Cache-Control: no-cache\r\n\
@@ -6685,6 +7063,7 @@ fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 fn write_ndjson_headers(stream: &mut TcpStream) -> io::Result<()> {
+    record_http_status(200);
     let headers = "HTTP/1.1 200 OK\r\n\
         Content-Type: application/x-ndjson\r\n\
         Cache-Control: no-cache\r\n\

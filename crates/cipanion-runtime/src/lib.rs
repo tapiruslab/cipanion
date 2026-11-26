@@ -73,9 +73,9 @@ pub use session::{
 };
 pub use system_one::{
     BitNetLinear, GroundingEvidence, MAX_CHOICE_OPTIONS, MAX_SYSTEM_ONE_QUESTIONS,
-    QuestionCriteria, QuestionType, SystemOneAnswer, SystemOneQuestion, SystemOneRequest,
-    SystemOneResponse, SystemOneUsage, TAP_MODEL_MAGIC, TapEngineTelemetry, TapSystemOneConfig,
-    TapSystemOneEngine, TapTokenizer, TapWeights, TernaryVal,
+    QuestionCriteria, QuestionType, SystemOneAnswer, SystemOneEngineMode, SystemOneQuestion,
+    SystemOneRequest, SystemOneResponse, SystemOneUsage, TAP_MODEL_MAGIC, TapEngineTelemetry,
+    TapSystemOneConfig, TapSystemOneEngine, TapTokenizer, TapWeights, TernaryVal,
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
@@ -2989,6 +2989,7 @@ mod tests {
             let mut ctx_b = ForwardLayerContext {
                 recurrent: None,
                 ple_input: Some(&ple_batch),
+                lora: None,
             };
             forward_layer_batch_ex(
                 &engine,
@@ -3009,6 +3010,7 @@ mod tests {
                 let mut ctx_s = ForwardLayerContext {
                     recurrent: None,
                     ple_input: Some(&ple_batch[t * ple_dim..(t + 1) * ple_dim]),
+                    lora: None,
                 };
                 forward_layer_ex(
                     &engine,
@@ -3140,6 +3142,746 @@ mod tests {
         );
         drop(pref_q);
         let _ = fs::remove_file(&path_q35);
+    }
+
+    #[test]
+    fn runtime_lora_shifts_forward_logits_and_matches_batch_prefill() {
+        let model_path = temp_gguf_path("zp_lora_base");
+        let lora_path = temp_gguf_path("zp_lora_adapter");
+        write_synthetic_model(&model_path, false, false);
+
+        // Build a real GGUF LoRA adapter targeting attention Q, FFN down, and LM head (`output.weight`).
+        let hidden = 128usize;
+        let vocab = 14usize;
+        let rank = 4usize;
+        let lora_tensors = vec![
+            (
+                "blk.0.attn_q.weight.lora_a".to_owned(),
+                vec![hidden as u64, rank as u64],
+                GgmlType::F32,
+                f32_matrix(rank, hidden, 0.31),
+            ),
+            (
+                "blk.0.attn_q.weight.lora_b".to_owned(),
+                vec![rank as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, rank, 0.73),
+            ),
+            (
+                "blk.1.ffn_down.weight.lora_a".to_owned(),
+                vec![hidden as u64, rank as u64],
+                GgmlType::F32,
+                f32_matrix(rank, hidden, 0.41),
+            ),
+            (
+                "blk.1.ffn_down.weight.lora_b".to_owned(),
+                vec![rank as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, rank, 0.89),
+            ),
+            (
+                "output.weight.lora_a".to_owned(),
+                vec![hidden as u64, rank as u64],
+                GgmlType::F32,
+                f32_matrix(rank, hidden, 0.53),
+            ),
+            (
+                "output.weight.lora_b".to_owned(),
+                vec![rank as u64, vocab as u64],
+                GgmlType::F32,
+                f32_matrix(vocab, rank, 0.97),
+            ),
+        ];
+        build_custom_gguf(
+            &lora_path,
+            "llama",
+            1,
+            |buf| {
+                write_kv_f32(buf, "adapter.lora.alpha", 8.0);
+            },
+            &lora_tensors,
+        );
+
+        let mut rt = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(32),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let prompt = [1u32, 3, 4];
+
+        // 1. Baseline forward without any LoRA adapter.
+        rt.clear_kv_cache();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            rt.forward_token(tok, pos, pos + 1 == prompt.len()).unwrap();
+        }
+        let base_logits = rt.last_logits().to_vec();
+
+        // 2. Attach LoRA with scale = 0.0 -> must be bit-identical to baseline.
+        rt.attach_lora_adapter(&lora_path, 0.0).unwrap();
+        rt.clear_kv_cache();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            rt.forward_token(tok, pos, pos + 1 == prompt.len()).unwrap();
+        }
+        let zero_logits = rt.last_logits().to_vec();
+        let zero_diff = base_logits
+            .iter()
+            .zip(zero_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            zero_diff < 1e-6,
+            "LoRA scale=0.0 must match baseline logits, got max_diff={zero_diff}"
+        );
+
+        // 3. Attach LoRA with scale = 1.5 -> MUST measurably transform live logits!
+        rt.clear_lora_adapters();
+        let adapted_count = rt.attach_lora_adapter(&lora_path, 1.5).unwrap();
+        assert_eq!(adapted_count, 3);
+
+        rt.clear_kv_cache();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            rt.forward_token(tok, pos, pos + 1 == prompt.len()).unwrap();
+        }
+        let lora_seq_logits = rt.last_logits().to_vec();
+        let shift_vs_base = base_logits
+            .iter()
+            .zip(lora_seq_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            shift_vs_base > 0.05,
+            "LoRA scale=1.5 failed to alter forward pass logits (shift={shift_vs_base})"
+        );
+
+        // 4. Batched prefill with LoRA active must match sequential token-by-token forward pass!
+        rt.clear_kv_cache();
+        rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        let lora_batch_logits = rt.last_logits().to_vec();
+        let parity_diff = lora_seq_logits
+            .iter()
+            .zip(lora_batch_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            parity_diff < 1e-4,
+            "LoRA batched prefill vs sequential decode parity mismatch: max_diff={parity_diff}"
+        );
+
+        drop(rt);
+        let _ = fs::remove_file(&model_path);
+        let _ = fs::remove_file(&lora_path);
+    }
+
+    #[test]
+    fn governance_enforces_daily_token_budget_and_records_real_audit_telemetry() {
+        let model_path = temp_gguf_path("zp_gov_model");
+        write_synthetic_model(&model_path, false, false);
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "cipanion_zp_gov_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&base_dir).unwrap();
+        let rbac_path = base_dir.join("rbac.json");
+        let audit_path = base_dir.join("audit.jsonl");
+
+        fs::write(
+            &rbac_path,
+            r#"{
+              "keys": [
+                {
+                  "id": "tight-budget-user",
+                  "key": "sk-tight-budget",
+                  "role": "inference",
+                  "daily_token_budget": 3
+                },
+                {
+                  "id": "audit-admin",
+                  "key": "sk-audit-admin",
+                  "role": "admin"
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(32),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let srv_cfg = ServerConfig {
+            rbac_file: Some(rbac_path.clone()),
+            audit_log: Some(audit_path.clone()),
+            ..ServerConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(Some(runtime))),
+                RuntimeProfile::Balanced,
+                srv_cfg,
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        // 1. First request under tight-budget-user succeeds (consumes prompt + completion > 3 tokens).
+        let req_body = r#"{"model":"default","prompt":"hello world","max_tokens":4,"temperature":0.0}"#;
+        let resp1 = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-tight-budget\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_body.len(),
+                req_body
+            ),
+        );
+        assert!(resp1.starts_with("HTTP/1.1 200"), "expected 200 on req 1, got: {resp1}");
+
+        // 2. Second request with the SAME key MUST be rejected with HTTP 429 (daily token budget enforced!).
+        let resp2 = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-tight-budget\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_body.len(),
+                req_body
+            ),
+        );
+        assert!(
+            resp2.starts_with("HTTP/1.1 429"),
+            "expected HTTP 429 QuotaExceeded on req 2 after exceeding daily_token_budget, got: {resp2}"
+        );
+
+        // 3. Malformed request under admin key returns HTTP 400 — verify audit logs real status=400!
+        let bad_body = "{not-valid-json";
+        let resp3 = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-audit-admin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_body.len(),
+                bad_body
+            ),
+        );
+        assert!(resp3.starts_with("HTTP/1.1 400"), "expected 400 on malformed JSON, got: {resp3}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+
+        // 4. Cryptographically verify the SHA-256 hash-chained audit log and assert real token/status fields!
+        let verify = verify_audit_log_chain(&audit_path).unwrap();
+        assert!(
+            verify.valid,
+            "audit hash chain invalid at line {:?}",
+            verify.first_corrupt_line
+        );
+        assert!(
+            verify.entries_checked >= 3,
+            "expected >= 3 audit entries, got {}",
+            verify.entries_checked
+        );
+
+        let lines: Vec<JsonValue> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+
+        let ok_entry = lines
+            .iter()
+            .find(|e| {
+                e.get("key_id").and_then(JsonValue::as_str) == Some("tight-budget-user")
+                    && e.get("status").and_then(JsonValue::as_u64) == Some(200)
+            })
+            .expect("expected 200 audit entry for tight-budget-user");
+        let p_tok = ok_entry
+            .get("prompt_tokens")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let c_tok = ok_entry
+            .get("completion_tokens")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        assert!(
+            p_tok > 0 && c_tok > 0,
+            "audit entry must record real non-zero prompt_tokens ({p_tok}) and completion_tokens ({c_tok})"
+        );
+        assert!(
+            !ok_entry
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            "audit entry must record resolved model name"
+        );
+
+        assert!(
+            lines.iter().any(|e| {
+                e.get("key_id").and_then(JsonValue::as_str) == Some("audit-admin")
+                    && e.get("status").and_then(JsonValue::as_u64) == Some(400)
+            }),
+            "audit log must record real HTTP 400 status instead of hardcoded 200"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn multi_model_pool_coresidency_and_http_modelfile_alias() {
+        let alpha_path = temp_gguf_path("zp_pool_alpha");
+        let beta_path = temp_gguf_path("zp_pool_beta");
+        write_synthetic_model(&alpha_path, false, false);
+        write_synthetic_model(&beta_path, false, true);
+
+        let alpha_stem = alpha_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_owned();
+        let beta_stem = beta_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_owned();
+        let alias_name = format!("zp-alias-{}", std::process::id());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let srv_cfg = ServerConfig {
+            max_loaded_models: 2,
+            ..ServerConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                srv_cfg,
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        // 1. Load model Alpha, then load model Beta -> BOTH stay resident in RAM (`loaded_models == 2`).
+        let load_a = format!(
+            r#"{{"path":{},"profile":"balanced","keep_existing":true}}"#,
+            json_string(&alpha_path.to_string_lossy())
+        );
+        let resp_a = http_exchange(
+            addr,
+            &format!(
+                "POST /api/models/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                load_a.len(),
+                load_a
+            ),
+        );
+        assert!(resp_a.starts_with("HTTP/1.1 200"), "load alpha failed: {resp_a}");
+
+        let load_b = format!(
+            r#"{{"path":{},"profile":"balanced","keep_existing":true}}"#,
+            json_string(&beta_path.to_string_lossy())
+        );
+        let resp_b = http_exchange(
+            addr,
+            &format!(
+                "POST /api/models/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                load_b.len(),
+                load_b
+            ),
+        );
+        assert!(resp_b.starts_with("HTTP/1.1 200"), "load beta failed: {resp_b}");
+
+        let gov_resp = http_exchange(
+            addr,
+            "GET /v1/admin/governance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            gov_resp.contains(r#""loaded_models":2"#),
+            "expected 2 co-resident loaded models in pool, got: {gov_resp}"
+        );
+
+        let ps_resp = http_exchange(
+            addr,
+            "GET /api/ps HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let ps_json = parse_json(ps_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let ps_models = ps_json
+            .get("models")
+            .and_then(JsonValue::as_array)
+            .expect("GET /api/ps must return a models array");
+        assert_eq!(
+            ps_models.len(),
+            2,
+            "GET /api/ps must list both co-resident models, got: {ps_resp}"
+        );
+        assert!(
+            ps_resp.contains(&alpha_stem),
+            "GET /api/ps must include pooled model Alpha ({alpha_stem}), got: {ps_resp}"
+        );
+        let _ = &beta_stem;
+
+        // 2. Serve inference directly against secondary pooled model Alpha without unloading Beta.
+        let comp_a = format!(
+            r#"{{"model":{},"prompt":"hello","max_tokens":3,"temperature":0.0}}"#,
+            json_string(&alpha_stem)
+        );
+        let resp_comp_a = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                comp_a.len(),
+                comp_a
+            ),
+        );
+        assert!(
+            resp_comp_a.starts_with("HTTP/1.1 200"),
+            "pooled model Alpha completion failed: {resp_comp_a}"
+        );
+
+        let gov_after = http_exchange(
+            addr,
+            "GET /v1/admin/governance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            gov_after.contains(r#""loaded_models":2"#),
+            "serving pooled model Alpha must NOT evict Beta: {gov_after}"
+        );
+
+        // 3. Create an Ollama-compatible Modelfile alias via POST /api/create and invoke it over HTTP!
+        let mf_text = format!(
+            "FROM {}\nSYSTEM Respond concisely.\nPARAMETER temperature 0.0\nPARAMETER num_predict 2\n",
+            alpha_path.to_string_lossy()
+        );
+        let create_body = format!(
+            r#"{{"name":{},"modelfile":{},"stream":false}}"#,
+            json_string(&alias_name),
+            json_string(&mf_text)
+        );
+        let create_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/create HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_body.len(),
+                create_body
+            ),
+        );
+        assert!(
+            create_resp.starts_with("HTTP/1.1 200"),
+            "POST /api/create failed: {create_resp}"
+        );
+
+        let alias_chat_body = format!(
+            r#"{{"model":{},"messages":[{{"role":"user","content":"hello"}}],"stream":false}}"#,
+            json_string(&alias_name)
+        );
+        let alias_chat_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                alias_chat_body.len(),
+                alias_chat_body
+            ),
+        );
+        assert!(
+            alias_chat_resp.starts_with("HTTP/1.1 200"),
+            "POST /api/chat with Modelfile alias failed: {alias_chat_resp}"
+        );
+        let alias_json = parse_json(alias_chat_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let eval_count = alias_json
+            .get("eval_count")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(99);
+        assert!(
+            eval_count <= 2,
+            "Modelfile PARAMETER num_predict 2 must cap generated tokens, got eval_count={eval_count}"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+        let _ = delete_model_alias(&alias_name);
+        let _ = fs::remove_file(&alpha_path);
+        let _ = fs::remove_file(&beta_path);
+    }
+
+    #[test]
+    fn multi_slot_continuous_batching_matches_single_slot_and_reuses_radix_prefix() {
+        let model_path = temp_gguf_path("zp_batch_slots");
+        write_synthetic_model(&model_path, false, false);
+
+        let greedy = GenerationParams {
+            max_tokens: 6,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+
+        // Two distinct prompts sharing an 18-token common prefix (> KV_PAGE_TOKENS = 16).
+        let p1 = [
+            1u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 9,
+        ];
+        let p2 = [
+            1u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 3, 4, 5, 6, 7, 8, 10,
+        ];
+
+        // Single-slot reference runs on a fresh runtime.
+        let mut rt_ref = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        rt_ref.clear_kv_cache();
+        let ref1 = rt_ref.generate_from_tokens(&p1, &greedy, |_| true).unwrap();
+        rt_ref.clear_kv_cache();
+        let ref2 = rt_ref.generate_from_tokens(&p2, &greedy, |_| true).unwrap();
+        drop(rt_ref);
+
+        // Concurrent lock-step multi-slot run on a fresh runtime (empty radix tree at start).
+        let mut rt_batch = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        let reqs: Vec<(&[u32], GenerationParams)> = vec![(&p1, greedy.clone()), (&p2, greedy)];
+        let results = rt_batch.generate_batch_concurrent(&reqs).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].text, ref1.text,
+            "slot 0 output diverged from single-slot reference"
+        );
+        assert_eq!(
+            results[1].text, ref2.text,
+            "slot 1 output diverged from single-slot reference"
+        );
+        assert_eq!(results[0].generated_tokens, ref1.generated_tokens);
+        assert_eq!(results[1].generated_tokens, ref2.generated_tokens);
+        assert!(
+            results[1].prefix_cache_tokens >= 16,
+            "slot 1 must reuse >= 16 shared prefix tokens (1 Radix KV page) populated by slot 0, got {}",
+            results[1].prefix_cache_tokens
+        );
+
+        drop(rt_batch);
+        let _ = fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn neural_systemone_logits_embedding_hybrid_and_standby_guard() {
+        let model_path = temp_gguf_path("zp_sys1_neural_llm");
+        write_synthetic_model(&model_path, false, false);
+
+        // 1. Standby server: `engine: "neural"` MUST return honest HTTP 400, while `hybrid` falls back cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                ServerConfig::default(),
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(25));
+
+        let neural_body = r#"{
+            "engine": "neural",
+            "state": "Customer reports database outage on production server.",
+            "questions": {
+                "urgent": { "type": "noul", "instructions": "Is this urgent?" },
+                "dept": {
+                    "type": "choice",
+                    "instructions": "Select department.",
+                    "criteria": {
+                        "infra": "Server or database outage",
+                        "billing": "Invoice or payment"
+                    }
+                },
+                "severity": {
+                    "type": "score",
+                    "instructions": "Rate severity.",
+                    "criteria": ["Low", "Medium", "Critical"]
+                }
+            }
+        }"#;
+        let standby_neural = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                neural_body.len(),
+                neural_body
+            ),
+        );
+        assert!(
+            standby_neural.starts_with("HTTP/1.1 400"),
+            "standby neural System-1 must honestly reject with 400 when no model is loaded, got: {standby_neural}"
+        );
+
+        let hybrid_body = neural_body.replace(r#""engine": "neural""#, r#""engine": "hybrid""#);
+        let standby_hybrid = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                hybrid_body.len(),
+                hybrid_body
+            ),
+        );
+        assert!(
+            standby_hybrid.starts_with("HTTP/1.1 200")
+                && standby_hybrid.contains("cipanion-tap-bitnet-1.58"),
+            "standby hybrid System-1 must fall back cleanly to BitNet TAP, got: {standby_hybrid}"
+        );
+
+        // 2. Load the GGUF LLM into the live server and verify real single-pass neural logit scoring!
+        let load_body = format!(
+            r#"{{"path":{},"profile":"balanced"}}"#,
+            json_string(&model_path.to_string_lossy())
+        );
+        let load_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/models/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                load_body.len(),
+                load_body
+            ),
+        );
+        assert!(load_resp.starts_with("HTTP/1.1 200"), "load failed: {load_resp}");
+
+        let live_neural = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                neural_body.len(),
+                neural_body
+            ),
+        );
+        assert!(
+            live_neural.starts_with("HTTP/1.1 200"),
+            "live neural System-1 failed: {live_neural}"
+        );
+        let neural_json = parse_json(live_neural.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            neural_json.get("engine").and_then(JsonValue::as_str),
+            Some("cipanion-neural-logits")
+        );
+        let in_toks = neural_json
+            .get("usage")
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        assert!(in_toks > 0, "neural logit scoring must consume real prompt tokens");
+        let dept_probs = neural_json
+            .get("answers")
+            .and_then(|a| a.get("dept"))
+            .and_then(|d| d.get("probabilities"))
+            .and_then(JsonValue::as_object)
+            .expect("dept choice probabilities missing");
+        let prob_sum: f64 = dept_probs
+            .values()
+            .filter_map(JsonValue::as_f64)
+            .sum();
+        assert!(
+            (prob_sum - 1.0).abs() < 0.01,
+            "choice probabilities must sum to 1.0, got {prob_sum}"
+        );
+
+        // 3. Hybrid mode with loaded GGUF LLM blends neural + TAP signals.
+        let live_hybrid = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/systemone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                hybrid_body.len(),
+                hybrid_body
+            ),
+        );
+        assert!(
+            live_hybrid.starts_with("HTTP/1.1 200")
+                && live_hybrid.contains(r#""engine":"cipanion-hybrid-tap-neural""#),
+            "expected hybrid neural+TAP engine label, got: {live_hybrid}"
+        );
+
+        // 4. Neural Dual-System Router (`POST /v1/tap/route` with `"engine":"neural"`).
+        let route_body = r#"{"prompt":"Classify this urgent outage","engine":"neural"}"#;
+        let route_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/tap/route HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                route_body.len(),
+                route_body
+            ),
+        );
+        assert!(
+            route_resp.starts_with("HTTP/1.1 200")
+                && route_resp.contains(r#""engine":"cipanion-neural-logits""#),
+            "expected neural route response, got: {route_resp}"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+
+        // 5. Embedding-only GGUF model exercises the `cipanion-neural-embedding` cosine path!
+        let emb_path = temp_gguf_path("embeddinggemma_zp_sys1");
+        write_synthetic_model(&emb_path, false, false);
+        let mut emb_rt = CipanionRuntime::open(
+            &emb_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            emb_rt.is_embedding_only(),
+            "filename containing embeddinggemma must be detected as embedding-only"
+        );
+        let tap = TapSystemOneEngine::default();
+        let req = tap.parse_request_json(neural_body).unwrap();
+        let emb_resp = tap.evaluate_with_neural(&req, &mut emb_rt, None).unwrap();
+        assert_eq!(emb_resp.engine, "cipanion-neural-embedding");
+        assert!(emb_resp.usage.input_tokens > 0);
+        assert!(emb_resp.answers.contains_key("dept"));
+        assert!(emb_resp.answers.contains_key("urgent"));
+        assert!(emb_resp.answers.contains_key("severity"));
+
+        drop(emb_rt);
+        let _ = fs::remove_file(&model_path);
+        let _ = fs::remove_file(&emb_path);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {
