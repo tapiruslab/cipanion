@@ -12,17 +12,18 @@
 //!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
 //! - Optional Bearer / `x-api-key` authentication (`CIPANION_API_KEY` or `--api-key`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cipanion_compute::SimdIsa;
 use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
+use crate::ChatMessage;
 use crate::error::{Result, RuntimeError};
 use crate::governance::{
     AuditEvent, AuditLogger, AuthPrincipal, RbacAuthorizer, required_role_for_route,
@@ -254,6 +255,7 @@ pub fn serve_on_listener(
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Fixed(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
+        batcher: HttpMicroBatcher::new(),
         tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
@@ -357,6 +359,7 @@ pub fn serve_on_listener_optional_with_backends(
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Optional(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
+        batcher: HttpMicroBatcher::new(),
         tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
@@ -423,9 +426,98 @@ enum RuntimeSlot {
     Optional(Arc<Mutex<Option<CipanionRuntime>>>),
 }
 
+type BatchReply = Arc<(
+    Mutex<Option<std::result::Result<(String, crate::session::GenerationStats), String>>>,
+    Condvar,
+)>;
+
+struct BatchJob {
+    prompt_text: Option<String>,
+    chat_messages: Option<Vec<ChatMessage>>,
+    params: GenerationParams,
+    reply: BatchReply,
+}
+
+struct BatcherState {
+    busy_models: HashSet<String>,
+    queues: HashMap<String, VecDeque<BatchJob>>,
+}
+
+/// Zero-overhead HTTP continuous micro-batcher that runs single requests immediately with 0 ms
+/// wait and automatically drains concurrent arrivals for the same model into a lock-step
+/// [`CipanionRuntime::generate_batch_concurrent`] pass sharing KV layers and Radix prefixes.
+struct HttpMicroBatcher {
+    state: Mutex<BatcherState>,
+    total_batched_runs: AtomicU64,
+    total_batched_requests: AtomicU64,
+}
+
+impl HttpMicroBatcher {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BatcherState {
+                busy_models: HashSet::new(),
+                queues: HashMap::new(),
+            }),
+            total_batched_runs: AtomicU64::new(0),
+            total_batched_requests: AtomicU64::new(0),
+        }
+    }
+
+    fn telemetry(&self) -> (u64, u64) {
+        (
+            self.total_batched_runs.load(Ordering::Relaxed),
+            self.total_batched_requests.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct BatchLeaderGuard<'a> {
+    batcher: &'a HttpMicroBatcher,
+    key: String,
+    disarmed: AtomicBool,
+}
+
+impl BatchLeaderGuard<'_> {
+    fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for BatchLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut st = self
+            .batcher
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.busy_models.remove(&self.key);
+        if let Some(mut leftover) = st.queues.remove(&self.key) {
+            while let Some(job) = leftover.pop_front() {
+                let (mtx, cv) = &*job.reply;
+                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                if r.is_none() {
+                    *r = Some(Err("micro-batch leader aborted unexpectedly".to_owned()));
+                    cv.notify_one();
+                }
+            }
+        }
+    }
+}
+
+type BatchedCompletionResult = (
+    String,
+    crate::session::GenerationStats,
+    Option<(String, String)>,
+);
+
 struct ServerShared {
     slot: RuntimeSlot,
     pool: MultiModelPool,
+    batcher: HttpMicroBatcher,
     tap_engine: TapSystemOneEngine,
     rbac: RbacAuthorizer,
     audit: Option<AuditLogger>,
@@ -630,6 +722,182 @@ impl ServerShared {
         primary_loaded + self.pool.telemetry().loaded_models
     }
 
+    /// Executes a non-streaming completion or text-only chat request, automatically coalescing
+    /// concurrent HTTP arrivals for the same model into lock-step
+    /// [`CipanionRuntime::generate_batch_concurrent`] batches when `num_parallel > 1`.
+    fn run_text_completion_batched(
+        &self,
+        req_model: Option<&str>,
+        prompt_text: Option<String>,
+        chat_messages: Option<Vec<ChatMessage>>,
+        params: GenerationParams,
+    ) -> Result<Option<BatchedCompletionResult>> {
+        let max_batch = self.pool.num_parallel();
+        let model_key = req_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_ascii_lowercase();
+
+        if max_batch > 1 {
+            let maybe_wait: Option<BatchReply> = {
+                let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy_models.contains(&model_key) {
+                    let reply: BatchReply = Arc::new((Mutex::new(None), Condvar::new()));
+                    st.queues
+                        .entry(model_key.clone())
+                        .or_default()
+                        .push_back(BatchJob {
+                            prompt_text: prompt_text.clone(),
+                            chat_messages: chat_messages.clone(),
+                            params: params.clone(),
+                            reply: Arc::clone(&reply),
+                        });
+                    Some(reply)
+                } else {
+                    st.busy_models.insert(model_key.clone());
+                    None
+                }
+            };
+
+            if let Some(reply) = maybe_wait {
+                let (mtx, cv) = &*reply;
+                let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                return match guard.take().unwrap() {
+                    Ok((mid, stats)) => Ok(Some((mid, stats, None))),
+                    Err(msg) => Err(RuntimeError::Http(msg)),
+                };
+            }
+        }
+
+        let leader_guard = (max_batch > 1).then(|| BatchLeaderGuard {
+            batcher: &self.batcher,
+            key: model_key.clone(),
+            disarmed: AtomicBool::new(false),
+        });
+
+        let outcome = self.with_target_model_mut(req_model, |rt| -> Result<(String, crate::session::GenerationStats, String, String)> {
+            if chat_messages.is_some() && rt.is_embedding_only() {
+                return Err(RuntimeError::Http(format!(
+                    "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
+                    rt.model_id()
+                )));
+            }
+            let model_id = rt.model_id().to_owned();
+            // 1. Run leader's own request immediately (0 ms wait).
+            let leader_stats = if let Some(ref msgs) = chat_messages {
+                rt.generate_chat(msgs, &params, |_| true)?
+            } else {
+                rt.generate(prompt_text.as_deref().unwrap_or(""), &params, |_| true)?
+            };
+
+            // 2. Drain any concurrent HTTP requests that arrived while the leader ran and execute
+            //    them together in lock-step via `generate_batch_concurrent`!
+            if max_batch > 1 {
+                loop {
+                    let drained: Vec<BatchJob> = {
+                        let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut batch = Vec::new();
+                        if let Some(q) = st.queues.get_mut(&model_key) {
+                            while batch.len() < max_batch {
+                                if let Some(j) = q.pop_front() {
+                                    batch.push(j);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if q.is_empty() {
+                                st.queues.remove(&model_key);
+                            }
+                        }
+                        if batch.is_empty() {
+                            // Atomically release leadership while holding `batcher.state` so no
+                            // arriving thread can enqueue behind an exiting leader.
+                            st.busy_models.remove(&model_key);
+                            if let Some(ref g) = leader_guard {
+                                g.disarm();
+                            }
+                        }
+                        batch
+                    };
+                    if drained.is_empty() {
+                        break;
+                    }
+
+                    let mut encoded_prompts: Vec<Vec<u32>> = Vec::with_capacity(drained.len());
+                    for job in &drained {
+                        let full_text = if let Some(ref msgs) = job.chat_messages {
+                            rt.tokenizer()
+                                .format_chat_prompt(&rt.arch().architecture, msgs)
+                        } else {
+                            job.prompt_text.clone().unwrap_or_default()
+                        };
+                        let mut toks = rt.tokenizer().encode(&full_text, None);
+                        if toks.is_empty() {
+                            toks.push(rt.tokenizer().bos_token_id().unwrap_or(1));
+                        }
+                        encoded_prompts.push(toks);
+                    }
+
+                    let batch_res = if drained.len() >= 2 {
+                        let req_slices: Vec<(&[u32], GenerationParams)> = encoded_prompts
+                            .iter()
+                            .zip(drained.iter())
+                            .map(|(t, j)| (t.as_slice(), j.params.clone()))
+                            .collect();
+                        let res = rt.generate_batch_concurrent(&req_slices);
+                        if res.is_ok() {
+                            self.batcher.total_batched_runs.fetch_add(1, Ordering::Relaxed);
+                            self.batcher
+                                .total_batched_requests
+                                .fetch_add(drained.len() as u64, Ordering::Relaxed);
+                        }
+                        res
+                    } else {
+                        rt.generate_from_tokens(&encoded_prompts[0], &drained[0].params, |_| true)
+                            .map(|s| vec![s])
+                    };
+
+                    match batch_res {
+                        Ok(stats_vec) => {
+                            for (job, st_item) in drained.into_iter().zip(stats_vec) {
+                                let (mtx, cv) = &*job.reply;
+                                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                *r = Some(Ok((model_id.clone(), st_item)));
+                                cv.notify_one();
+                            }
+                        }
+                        Err(e) => {
+                            let err_s = e.to_string();
+                            for job in drained {
+                                let (mtx, cv) = &*job.reply;
+                                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                *r = Some(Err(err_s.clone()));
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok((
+                model_id,
+                leader_stats,
+                format_status_inner(rt),
+                format_prometheus_metrics(rt, false),
+            ))
+        })?;
+
+        match outcome {
+            Some(Ok((mid, stats, st, met))) => Ok(Some((mid, stats, Some((st, met))))),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
     fn install_runtime(&self, new_rt: CipanionRuntime) -> Result<()> {
         let profile = new_rt.profile();
         let fresh_status = format_status_inner(&new_rt);
@@ -810,8 +1078,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("GET", "/v1/admin/governance") => {
             let pool_t = shared.pool.telemetry();
             let total_loaded = shared.total_loaded_models();
+            let (batch_runs, batch_reqs) = shared.batcher.telemetry();
             let body = format!(
-                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{}}},"audit_enabled":{}}}"#,
+                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{},"batcher_runs":{batch_runs},"batcher_requests":{batch_reqs}}},"audit_enabled":{}}}"#,
                 shared.rbac.format_status_json(),
                 pool_t.max_loaded_models,
                 total_loaded,
@@ -939,6 +1208,46 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("POST", "/api/models/load") => {
             handle_model_load(stream, shared, &req.body)?;
+        }
+        ("GET", "/api/models/lora") => {
+            let body = shared
+                .with_runtime_mut(|rt| {
+                    let items: Vec<String> = rt
+                        .lora_adapters()
+                        .adapters()
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                r#"{{"name":{},"path":{},"scale":{:.4},"alpha":{:.4},"adapted_tensors":{}}}"#,
+                                json_string(&a.name),
+                                json_string(&a.path.to_string_lossy()),
+                                a.scale,
+                                a.alpha,
+                                a.num_adapted_tensors()
+                            )
+                        })
+                        .collect();
+                    format!(r#"{{"adapters":[{}]}}"#, items.join(","))
+                })?
+                .unwrap_or_else(|| r#"{"adapters":[]}"#.to_owned());
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/models/lora") => {
+            handle_model_lora_attach(stream, shared, &req.body)?;
+        }
+        ("POST", "/api/models/lora/clear") => {
+            let cleared = shared
+                .with_runtime_mut(|rt| {
+                    rt.clear_lora_adapters();
+                    true
+                })?
+                .unwrap_or(false);
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(r#"{{"ok":true,"cleared":{cleared}}}"#),
+            )?;
         }
         ("POST", "/api/models/unload") => {
             let target_model = parse_json(&req.body)
@@ -1516,6 +1825,60 @@ fn handle_completions(
     shared.generating.store(true, Ordering::Relaxed);
     let _busy = BusyGuard(&shared.generating);
 
+    if !is_stream {
+        match shared.run_text_completion_batched(
+            req_model,
+            Some(prompt.to_owned()),
+            None,
+            gen_params,
+        ) {
+            Ok(Some((model_id, stats, fresh_meta))) => {
+                record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
+                let resp_body = format!(
+                    r#"{{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{"text":{},"index":0,"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                    json_string(&req_id),
+                    created,
+                    json_string(&model_id),
+                    json_string(&stats.text),
+                    json_string(stats.stop_reason.as_openai_reason()),
+                    stats.prompt_tokens,
+                    stats.generated_tokens,
+                    stats.prompt_tokens + stats.generated_tokens,
+                );
+                write_json_response(stream, 200, "OK", &resp_body)?;
+                if let Some((fresh_st, fresh_m)) = fresh_meta {
+                    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                        *slot = fresh_st;
+                    }
+                    if let Ok(mut slot) = shared.cached_metrics.lock() {
+                        *slot = fresh_m;
+                    }
+                }
+            }
+            Ok(None) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+                )?;
+            }
+            Err(RuntimeError::Http(msg)) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&msg)
+                    ),
+                )?;
+            }
+            Err(e) => return Err(e),
+        }
+        return Ok(());
+    }
+
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
         if is_stream {
@@ -1742,6 +2105,88 @@ fn handle_chat_completions(
     let _busy = BusyGuard(&shared.generating);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
+    if !is_stream && !has_images {
+        let text_msgs: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        match shared.run_text_completion_batched(req_model, None, Some(text_msgs), gen_params) {
+            Ok(Some((model_id, stats, fresh_meta))) => {
+                record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
+                let (reasoning_text, visible_text) = split_reasoning_text(&stats.text);
+                let (plain_text, calls) =
+                    extract_tool_calls(&visible_text, &tools, "call_cipanion");
+                let reasoning_field = if reasoning_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"reasoning_content\":{}", json_string(&reasoning_text))
+                };
+                let resp_body = if !calls.is_empty() {
+                    let content_json = if plain_text.is_empty() {
+                        "null".to_owned()
+                    } else {
+                        json_string(&plain_text)
+                    };
+                    format!(
+                        r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{content_json}{reasoning_field},"tool_calls":[{}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                        json_string(&req_id),
+                        created,
+                        json_string(&model_id),
+                        format_openai_tool_calls_json(&calls),
+                        stats.prompt_tokens,
+                        stats.generated_tokens,
+                        stats.prompt_tokens + stats.generated_tokens,
+                    )
+                } else {
+                    format!(
+                        r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}{reasoning_field}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                        json_string(&req_id),
+                        created,
+                        json_string(&model_id),
+                        json_string(&plain_text),
+                        json_string(stats.stop_reason.as_openai_reason()),
+                        stats.prompt_tokens,
+                        stats.generated_tokens,
+                        stats.prompt_tokens + stats.generated_tokens,
+                    )
+                };
+                write_json_response(stream, 200, "OK", &resp_body)?;
+                if let Some((fresh_st, fresh_m)) = fresh_meta {
+                    if let Ok(mut slot) = shared.cached_status_inner.lock() {
+                        *slot = fresh_st;
+                    }
+                    if let Ok(mut slot) = shared.cached_metrics.lock() {
+                        *slot = fresh_m;
+                    }
+                }
+            }
+            Ok(None) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+                )?;
+            }
+            Err(RuntimeError::Http(msg)) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&msg)
+                    ),
+                )?;
+            }
+            Err(e) => return Err(e),
+        }
+        return Ok(());
+    }
+
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
             return Err(RuntimeError::Http(format!(
@@ -3932,6 +4377,89 @@ fn handle_model_load(
                     r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
                     json_string(&e.to_string())
                 ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_model_lora_attach(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let path_str = json
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if path_str.is_empty() || !Path::new(path_str).is_file() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &format!(
+                r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                json_string(&format!("LoRA adapter GGUF file not found: {path_str}"))
+            ),
+        )?;
+        return Ok(());
+    }
+    let scale = json
+        .get("scale")
+        .and_then(JsonValue::as_f64)
+        .map(|v| (v as f32).clamp(0.0, 4.0))
+        .unwrap_or(1.0);
+    let target_model = json.get("model").and_then(JsonValue::as_str);
+
+    match shared.with_target_model_mut(target_model, |rt| {
+        let adapted = rt.attach_lora_adapter(path_str, scale)?;
+        let total = rt.lora_adapters().adapters().len();
+        Ok::<(usize, usize, String), RuntimeError>((adapted, total, rt.model_id().to_owned()))
+    })? {
+        Some(Ok((adapted, total, mid))) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(
+                    r#"{{"ok":true,"model":{},"adapted_tensors":{adapted},"total_adapters":{total},"scale":{scale:.4}}}"#,
+                    json_string(&mid)
+                ),
+            )?;
+        }
+        Some(Err(e)) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"lora_load_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+        None => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"no model loaded; load a base GGUF model before attaching a LoRA adapter","type":"invalid_request_error"}}"#,
             )?;
         }
     }

@@ -621,9 +621,19 @@ body.is-desktop .main{height:100%;min-height:0}
         <button class="btn btn-sm" id="tapPresetBm">BM Insiden Kritikal</button>
         <button class="btn btn-sm" id="tapPresetDual">Dual-System Router</button>
         <button class="btn btn-sm" id="tapPresetGround">Memory-Grounded Check</button>
-        <label style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)">
-          <input type="checkbox" id="tapGroundChk"> TapirusDB Memory Grounding
-        </label>
+        <div style="margin-left:auto;display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted)">
+            <span>Engine:</span>
+            <select id="tapEngineSel" style="padding:3px 7px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px;font-family:var(--font-mono)">
+              <option value="tap">TAP BitNet (&lt;0.2ms)</option>
+              <option value="hybrid">Hybrid (Neural + TAP)</option>
+              <option value="neural">Neural GGUF (Logits/Embed)</option>
+            </select>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)">
+            <input type="checkbox" id="tapGroundChk"> TapirusDB Memory Grounding
+          </label>
+        </div>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <div class="card" style="display:flex;flex-direction:column;gap:6px">
@@ -885,8 +895,30 @@ body.is-desktop .main{height:100%;min-height:0}
             <span>K:</span>
             <input type="number" id="inDraftK" min="1" max="16" value="5" style="width:48px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
           </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-muted)" title="Keep previously loaded models resident in MultiModelPool (e.g. LLM + Embedding)">
+            <input type="checkbox" id="chkKeepExisting"> Keep Co-Resident
+          </label>
         </div>
         <div id="hubStatusMsg" style="font-size:12px;color:var(--emerald);display:none"></div>
+      </div>
+
+      <!-- Co-Resident Models (MultiModelPool) & Runtime GGUF LoRA Adapters -->
+      <div class="card" style="display:flex;flex-direction:column;gap:8px">
+        <div class="card-title">
+          <span>Active Co-Resident Models &amp; Runtime LoRA Adapters</span>
+          <span class="badge green" id="hubResidentCount">0 resident</span>
+        </div>
+        <div id="hubResidentList" style="display:flex;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--text-muted)">No models resident in RAM/VRAM yet.</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border)">
+          <input type="text" id="inLoraPath" style="flex:1;min-width:190px;padding:6px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px" placeholder="Runtime GGUF LoRA adapter path (e.g. adapter.gguf)">
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)">
+            <span>Scale:</span>
+            <input type="number" id="inLoraScale" step="0.1" min="0" max="4" value="1.0" style="width:58px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+          </label>
+          <button class="btn btn-sm btn-primary" id="btnAttachLora">Attach LoRA</button>
+          <button class="btn btn-sm" id="btnClearLora">Clear LoRAs</button>
+        </div>
+        <div id="hubLoraList" style="font-size:11.5px;color:var(--text-dim);font-family:var(--font-mono)">Active LoRAs: none</div>
       </div>
 
       <!-- Installed Local Models -->
@@ -1746,7 +1778,7 @@ body.is-desktop .main{height:100%;min-height:0}
     try {
       const draftPath = $("selDraftPath")?.value?.trim() || "";
       const draftK = Math.max(1, Math.min(16, Number($("inDraftK")?.value || 5)));
-      const payload = { path, profile: state.profile };
+      const payload = { path, profile: state.profile, keep_existing: !!$("chkKeepExisting")?.checked };
       if (draftPath && draftPath !== path) {
         payload.draft_path = draftPath;
         payload.draft_tokens = draftK;
@@ -1865,7 +1897,98 @@ body.is-desktop .main{height:100%;min-height:0}
     }
     $("hubModal").classList.add("open");
     fetchHubData();
+    refreshResidentAndLoras();
   }
+
+  async function refreshResidentAndLoras() {
+    const listEl = $("hubResidentList");
+    const countEl = $("hubResidentCount");
+    const loraEl = $("hubLoraList");
+    if (!listEl) return;
+    try {
+      const [psRes, loraRes] = await Promise.all([
+        fetch("/api/ps"),
+        fetch("/api/models/lora")
+      ]);
+      if (psRes.ok) {
+        const ps = await psRes.json();
+        const models = Array.isArray(ps.models) ? ps.models : [];
+        if (countEl) countEl.textContent = `${models.length} resident`;
+        if (!models.length) {
+          listEl.textContent = "No models resident in RAM/VRAM yet.";
+        } else {
+          listEl.innerHTML = "";
+          models.forEach(m => {
+            const chip = document.createElement("div");
+            chip.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-subtle);font-family:var(--font-mono);font-size:11.5px;color:var(--text)";
+            const tag = m.digest === "cipanion-pool" ? "pool" : "primary";
+            chip.innerHTML = `<span>${escHtml(m.name || m.model || "model")}</span><span class="badge">${tag}</span>`;
+            const btn = document.createElement("button");
+            btn.className = "btn btn-sm";
+            btn.style.cssText = "padding:1px 6px;font-size:10.5px";
+            btn.textContent = "×";
+            btn.title = "Unload this model";
+            btn.addEventListener("click", async () => {
+              await fetch("/api/models/unload", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(tag === "pool" ? { model: m.name || m.model } : {})
+              });
+              await pollStatus();
+              await refreshResidentAndLoras();
+            });
+            chip.appendChild(btn);
+            listEl.appendChild(chip);
+          });
+        }
+      }
+      if (loraRes.ok && loraEl) {
+        const ld = await loraRes.json();
+        const adapters = Array.isArray(ld.adapters) ? ld.adapters : [];
+        loraEl.textContent = adapters.length
+          ? "Active LoRAs: " + adapters.map(a => `${a.name} (scale=${Number(a.scale).toFixed(2)}, ${a.adapted_tensors} tensors)`).join(" • ")
+          : "Active LoRAs: none";
+      }
+    } catch (_) {}
+  }
+
+  $("btnAttachLora")?.addEventListener("click", async () => {
+    const path = ($("inLoraPath")?.value || "").trim();
+    const scale = Number($("inLoraScale")?.value || 1.0);
+    const msg = $("hubStatusMsg");
+    if (!path) return;
+    msg.style.display = "block";
+    msg.style.color = "var(--amber)";
+    msg.textContent = `Attaching LoRA ${path} (scale=${scale})...`;
+    try {
+      const res = await fetch("/api/models/lora", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, scale })
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      msg.style.color = "var(--emerald)";
+      msg.textContent = `Attached LoRA (${d.adapted_tensors} tensors, total=${d.total_adapters})`;
+      await refreshResidentAndLoras();
+    } catch (e) {
+      msg.style.color = "var(--rose)";
+      msg.textContent = "LoRA error: " + e.message;
+    }
+  });
+
+  $("btnClearLora")?.addEventListener("click", async () => {
+    const msg = $("hubStatusMsg");
+    try {
+      const res = await fetch("/api/models/lora/clear", { method: "POST" });
+      if (res.ok) {
+        msg.style.display = "block";
+        msg.style.color = "var(--emerald)";
+        msg.textContent = "Cleared all runtime LoRA adapters.";
+        await refreshResidentAndLoras();
+      }
+    } catch (_) {}
+  });
 
   // ---- Multimodal Attachments (Stage 1: Docs/PDF/Code + Stage 2: Vision Images) ----
   const MAX_DOC_CHARS = 24000;
@@ -3192,6 +3315,7 @@ body.is-desktop .main{height:100%;min-height:0}
     }
     const payload = {
       model: "tap-system1-v1",
+      engine: $("tapEngineSel")?.value || "tap",
       state: stateVal,
       questions: questionsVal,
       ground: !!$("tapGroundChk").checked,

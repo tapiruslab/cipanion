@@ -3884,6 +3884,192 @@ mod tests {
         let _ = fs::remove_file(&emb_path);
     }
 
+    #[test]
+    fn http_micro_batcher_and_runtime_lora_api_work_end_to_end() {
+        let model_path = temp_gguf_path("http_batcher_lora_model");
+        let lora_path = temp_gguf_path("http_batcher_lora_adapter");
+        write_synthetic_model(&model_path, false, false);
+
+        let hidden = 128usize;
+        let vocab = 14usize;
+        let rank = 4usize;
+        let lora_tensors = vec![
+            (
+                "blk.0.attn_q.weight.lora_a".to_owned(),
+                vec![hidden as u64, rank as u64],
+                GgmlType::F32,
+                f32_matrix(rank, hidden, 0.23),
+            ),
+            (
+                "blk.0.attn_q.weight.lora_b".to_owned(),
+                vec![rank as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, rank, 0.61),
+            ),
+            (
+                "output.weight.lora_a".to_owned(),
+                vec![hidden as u64, rank as u64],
+                GgmlType::F32,
+                f32_matrix(rank, hidden, 0.47),
+            ),
+            (
+                "output.weight.lora_b".to_owned(),
+                vec![rank as u64, vocab as u64],
+                GgmlType::F32,
+                f32_matrix(vocab, rank, 0.83),
+            ),
+        ];
+        build_custom_gguf(
+            &lora_path,
+            "llama",
+            1,
+            |buf| {
+                write_kv_f32(buf, "adapter.lora.alpha", 8.0);
+            },
+            &lora_tensors,
+        );
+
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let srv_cfg = ServerConfig {
+            num_parallel: 4,
+            ..ServerConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(Some(runtime))),
+                RuntimeProfile::Balanced,
+                srv_cfg,
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        // 1. Verify Runtime LoRA HTTP endpoints (`GET/POST /api/models/lora`, `/api/models/lora/clear`).
+        let empty_lora = http_exchange(
+            addr,
+            "GET /api/models/lora HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(empty_lora.contains(r#""adapters":[]"#), "got: {empty_lora}");
+
+        let attach_body = format!(
+            r#"{{"path":{},"scale":1.5}}"#,
+            json_string(&lora_path.to_string_lossy())
+        );
+        let attach_resp = http_exchange(
+            addr,
+            &format!(
+                "POST /api/models/lora HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                attach_body.len(),
+                attach_body
+            ),
+        );
+        assert!(
+            attach_resp.starts_with("HTTP/1.1 200")
+                && attach_resp.contains(r#""adapted_tensors":2"#)
+                && attach_resp.contains(r#""total_adapters":1"#),
+            "POST /api/models/lora failed: {attach_resp}"
+        );
+
+        let list_lora = http_exchange(
+            addr,
+            "GET /api/models/lora HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            list_lora.contains(r#""adapted_tensors":2"#),
+            "GET /api/models/lora must list attached adapter: {list_lora}"
+        );
+
+        let clear_lora = http_exchange(
+            addr,
+            "POST /api/models/lora/clear HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            clear_lora.starts_with("HTTP/1.1 200") && clear_lora.contains(r#""cleared":true"#),
+            "POST /api/models/lora/clear failed: {clear_lora}"
+        );
+
+        // 2. Concurrent HTTP burst across 4 simultaneous client threads hitting `/v1/completions`
+        //    and `/v1/chat/completions` on the SAME loaded model via `HttpMicroBatcher`.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut workers = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let body = if idx % 2 == 0 {
+                    format!(
+                        r#"{{"model":"default","prompt":"hello world cipanion rust {}","max_tokens":10,"temperature":0.0}}"#,
+                        idx
+                    )
+                } else {
+                    format!(
+                        r#"{{"model":"default","messages":[{{"role":"user","content":"hello world {}"}}],"max_tokens":10,"temperature":0.0}}"#,
+                        idx
+                    )
+                };
+                let endpoint = if idx % 2 == 0 {
+                    "/v1/completions"
+                } else {
+                    "/v1/chat/completions"
+                };
+                let raw = format!(
+                    "POST {endpoint} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                b.wait();
+                http_exchange(addr, &raw)
+            }));
+        }
+        for (idx, w) in workers.into_iter().enumerate() {
+            let resp = w.join().expect("client worker thread joined");
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "concurrent request {idx} failed: {resp}"
+            );
+            assert!(
+                resp.contains(r#""choices""#) && resp.contains(r#""usage""#),
+                "concurrent request {idx} malformed JSON: {resp}"
+            );
+        }
+
+        let gov = http_exchange(
+            addr,
+            "GET /v1/admin/governance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            gov.contains(r#""batcher_runs""#) && gov.contains(r#""batcher_requests""#),
+            "governance telemetry must expose batcher counters: {gov}"
+        );
+
+        // 3. Verify Studio WebUI includes the new TAP Engine Mode selector, Co-Resident Pool, and LoRA controls.
+        assert!(INDEX_HTML.contains("tapEngineSel"));
+        assert!(INDEX_HTML.contains("chkKeepExisting"));
+        assert!(INDEX_HTML.contains("hubResidentList"));
+        assert!(INDEX_HTML.contains("btnAttachLora"));
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+        let _ = fs::remove_file(&model_path);
+        let _ = fs::remove_file(&lora_path);
+    }
+
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(raw_request.as_bytes()).unwrap();

@@ -1,10 +1,24 @@
 //! Multi-threaded CPU SIMD compute engine with a persistent zero-spawn worker thread pool.
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Scoped `(layer_idx, n_layers)` hint used by [`ComputeEngine`] to route matvec/matmul
+    /// operations across multiple CUDA devices via [`CudaMultiGpuPool::gpu_for_layer`].
+    static ACTIVE_LAYER_GPU_HINT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+struct LayerScopeGuard(Option<(usize, usize)>);
+impl Drop for LayerScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_LAYER_GPU_HINT.with(|c| c.set(self.0));
+    }
+}
 
 use cipanion_core::GgmlType;
 
@@ -500,10 +514,26 @@ impl ComputeEngine {
         self.simd_isa
     }
 
-    /// Returns a reference to the primary live NVIDIA CUDA PTX GPU accelerator if available.
+    /// Returns a reference to the active NVIDIA CUDA PTX GPU accelerator for the current layer
+    /// (routing across GPUs via [`CudaMultiGpuPool::gpu_for_layer`] when 2+ GPUs are active).
     #[inline]
     pub fn cuda_accelerator(&self) -> Option<&CudaAccelerator> {
-        self.cuda_pool.as_ref().and_then(|p| p.devices().first())
+        let pool = self.cuda_pool.as_ref()?;
+        if pool.device_count() > 1
+            && let Some((layer_idx, n_layers)) = ACTIVE_LAYER_GPU_HINT.with(|c| c.get())
+        {
+            return Some(pool.gpu_for_layer(layer_idx, n_layers));
+        }
+        pool.devices().first()
+    }
+
+    /// Executes `f` with a scoped `(layer_idx, n_layers)` hint so multi-GPU CUDA systems
+    /// automatically distribute Transformer layers proportionally across available VRAM.
+    #[inline]
+    pub fn with_layer_scope<R>(&self, layer_idx: usize, n_layers: usize, f: impl FnOnce() -> R) -> R {
+        let prev = ACTIVE_LAYER_GPU_HINT.with(|c| c.replace(Some((layer_idx, n_layers.max(1)))));
+        let _guard = LayerScopeGuard(prev);
+        f()
     }
 
     /// Returns a reference to the live multi-GPU CUDA pool (1..N GPUs with VRAM-proportional splitting).

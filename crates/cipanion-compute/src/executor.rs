@@ -201,6 +201,27 @@ pub fn forward_layer_ex(
     pos: usize,
     hidden: &mut [f32],
     kv_cache: &mut KvCache,
+    moe_store: Option<&mut MoeExpertStore>,
+    ctx: &mut ForwardLayerContext<'_>,
+    scratch: &mut TransformerScratch,
+) -> Result<LayerForwardReport> {
+    let n_layers = arch.block_count.unwrap_or(1).max(1) as usize;
+    engine.with_layer_scope(layer.layer_index as usize, n_layers, || {
+        forward_layer_ex_inner(
+            engine, index, arch, layer, pos, hidden, kv_cache, moe_store, ctx, scratch,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_ex_inner(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    pos: usize,
+    hidden: &mut [f32],
+    kv_cache: &mut KvCache,
     mut moe_store: Option<&mut MoeExpertStore>,
     ctx: &mut ForwardLayerContext<'_>,
     scratch: &mut TransformerScratch,
@@ -831,6 +852,38 @@ pub fn forward_layer_batch(
 /// preserving single-NVMe-read layer streaming across the full prompt batch.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_layer_batch_ex(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+    hidden_batch: &mut [f32],
+    kv_cache: &mut KvCache,
+    moe_store: Option<&mut MoeExpertStore>,
+    ctx: &mut ForwardLayerContext<'_>,
+    scratch: &mut TransformerScratch,
+) -> Result<LayerForwardReport> {
+    let n_layers = arch.block_count.unwrap_or(1).max(1) as usize;
+    engine.with_layer_scope(layer.layer_index as usize, n_layers, || {
+        forward_layer_batch_ex_inner(
+            engine,
+            index,
+            arch,
+            layer,
+            start_pos,
+            batch_size,
+            hidden_batch,
+            kv_cache,
+            moe_store,
+            ctx,
+            scratch,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_batch_ex_inner(
     engine: &ComputeEngine,
     index: &GgufIndex,
     arch: &ModelArchMeta,

@@ -15,7 +15,10 @@ use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::quant::row_byte_size;
-use crate::spirv::{build_spirv_matvec_f32, build_spirv_matvec_q8_0};
+use crate::spirv::{
+    build_spirv_matvec_f32, build_spirv_matvec_q4_0, build_spirv_matvec_q4_k,
+    build_spirv_matvec_q8_0,
+};
 
 type VkResult = i32;
 type VkInstance = *mut c_void;
@@ -434,6 +437,8 @@ struct VkComputeState {
     desc_set: VkDescriptorSet,
     pipe_f32: VkPipeline,
     pipe_q8_0: VkPipeline,
+    pipe_q4_0: VkPipeline,
+    pipe_q4_k: VkPipeline,
     mem_props: VkPhysicalDeviceMemoryProperties,
     buf_w: VkBufferAlloc,
     buf_x: VkBufferAlloc,
@@ -461,6 +466,12 @@ impl Drop for VkComputeState {
             }
             if self.pipe_q8_0 != 0 {
                 (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q8_0, std::ptr::null());
+            }
+            if self.pipe_q4_0 != 0 {
+                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q4_0, std::ptr::null());
+            }
+            if self.pipe_q4_k != 0 {
+                (self.fns.vk_destroy_pipeline)(self.device, self.pipe_q4_k, std::ptr::null());
             }
             if self.pipe_layout != 0 {
                 (self.fns.vk_destroy_pipeline_layout)(self.device, self.pipe_layout, std::ptr::null());
@@ -691,11 +702,14 @@ impl VulkanAccelerator {
     }
 
     pub const fn supports_type(&self, ty: GgmlType) -> bool {
-        matches!(ty, GgmlType::F32 | GgmlType::Q8_0)
+        matches!(
+            ty,
+            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K
+        )
     }
 
     /// Executes `out = W * x` directly on the Vulkan GPU using pure-Rust SPIR-V compute shaders
-    /// (`F32` and `Q8_0`).
+    /// (`F32`, `Q8_0`, `Q4_0`, and `Q4_K`).
     pub fn matvec(
         &self,
         weight_bytes: &[u8],
@@ -850,6 +864,8 @@ impl VulkanAccelerator {
             let pipe = match weight_type {
                 GgmlType::F32 => st.pipe_f32,
                 GgmlType::Q8_0 => st.pipe_q8_0,
+                GgmlType::Q4_0 => st.pipe_q4_0,
+                GgmlType::Q4_K => st.pipe_q4_k,
                 other => return Err(ComputeError::UnsupportedQuantType(other)),
             };
 
@@ -1260,6 +1276,8 @@ unsafe fn init_vulkan_compute(
 
         let spv_f32 = build_spirv_matvec_f32();
         let spv_q8 = build_spirv_matvec_q8_0();
+        let spv_q4_0 = build_spirv_matvec_q4_0();
+        let spv_q4_k = build_spirv_matvec_q4_k();
         let pipe_f32 = match create_pipe(&spv_f32) {
             Some(p) => p,
             None => {
@@ -1272,6 +1290,29 @@ unsafe fn init_vulkan_compute(
         let pipe_q8_0 = match create_pipe(&spv_q8) {
             Some(p) => p,
             None => {
+                vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
+                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
+                vk_destroy_device(device, std::ptr::null());
+                return None;
+            }
+        };
+        let pipe_q4_0 = match create_pipe(&spv_q4_0) {
+            Some(p) => p,
+            None => {
+                vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
+                vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
+                vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
+                vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
+                vk_destroy_device(device, std::ptr::null());
+                return None;
+            }
+        };
+        let pipe_q4_k = match create_pipe(&spv_q4_k) {
+            Some(p) => p,
+            None => {
+                vk_destroy_pipeline(device, pipe_q4_0, std::ptr::null());
+                vk_destroy_pipeline(device, pipe_q8_0, std::ptr::null());
                 vk_destroy_pipeline(device, pipe_f32, std::ptr::null());
                 vk_destroy_pipeline_layout(device, pipe_layout, std::ptr::null());
                 vk_destroy_descriptor_set_layout(device, ds_layout, std::ptr::null());
@@ -1366,6 +1407,8 @@ unsafe fn init_vulkan_compute(
             desc_set,
             pipe_f32,
             pipe_q8_0,
+            pipe_q4_0,
+            pipe_q4_k,
             mem_props,
             buf_w: VkBufferAlloc::default(),
             buf_x: VkBufferAlloc::default(),
