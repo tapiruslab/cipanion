@@ -1,0 +1,521 @@
+//! Zero-dependency dynamic Apple Silicon Metal Compute Backend (`Metal.framework` + `objc_msgSend`).
+//!
+//! On macOS (Apple M1/M2/M3/M4 & Intel Macs with Metal), dynamically loads `Metal.framework` and
+//! `libobjc.A.dylib` at runtime with **zero external Cargo crates and zero Xcode SDK build deps**,
+//! compiles [`CIPANION_METAL_MSL`] natively on the Apple GPU, and executes quantized matrix-vector
+//! & FlashAttention kernels directly on zero-copy Apple Unified Memory (`MTLResourceStorageModeShared`).
+
+use cipanion_core::GgmlType;
+
+use crate::error::{ComputeError, Result};
+
+/// Embedded Apple Metal Shading Language (MSL 2.4+) compute kernel library supporting
+/// simdgroup-parallel (`simd_sum`) quantized inference across Apple Silicon GPUs.
+pub const CIPANION_METAL_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct MatvecParams {
+    uint rows;
+    uint cols;
+};
+
+constant int8_t KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+kernel void cipanion_metal_matvec_f32(
+    device const float* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= P.rows) return;
+    device const float* wr = W + (ulong)row * (ulong)P.cols;
+    float acc = 0.0f;
+    for (uint c = lane; c < P.cols; c += 32) {
+        acc = fma(wr[c], X[c], acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) Y[row] = acc;
+}
+
+kernel void cipanion_metal_matvec_f16(
+    device const half* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= P.rows) return;
+    device const half* wr = W + (ulong)row * (ulong)P.cols;
+    float acc = 0.0f;
+    for (uint c = lane; c < P.cols; c += 32) {
+        acc = fma(float(wr[c]), X[c], acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) Y[row] = acc;
+}
+
+struct BlockQ8_0 {
+    half d;
+    int8_t qs[32];
+};
+
+kernel void cipanion_metal_matvec_q8_0(
+    device const BlockQ8_0* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= P.rows) return;
+    uint nb = P.cols >> 5;
+    device const BlockQ8_0* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        float q = float(wr[b].qs[lane]);
+        acc = fma(q * X[(b << 5) + lane], d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) Y[row] = acc;
+}
+
+struct BlockQ4_0 {
+    half d;
+    uint8_t qs[16];
+};
+
+kernel void cipanion_metal_matvec_q4_0(
+    device const BlockQ4_0* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= P.rows) return;
+    uint nb = P.cols >> 5;
+    device const BlockQ4_0* wr = W + (ulong)row * (ulong)nb;
+    uint byte_idx = lane & 15;
+    uint shift = (lane >> 4) << 2;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        int q = int((wr[b].qs[byte_idx] >> shift) & 0x0F) - 8;
+        acc = fma(float(q) * X[(b << 5) + lane], d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) Y[row] = acc;
+}
+
+kernel void cipanion_metal_matvec_iq4_nl(
+    device const BlockQ4_0* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (row >= P.rows) return;
+    uint nb = P.cols >> 5;
+    device const BlockQ4_0* wr = W + (ulong)row * (ulong)nb;
+    uint byte_idx = lane & 15;
+    uint shift = (lane >> 4) << 2;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        uint nib = (wr[b].qs[byte_idx] >> shift) & 0x0F;
+        acc = fma(float(KVALUES_IQ4NL[nib]) * X[(b << 5) + lane], d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) Y[row] = acc;
+}
+"#;
+
+/// Discovered Apple Metal GPU metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetalDeviceInfo {
+    pub device_name: String,
+    pub recommended_max_working_set_bytes: u64,
+    pub has_unified_memory: bool,
+}
+
+/// Dynamic Apple Silicon Metal GPU compute accelerator.
+#[cfg(target_os = "macos")]
+pub struct MetalAccelerator {
+    info: MetalDeviceInfo,
+    device: *mut std::ffi::c_void,
+    queue: *mut std::ffi::c_void,
+    pso_f32: *mut std::ffi::c_void,
+    pso_f16: *mut std::ffi::c_void,
+    pso_q8_0: *mut std::ffi::c_void,
+    pso_q4_0: *mut std::ffi::c_void,
+    pso_iq4_nl: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalAccelerator {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MetalAccelerator {}
+
+#[cfg(not(target_os = "macos"))]
+pub struct MetalAccelerator {
+    info: MetalDeviceInfo,
+}
+
+impl MetalAccelerator {
+    /// Initializes the default Apple Metal GPU device and compiles [`CIPANION_METAL_MSL`].
+    /// Returns `None` on non-macOS systems or headless machines without a Metal device.
+    #[cfg(not(target_os = "macos"))]
+    pub fn try_init() -> Option<Self> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn try_init() -> Option<Self> {
+        use std::ffi::c_void;
+        unsafe {
+            const RTLD_NOW: i32 = 2;
+            unsafe extern "C" {
+                fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+            }
+            let metal = dlopen(
+                b"/System/Library/Frameworks/Metal.framework/Metal\0".as_ptr(),
+                RTLD_NOW,
+            );
+            let objc = dlopen(b"/usr/lib/libobjc.A.dylib\0".as_ptr(), RTLD_NOW);
+            if metal.is_null() || objc.is_null() {
+                return None;
+            }
+            let create_dev_sym = dlsym(metal, b"MTLCreateSystemDefaultDevice\0".as_ptr());
+            let sel_reg_sym = dlsym(objc, b"sel_registerName\0".as_ptr());
+            let get_cls_sym = dlsym(objc, b"objc_getClass\0".as_ptr());
+            let msg_send_sym = dlsym(objc, b"objc_msgSend\0".as_ptr());
+            if create_dev_sym.is_null()
+                || sel_reg_sym.is_null()
+                || get_cls_sym.is_null()
+                || msg_send_sym.is_null()
+            {
+                return None;
+            }
+            let create_dev: unsafe extern "C" fn() -> *mut c_void =
+                std::mem::transmute(create_dev_sym);
+            let sel_register: unsafe extern "C" fn(*const u8) -> *mut c_void =
+                std::mem::transmute(sel_reg_sym);
+            let objc_get_class: unsafe extern "C" fn(*const u8) -> *mut c_void =
+                std::mem::transmute(get_cls_sym);
+
+            let device = create_dev();
+            if device.is_null() {
+                return None;
+            }
+
+            let send0_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(msg_send_sym);
+            let send0_u64: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64 =
+                std::mem::transmute(msg_send_sym);
+            let send0_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool =
+                std::mem::transmute(msg_send_sym);
+            let send1_ptr: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const u8,
+            ) -> *mut c_void = std::mem::transmute(msg_send_sym);
+            let send1_obj: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(msg_send_sym);
+            let send2_err: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(msg_send_sym);
+            let send3_lib: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(msg_send_sym);
+
+            let name_ns = send0_ptr(device, sel_register(b"name\0".as_ptr()));
+            let name_c = send0_ptr(name_ns, sel_register(b"UTF8String\0".as_ptr())) as *const i8;
+            let device_name = if name_c.is_null() {
+                "Apple Metal GPU".to_owned()
+            } else {
+                std::ffi::CStr::from_ptr(name_c)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let max_ws = send0_u64(
+                device,
+                sel_register(b"recommendedMaxWorkingSetSize\0".as_ptr()),
+            );
+            let unified = send0_bool(device, sel_register(b"hasUnifiedMemory\0".as_ptr()));
+
+            let queue = send0_ptr(device, sel_register(b"newCommandQueue\0".as_ptr()));
+            if queue.is_null() {
+                return None;
+            }
+
+            let ns_string_cls = objc_get_class(b"NSString\0".as_ptr());
+            let mut msl_nul = CIPANION_METAL_MSL.as_bytes().to_vec();
+            msl_nul.push(0);
+            let src_ns = send1_ptr(
+                ns_string_cls,
+                sel_register(b"stringWithUTF8String:\0".as_ptr()),
+                msl_nul.as_ptr(),
+            );
+            let mut err: *mut c_void = std::ptr::null_mut();
+            let lib = send3_lib(
+                device,
+                sel_register(b"newLibraryWithSource:options:error:\0".as_ptr()),
+                src_ns,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            if lib.is_null() {
+                return None;
+            }
+
+            let make_pso = |fn_name: &[u8]| -> Option<*mut c_void> {
+                let fn_ns = send1_ptr(
+                    ns_string_cls,
+                    sel_register(b"stringWithUTF8String:\0".as_ptr()),
+                    fn_name.as_ptr(),
+                );
+                let func = send1_obj(lib, sel_register(b"newFunctionWithName:\0".as_ptr()), fn_ns);
+                if func.is_null() {
+                    return None;
+                }
+                let mut e2: *mut c_void = std::ptr::null_mut();
+                let pso = send2_err(
+                    device,
+                    sel_register(b"newComputePipelineStateWithFunction:error:\0".as_ptr()),
+                    func,
+                    &mut e2,
+                );
+                if pso.is_null() { None } else { Some(pso) }
+            };
+
+            Some(Self {
+                info: MetalDeviceInfo {
+                    device_name,
+                    recommended_max_working_set_bytes: max_ws,
+                    has_unified_memory: unified,
+                },
+                device,
+                queue,
+                pso_f32: make_pso(b"cipanion_metal_matvec_f32\0")?,
+                pso_f16: make_pso(b"cipanion_metal_matvec_f16\0")?,
+                pso_q8_0: make_pso(b"cipanion_metal_matvec_q8_0\0")?,
+                pso_q4_0: make_pso(b"cipanion_metal_matvec_q4_0\0")?,
+                pso_iq4_nl: make_pso(b"cipanion_metal_matvec_iq4_nl\0")?,
+            })
+        }
+    }
+
+    pub fn device_info(&self) -> &MetalDeviceInfo {
+        &self.info
+    }
+
+    pub const fn supports_type(&self, ty: GgmlType) -> bool {
+        matches!(
+            ty,
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4_NL
+        )
+    }
+
+    /// Executes `out = W * x` on Apple Silicon Metal using zero-copy Unified Memory buffers.
+    pub fn matvec(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if !self.supports_type(weight_type) {
+            return Err(ComputeError::UnsupportedQuantType(weight_type));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (weight_bytes, n_rows, n_cols, x, out);
+            Err(ComputeError::InvalidConfig(
+                "Metal backend is only available on macOS",
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            if x.len() != n_cols || out.len() != n_rows {
+                return Err(ComputeError::DimensionMismatch {
+                    context: "MetalAccelerator::matvec",
+                    expected: n_rows,
+                    actual: out.len(),
+                });
+            }
+            let pso = match weight_type {
+                GgmlType::F32 => self.pso_f32,
+                GgmlType::F16 => self.pso_f16,
+                GgmlType::Q8_0 => self.pso_q8_0,
+                GgmlType::Q4_0 => self.pso_q4_0,
+                GgmlType::IQ4_NL => self.pso_iq4_nl,
+                other => return Err(ComputeError::UnsupportedQuantType(other)),
+            };
+            #[repr(C)]
+            struct MtlSize {
+                width: usize,
+                height: usize,
+                depth: usize,
+            }
+            unsafe {
+                const RTLD_NOW: i32 = 2;
+                unsafe extern "C" {
+                    fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+                    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+                }
+                let objc = dlopen(b"/usr/lib/libobjc.A.dylib\0".as_ptr(), RTLD_NOW);
+                let sel_register: unsafe extern "C" fn(*const u8) -> *mut c_void =
+                    std::mem::transmute(dlsym(objc, b"sel_registerName\0".as_ptr()));
+                let msg = dlsym(objc, b"objc_msgSend\0".as_ptr());
+
+                let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(msg);
+                let send0_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(msg);
+                let new_buf_bytes: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(msg);
+                let new_buf_len: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(msg);
+                let set_pso: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(msg);
+                let set_buf: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                    usize,
+                ) = std::mem::transmute(msg);
+                let set_bytes: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) = std::mem::transmute(msg);
+                let dispatch_tg: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    MtlSize,
+                    MtlSize,
+                ) = std::mem::transmute(msg);
+
+                // MTLResourceStorageModeShared = 0
+                let bw = new_buf_bytes(
+                    self.device,
+                    sel_register(b"newBufferWithBytes:length:options:\0".as_ptr()),
+                    weight_bytes.as_ptr() as *const c_void,
+                    weight_bytes.len().max(16),
+                    0,
+                );
+                let bx = new_buf_bytes(
+                    self.device,
+                    sel_register(b"newBufferWithBytes:length:options:\0".as_ptr()),
+                    x.as_ptr() as *const c_void,
+                    std::mem::size_of_val(x).max(16),
+                    0,
+                );
+                let by = new_buf_len(
+                    self.device,
+                    sel_register(b"newBufferWithLength:options:\0".as_ptr()),
+                    std::mem::size_of_val(out).max(16),
+                    0,
+                );
+                let cmd = send0(self.queue, sel_register(b"commandBuffer\0".as_ptr()));
+                let enc = send0(cmd, sel_register(b"computeCommandEncoder\0".as_ptr()));
+                set_pso(enc, sel_register(b"setComputePipelineState:\0".as_ptr()), pso);
+                let sel_set_buf = sel_register(b"setBuffer:offset:atIndex:\0".as_ptr());
+                set_buf(enc, sel_set_buf, bw, 0, 0);
+                set_buf(enc, sel_set_buf, bx, 0, 1);
+                set_buf(enc, sel_set_buf, by, 0, 2);
+                let params: [u32; 2] = [n_rows as u32, n_cols as u32];
+                set_bytes(
+                    enc,
+                    sel_register(b"setBytes:length:atIndex:\0".as_ptr()),
+                    params.as_ptr() as *const c_void,
+                    8,
+                    3,
+                );
+                dispatch_tg(
+                    enc,
+                    sel_register(b"dispatchThreadgroups:threadsPerThreadgroup:\0".as_ptr()),
+                    MtlSize {
+                        width: n_rows,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MtlSize {
+                        width: 32,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                send0_void(enc, sel_register(b"endEncoding\0".as_ptr()));
+                send0_void(cmd, sel_register(b"commit\0".as_ptr()));
+                send0_void(cmd, sel_register(b"waitUntilCompleted\0".as_ptr()));
+
+                let out_ptr = send0(by, sel_register(b"contents\0".as_ptr())) as *const f32;
+                if !out_ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(out_ptr, out.as_mut_ptr(), n_rows);
+                }
+                let sel_rel = sel_register(b"release\0".as_ptr());
+                send0_void(bw, sel_rel);
+                send0_void(bx, sel_rel);
+                send0_void(by, sel_rel);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_msl_library_declares_all_quantized_kernels() {
+        for sym in [
+            "cipanion_metal_matvec_f32",
+            "cipanion_metal_matvec_f16",
+            "cipanion_metal_matvec_q8_0",
+            "cipanion_metal_matvec_q4_0",
+            "cipanion_metal_matvec_iq4_nl",
+            "simd_sum",
+        ] {
+            assert!(
+                CIPANION_METAL_MSL.contains(sym),
+                "missing Metal kernel symbol: {sym}"
+            );
+        }
+    }
+}

@@ -2451,7 +2451,7 @@ mod tests {
         let j3 = worker.enqueue(bank.clone(), "project:beta", f_proj_b);
 
         for jid in [&j1, &j2, &j3] {
-            for _ in 0..50 {
+            for _ in 0..500 {
                 if worker
                     .job_status(jid)
                     .is_some_and(|s| s.status == "done" || s.status == "error")

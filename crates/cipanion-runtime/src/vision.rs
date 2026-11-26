@@ -9,9 +9,11 @@
 //! `mmproj.gguf` only while encoding an attached image and dropped immediately afterward so
 //! GPU VRAM and host RAM remain dedicated to LLM token generation.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cipanion_compute::{
     ComputeEngine, GgmlType, dequantize_row, dot_f32, gelu_tanh, layer_norm, rms_norm,
@@ -37,6 +39,12 @@ pub enum VisionProjectorKind {
     Idefics3,
     /// Gemma 3 Vision (`clip.projector_type = "gemma3"`): 4x4 avg-pool + `mm.soft_emb_norm` + `mm.input_projection`.
     Gemma3,
+    /// Gemma 4 Vision (`clip.projector_type = "gemma4"`): spatial avg-pool + `mm.soft_emb_norm` + `mm.input_projection`.
+    Gemma4,
+    /// Qwen2-VL / Qwen2.5-VL / Qwen3-VL (`qwen2vl`/`qwen2_5_vl`/`qwen3vl`): 2x2 patch merger + 2-layer MLP.
+    Qwen2Vl,
+    /// Meta Llama 4 Vision (`llama4`/`mllama`): spatial pixel-shuffle + linear/MLP projector.
+    Llama4,
     /// Classic LLaVA / CLIP 2-layer MLP (`mm.0` + GELU + `mm.2`).
     Mlp,
 }
@@ -46,6 +54,9 @@ impl VisionProjectorKind {
         match self {
             Self::Idefics3 => "idefics3",
             Self::Gemma3 => "gemma3",
+            Self::Gemma4 => "gemma4",
+            Self::Qwen2Vl => "qwen2vl",
+            Self::Llama4 => "llama4",
             Self::Mlp => "mlp",
         }
     }
@@ -76,12 +87,17 @@ impl VisionProjectorMeta {
     pub fn output_token_count(&self) -> usize {
         let grid = (self.image_size / self.patch_size.max(1)).max(1);
         match self.kind {
-            VisionProjectorKind::Idefics3 => {
-                let s = self.scale_factor.max(1);
+            VisionProjectorKind::Idefics3 | VisionProjectorKind::Llama4 => {
+                let s = m_scale_or(self.scale_factor, 1);
                 let out_g = (grid / s).max(1);
                 out_g * out_g
             }
-            VisionProjectorKind::Gemma3 => {
+            VisionProjectorKind::Qwen2Vl => {
+                let s = m_scale_or(self.scale_factor, 2);
+                let out_g = (grid / s).max(1);
+                out_g * out_g
+            }
+            VisionProjectorKind::Gemma3 | VisionProjectorKind::Gemma4 => {
                 let s = self.scale_factor.max(4);
                 let out_g = (grid / s).max(1);
                 out_g * out_g
@@ -91,13 +107,149 @@ impl VisionProjectorMeta {
     }
 }
 
+#[inline]
+fn m_scale_or(val: usize, fallback: usize) -> usize {
+    if val == 0 { fallback } else { val }
+}
+
+const DEFAULT_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Telemetry for the multi-turn [`ImageEmbeddingCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageCacheStats {
+    pub entries: usize,
+    pub bytes_used: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct CachedImageEmb {
+    embeddings: Vec<f32>,
+    n_tokens: usize,
+    byte_size: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache storing encoded visual token embeddings keyed by content hash
+/// so multi-turn conversations referencing the same image skip redundant ViT passes.
+struct ImageEmbeddingCache {
+    entries: HashMap<u128, CachedImageEmb>,
+    bytes_used: usize,
+    max_bytes: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl ImageEmbeddingCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes_used: 0,
+            max_bytes,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: u128) -> Option<(Vec<f32>, usize)> {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.tick += 1;
+            entry.last_used = self.tick;
+            self.hits += 1;
+            Some((entry.embeddings.clone(), entry.n_tokens))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: u128, embeddings: Vec<f32>, n_tokens: usize) {
+        let byte_size = embeddings.len() * std::mem::size_of::<f32>();
+        if byte_size > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes_used = self.bytes_used.saturating_sub(prev.byte_size);
+        }
+        while self.bytes_used + byte_size > self.max_bytes && !self.entries.is_empty() {
+            let Some(&evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.bytes_used = self.bytes_used.saturating_sub(removed.byte_size);
+            }
+        }
+        self.tick += 1;
+        self.bytes_used += byte_size;
+        self.entries.insert(
+            key,
+            CachedImageEmb {
+                embeddings,
+                n_tokens,
+                byte_size,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn stats(&self) -> ImageCacheStats {
+        ImageCacheStats {
+            entries: self.entries.len(),
+            bytes_used: self.bytes_used,
+            max_bytes: self.max_bytes,
+            hits: self.hits,
+            misses: self.misses,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes_used = 0;
+    }
+}
+
+fn hash_image_key(img: &RgbImage, expected_llm_dim: usize) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &v in &(img.width as u64).to_le_bytes() {
+        h1 = (h1 ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &v in &(img.height as u64).to_le_bytes() {
+        h2 = (h2 ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &v in &(expected_llm_dim as u64).to_le_bytes() {
+        h1 = (h1 ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for (idx, chunk) in img.rgb.chunks(8).enumerate() {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= (b as u64) << (i * 8);
+        }
+        if idx & 1 == 0 {
+            h1 = (h1 ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        } else {
+            h2 = (h2 ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
 /// Lightweight handle to a validated `mmproj-*.gguf` file.
 ///
-/// Holds only the parsed GGUF header index (~100 KiB); actual tensor weights are streamed
-/// on-demand when an image arrives and released immediately after producing LLM embeddings.
+/// Holds only the parsed GGUF header index (~100 KiB) plus a bounded LRU embedding cache for
+/// multi-turn conversations; actual tensor weights are streamed on-demand and released immediately.
 pub struct VisionProjector {
     meta: VisionProjectorMeta,
     index: GgufIndex,
+    cache: Mutex<ImageEmbeddingCache>,
 }
 
 impl VisionProjector {
@@ -119,9 +271,15 @@ impl VisionProjector {
             .get_str("clip.projector_type")
             .unwrap_or("mlp")
             .to_ascii_lowercase();
-        let kind = if proj_str.contains("gemma3") || index.tensor("mm.input_projection.weight").is_some()
+        let kind = if proj_str.contains("gemma4") {
+            VisionProjectorKind::Gemma4
+        } else if proj_str.contains("gemma3") || index.tensor("mm.input_projection.weight").is_some()
         {
             VisionProjectorKind::Gemma3
+        } else if proj_str.contains("qwen2") || proj_str.contains("qwen3") {
+            VisionProjectorKind::Qwen2Vl
+        } else if proj_str.contains("llama4") || proj_str.contains("mllama") {
+            VisionProjectorKind::Llama4
         } else if proj_str.contains("idefics3") || index.tensor("mm.model.fc.weight").is_some() {
             VisionProjectorKind::Idefics3
         } else {
@@ -149,10 +307,15 @@ impl VisionProjector {
         let projection_dim = index
             .get_u32("clip.vision.projection_dim")
             .unwrap_or(embedding_length as u32) as usize;
+        let default_scale = match kind {
+            VisionProjectorKind::Gemma3 | VisionProjectorKind::Gemma4 => 4,
+            VisionProjectorKind::Qwen2Vl | VisionProjectorKind::Llama4 => 2,
+            VisionProjectorKind::Idefics3 | VisionProjectorKind::Mlp => 1,
+        };
         let scale_factor = index
             .get_u32("clip.vision.projector.scale_factor")
-            .unwrap_or(if kind == VisionProjectorKind::Gemma3 { 4 } else { 1 })
-            as usize;
+            .or_else(|| index.get_u32("clip.vision.spatial_merge_size"))
+            .unwrap_or(default_scale) as usize;
         let layer_norm_eps = index
             .get_f32("clip.vision.attention.layer_norm_epsilon")
             .unwrap_or(1e-6);
@@ -210,11 +373,26 @@ impl VisionProjector {
                 use_gelu,
             },
             index,
+            cache: Mutex::new(ImageEmbeddingCache::new(DEFAULT_IMAGE_CACHE_MAX_BYTES)),
         })
     }
 
     pub fn meta(&self) -> &VisionProjectorMeta {
         &self.meta
+    }
+
+    pub fn cache_stats(&self) -> ImageCacheStats {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Decodes a `data:image/...;base64,...` URL and encodes it into `[n_tokens, projection_dim]`
@@ -243,6 +421,16 @@ impl VisionProjector {
                 "vision projector output dim ({}) does not match active LLM hidden_dim ({expected_llm_dim}); please pair matching model and mmproj files",
                 m.projection_dim
             )));
+        }
+
+        let cache_key = hash_image_key(img, expected_llm_dim);
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cache_key)
+        {
+            return Ok(hit);
         }
 
         let reader = GgufFileReader::open(&m.path, AccessPattern::Sequential)?;
@@ -552,10 +740,10 @@ impl VisionProjector {
         }
 
         // 6. Multimodal projector head -> LLM embedding space (`[n_out, projection_dim]`).
-        match m.kind {
-            VisionProjectorKind::Idefics3 => {
+        let result: (Vec<f32>, usize) = match m.kind {
+            VisionProjectorKind::Idefics3 | VisionProjectorKind::Llama4 => {
                 let s = m.scale_factor.max(1);
-                let out_g = grid / s;
+                let out_g = (grid / s).max(1);
                 let n_out = out_g * out_g;
                 let merged_dim = d * s * s;
                 let mut shuffled = vec![0.0f32; n_out * merged_dim];
@@ -574,24 +762,143 @@ impl VisionProjector {
                         }
                     }
                 }
-                let mut out = vec![0.0f32; n_out * m.projection_dim];
+                if self.index.tensor("mm.model.fc.weight").is_some() {
+                    let mut out = vec![0.0f32; n_out * m.projection_dim];
+                    linear_proj(
+                        engine,
+                        &reader,
+                        &self.index,
+                        "mm.model.fc.weight",
+                        Some("mm.model.fc.bias"),
+                        &shuffled,
+                        n_out,
+                        merged_dim,
+                        m.projection_dim,
+                        &mut out,
+                    )?;
+                    (out, n_out)
+                } else {
+                    // Llama 4 2-layer projector (`mm.0.weight` + GELU + `mm.2.weight`)
+                    let mm0 = self
+                        .index
+                        .tensor("mm.0.weight")
+                        .ok_or(RuntimeError::MissingTensor("mm.0.weight"))?;
+                    let mid_dim = mm0
+                        .shape()
+                        .get(1)
+                        .copied()
+                        .unwrap_or(m.projection_dim as u64) as usize;
+                    let mut mid = vec![0.0f32; n_out * mid_dim];
+                    linear_proj(
+                        engine,
+                        &reader,
+                        &self.index,
+                        "mm.0.weight",
+                        Some("mm.0.bias"),
+                        &shuffled,
+                        n_out,
+                        merged_dim,
+                        mid_dim,
+                        &mut mid,
+                    )?;
+                    for v in &mut mid {
+                        *v = gelu_tanh(*v);
+                    }
+                    if self.index.tensor("mm.2.weight").is_some() {
+                        let mut out = vec![0.0f32; n_out * m.projection_dim];
+                        linear_proj(
+                            engine,
+                            &reader,
+                            &self.index,
+                            "mm.2.weight",
+                            Some("mm.2.bias"),
+                            &mid,
+                            n_out,
+                            mid_dim,
+                            m.projection_dim,
+                            &mut out,
+                        )?;
+                        (out, n_out)
+                    } else {
+                        (mid, n_out)
+                    }
+                }
+            }
+            VisionProjectorKind::Qwen2Vl => {
+                // Qwen2-VL / Qwen2.5-VL / Qwen3-VL: optional post RMSNorm + 2x2 spatial patch merger + 2-layer MLP
+                let s = m_scale_or(m.scale_factor, 2);
+                let out_g = (grid / s).max(1);
+                let n_out = out_g * out_g;
+                let merged_dim = d * s * s;
+                let mut merged = vec![0.0f32; n_out * merged_dim];
+                for oy in 0..out_g {
+                    for ox in 0..out_g {
+                        let out_tok = oy * out_g + ox;
+                        let dst = &mut merged[out_tok * merged_dim..(out_tok + 1) * merged_dim];
+                        let mut k = 0usize;
+                        for dy in 0..s {
+                            for dx in 0..s {
+                                let src_tok = (oy * s + dy) * grid + (ox * s + dx);
+                                dst[k * d..(k + 1) * d]
+                                    .copy_from_slice(&hidden[src_tok * d..(src_tok + 1) * d]);
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                let (w0, b0, w2, b2) = if self.index.tensor("mm.0.weight").is_some() {
+                    ("mm.0.weight", "mm.0.bias", "mm.2.weight", "mm.2.bias")
+                } else {
+                    (
+                        "mm.mlp.0.weight",
+                        "mm.mlp.0.bias",
+                        "mm.mlp.2.weight",
+                        "mm.mlp.2.bias",
+                    )
+                };
+                let mm0 = self
+                    .index
+                    .tensor(w0)
+                    .ok_or(RuntimeError::MissingTensor("mm.0.weight"))?;
+                let mid_dim = mm0.shape().get(1).copied().unwrap_or(merged_dim as u64) as usize;
+                let mut mid = vec![0.0f32; n_out * mid_dim];
                 linear_proj(
                     engine,
                     &reader,
                     &self.index,
-                    "mm.model.fc.weight",
-                    Some("mm.model.fc.bias"),
-                    &shuffled,
+                    w0,
+                    Some(b0),
+                    &merged,
                     n_out,
                     merged_dim,
-                    m.projection_dim,
-                    &mut out,
+                    mid_dim,
+                    &mut mid,
                 )?;
-                Ok((out, n_out))
+                for v in &mut mid {
+                    *v = gelu_tanh(*v);
+                }
+                if self.index.tensor(w2).is_some() {
+                    let mut out = vec![0.0f32; n_out * m.projection_dim];
+                    linear_proj(
+                        engine,
+                        &reader,
+                        &self.index,
+                        w2,
+                        Some(b2),
+                        &mid,
+                        n_out,
+                        mid_dim,
+                        m.projection_dim,
+                        &mut out,
+                    )?;
+                    (out, n_out)
+                } else {
+                    (mid, n_out)
+                }
             }
-            VisionProjectorKind::Gemma3 => {
+            VisionProjectorKind::Gemma3 | VisionProjectorKind::Gemma4 => {
                 let s = m.scale_factor.max(4);
-                let out_g = grid / s;
+                let out_g = (grid / s).max(1);
                 let n_out = out_g * out_g;
                 let inv_area = 1.0 / (s * s) as f32;
                 let mut pooled = vec![0.0f32; n_out * d];
@@ -636,7 +943,7 @@ impl VisionProjector {
                     m.projection_dim,
                     &mut out,
                 )?;
-                Ok((out, n_out))
+                (out, n_out)
             }
             VisionProjectorKind::Mlp => {
                 let mm0 = self
@@ -674,12 +981,18 @@ impl VisionProjector {
                         m.projection_dim,
                         &mut out,
                     )?;
-                    Ok((out, n_patches))
+                    (out, n_patches)
                 } else {
-                    Ok((mid, n_patches))
+                    (mid, n_patches)
                 }
             }
-        }
+        };
+
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, result.0.clone(), result.1);
+        Ok(result)
     }
 }
 
@@ -884,18 +1197,19 @@ pub fn decode_image_data_url(data_url: &str) -> Result<RgbImage> {
     decode_image_bytes(&bytes)
 }
 
-/// Decodes PNG, BMP, or binary PPM (`P6`) bytes into an [`RgbImage`] with zero external dependencies.
+/// Decodes JPEG, PNG, BMP, or binary PPM (`P6`) bytes into an [`RgbImage`] with zero external dependencies.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        decode_jpeg(bytes)
     } else if bytes.starts_with(b"BM") {
         decode_bmp(bytes)
     } else if bytes.starts_with(b"P6") {
         decode_ppm(bytes)
     } else {
         Err(RuntimeError::Http(
-            "unsupported image format; send PNG, BMP, or PPM (Cipanion Studio automatically converts JPG/WebP to PNG)"
-                .to_owned(),
+            "unsupported image format; send JPEG, PNG, BMP, or PPM".to_owned(),
         ))
     }
 }
@@ -1468,4 +1782,661 @@ fn inflate_raw(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     Ok(out)
+}
+
+// ============================================================================
+// Pure-Rust Zero-Dependency Baseline Sequential JPEG Decoder (ITU-T T.81)
+// ============================================================================
+
+const JPEG_ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+#[derive(Clone, Default)]
+struct JpegHuffTable {
+    min_code: [i32; 17],
+    max_code: [i32; 17],
+    val_ptr: [usize; 17],
+    symbols: Vec<u8>,
+    defined: bool,
+}
+
+impl JpegHuffTable {
+    fn from_counts_and_vals(counts: &[u8; 16], vals: &[u8]) -> Result<Self> {
+        let total: usize = counts.iter().map(|&c| c as usize).sum();
+        if total > vals.len() {
+            return Err(RuntimeError::Http("truncated JPEG DHT table".to_owned()));
+        }
+        let mut min_code = [0i32; 17];
+        let mut max_code = [-1i32; 17];
+        let mut val_ptr = [0usize; 17];
+        let mut code: i32 = 0;
+        let mut k = 0usize;
+        for bits in 1..=16usize {
+            let cnt = counts[bits - 1] as usize;
+            if cnt > 0 {
+                val_ptr[bits] = k;
+                min_code[bits] = code;
+                code += cnt as i32;
+                k += cnt;
+                max_code[bits] = code - 1;
+            }
+            code <<= 1;
+        }
+        Ok(Self {
+            min_code,
+            max_code,
+            val_ptr,
+            symbols: vals[..total].to_vec(),
+            defined: true,
+        })
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_cnt: u8,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(data: &'a [u8], start: usize) -> Self {
+        Self {
+            data,
+            pos: start,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    fn reset_bits(&mut self) {
+        self.bit_buf = 0;
+        self.bit_cnt = 0;
+    }
+
+    fn next_byte(&mut self) -> Result<u8> {
+        if self.pos >= self.data.len() {
+            return Ok(0);
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        if b == 0xFF {
+            while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() {
+                let next = self.data[self.pos];
+                if next == 0x00 {
+                    self.pos += 1;
+                    return Ok(0xFF);
+                }
+                // Marker encountered (e.g. EOI / RST): rewind before 0xFF and pad 0 bits.
+                self.pos -= 1;
+                return Ok(0);
+            }
+        }
+        Ok(b)
+    }
+
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.bit_cnt == 0 {
+            let b = self.next_byte()?;
+            self.bit_buf = b as u32;
+            self.bit_cnt = 8;
+        }
+        self.bit_cnt -= 1;
+        Ok((self.bit_buf >> self.bit_cnt) & 1)
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32> {
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Ok(val)
+    }
+
+    fn decode_huff(&mut self, tbl: &JpegHuffTable) -> Result<u8> {
+        if !tbl.defined {
+            return Err(RuntimeError::Http("JPEG missing Huffman table".to_owned()));
+        }
+        let mut code: i32 = 0;
+        for bits in 1..=16usize {
+            code = (code << 1) | (self.read_bit()? as i32);
+            if tbl.max_code[bits] >= 0 && code <= tbl.max_code[bits] {
+                let idx = tbl.val_ptr[bits] + (code - tbl.min_code[bits]) as usize;
+                if let Some(&sym) = tbl.symbols.get(idx) {
+                    return Ok(sym);
+                }
+                break;
+            }
+        }
+        Err(RuntimeError::Http(
+            "invalid JPEG Huffman code in entropy scan".to_owned(),
+        ))
+    }
+
+    fn consume_restart_marker(&mut self) {
+        self.reset_bits();
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xFF && (0xD0..=0xD7).contains(&self.data[self.pos + 1]) {
+                self.pos += 2;
+                return;
+            }
+            if self.data[self.pos] != 0xFF {
+                return;
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+#[inline]
+fn jpeg_extend(v: u32, nbits: u8) -> i32 {
+    if nbits == 0 {
+        return 0;
+    }
+    let threshold = 1u32 << (nbits - 1);
+    if v < threshold {
+        (v as i32) - ((1i32 << nbits) - 1)
+    } else {
+        v as i32
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct JpegComponent {
+    id: u8,
+    h_samp: usize,
+    v_samp: usize,
+    q_idx: usize,
+    dc_tbl: usize,
+    ac_tbl: usize,
+}
+
+/// Exact 8x8 2D separable inverse DCT outputting level-shifted pixel values in `[0, 255]`.
+fn jpeg_idct_8x8(block: &[f32; 64], out: &mut [u8; 64]) {
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut cos_tbl = [[0.0f32; 8]; 8];
+    for (u, row) in cos_tbl.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
+            *cell = angle.cos();
+        }
+    }
+    let mut tmp = [0.0f32; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0f32;
+            for u in 0..8 {
+                let cu = if u == 0 { INV_SQRT2 } else { 1.0 };
+                sum += cu * block[y * 8 + u] * cos_tbl[u][x];
+            }
+            tmp[y * 8 + x] = sum * 0.5;
+        }
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0f32;
+            for v in 0..8 {
+                let cv = if v == 0 { INV_SQRT2 } else { 1.0 };
+                sum += cv * tmp[v * 8 + x] * cos_tbl[v][y];
+            }
+            let val = (sum * 0.5 + 128.0).round().clamp(0.0, 255.0);
+            out[y * 8 + x] = val as u8;
+        }
+    }
+}
+
+/// Decodes a Baseline / Extended Sequential DCT JPEG image (`SOF0`/`SOF1`) with zero external crates.
+fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err(RuntimeError::Http("invalid JPEG SOI header".to_owned()));
+    }
+
+    let mut qt: [[u16; 64]; 4] = [[1; 64]; 4];
+    let mut dc_huff: [JpegHuffTable; 4] = std::array::from_fn(|_| JpegHuffTable::default());
+    let mut ac_huff: [JpegHuffTable; 4] = std::array::from_fn(|_| JpegHuffTable::default());
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut comps: Vec<JpegComponent> = Vec::new();
+    let mut restart_interval = 0usize;
+
+    let mut pos = 2usize;
+    let mut sos_data_start: Option<usize> = None;
+
+    while pos + 1 < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return Err(RuntimeError::Http("truncated JPEG marker length".to_owned()));
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err(RuntimeError::Http("invalid JPEG segment length".to_owned()));
+        }
+        let seg = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            0xDB => {
+                // DQT — Define Quantization Table(s)
+                let mut i = 0usize;
+                while i < seg.len() {
+                    let pq_tq = seg[i];
+                    i += 1;
+                    let prec = (pq_tq >> 4) & 0x0F;
+                    let tq = (pq_tq & 0x0F) as usize;
+                    if tq >= 4 {
+                        return Err(RuntimeError::Http("invalid JPEG DQT index".to_owned()));
+                    }
+                    if prec == 0 {
+                        if i + 64 > seg.len() {
+                            return Err(RuntimeError::Http("truncated 8-bit DQT".to_owned()));
+                        }
+                        for k in 0..64 {
+                            qt[tq][JPEG_ZIGZAG[k]] = seg[i + k] as u16;
+                        }
+                        i += 64;
+                    } else if prec == 1 {
+                        if i + 128 > seg.len() {
+                            return Err(RuntimeError::Http("truncated 16-bit DQT".to_owned()));
+                        }
+                        for k in 0..64 {
+                            qt[tq][JPEG_ZIGZAG[k]] =
+                                u16::from_be_bytes([seg[i + 2 * k], seg[i + 2 * k + 1]]);
+                        }
+                        i += 128;
+                    } else {
+                        return Err(RuntimeError::Http("unsupported DQT precision".to_owned()));
+                    }
+                }
+            }
+            0xC0 | 0xC1 => {
+                // SOF0 / SOF1 — Baseline / Extended Sequential DCT
+                if seg.len() < 6 {
+                    return Err(RuntimeError::Http("truncated JPEG SOF segment".to_owned()));
+                }
+                let prec = seg[0];
+                if prec != 8 {
+                    return Err(RuntimeError::Http(format!(
+                        "unsupported JPEG bit depth {prec} (expected 8-bit)"
+                    )));
+                }
+                height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
+                width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+                let n_comp = seg[5] as usize;
+                if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                    return Err(RuntimeError::Http("invalid JPEG dimensions".to_owned()));
+                }
+                if (n_comp != 1 && n_comp != 3) || seg.len() < 6 + n_comp * 3 {
+                    return Err(RuntimeError::Http(
+                        "unsupported JPEG component count (expected Grayscale or YCbCr 3-ch)"
+                            .to_owned(),
+                    ));
+                }
+                comps.clear();
+                for c in 0..n_comp {
+                    let base = 6 + c * 3;
+                    let id = seg[base];
+                    let hv = seg[base + 1];
+                    let q_idx = seg[base + 2] as usize;
+                    let h_samp = ((hv >> 4) & 0x0F).max(1) as usize;
+                    let v_samp = (hv & 0x0F).max(1) as usize;
+                    if q_idx >= 4 || h_samp > 4 || v_samp > 4 {
+                        return Err(RuntimeError::Http(
+                            "invalid JPEG component sampling/quant params".to_owned(),
+                        ));
+                    }
+                    comps.push(JpegComponent {
+                        id,
+                        h_samp,
+                        v_samp,
+                        q_idx,
+                        dc_tbl: 0,
+                        ac_tbl: 0,
+                    });
+                }
+            }
+            0xC2 => {
+                return Err(RuntimeError::Http(
+                    "progressive JPEG (SOF2) is not supported yet; re-save as baseline JPEG or PNG"
+                        .to_owned(),
+                ));
+            }
+            0xC4 => {
+                // DHT — Define Huffman Table(s)
+                let mut i = 0usize;
+                while i < seg.len() {
+                    if i + 17 > seg.len() {
+                        return Err(RuntimeError::Http("truncated JPEG DHT header".to_owned()));
+                    }
+                    let tc_th = seg[i];
+                    i += 1;
+                    let tc = (tc_th >> 4) & 0x0F;
+                    let th = (tc_th & 0x0F) as usize;
+                    if th >= 4 || tc > 1 {
+                        return Err(RuntimeError::Http("invalid JPEG DHT class/id".to_owned()));
+                    }
+                    let mut counts = [0u8; 16];
+                    counts.copy_from_slice(&seg[i..i + 16]);
+                    i += 16;
+                    let sum: usize = counts.iter().map(|&c| c as usize).sum();
+                    if i + sum > seg.len() {
+                        return Err(RuntimeError::Http("truncated JPEG DHT values".to_owned()));
+                    }
+                    let tbl = JpegHuffTable::from_counts_and_vals(&counts, &seg[i..i + sum])?;
+                    i += sum;
+                    if tc == 0 {
+                        dc_huff[th] = tbl;
+                    } else {
+                        ac_huff[th] = tbl;
+                    }
+                }
+            }
+            0xDD => {
+                if seg.len() >= 2 {
+                    restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                }
+            }
+            0xDA => {
+                // SOS — Start of Scan
+                if seg.is_empty() {
+                    return Err(RuntimeError::Http("empty JPEG SOS segment".to_owned()));
+                }
+                let ns = seg[0] as usize;
+                if seg.len() < 1 + ns * 2 + 3 {
+                    return Err(RuntimeError::Http("truncated JPEG SOS header".to_owned()));
+                }
+                for c in 0..ns {
+                    let cid = seg[1 + c * 2];
+                    let td_ta = seg[2 + c * 2];
+                    let td = ((td_ta >> 4) & 0x0F) as usize;
+                    let ta = (td_ta & 0x0F) as usize;
+                    if td >= 4 || ta >= 4 {
+                        return Err(RuntimeError::Http("invalid JPEG SOS table index".to_owned()));
+                    }
+                    if let Some(comp) = comps.iter_mut().find(|cc| cc.id == cid) {
+                        comp.dc_tbl = td;
+                        comp.ac_tbl = ta;
+                    }
+                }
+                sos_data_start = Some(pos);
+                break;
+            }
+            _ => {
+                // Skip APP0..APP15, COM, etc.
+            }
+        }
+    }
+
+    let Some(scan_start) = sos_data_start else {
+        return Err(RuntimeError::Http("JPEG missing SOS scan data".to_owned()));
+    };
+    if width == 0 || height == 0 || comps.is_empty() {
+        return Err(RuntimeError::Http("JPEG missing SOF frame header".to_owned()));
+    }
+
+    let max_h = comps.iter().map(|c| c.h_samp).max().unwrap_or(1);
+    let max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
+    let mcu_w = max_h * 8;
+    let mcu_h = max_v * 8;
+    let mcus_x = width.div_ceil(mcu_w);
+    let mcus_y = height.div_ceil(mcu_h);
+
+    let mut planes: Vec<Vec<u8>> = comps
+        .iter()
+        .map(|c| vec![128u8; (mcus_x * c.h_samp * 8) * (mcus_y * c.v_samp * 8)])
+        .collect();
+    let plane_strides: Vec<usize> = comps.iter().map(|c| mcus_x * c.h_samp * 8).collect();
+
+    let mut br = JpegBitReader::new(bytes, scan_start);
+    let mut dc_pred = [0i32; 4];
+    let mut mcu_count = 0usize;
+
+    for my in 0..mcus_y {
+        for mx in 0..mcus_x {
+            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                br.consume_restart_marker();
+                dc_pred = [0; 4];
+            }
+            for (ci, comp) in comps.iter().enumerate() {
+                let stride = plane_strides[ci];
+                for v in 0..comp.v_samp {
+                    for h in 0..comp.h_samp {
+                        let mut coeffs = [0.0f32; 64];
+                        // Decode DC coefficient
+                        let dc_cat = br.decode_huff(&dc_huff[comp.dc_tbl])?;
+                        if dc_cat > 11 {
+                            return Err(RuntimeError::Http("invalid JPEG DC category".to_owned()));
+                        }
+                        let dc_diff = if dc_cat > 0 {
+                            jpeg_extend(br.read_bits(dc_cat)?, dc_cat)
+                        } else {
+                            0
+                        };
+                        dc_pred[ci] += dc_diff;
+                        coeffs[0] = (dc_pred[ci] as f32) * (qt[comp.q_idx][0] as f32);
+
+                        // Decode AC coefficients (indices 1..64 in zigzag order)
+                        let mut k = 1usize;
+                        while k < 64 {
+                            let rs = br.decode_huff(&ac_huff[comp.ac_tbl])?;
+                            let run = (rs >> 4) as usize;
+                            let size = rs & 0x0F;
+                            if size == 0 {
+                                if run == 0 {
+                                    break; // EOB
+                                }
+                                if run == 15 {
+                                    k += 16; // ZRL
+                                    continue;
+                                }
+                                break;
+                            }
+                            k += run;
+                            if k >= 64 {
+                                break;
+                            }
+                            let ac_val = jpeg_extend(br.read_bits(size)?, size);
+                            let zz = JPEG_ZIGZAG[k];
+                            coeffs[zz] = (ac_val as f32) * (qt[comp.q_idx][zz] as f32);
+                            k += 1;
+                        }
+
+                        let mut pixels = [0u8; 64];
+                        jpeg_idct_8x8(&coeffs, &mut pixels);
+
+                        let bx = (mx * comp.h_samp + h) * 8;
+                        let by = (my * comp.v_samp + v) * 8;
+                        let plane = &mut planes[ci];
+                        for py in 0..8 {
+                            let row_off = (by + py) * stride + bx;
+                            plane[row_off..row_off + 8].copy_from_slice(&pixels[py * 8..py * 8 + 8]);
+                        }
+                    }
+                }
+            }
+            mcu_count += 1;
+        }
+    }
+
+    let mut rgb = vec![0u8; width * height * 3];
+    if comps.len() == 1 {
+        let stride0 = plane_strides[0];
+        let p0 = &planes[0];
+        for y in 0..height {
+            for x in 0..width {
+                let g = p0[y * stride0 + x];
+                let o = (y * width + x) * 3;
+                rgb[o] = g;
+                rgb[o + 1] = g;
+                rgb[o + 2] = g;
+            }
+        }
+    } else {
+        let s0 = plane_strides[0];
+        let s1 = plane_strides[1];
+        let s2 = plane_strides[2];
+        let (h0, v0) = (comps[0].h_samp, comps[0].v_samp);
+        let (h1, v1) = (comps[1].h_samp, comps[1].v_samp);
+        let (h2, v2) = (comps[2].h_samp, comps[2].v_samp);
+        for y in 0..height {
+            let y0 = y * v0 / max_v;
+            let y1 = y * v1 / max_v;
+            let y2 = y * v2 / max_v;
+            for x in 0..width {
+                let x0 = x * h0 / max_h;
+                let x1 = x * h1 / max_h;
+                let x2 = x * h2 / max_h;
+                let yy = planes[0][y0 * s0 + x0] as f32;
+                let cb = planes[1][y1 * s1 + x1] as f32 - 128.0;
+                let cr = planes[2][y2 * s2 + x2] as f32 - 128.0;
+
+                let r = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                let g = (yy - 0.344_136 * cb - 0.714_136 * cr)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                let o = (y * width + x) * 3;
+                rgb[o] = r;
+                rgb[o + 1] = g;
+                rgb[o + 2] = b;
+            }
+        }
+    }
+
+    Ok(RgbImage { width, height, rgb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Generates a minimal, spec-compliant 8x8 Baseline Grayscale JPEG (flat luminance `luma`).
+    fn build_minimal_grayscale_jpeg_8x8(luma: u8) -> Vec<u8> {
+        // DC diff = (luma - 128) * 8 with quant=1 -> encoded directly via simple 1-symbol DC/AC DHT.
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+
+        // DQT: table 0, 8-bit, all 1s
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+
+        // SOF0: 8-bit, 8x8, 1 component (id=1, 1x1, q=0)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+
+        // Compute DC coefficient for constant 8x8 block: F(0,0) = 8 * (luma - 128)
+        let dc_val: i32 = (luma as i32 - 128) * 8;
+        let abs_dc = dc_val.unsigned_abs();
+        let dc_cat: u8 = if abs_dc == 0 {
+            0
+        } else {
+            (32 - abs_dc.leading_zeros()) as u8
+        };
+
+        // DHT DC table 0: 1 code of length 1 -> code `0` maps to `dc_cat`
+        let mut dc_counts = [0u8; 16];
+        dc_counts[0] = 1;
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+        out.extend_from_slice(&dc_counts);
+        out.push(dc_cat);
+
+        // DHT AC table 0: 1 code of length 1 -> code `0` maps to 0x00 (EOB)
+        let mut ac_counts = [0u8; 16];
+        ac_counts[0] = 1;
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+        out.extend_from_slice(&ac_counts);
+        out.push(0x00);
+
+        // SOS: 1 component (id=1, dc=0, ac=0)
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+
+        // Bitstream: DC huff `0` (1 bit) + dc_cat bits + AC EOB `0` (1 bit)
+        let mut bits: u32 = 0;
+        let mut nbits: u8 = 0;
+        let mut push_bit = |b: u32, buf: &mut Vec<u8>| {
+            bits = (bits << 1) | (b & 1);
+            nbits += 1;
+            if nbits == 8 {
+                let byte = (bits & 0xFF) as u8;
+                buf.push(byte);
+                if byte == 0xFF {
+                    buf.push(0x00);
+                }
+                bits = 0;
+                nbits = 0;
+            }
+        };
+        push_bit(0, &mut out); // DC symbol
+        if dc_cat > 0 {
+            let encoded = if dc_val < 0 {
+                (dc_val + ((1 << dc_cat) - 1)) as u32
+            } else {
+                dc_val as u32
+            };
+            for shift in (0..dc_cat).rev() {
+                push_bit((encoded >> shift) & 1, &mut out);
+            }
+        }
+        push_bit(0, &mut out); // AC EOB
+        if nbits > 0 {
+            let pad = 8 - nbits;
+            let byte = ((bits << pad) | ((1 << pad) - 1)) as u8;
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0x00);
+            }
+        }
+
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    #[test]
+    fn pure_rust_jpeg_decoder_roundtrips_baseline_dct() {
+        let jpeg = build_minimal_grayscale_jpeg_8x8(200);
+        let img = decode_image_bytes(&jpeg).expect("JPEG decode succeeds");
+        assert_eq!(img.width, 8);
+        assert_eq!(img.height, 8);
+        assert_eq!(img.rgb.len(), 8 * 8 * 3);
+        for px in img.rgb.chunks_exact(3) {
+            assert!((px[0] as i32 - 200).abs() <= 1, "got {}", px[0]);
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+    }
+
+    #[test]
+    fn image_embedding_cache_enforces_lru_eviction() {
+        let mut cache = ImageEmbeddingCache::new(64); // 16 f32s max
+        cache.insert(1, vec![1.0; 8], 2); // 32 bytes
+        cache.insert(2, vec![2.0; 8], 2); // 32 bytes (full)
+        assert!(cache.get(1).is_some()); // key 1 becomes MRU
+        cache.insert(3, vec![3.0; 8], 2); // evicts key 2 (LRU)
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(3).is_some());
+        assert_eq!(cache.stats().entries, 2);
+        assert!(cache.stats().hits >= 3);
+    }
 }

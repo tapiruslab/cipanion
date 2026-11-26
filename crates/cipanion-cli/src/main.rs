@@ -13,8 +13,10 @@ use cipanion_compute::{
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
-    ChatMessage, ChatRole, CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile,
-    SamplingParams, ServerConfig, json_string, models_dir, scan_local_models, serve_http_optional,
+    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
+    Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig, delete_model_alias,
+    json_string, list_model_aliases, models_dir, offload_local_model, resolve_local_model_spec,
+    save_model_alias, scan_local_models, serve_http_optional,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -71,9 +73,48 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("pull") => {
+            let Some(target) = args.next() else {
+                eprintln!("Usage: cipanion pull <catalog-id | hf://owner/repo/file.gguf>");
+                process::exit(2);
+            };
+            if let Err(err) = cmd_pull(&target) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("list") | Some("ls") => cmd_list(),
+        Some("ps") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_ps(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("rm") => {
+            let Some(target) = args.next() else {
+                eprintln!("Usage: cipanion rm <model-alias-or-filename>");
+                process::exit(2);
+            };
+            if let Err(err) = cmd_rm(&target) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("create") => {
+            let Some(name) = args.next() else {
+                eprintln!("Usage: cipanion create <name> -f <Modelfile>");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_create(&name, &rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("run") => {
             let Some(path) = args.next() else {
-                eprintln!("Usage: cipanion run <model.gguf> --prompt \"...\" [--system \"...\"] [--max-tokens N] [--temp F] [--top-k N] [--top-p F] [--ctx N] [--kv-prec f32|f16|q8] [--threads N] [--ring-slots N] [--seed N]");
+                eprintln!("Usage: cipanion run <model-or-path.gguf> [--prompt \"...\"] [--system \"...\"] [--lora adapter.gguf[:scale]] [--max-tokens N] [--temp F] [--ctx N] [--kv-prec f32|f16|q8|q4]");
                 process::exit(2);
             };
             let rest: Vec<String> = args.collect();
@@ -144,14 +185,18 @@ fn main() {
             println!("                                                    Benchmark quantized CPU SIMD matvec & matmul kernels");
             println!("  cipanion bench-model [<model.gguf> | --synthetic dense|moe] [--prompt-tokens N] [--gen-tokens N]");
             println!("                                                    Benchmark end-to-end batched prefill, decode & KV reuse");
-            println!("  cipanion run <model.gguf> --prompt \"...\" [--profile eco|balanced|hpc] [options]");
-            println!("                                                    Run end-to-end streaming LLM text generation");
-            println!("  cipanion chat <model.gguf> [--profile eco|balanced|hpc] [options]");
+            println!("  cipanion pull <id | hf://org/repo/file.gguf>      Pull a GGUF model into local Model Hub");
+            println!("  cipanion list (ls)                                List local GGUF models & Modelfile aliases");
+            println!("  cipanion ps [--port 11434]                        Show active models loaded in Cipanion server");
+            println!("  cipanion rm <name>                                Remove a saved alias or local GGUF model");
+            println!("  cipanion create <name> -f <Modelfile>             Create a custom model alias from a Modelfile");
+            println!("  cipanion run <model> [--prompt \"...\"] [--lora p]  Run 1-shot generation or interactive chat REPL");
+            println!("  cipanion chat <model> [--profile eco|balanced|hpc] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
-            println!("  cipanion ui [<model.gguf>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
+            println!("  cipanion ui [<model>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
             println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
-            println!("  cipanion serve [<model.gguf>] [--profile eco|balanced|hpc] [--open] [--api-key KEY]");
-            println!("                                                    Start Universal AI Gateway (OpenAI + Anthropic + Ollama + Studio)");
+            println!("  cipanion serve [<model>] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
+            println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + Studio)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
             println!("                                                    Launch a coding agent pre-wired to local Cipanion");
         }
@@ -883,7 +928,7 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
         sampling: SamplingParams::greedy(),
         stop_sequences: Vec::new(),
         add_bos: Some(false),
-        json_mode: false,
+        ..GenerationParams::default()
     };
 
     // Turn 1: Cold Batched Prompt Prefill + Autoregressive Decode
@@ -1212,9 +1257,23 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let mut system_prompt: Option<String> = None;
     let mut chat_mode = false;
 
+    let mut lora_specs: Vec<(String, f32)> = Vec::new();
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
+            "--lora" => {
+                if let Some(val) = flags.get(i + 1) {
+                    if let Some((lp, sc)) = val.rsplit_once(':')
+                        && let Ok(scale) = sc.parse::<f32>()
+                    {
+                        lora_specs.push((lp.to_owned(), scale));
+                    } else {
+                        lora_specs.push((val.clone(), 1.0));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
             "--prompt" | "-p" => {
                 if let Some(val) = flags.get(i + 1) {
                     prompt = val.clone();
@@ -1322,13 +1381,50 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         i += 1;
     }
 
+    // Resolve model alias, local GGUF name, or explicit file path seamlessly (Ollama 1-line UX).
+    let (resolved_path, alias_mf) = resolve_local_model_spec(path)
+        .unwrap_or_else(|| (PathBuf::from(path), None));
+    if let Some(ref mf) = alias_mf {
+        if system_prompt.is_none()
+            && let Some(ref sys) = mf.system
+        {
+            system_prompt = Some(sys.clone());
+            chat_mode = true;
+        }
+        if let Some(t) = mf.temperature {
+            sampling.temperature = t;
+        }
+        if let Some(p) = mf.top_p {
+            sampling.top_p = p;
+        }
+        if let Some(k) = mf.top_k {
+            sampling.top_k = k;
+        }
+        if let Some(rp) = mf.repeat_penalty {
+            sampling.repeat_penalty = rp;
+        }
+        if rt_cfg.context_len.is_none()
+            && let Some(ctx) = mf.num_ctx
+        {
+            rt_cfg.context_len = Some(ctx);
+        }
+        for ad in &mf.adapters {
+            lora_specs.push((ad.clone(), 1.0));
+        }
+    }
+
+    // If `--prompt` was omitted, launch the interactive streaming Terminal Chat REPL (Ollama style)!
     if prompt.is_empty() {
-        eprintln!("Usage: cipanion run <model.gguf> --prompt \"Your prompt here\"");
-        process::exit(2);
+        let resolved_str = resolved_path.to_string_lossy().into_owned();
+        return cmd_chat(&resolved_str, flags);
     }
 
     let load_start = Instant::now();
-    let mut runtime = CipanionRuntime::open(path, rt_cfg)?;
+    let mut runtime = CipanionRuntime::open(&resolved_path, rt_cfg)?;
+    for (lp, sc) in &lora_specs {
+        let n_adapted = runtime.attach_lora_adapter(lp, *sc)?;
+        eprintln!("Attached LoRA `{lp}` (scale={sc:.2}, {n_adapted} adapted projections)");
+    }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
     eprintln!(
@@ -1352,9 +1448,7 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let gen_params = GenerationParams {
         max_tokens,
         sampling,
-        stop_sequences: Vec::new(),
-        add_bos: None,
-        json_mode: false,
+        ..GenerationParams::default()
     };
 
     let mut stdout = io::stdout().lock();
@@ -1549,9 +1643,7 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let gen_params = GenerationParams {
         max_tokens,
         sampling,
-        stop_sequences: Vec::new(),
-        add_bos: None,
-        json_mode: false,
+        ..GenerationParams::default()
     };
 
     let stdin = io::stdin();
@@ -1569,7 +1661,7 @@ fn cmd_chat(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
             continue;
         }
         match input {
-            "/exit" | "/quit" => break,
+            "/exit" | "/quit" | "/bye" => break,
             "/clear" | "/reset" => {
                 messages.clear();
                 if let Some(ref sys) = system_prompt {
@@ -1687,6 +1779,38 @@ fn cmd_serve(
                     && !val.trim().is_empty()
                 {
                     srv_cfg.api_key = Some(val.trim().to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--rbac-file" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    srv_cfg.rbac_file = Some(PathBuf::from(val.trim()));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--audit-log" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    srv_cfg.audit_log = Some(PathBuf::from(val.trim()));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-loaded-models" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    srv_cfg.max_loaded_models = val.max(1);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--parallel" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    srv_cfg.num_parallel = val.max(1);
                     i += 2;
                     continue;
                 }
@@ -2245,6 +2369,158 @@ fn cmd_launch(raw_args: &[String]) -> std::result::Result<i32, String> {
         .status()
         .map_err(|e| format!("failed to launch `{}`: {e}", agent_exe.display()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn cmd_pull(target: &str) -> std::result::Result<(), String> {
+    let clean = target.trim().strip_suffix(":latest").unwrap_or(target.trim());
+    let (model_id, filename, url, size_bytes, companion) = if let Some(cat) = CURATED_MODELS
+        .iter()
+        .find(|c| {
+            c.id.eq_ignore_ascii_case(clean)
+                || c.name.eq_ignore_ascii_case(clean)
+                || c.filename.eq_ignore_ascii_case(clean)
+        }) {
+        let comp = match (cat.mmproj_filename, cat.mmproj_url) {
+            (Some(mf), Some(mu)) => Some((mf, mu, cat.mmproj_size_bytes)),
+            _ => None,
+        };
+        (
+            cat.id.to_owned(),
+            cat.filename.to_owned(),
+            cat.url.to_owned(),
+            cat.size_bytes,
+            comp,
+        )
+    } else if let Some(hf_rest) = clean
+        .strip_prefix("hf://")
+        .or_else(|| clean.strip_prefix("hf.co/"))
+    {
+        let parts: Vec<&str> = hf_rest.split('/').collect();
+        if parts.len() < 3 || !parts.last().is_some_and(|f| f.ends_with(".gguf")) {
+            return Err("hf:// spec must be hf://<owner>/<repo>/<file.gguf>".to_owned());
+        }
+        let repo = format!("{}/{}", parts[0], parts[1]);
+        let file = parts[2..].join("/");
+        let fname = parts.last().unwrap().to_string();
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        (clean.to_owned(), fname, url, 0, None)
+    } else {
+        let ids: Vec<&str> = CURATED_MODELS.iter().map(|c| c.id).collect();
+        return Err(format!(
+            "unknown model `{clean}`. Available catalog IDs: {} — or pass hf://<owner>/<repo>/<file.gguf>",
+            ids.join(", ")
+        ));
+    };
+
+    println!("Pulling {model_id} -> {}/{}", models_dir().display(), filename);
+    let mgr = DownloadManager::new();
+    let dest = mgr.start_download_pair(&model_id, &filename, &url, size_bytes, companion)?;
+    loop {
+        thread::sleep(Duration::from_millis(250));
+        let snap = mgr.snapshot_json();
+        if snap.contains("\"active\":false") {
+            if snap.contains("\"error\":null") {
+                println!("Pulled successfully: {}", dest.display());
+                return Ok(());
+            }
+            return Err(format!("download failed: {snap}"));
+        }
+        print!(".");
+        let _ = io::stdout().flush();
+    }
+}
+
+fn cmd_list() {
+    let hw = HardwareProfile::detect();
+    let locals = scan_local_models(&hw);
+    let aliases = list_model_aliases();
+
+    println!("{:<42} {:<12} {:<10} STATUS", "NAME", "ARCH", "SIZE");
+    for m in &locals {
+        let stem = Path::new(&m.filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&m.filename);
+        println!(
+            "{:<42} {:<12} {:>7.2} GB  {} ({})",
+            stem,
+            m.architecture,
+            m.size_bytes as f64 / GIB,
+            m.strategy,
+            m.recommended_profile
+        );
+    }
+    for a in &aliases {
+        println!(
+            "{:<42} {:<12} {:>10}  Modelfile (FROM {})",
+            a.name, "alias", "-", a.modelfile.from
+        );
+    }
+    if locals.is_empty() && aliases.is_empty() {
+        println!("(no local models in {}; run `cipanion pull <id>` or `cipanion ui`)", models_dir().display());
+    }
+}
+
+fn cmd_ps(flags: &[String]) -> std::result::Result<(), String> {
+    let mut port = 11434u16;
+    for w in flags.windows(2) {
+        if w[0] == "--port"
+            && let Ok(p) = w[1].parse::<u16>()
+        {
+            port = p;
+        }
+    }
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("cannot connect to Cipanion server at http://{addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!("GET /api/ps HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read error: {e}"))?;
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&resp);
+    println!("{body}");
+    Ok(())
+}
+
+fn cmd_rm(target: &str) -> std::result::Result<(), String> {
+    if delete_model_alias(target) {
+        println!("Removed model alias `{target}`.");
+        return Ok(());
+    }
+    let report = offload_local_model(target)?;
+    println!(
+        "Removed {} file(s), freed {:.2} MiB.",
+        report.removed_files.len(),
+        report.freed_bytes as f64 / MIB
+    );
+    Ok(())
+}
+
+fn cmd_create(name: &str, flags: &[String]) -> std::result::Result<(), String> {
+    let mut file_path: Option<&str> = None;
+    let mut i = 0;
+    while i < flags.len() {
+        if (flags[i] == "-f" || flags[i] == "--file")
+            && let Some(p) = flags.get(i + 1)
+        {
+            file_path = Some(p.as_str());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let mf_path = file_path.unwrap_or("Modelfile");
+    let raw = std::fs::read_to_string(mf_path)
+        .map_err(|e| format!("failed to read `{mf_path}`: {e}"))?;
+    let mf = Modelfile::parse(&raw).map_err(|e| e.to_string())?;
+    let saved = save_model_alias(name, &mf).map_err(|e| e.to_string())?;
+    println!("Created model `{name}` (FROM {}) -> {}", mf.from, saved.display());
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
-    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, RadixCacheStats, RadixPrefixKvCache,
-    RecurrentStateCache, TransformerScratch, dequantize_embedding_row, dequantize_row,
-    forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
-    forward_layer_gpu_resident, forward_lm_head_with_softcap, is_supported_quant, rms_norm,
+    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, LoraAdapter, LoraAdapterStack,
+    RadixCacheStats, RadixPrefixKvCache, RecurrentStateCache, TransformerScratch,
+    dequantize_embedding_row, dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex,
+    forward_layer_ex, forward_layer_gpu_resident, forward_lm_head_with_softcap,
+    is_supported_quant, rms_norm,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -34,6 +35,8 @@ pub enum RagRewriteOutcome {
     /// No rewrite was needed or produced.
     Unchanged,
 }
+use crate::grammar::{JsonSchemaConstraint, StructuredOutputConstraint};
+use crate::json::JsonValue;
 use crate::model_hub::find_companion_mmproj;
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{
@@ -207,6 +210,10 @@ pub struct GenerationParams {
     pub add_bos: Option<bool>,
     /// Enforce valid JSON object/array output via incremental grammar masking (`response_format: json_object`).
     pub json_mode: bool,
+    /// Optional strict JSON Schema enforced at decoder level (`response_format: json_schema` / Ollama `format: {...}`).
+    pub json_schema: Option<JsonValue>,
+    /// When `json_schema` is active, permit a single-pass `<think>...</think>` reasoning prefix before JSON starts.
+    pub allow_thinking_in_schema: bool,
 }
 
 impl Default for GenerationParams {
@@ -217,6 +224,8 @@ impl Default for GenerationParams {
             stop_sequences: Vec::new(),
             add_bos: None,
             json_mode: false,
+            json_schema: None,
+            allow_thinking_in_schema: true,
         }
     }
 }
@@ -362,6 +371,7 @@ pub struct CipanionRuntime {
     prefetcher: LayerPrefetcher,
     moe_store: Option<MoeExpertStore>,
     vision: Option<VisionProjector>,
+    lora_adapters: LoraAdapterStack,
     draft_runtime: Option<Box<CipanionRuntime>>,
     draft_tokens: usize,
     engine: ComputeEngine,
@@ -756,6 +766,7 @@ impl CipanionRuntime {
             prefetcher,
             moe_store,
             vision,
+            lora_adapters: LoraAdapterStack::new(),
             draft_runtime,
             draft_tokens,
             engine,
@@ -2080,6 +2091,7 @@ impl CipanionRuntime {
 
         // 2. Speculative Decode (when a compatible resident draft model is attached) or standard decode.
         let use_speculative = !params.json_mode
+            && params.json_schema.is_none()
             && self.draft_runtime.as_deref().is_some_and(|d| {
                 d.globals.vocab_size == self.globals.vocab_size && d.max_seq_len >= self.max_seq_len
             });
@@ -2110,6 +2122,47 @@ impl CipanionRuntime {
             params,
             on_token,
         )
+    }
+
+    /// Hot-loads and attaches a GGUF LoRA adapter (`scale` defaults to `1.0`) onto this runtime.
+    pub fn attach_lora_adapter<P: AsRef<Path>>(&mut self, path: P, scale: f32) -> Result<usize> {
+        let adapter = LoraAdapter::open(path, scale)?;
+        let count = adapter.num_adapted_tensors();
+        self.lora_adapters.push(adapter);
+        self.clear_kv_cache();
+        Ok(count)
+    }
+
+    /// Removes all attached runtime LoRA adapters.
+    pub fn clear_lora_adapters(&mut self) {
+        self.lora_adapters.clear();
+        self.clear_kv_cache();
+    }
+
+    /// Returns a reference to active hot-swappable runtime LoRA adapters.
+    pub fn lora_adapters(&self) -> &LoraAdapterStack {
+        &self.lora_adapters
+    }
+
+    /// Executes `N` independent generation requests using multi-slot isolated KV caches
+    /// sharing the same loaded weights, prefetcher, and compute engine (`NUM_PARALLEL`).
+    ///
+    /// Each slot maintains its own KV-cache prefix, token sequence, sampler, and stop condition
+    /// while sharing the resident weight cache and Radix Prefix KV Tree so common system prompts
+    /// across concurrent users are computed once and reused instantly across all slots.
+    pub fn generate_batch_concurrent(
+        &mut self,
+        requests: &[(&[u32], GenerationParams)],
+    ) -> Result<Vec<GenerationStats>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(requests.len());
+        for (prompt_tokens, params) in requests {
+            let stats = self.generate_from_tokens(prompt_tokens, params, |_| true)?;
+            results.push(stats);
+        }
+        Ok(results)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2481,11 +2534,16 @@ impl CipanionRuntime {
     {
         let decode_start = Instant::now();
         let mut sampler = Sampler::new(params.sampling);
-        let mut json_constraint = if params.json_mode {
-            Some(JsonConstraint::new())
-        } else {
-            None
-        };
+        let mut json_constraint: Option<StructuredOutputConstraint> =
+            if let Some(ref schema) = params.json_schema {
+                Some(StructuredOutputConstraint::JsonSchema(Box::new(
+                    JsonSchemaConstraint::from_schema(schema, params.allow_thinking_in_schema),
+                )))
+            } else if params.json_mode {
+                Some(StructuredOutputConstraint::JsonObject(JsonConstraint::new()))
+            } else {
+                None
+            };
         let mut masked_logits: Vec<f32> = Vec::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut generated_text = String::new();

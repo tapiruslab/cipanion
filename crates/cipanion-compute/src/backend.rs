@@ -11,6 +11,7 @@ use cipanion_core::GgmlType;
 use crate::cuda::{CudaAccelerator, CudaMatmulTask, GpuDenseLayerParams, GpuLmHeadParams};
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::{KvCache, KvCachePrecision};
+use crate::metal::MetalAccelerator;
 use crate::quant::{
     QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
 };
@@ -426,6 +427,7 @@ pub struct ComputeEngine {
     pool: Option<PersistentWorkerPool>,
     cuda: Option<CudaAccelerator>,
     vulkan: Option<VulkanAccelerator>,
+    metal: Option<MetalAccelerator>,
     matvec_calls: AtomicU64,
     flash_attn_calls: AtomicU64,
     total_flops: AtomicU64,
@@ -463,6 +465,11 @@ impl ComputeEngine {
         } else {
             None
         };
+        let metal = if cfg.use_gpu {
+            MetalAccelerator::try_init()
+        } else {
+            None
+        };
 
         Self {
             num_threads,
@@ -473,6 +480,7 @@ impl ComputeEngine {
             pool,
             cuda,
             vulkan,
+            metal,
             matvec_calls: AtomicU64::new(0),
             flash_attn_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
@@ -502,10 +510,16 @@ impl ComputeEngine {
         self.cuda.is_some()
     }
 
-    /// Returns a reference to the live Vulkan Compute device probe (AMD/Intel/NVIDIA/Apple).
+    /// Returns a reference to the live Vulkan Compute accelerator (AMD/Intel/NVIDIA/Apple).
     #[inline]
     pub fn vulkan_accelerator(&self) -> Option<&VulkanAccelerator> {
         self.vulkan.as_ref()
+    }
+
+    /// Returns a reference to the live Apple Silicon Metal Compute accelerator (macOS).
+    #[inline]
+    pub fn metal_accelerator(&self) -> Option<&MetalAccelerator> {
+        self.metal.as_ref()
     }
 
     /// Executes `out = W * x` using hardware AVX2 integer dot-product instructions
@@ -618,6 +632,39 @@ impl ComputeEngine {
             self.total_matvec_ns
                 .fetch_add(elapsed_ns, Ordering::Relaxed);
             return Ok(());
+        }
+        if let Some(metal) = &self.metal
+            && metal.supports_type(weight_type)
+        {
+            let start = Instant::now();
+            metal.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)?;
+            let ops = n_rows.saturating_mul(n_cols);
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+            self.total_flops
+                .fetch_add((ops as u64).saturating_mul(2), Ordering::Relaxed);
+            self.total_matvec_ns
+                .fetch_add(elapsed_ns, Ordering::Relaxed);
+            return Ok(());
+        }
+        if let Some(vk) = &self.vulkan
+            && vk.has_compute_pipeline()
+            && vk.supports_type(weight_type)
+        {
+            let start = Instant::now();
+            if vk
+                .matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)
+                .is_ok()
+            {
+                let ops = n_rows.saturating_mul(n_cols);
+                let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+                self.total_flops
+                    .fetch_add((ops as u64).saturating_mul(2), Ordering::Relaxed);
+                self.total_matvec_ns
+                    .fetch_add(elapsed_ns, Ordering::Relaxed);
+                return Ok(());
+            }
         }
         self.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)
     }

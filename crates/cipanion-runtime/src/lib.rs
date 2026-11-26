@@ -2,10 +2,14 @@
 
 pub mod emeans;
 pub mod error;
+pub mod governance;
+pub mod grammar;
 pub mod json;
 pub mod memory_bank;
 pub mod model_hub;
+pub mod modelfile;
 pub mod pdf;
+pub mod pool;
 pub mod rag;
 pub mod sampler;
 pub mod server;
@@ -20,7 +24,13 @@ pub use emeans::{
     extract_cluster_keywords, hash_embed_text,
 };
 pub use error::{Result, RuntimeError};
+pub use governance::{
+    ApiKeyRule, ApiRole, AuditEvent, AuditLogger, AuditVerifyReport, AuthDenial, AuthPrincipal,
+    RbacAuthorizer, required_role_for_route, verify_audit_log_chain,
+};
+pub use grammar::{JsonSchemaConstraint, StructuredOutputConstraint};
 pub use json::{JsonValue, json_string, parse_json};
+pub use pool::{LoadedModelSummary, MultiModelPool, ParallelSlotGuard, PoolTelemetry};
 pub use memory_bank::{
     AsyncMemoryBankWorker, CandidateFact, ConsolidationActionRecord, ConsolidationJobSnapshot,
     ConsolidationReport, DEFAULT_MEMORY_SCOPE, LocalJsonMemoryBank, MemoryBankStats,
@@ -35,6 +45,10 @@ pub use model_hub::{
     OffloadReport, evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json,
     models_dir, offload_local_model, recommend_profile, resolve_managed_model_files,
     scan_local_models,
+};
+pub use modelfile::{
+    ModelAlias, Modelfile, aliases_dir, copy_model_alias, delete_model_alias, list_model_aliases,
+    load_model_alias, resolve_local_model_spec, save_model_alias,
 };
 pub use pdf::{extract_pdf_text, extract_pdf_text_with_progress};
 pub use rag::{
@@ -60,12 +74,13 @@ pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
 };
 pub use tools::{
-    ParsedToolCall, ToolDef, build_tools_system_prompt, extract_tool_calls,
-    inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools,
+    ParsedToolCall, ReasoningChunk, ReasoningStreamSplitter, StreamToolEvent,
+    StreamingToolCallParser, ToolDef, build_tools_system_prompt, extract_tool_calls,
+    inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
 };
 pub use vision::{
-    RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta, decode_image_bytes,
-    decode_image_data_url,
+    ImageCacheStats, RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta,
+    decode_image_bytes, decode_image_data_url,
 };
 pub use webui::INDEX_HTML;
 
@@ -693,7 +708,7 @@ mod tests {
                     sampling: SamplingParams::greedy(),
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
-                    json_mode: false,
+                    ..GenerationParams::default()
                 },
                 |tok| {
                     streamed_pieces.push(tok.text.clone());
@@ -716,7 +731,7 @@ mod tests {
                     sampling: SamplingParams::greedy(),
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
-                    json_mode: false,
+                    ..GenerationParams::default()
                 },
                 |_| true,
             )
@@ -756,7 +771,7 @@ mod tests {
                     },
                     stop_sequences: Vec::new(),
                     add_bos: Some(true),
-                    json_mode: false,
+                    ..GenerationParams::default()
                 },
                 |_| true,
             )
@@ -1293,6 +1308,7 @@ mod tests {
             port: addr.port(),
             read_timeout: Some(std::time::Duration::from_secs(5)),
             api_key: Some("secret-cipanion-key".to_owned()),
+            ..ServerConfig::default()
         };
 
         let handle = thread::spawn(move || {
@@ -1432,7 +1448,7 @@ mod tests {
             sampling: SamplingParams::greedy(),
             stop_sequences: Vec::new(),
             add_bos: Some(true),
-            json_mode: false,
+            ..GenerationParams::default()
         };
         let base_stats = baseline_rt.generate("hello", &params, |_| true).unwrap();
         assert_eq!(base_stats.speculative_rounds, 0);
@@ -1477,7 +1493,7 @@ mod tests {
             },
             stop_sequences: Vec::new(),
             add_bos: Some(true),
-            json_mode: false,
+            ..GenerationParams::default()
         };
         spec_rt.clear_kv_cache();
         let stoch_stats = spec_rt.generate("hello", &stoch_params, |_| true).unwrap();
@@ -1569,6 +1585,7 @@ mod tests {
             port: addr.port(),
             read_timeout: Some(std::time::Duration::from_secs(5)),
             api_key: None,
+            ..ServerConfig::default()
         };
         let handle = thread::spawn(move || {
             let _ = serve_on_listener_optional(
@@ -1967,7 +1984,7 @@ mod tests {
                     sampling: SamplingParams::greedy(),
                     stop_sequences: Vec::new(),
                     add_bos: Some(false),
-                    json_mode: false,
+                    ..GenerationParams::default()
                 },
                 |_| true,
             )
@@ -2760,6 +2777,7 @@ mod tests {
             port: addr.port(),
             read_timeout: Some(std::time::Duration::from_secs(5)),
             api_key: None,
+            ..ServerConfig::default()
         };
         let handle = thread::spawn(move || {
             let _ = serve_on_listener_optional_with_memory(

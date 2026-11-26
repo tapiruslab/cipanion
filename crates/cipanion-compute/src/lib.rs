@@ -15,18 +15,21 @@ pub mod float16;
 mod iq_quants;
 mod iq_tables;
 pub mod kv_cache;
+pub mod lora;
+pub mod metal;
 pub mod moe;
 pub mod ops;
 pub mod quant;
 pub mod recurrent;
+pub mod spirv;
 pub mod vulkan;
 pub mod wgsl;
 
 pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
 pub use cipanion_core::GgmlType;
 pub use cuda::{
-    CIPANION_CUDA_PTX, CudaAccelerator, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
-    GpuVectorRef,
+    CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
+    GpuMatrixRef, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
 };
 pub use engines::forward_bidirectional_layer;
 pub use error::{ComputeError, Result};
@@ -40,6 +43,7 @@ pub use kv_cache::{
     KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, RadixCacheStats,
     RadixPrefixKvCache,
 };
+pub use lora::{LoraAdapter, LoraAdapterStack, LoraLayerPair};
 pub use moe::{
     ExpertFfnWeights, ExpertGatingFunc, ExpertMatrixView, ExpertVectorView, SelectedExpert,
     resolve_expert_ffn_weights, route_top_k, route_top_k_ex,
@@ -62,6 +66,8 @@ pub use recurrent::{
     chunked_gated_delta_net_prefill, chunked_mamba2_ssd_prefill, step_causal_conv1d_silu,
     step_gated_delta_net, step_mamba2_scan,
 };
+pub use metal::{CIPANION_METAL_MSL, MetalAccelerator, MetalDeviceInfo};
+pub use spirv::{build_spirv_matvec_f32, build_spirv_matvec_q8_0};
 pub use vulkan::{VulkanAccelerator, VulkanDeviceInfo};
 pub use wgsl::{WGSL_KERNEL_CATALOG, WgslKernelSpec, find_wgsl_kernel};
 
@@ -1460,8 +1466,10 @@ mod tests {
 
     #[test]
     fn cuda_batched_matmul_q4_k_and_q6_k_match_cpu_reference() {
-        let Some(cuda) = CudaAccelerator::try_init() else {
-            return;
+        let cuda = match CudaAccelerator::try_init_diagnostic() {
+            Ok(c) => c,
+            Err(e) if e.contains("load_cuda_library") || e.contains("cuInit") => return,
+            Err(e) => panic!("CUDA driver present but PTX JIT init failed: {e}"),
         };
         let n_rows = 16usize;
         let n_cols = 512usize;
@@ -1882,5 +1890,203 @@ mod tests {
             max_diff < 5e-3,
             "CUDA next-gen FlashAttention-2 PTX mismatch vs CPU: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn cuda_tensor_core_wmma_bf16_and_iq4_kernels_match_cpu() {
+        // Always verify multi-GPU VRAM layer partitioning math regardless of GPU count.
+        let splits = compute_vram_layer_splits(&[24_000, 12_000, 12_000], 32);
+        assert_eq!(splits, vec![(0, 16), (16, 24), (24, 32)]);
+
+        let cuda = match CudaAccelerator::try_init_diagnostic() {
+            Ok(c) => c,
+            Err(e) if e.contains("load_cuda_library") || e.contains("cuInit") => return,
+            Err(e) => panic!("CUDA driver present but PTX JIT init failed: {e}"),
+        };
+
+        // 1. Hardware Tensor Core WMMA m16n16k16 GEMM parity vs CPU
+        let m = 32usize;
+        let n = 48usize;
+        let k = 64usize;
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.031).sin() * 0.5).collect();
+        let w_f32: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.057).cos() * 0.5).collect();
+        let mut w_f16 = Vec::with_capacity(n * k * 2);
+        for &v in &w_f32 {
+            w_f16.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        }
+        let mut cpu_tc = vec![0.0f32; m * n];
+        for bi in 0..m {
+            for r in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    let xf = f16_to_f32(f32_to_f16(x[bi * k + c]));
+                    let wf = f16_to_f32(f32_to_f16(w_f32[r * k + c]));
+                    acc += xf * wf;
+                }
+                cpu_tc[bi * n + r] = acc;
+            }
+        }
+        let mut gpu_tc = vec![0.0f32; m * n];
+        cuda.tensor_core_gemm_f16(&w_f16, n, k, &x, m, &mut gpu_tc)
+            .expect("Tensor Core WMMA GEMM succeeds");
+        let tc_diff = cpu_tc
+            .iter()
+            .zip(gpu_tc.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(tc_diff < 5e-3, "TC WMMA GEMM mismatch: {tc_diff}");
+
+        // 2. BF16 GPU matvec parity vs CPU
+        let rows = 16usize;
+        let cols = 256usize;
+        let xv: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut w_bf16 = Vec::with_capacity(rows * cols * 2);
+        for i in 0..rows * cols {
+            w_bf16.extend_from_slice(&f32_to_bf16(((i as f32) * 0.11).cos() * 0.4).to_le_bytes());
+        }
+        let mut cpu_bf16 = vec![0.0f32; rows];
+        let mut gpu_bf16 = vec![0.0f32; rows];
+        let row_bytes_bf16 = row_byte_size(GgmlType::BF16, cols).unwrap();
+        for r in 0..rows {
+            cpu_bf16[r] = vec_dot_row(
+                &w_bf16[r * row_bytes_bf16..(r + 1) * row_bytes_bf16],
+                GgmlType::BF16,
+                &xv,
+            )
+            .unwrap();
+        }
+        cuda.matvec(&w_bf16, GgmlType::BF16, rows, cols, &xv, &mut gpu_bf16)
+            .expect("BF16 CUDA matvec succeeds");
+        let bf16_diff = cpu_bf16
+            .iter()
+            .zip(gpu_bf16.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(bf16_diff < 1e-4, "BF16 CUDA mismatch: {bf16_diff}");
+
+        // 3. IQ4_NL GPU matvec parity vs CPU
+        let row_bytes_nl = row_byte_size(GgmlType::IQ4_NL, cols).unwrap();
+        let mut w_nl = vec![0u8; rows * row_bytes_nl];
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                let off = r * row_bytes_nl + b * 18;
+                let d_h = f32_to_f16(0.01 * ((r + b + 1) as f32)).to_le_bytes();
+                w_nl[off] = d_h[0];
+                w_nl[off + 1] = d_h[1];
+                for j in 0..16 {
+                    w_nl[off + 2 + j] = (((r * 7 + b * 3 + j) & 0x0F) as u8)
+                        | ((((r * 5 + b + j * 3) & 0x0F) as u8) << 4);
+                }
+            }
+        }
+        let mut cpu_nl = vec![0.0f32; rows];
+        let mut gpu_nl = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_nl[r] = vec_dot_row(
+                &w_nl[r * row_bytes_nl..(r + 1) * row_bytes_nl],
+                GgmlType::IQ4_NL,
+                &xv,
+            )
+            .unwrap();
+        }
+        cuda.matvec(&w_nl, GgmlType::IQ4_NL, rows, cols, &xv, &mut gpu_nl)
+            .expect("IQ4_NL CUDA matvec succeeds");
+        let nl_diff = cpu_nl
+            .iter()
+            .zip(gpu_nl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(nl_diff < 1e-3, "IQ4_NL CUDA mismatch: {nl_diff}");
+
+        // 4. IQ4_XS GPU matvec parity vs CPU
+        let row_bytes_xs = row_byte_size(GgmlType::IQ4_XS, cols).unwrap();
+        let mut w_xs = vec![0u8; rows * row_bytes_xs];
+        for r in 0..rows {
+            let off = r * row_bytes_xs;
+            let d_h = f32_to_f16(0.002 * ((r + 1) as f32)).to_le_bytes();
+            w_xs[off] = d_h[0];
+            w_xs[off + 1] = d_h[1];
+            let sh = (0x5A3Cu16.wrapping_add(r as u16)).to_le_bytes();
+            w_xs[off + 2] = sh[0];
+            w_xs[off + 3] = sh[1];
+            for k_i in 0..4 {
+                w_xs[off + 4 + k_i] = ((r * 11 + k_i * 19) & 0xFF) as u8;
+            }
+            for j in 0..128 {
+                w_xs[off + 8 + j] = ((r * 13 + j * 7) & 0xFF) as u8;
+            }
+        }
+        let mut cpu_xs = vec![0.0f32; rows];
+        let mut gpu_xs = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_xs[r] = vec_dot_row(
+                &w_xs[r * row_bytes_xs..(r + 1) * row_bytes_xs],
+                GgmlType::IQ4_XS,
+                &xv,
+            )
+            .unwrap();
+        }
+        cuda.matvec(&w_xs, GgmlType::IQ4_XS, rows, cols, &xv, &mut gpu_xs)
+            .expect("IQ4_XS CUDA matvec succeeds");
+        let xs_diff = cpu_xs
+            .iter()
+            .zip(gpu_xs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(xs_diff < 2e-3, "IQ4_XS CUDA mismatch: {xs_diff}");
+    }
+
+    #[test]
+    fn vulkan_spirv_compute_f32_and_q8_0_match_cpu() {
+        let Some(vk) = VulkanAccelerator::try_init() else {
+            return;
+        };
+        if !vk.has_compute_pipeline() {
+            return;
+        }
+
+        let rows = 32usize;
+        let cols = 128usize;
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.037).cos() * 0.5)
+            .collect();
+        let mut w_f32_bytes = Vec::with_capacity(w_f32.len() * 4);
+        for &v in &w_f32 {
+            w_f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut cpu_f32 = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_f32[r] = dot_f32(&w_f32[r * cols..(r + 1) * cols], &x);
+        }
+        let mut vk_f32 = vec![0.0f32; rows];
+        vk.matvec(&w_f32_bytes, GgmlType::F32, rows, cols, &x, &mut vk_f32)
+            .expect("Vulkan SPIR-V F32 matvec succeeds");
+        let diff_f32 = cpu_f32
+            .iter()
+            .zip(vk_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_f32 < 1e-4, "Vulkan F32 mismatch: {diff_f32}");
+
+        // Q8_0 SPIR-V matvec parity vs CPU
+        let row_q8 = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+        let mut w_q8 = vec![0u8; rows * row_q8];
+        quantize_f32_to_q8_0(&w_f32, &mut w_q8).unwrap();
+        let mut cpu_q8 = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_q8[r] = vec_dot_row(&w_q8[r * row_q8..(r + 1) * row_q8], GgmlType::Q8_0, &x)
+                .unwrap();
+        }
+        let mut vk_q8 = vec![0.0f32; rows];
+        vk.matvec(&w_q8, GgmlType::Q8_0, rows, cols, &x, &mut vk_q8)
+            .expect("Vulkan SPIR-V Q8_0 matvec succeeds");
+        let diff_q8 = cpu_q8
+            .iter()
+            .zip(vk_q8.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_q8 < 1e-3, "Vulkan Q8_0 mismatch: {diff_q8}");
     }
 }
