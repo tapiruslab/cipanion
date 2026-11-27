@@ -22,9 +22,12 @@ type CUcontext = *mut c_void;
 type CUmodule = *mut c_void;
 type CUfunction = *mut c_void;
 type CUstream = *mut c_void;
+type CUgraph = *mut c_void;
+type CUgraphExec = *mut c_void;
 type CUdeviceptr = u64;
 
 const CUDA_SUCCESS: CUresult = 0;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
 
 /// Embedded PTX 7.0 compute module (`sm_50` target, compatible with Maxwell through Blackwell).
 ///
@@ -4235,6 +4238,14 @@ struct CudaDriverFns {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> CUresult,
+    // Optional CUDA Graph Capture driver APIs (CUDA 10.0+ / Driver 418+)
+    cu_stream_begin_capture: Option<unsafe extern "C" fn(CUstream, u32) -> CUresult>,
+    cu_stream_end_capture: Option<unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult>,
+    cu_graph_instantiate_with_flags:
+        Option<unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult>,
+    cu_graph_launch: Option<unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult>,
+    cu_graph_exec_destroy: Option<unsafe extern "C" fn(CUgraphExec) -> CUresult>,
+    cu_graph_destroy: Option<unsafe extern "C" fn(CUgraph) -> CUresult>,
 }
 
 #[derive(Default)]
@@ -4265,6 +4276,10 @@ struct GpuResidentState {
     up_cap: usize,
     d_logits: CUdeviceptr,
     logits_cap: usize,
+    /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
+    ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
+    graph_captures: u64,
+    graph_launches: u64,
 }
 
 #[derive(Default)]
@@ -4501,6 +4516,23 @@ impl CudaAccelerator {
                         .or_else(|| get_symbol(lib, b"cuStreamDestroy\0"))
                         .ok_or("missing cuStreamDestroy")?,
                 );
+            let cu_stream_begin_capture: Option<
+                unsafe extern "C" fn(CUstream, u32) -> CUresult,
+            > = get_symbol(lib, b"cuStreamBeginCapture_v2\0")
+                .or_else(|| get_symbol(lib, b"cuStreamBeginCapture\0"))
+                .map(|p| std::mem::transmute(p));
+            let cu_stream_end_capture: Option<
+                unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult,
+            > = get_symbol(lib, b"cuStreamEndCapture\0").map(|p| std::mem::transmute(p));
+            let cu_graph_instantiate_with_flags: Option<
+                unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult,
+            > = get_symbol(lib, b"cuGraphInstantiateWithFlags\0").map(|p| std::mem::transmute(p));
+            let cu_graph_launch: Option<unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult> =
+                get_symbol(lib, b"cuGraphLaunch\0").map(|p| std::mem::transmute(p));
+            let cu_graph_exec_destroy: Option<unsafe extern "C" fn(CUgraphExec) -> CUresult> =
+                get_symbol(lib, b"cuGraphExecDestroy\0").map(|p| std::mem::transmute(p));
+            let cu_graph_destroy: Option<unsafe extern "C" fn(CUgraph) -> CUresult> =
+                get_symbol(lib, b"cuGraphDestroy\0").map(|p| std::mem::transmute(p));
             let cu_module_load_data_ex: unsafe extern "C" fn(
                 *mut CUmodule,
                 *const u8,
@@ -4970,6 +5002,12 @@ impl CudaAccelerator {
                     cu_stream_synchronize,
                     cu_stream_destroy,
                     cu_launch_kernel,
+                    cu_stream_begin_capture,
+                    cu_stream_end_capture,
+                    cu_graph_instantiate_with_flags,
+                    cu_graph_launch,
+                    cu_graph_exec_destroy,
+                    cu_graph_destroy,
                 },
                 workspace: Mutex::new(workspace),
             })
@@ -6166,6 +6204,169 @@ impl CudaAccelerator {
             .saturating_mul(2)
     }
 
+    /// Returns `(graph_captures, graph_launches)` telemetry for CUDA Graph accelerated decode.
+    pub fn cuda_graph_stats(&self) -> (u64, u64) {
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (ws.resident.graph_captures, ws.resident.graph_launches)
+    }
+
+    /// Downloads `0..seq_len` from GPU-resident FP16 KV-cache layers into host [`crate::KvCache`]
+    /// so persistent `.ckv` NVMe snapshots work seamlessly even when GPU-resident mode is active.
+    pub fn gpu_sync_kv_to_host(&self, kv_cache: &mut crate::KvCache, seq_len: usize) -> Result<()> {
+        if seq_len == 0 {
+            kv_cache.clear();
+            return Ok(());
+        }
+        let cfg = kv_cache.config();
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let res = &ws.resident;
+        if res.kv_n_layers != cfg.n_layers
+            || res.kv_n_kv_heads != cfg.n_kv_heads
+            || res.kv_head_dim != cfg.head_dim
+            || seq_len > res.kv_max_seq_len
+        {
+            return Err(ComputeError::InvalidConfig(
+                "GPU-resident KV geometry mismatch during gpu_sync_kv_to_host",
+            ));
+        }
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let layer_f16_bytes = seq_len * kv_dim * 2;
+        let mut raw_k = vec![0u8; layer_f16_bytes];
+        let mut raw_v = vec![0u8; layer_f16_bytes];
+        let mut kf = vec![0.0f32; kv_dim];
+        let mut vf = vec![0.0f32; kv_dim];
+        kv_cache.clear();
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_sync_kv_to_host",
+                ));
+            }
+            for l in 0..cfg.n_layers {
+                if (self.fns.cu_memcpy_dtoh_async)(
+                    raw_k.as_mut_ptr() as *mut c_void,
+                    res.kv_k_layers[l],
+                    layer_f16_bytes,
+                    ws.stream,
+                ) != CUDA_SUCCESS
+                    || (self.fns.cu_memcpy_dtoh_async)(
+                        raw_v.as_mut_ptr() as *mut c_void,
+                        res.kv_v_layers[l],
+                        layer_f16_bytes,
+                        ws.stream,
+                    ) != CUDA_SUCCESS
+                    || (self.fns.cu_stream_synchronize)(ws.stream) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA DtoH KV sync failed in gpu_sync_kv_to_host",
+                    ));
+                }
+                for pos in 0..seq_len {
+                    let base = pos * kv_dim * 2;
+                    for i in 0..kv_dim {
+                        let kb = u16::from_le_bytes([raw_k[base + i * 2], raw_k[base + i * 2 + 1]]);
+                        let vb = u16::from_le_bytes([raw_v[base + i * 2], raw_v[base + i * 2 + 1]]);
+                        kf[i] = crate::float16::f16_to_f32(kb);
+                        vf[i] = crate::float16::f16_to_f32(vb);
+                    }
+                    kv_cache.append(l, pos, &kf, &vf)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Uploads a restored host [`crate::KvCache`] (`0..seq_len`) back into GPU-resident FP16 VRAM
+    /// after loading a `.ckv` snapshot from NVMe SSD.
+    pub fn gpu_sync_kv_from_host(&self, kv_cache: &crate::KvCache) -> Result<()> {
+        let seq_len = kv_cache.seq_len();
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let cfg = kv_cache.config();
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let res = &ws.resident;
+        if res.kv_n_layers != cfg.n_layers
+            || res.kv_n_kv_heads != cfg.n_kv_heads
+            || res.kv_head_dim != cfg.head_dim
+            || seq_len > res.kv_max_seq_len
+        {
+            return Err(ComputeError::InvalidConfig(
+                "GPU-resident KV geometry mismatch during gpu_sync_kv_from_host",
+            ));
+        }
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let layer_f16_bytes = seq_len * kv_dim * 2;
+        let mut raw_k = vec![0u8; layer_f16_bytes];
+        let mut raw_v = vec![0u8; layer_f16_bytes];
+        let mut kf = vec![0.0f32; kv_dim];
+        let mut vf = vec![0.0f32; kv_dim];
+        let ty = cfg.precision.ggml_type();
+        let pos_stride = row_byte_size(ty, cfg.head_dim)? * cfg.n_kv_heads;
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_sync_kv_from_host",
+                ));
+            }
+            for l in 0..cfg.n_layers {
+                let k_slab = kv_cache
+                    .layer_k_bytes(l, seq_len)
+                    .ok_or(ComputeError::InvalidConfig("missing host K slab"))?;
+                let v_slab = kv_cache
+                    .layer_v_bytes(l, seq_len)
+                    .ok_or(ComputeError::InvalidConfig("missing host V slab"))?;
+                for pos in 0..seq_len {
+                    let row_k = &k_slab[pos * pos_stride..(pos + 1) * pos_stride];
+                    let row_v = &v_slab[pos * pos_stride..(pos + 1) * pos_stride];
+                    dequantize_row(row_k, ty, &mut kf)?;
+                    dequantize_row(row_v, ty, &mut vf)?;
+                    let dst_base = pos * kv_dim * 2;
+                    for i in 0..kv_dim {
+                        let kb = crate::float16::f32_to_f16(kf[i]).to_le_bytes();
+                        let vb = crate::float16::f32_to_f16(vf[i]).to_le_bytes();
+                        raw_k[dst_base + i * 2] = kb[0];
+                        raw_k[dst_base + i * 2 + 1] = kb[1];
+                        raw_v[dst_base + i * 2] = vb[0];
+                        raw_v[dst_base + i * 2 + 1] = vb[1];
+                    }
+                }
+                if (self.fns.cu_memcpy_htod_async)(
+                    res.kv_k_layers[l],
+                    raw_k.as_ptr() as *const c_void,
+                    layer_f16_bytes,
+                    ws.stream,
+                ) != CUDA_SUCCESS
+                    || (self.fns.cu_memcpy_htod_async)(
+                        res.kv_v_layers[l],
+                        raw_v.as_ptr() as *const c_void,
+                        layer_f16_bytes,
+                        ws.stream,
+                    ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA HtoD KV sync failed in gpu_sync_kv_from_host",
+                    ));
+                }
+            }
+            if (self.fns.cu_stream_synchronize)(ws.stream) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA stream sync failed in gpu_sync_kv_from_host",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Uploads the initial token/batch embedding matrix (`batch_size * hidden_dim`) to GPU VRAM
     /// asynchronously on the active CUDA stream (**zero stream synchronization**).
     pub fn gpu_begin_forward(
@@ -6524,96 +6725,179 @@ impl CudaAccelerator {
                 }
             }
 
-            // 8. Attention Output Projection + optional bias + Residual Add
+            // 8–12. Post-Attention Output Projection + Residual + Full SwiGLU FFN Block
+            // Pre-resolve all weight/norm pointers BEFORE optional CUDA Graph Capture so zero
+            // allocations or HtoD copies happen during stream capture.
             let d_wo = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wo)?;
-            self.launch_device_matmul(
-                stream,
-                d_wo,
-                p.wo.ggml_type,
-                d_attn_out,
-                d_proj_out,
-                h,
-                q_dim,
-                b,
-            )?;
-            if let Some(bo) = p.bo {
-                let d_bo = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bo)?;
-                self.launch_add_bias(stream, d_proj_out, d_bo, b * h, h)?;
-            }
-            self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
-
-            // 9. Pre-FFN RMSNorm
+            let d_bo = if let Some(bo) = p.bo {
+                Some(Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bo)?)
+            } else {
+                None
+            };
             let d_ffn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ffn_norm)?;
-            self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
-
-            // 10. FFN Gate & Up Projections
             let d_wgate = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_gate)?;
-            self.launch_device_matmul(
-                stream,
-                d_wgate,
-                p.w_gate.ggml_type,
-                d_normed,
-                d_gate,
-                ffn_dim,
-                h,
-                b,
-            )?;
             let d_wup = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_up)?;
-            self.launch_device_matmul(
-                stream,
-                d_wup,
-                p.w_up.ggml_type,
-                d_normed,
-                d_up,
-                ffn_dim,
-                h,
-                b,
-            )?;
+            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_down)?;
 
-            // 11. SwiGLU In-place (`d_gate = silu(d_gate) * d_up`)
-            {
-                let mut a_g = d_gate;
-                let mut a_u = d_up;
-                let mut a_n = (b * ffn_dim) as u32;
-                let mut params: [*mut c_void; 3] = [
-                    (&mut a_g as *mut CUdeviceptr) as *mut c_void,
-                    (&mut a_u as *mut CUdeviceptr) as *mut c_void,
-                    (&mut a_n as *mut u32) as *mut c_void,
-                ];
-                let grid_x = ((b * ffn_dim) as u32).div_ceil(256).max(1);
-                if (self.fns.cu_launch_kernel)(
-                    self.fn_swiglu_inplace_f32,
-                    grid_x,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
+            let emit_post_attn_ffn = || -> Result<()> {
+                self.launch_device_matmul(
                     stream,
-                    params.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                ) != CUDA_SUCCESS
+                    d_wo,
+                    p.wo.ggml_type,
+                    d_attn_out,
+                    d_proj_out,
+                    h,
+                    q_dim,
+                    b,
+                )?;
+                if let Some(bo_ptr) = d_bo {
+                    self.launch_add_bias(stream, d_proj_out, bo_ptr, b * h, h)?;
+                }
+                self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+                self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
+                self.launch_device_matmul(
+                    stream,
+                    d_wgate,
+                    p.w_gate.ggml_type,
+                    d_normed,
+                    d_gate,
+                    ffn_dim,
+                    h,
+                    b,
+                )?;
+                self.launch_device_matmul(
+                    stream,
+                    d_wup,
+                    p.w_up.ggml_type,
+                    d_normed,
+                    d_up,
+                    ffn_dim,
+                    h,
+                    b,
+                )?;
                 {
-                    return Err(ComputeError::InvalidConfig(
-                        "CUDA cuLaunchKernel swiglu_inplace_f32 failed",
-                    ));
+                    let mut a_g = d_gate;
+                    let mut a_u = d_up;
+                    let mut a_n = (b * ffn_dim) as u32;
+                    let mut params: [*mut c_void; 3] = [
+                        (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_u as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_n as *mut u32) as *mut c_void,
+                    ];
+                    let grid_x = ((b * ffn_dim) as u32).div_ceil(256).max(1);
+                    if (self.fns.cu_launch_kernel)(
+                        self.fn_swiglu_inplace_f32,
+                        grid_x,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(ComputeError::InvalidConfig(
+                            "CUDA cuLaunchKernel swiglu_inplace_f32 failed",
+                        ));
+                    }
+                }
+                self.launch_device_matmul(
+                    stream,
+                    d_wdown,
+                    p.w_down.ggml_type,
+                    d_gate,
+                    d_proj_out,
+                    h,
+                    ffn_dim,
+                    b,
+                )?;
+                self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+                Ok(())
+            };
+
+            // On single-token decode (`b == 1`) with a non-null stream and CUDA Graph driver APIs,
+            // capture & replay Steps 8–12 (7–8 kernels) as a single `cuGraphLaunch` submission.
+            let mut ran_via_graph = false;
+            if b == 1
+                && !stream.is_null()
+                && let (
+                    Some(begin_cap),
+                    Some(end_cap),
+                    Some(instantiate),
+                    Some(graph_launch),
+                    Some(graph_destroy),
+                ) = (
+                    self.fns.cu_stream_begin_capture,
+                    self.fns.cu_stream_end_capture,
+                    self.fns.cu_graph_instantiate_with_flags,
+                    self.fns.cu_graph_launch,
+                    self.fns.cu_graph_destroy,
+                )
+            {
+                let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+                for v in [
+                    d_hidden,
+                    d_attn_out,
+                    d_proj_out,
+                    d_normed,
+                    d_gate,
+                    d_up,
+                    d_wo,
+                    d_bo.unwrap_or(0),
+                    d_ffn_norm,
+                    d_wgate,
+                    d_wup,
+                    d_wdown,
+                    h as u64,
+                    q_dim as u64,
+                    ffn_dim as u64,
+                ] {
+                    sig ^= v;
+                    sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                let gkey = (p.layer_idx, sig);
+                if let Some(&exec) = ws.resident.ffn_graphs.get(&gkey) {
+                    if graph_launch(exec, stream) == CUDA_SUCCESS {
+                        ws.resident.graph_launches = ws.resident.graph_launches.saturating_add(1);
+                        ran_via_graph = true;
+                    }
+                } else if begin_cap(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS {
+                    let emit_res = emit_post_attn_ffn();
+                    let mut raw_graph: CUgraph = std::ptr::null_mut();
+                    let end_rc = end_cap(stream, &mut raw_graph);
+                    if emit_res.is_ok() && end_rc == CUDA_SUCCESS && !raw_graph.is_null() {
+                        let mut exec: CUgraphExec = std::ptr::null_mut();
+                        let inst_rc = instantiate(&mut exec, raw_graph, 0);
+                        let _ = graph_destroy(raw_graph);
+                        if inst_rc == CUDA_SUCCESS && !exec.is_null() {
+                            if ws.resident.ffn_graphs.len() >= 128
+                                && let Some(destroy_exec) = self.fns.cu_graph_exec_destroy
+                            {
+                                for (_, old) in ws.resident.ffn_graphs.drain() {
+                                    let _ = destroy_exec(old);
+                                }
+                            }
+                            ws.resident.ffn_graphs.insert(gkey, exec);
+                            ws.resident.graph_captures =
+                                ws.resident.graph_captures.saturating_add(1);
+                            if graph_launch(exec, stream) == CUDA_SUCCESS {
+                                ws.resident.graph_launches =
+                                    ws.resident.graph_launches.saturating_add(1);
+                                ran_via_graph = true;
+                            }
+                        }
+                    } else if !raw_graph.is_null() {
+                        let _ = graph_destroy(raw_graph);
+                    }
                 }
             }
 
-            // 12. FFN Down Projection + Residual Add
-            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_down)?;
-            self.launch_device_matmul(
-                stream,
-                d_wdown,
-                p.w_down.ggml_type,
-                d_gate,
-                d_proj_out,
-                h,
-                ffn_dim,
-                b,
-            )?;
-            self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+            if !ran_via_graph {
+                emit_post_attn_ffn()?;
+            }
         }
 
         Ok(())
@@ -7292,6 +7576,15 @@ impl Drop for CudaAccelerator {
                 let _ = (self.fns.cu_ctx_set_current)(self.context);
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_synchronize)(ws.stream);
+                }
+                if let Some(destroy_exec) = self.fns.cu_graph_exec_destroy {
+                    for (_, exec) in ws.resident.ffn_graphs.drain() {
+                        if !exec.is_null() {
+                            let _ = destroy_exec(exec);
+                        }
+                    }
+                } else {
+                    ws.resident.ffn_graphs.clear();
                 }
                 for ptr in ws.resident.kv_k_layers.drain(..) {
                     if ptr != 0 {

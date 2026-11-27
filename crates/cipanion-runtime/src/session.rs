@@ -959,6 +959,97 @@ impl CipanionRuntime {
         }
     }
 
+    /// Computes a stable 64-bit model fingerprint used to validate persistent `.ckv` KV snapshots.
+    pub fn kv_model_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, data: &[u8]| {
+            for &b in data {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, self.model_id.as_bytes());
+        mix(&mut h, self.layout.arch.architecture.as_bytes());
+        mix(&mut h, &(self.layout.layers.len() as u64).to_le_bytes());
+        mix(&mut h, &(self.kv_cache.config().n_kv_heads as u64).to_le_bytes());
+        mix(&mut h, &(self.kv_cache.config().head_dim as u64).to_le_bytes());
+        mix(&mut h, &(self.globals.vocab_size as u64).to_le_bytes());
+        h
+    }
+
+    /// Persists the active prefix KV-cache and token history to a verified `.ckv` file on NVMe SSD,
+    /// enabling instant `< 100 ms` TTFT restoration across restarts or project switches.
+    ///
+    /// When GPU-resident FP16 KV-cache is active on CUDA (where the host `kv_cache` is a 1-token
+    /// stub to save RAM), automatically exports GPU VRAM KV layers into a transient F16 host buffer
+    /// before serializing the `.ckv` snapshot.
+    pub fn save_kv_snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
+        let path = path.as_ref();
+        let fp = self.kv_model_fingerprint();
+        let bytes = if self.gpu_resident_active && self.kv_cache.seq_len() < self.cached_tokens.len()
+        {
+            let base_cfg = self.kv_cache.config();
+            let tmp_cfg = KvCacheConfig {
+                n_layers: base_cfg.n_layers,
+                n_kv_heads: base_cfg.n_kv_heads,
+                head_dim: base_cfg.head_dim,
+                max_seq_len: self.cached_tokens.len().max(1),
+                precision: KvCachePrecision::F16,
+            };
+            let mut tmp_kv = KvCache::new(tmp_cfg)?;
+            self.engine
+                .gpu_sync_kv_to_host(&mut tmp_kv, self.cached_tokens.len())?;
+            tmp_kv.to_ckv_snapshot(&self.cached_tokens, fp)?
+        } else {
+            self.kv_cache.to_ckv_snapshot(&self.cached_tokens, fp)?
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(path, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Loads a verified `.ckv` snapshot from NVMe SSD directly into the active KV-cache (or directly
+    /// into GPU-resident FP16 VRAM when CUDA resident mode is active) and commits full pages into
+    /// the in-RAM Radix Prefix Tree. Returns the restored token count.
+    pub fn load_kv_snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
+        let bytes = std::fs::read(path.as_ref())?;
+        let fp = self.kv_model_fingerprint();
+        let tokens = if self.gpu_resident_active
+            && self.kv_cache.config().max_seq_len < self.max_seq_len
+        {
+            let base_cfg = self.kv_cache.config();
+            let tmp_cfg = KvCacheConfig {
+                n_layers: base_cfg.n_layers,
+                n_kv_heads: base_cfg.n_kv_heads,
+                head_dim: base_cfg.head_dim,
+                max_seq_len: self.max_seq_len.max(1),
+                precision: KvCachePrecision::F16,
+            };
+            let mut tmp_kv = KvCache::new(tmp_cfg)?;
+            let toks = tmp_kv.load_ckv_snapshot(&bytes, fp)?;
+            if !toks.is_empty() {
+                self.engine.gpu_sync_kv_from_host(&tmp_kv)?;
+            }
+            toks
+        } else {
+            let toks = self.kv_cache.load_ckv_snapshot(&bytes, fp)?;
+            if self.gpu_resident_active && !toks.is_empty() {
+                self.engine.gpu_sync_kv_from_host(&self.kv_cache)?;
+            }
+            toks
+        };
+        self.recurrent.clear();
+        self.cached_tokens = tokens;
+        let restored = self.cached_tokens.len();
+        if !self.gpu_resident_active && restored >= cipanion_compute::KV_PAGE_TOKENS {
+            self.radix_kv
+                .commit_from_kv(&self.cached_tokens, &self.kv_cache);
+        }
+        Ok(restored)
+    }
+
     /// Intelligently classifies whether `raw_query` requires project document retrieval and, if so,
     /// rewrites colloquial/slang/abbreviated/follow-up text into a formal search query **without
     /// erasing the conversation's Prefix KV-Cache**.

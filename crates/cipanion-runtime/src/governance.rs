@@ -396,12 +396,17 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/create"
             | "/api/copy"
             | "/api/cache/clear"
+            | "/api/cache/save"
+            | "/api/cache/load"
             | "/api/tap/load"
             | "/v1/memory/sleep"
             | "/api/studio/memory/sleep"
             | "/v1/admin/governance"
             | "/v1/admin/audit/verify"
     ) {
+        return Some(ApiRole::Admin);
+    }
+    if method != "GET" && path == "/api/mcp/servers" {
         return Some(ApiRole::Admin);
     }
     if method == "DELETE" && path.starts_with("/v1/memory/") {
@@ -416,6 +421,7 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/show"
             | "/api/version"
             | "/api/tap/status"
+            | "/api/mcp/servers"
     ) {
         return Some(ApiRole::ReadOnly);
     }
@@ -428,6 +434,8 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
                 | "/api/embeddings"
                 | "/api/systemone"
                 | "/systemone"
+                | "/mcp"
+                | "/api/mcp/call"
         )
     {
         return Some(ApiRole::Inference);

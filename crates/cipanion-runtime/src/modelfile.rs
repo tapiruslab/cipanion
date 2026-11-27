@@ -372,31 +372,71 @@ pub fn resolve_local_model_spec(spec: &str) -> Option<(PathBuf, Option<Modelfile
         .map(|c| c.filename.to_ascii_lowercase());
 
     let dir = models_dir();
-    let entries = fs::read_dir(&dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
-        {
-            continue;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
+            {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname == needle
+                || stem == needle
+                || catalog_filename.as_deref() == Some(fname.as_str())
+                || stem.contains(&needle)
+            {
+                return Some((p, alias_mf));
+            }
         }
-        let fname = p
+    }
+
+    // Fall back to zero-copy auto-discovered Ollama blobs and LM Studio GGUF libraries.
+    let lookup_low = lookup.trim().to_ascii_lowercase();
+    let externals = crate::model_hub::discover_external_gguf_models();
+    for ext in &externals {
+        let ext_name = ext.display_name.to_ascii_lowercase();
+        let ext_base = ext_name.strip_suffix(":latest").unwrap_or(&ext_name);
+        let ext_fname = ext
+            .path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let stem = p
+        let ext_stem = ext
+            .path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if fname == needle
-            || stem == needle
-            || catalog_filename.as_deref() == Some(fname.as_str())
-            || stem.contains(&needle)
+        if ext_name == lookup_low
+            || ext_base == needle
+            || ext_fname == needle
+            || ext_stem == needle
         {
-            return Some((p, alias_mf));
+            return Some((ext.path.clone(), alias_mf));
+        }
+    }
+    for ext in &externals {
+        let ext_name = ext.display_name.to_ascii_lowercase();
+        let ext_stem = ext
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext_name.contains(&needle) || ext_stem.contains(&needle) {
+            return Some((ext.path.clone(), alias_mf));
         }
     }
     None

@@ -5,6 +5,7 @@ pub mod error;
 pub mod governance;
 pub mod grammar;
 pub mod json;
+pub mod mcp;
 pub mod memory_bank;
 pub mod model_hub;
 pub mod modelfile;
@@ -31,6 +32,10 @@ pub use governance::{
 };
 pub use grammar::{JsonSchemaConstraint, StructuredOutputConstraint};
 pub use json::{JsonValue, json_string, parse_json};
+pub use mcp::{
+    MCP_PROTOCOL_VERSION, McpClientRegistry, McpHostBridge, McpServerEntry, handle_mcp_jsonrpc,
+    run_mcp_stdio_loop,
+};
 pub use pool::{LoadedModelSummary, MultiModelPool, ParallelSlotGuard, PoolTelemetry};
 pub use memory_bank::{
     AsyncMemoryBankWorker, CandidateFact, ConsolidationActionRecord, ConsolidationJobSnapshot,
@@ -42,10 +47,11 @@ pub use memory_bank::{
     run_sleep_time_consolidation,
 };
 pub use model_hub::{
-    CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, LocalModelInfo,
-    OffloadReport, evaluate_hardware_fit, find_companion_mmproj, format_models_hub_json,
-    is_embedding_only_model, models_dir, offload_local_model, recommend_profile,
-    resolve_managed_model_files, scan_local_models,
+    CURATED_MODELS, CatalogModel, DownloadManager, DownloadProgress, ExternalModelCandidate,
+    LocalModelInfo, OffloadReport, discover_external_gguf_models, evaluate_hardware_fit,
+    find_companion_mmproj, format_models_hub_json, is_embedding_only_model, models_dir,
+    offload_local_model, recommend_profile, resolve_managed_model_files,
+    scan_lmstudio_models_in_dir, scan_local_models, scan_ollama_models_in_dir,
 };
 pub use modelfile::{
     ModelAlias, Modelfile, aliases_dir, copy_model_alias, delete_model_alias, list_model_aliases,
@@ -4068,6 +4074,200 @@ mod tests {
         let _ = handle.join();
         let _ = fs::remove_file(&model_path);
         let _ = fs::remove_file(&lora_path);
+    }
+
+    #[test]
+    fn ollama_lmstudio_autoimport_keepalive_responses_fim_mcp_and_ckv_end_to_end() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "cipanion_mega_e2e_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ollama_root = base_dir.join("ollama_models");
+        let lms_root = base_dir.join("lmstudio_models");
+        let manifests_dir = ollama_root
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("qwen3");
+        let blobs_dir = ollama_root.join("blobs");
+        fs::create_dir_all(&manifests_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::create_dir_all(lms_root.join("vendor").join("demo")).unwrap();
+
+        // 1. Build a real synthetic GGUF blob inside Ollama blobs + manifest + LM Studio GGUF.
+        let ollama_blob = blobs_dir.join("sha256-deadbeef12345678");
+        write_synthetic_model(&ollama_blob, false, false);
+        let manifest_json = r#"{"schemaVersion":2,"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef12345678","size":1024}]}"#;
+        fs::write(manifests_dir.join("8b"), manifest_json).unwrap();
+
+        let lms_model = lms_root
+            .join("vendor")
+            .join("demo")
+            .join("demo-coder-q4.gguf");
+        fs::copy(&ollama_blob, &lms_model).unwrap();
+
+        // Verify zero-copy scanners discover both Ollama & LM Studio models cleanly.
+        let ollama_found = scan_ollama_models_in_dir(&ollama_root);
+        assert_eq!(ollama_found.len(), 1);
+        assert_eq!(ollama_found[0].display_name, "qwen3:8b");
+        assert_eq!(ollama_found[0].source, "ollama");
+        assert_eq!(ollama_found[0].path, ollama_blob);
+
+        let lms_found = scan_lmstudio_models_in_dir(&lms_root);
+        assert_eq!(lms_found.len(), 1);
+        assert_eq!(lms_found[0].display_name, "demo-coder-q4");
+        assert_eq!(lms_found[0].source, "lmstudio");
+
+        // 2. Persistent Disk KV-Cache (.ckv) direct roundtrip + corruption & fingerprint checks.
+        let mut rt = CipanionRuntime::open(&lms_model, RuntimeConfig::default()).unwrap();
+        let gen_p = GenerationParams {
+            max_tokens: 4,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            ..GenerationParams::default()
+        };
+        let first_run = rt.generate("hello world", &gen_p, |_| true).unwrap();
+        assert!(rt.cached_token_count() >= first_run.prompt_tokens);
+        let ckv_path = base_dir.join("prefix_state.ckv");
+        let saved_bytes = rt.save_kv_snapshot(&ckv_path).unwrap();
+        assert!(saved_bytes > 48);
+
+        let saved_count = rt.cached_token_count();
+        rt.clear_kv_cache();
+        assert_eq!(rt.cached_token_count(), 0);
+        let restored = rt.load_kv_snapshot(&ckv_path).unwrap();
+        assert_eq!(restored, saved_count);
+        assert_eq!(rt.cached_token_count(), saved_count);
+
+        // Tampering a single byte must fail checksum verification.
+        let mut corrupt = fs::read(&ckv_path).unwrap();
+        corrupt[10] ^= 0x55;
+        let bad_ckv = base_dir.join("corrupt.ckv");
+        fs::write(&bad_ckv, &corrupt).unwrap();
+        assert!(rt.load_kv_snapshot(&bad_ckv).is_err());
+
+        // 3. Spin up standby HTTP server (no model loaded) and test:
+        //    - On-demand auto-load by path
+        //    - OpenAI POST /v1/responses (JSON & SSE)
+        //    - FIM `suffix` on /v1/completions and /api/generate
+        //    - Native MCP POST /mcp (initialize, tools/list, tools/call) + stdio loop
+        //    - keep_alive: 0 auto-unload freeing the runtime slot
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(std::time::Duration::from_secs(10)),
+            api_key: None,
+            rbac_file: None,
+            audit_log: None,
+            max_loaded_models: 2,
+            num_parallel: 2,
+        };
+        let handle = std::thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+            );
+        });
+
+        let post_json = |path: &str, body: &str| -> String {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            http_exchange(addr, &req)
+        };
+
+        // 3a. OpenAI /v1/responses auto-loads model from standby and returns completed response.
+        let model_json_str = json_string(&lms_model.to_string_lossy());
+        let resp_body = format!(
+            r#"{{"model":{model_json_str},"instructions":"Be brief.","input":"hello","max_output_tokens":3,"temperature":0.0}}"#
+        );
+        let r_resp = post_json("/v1/responses", &resp_body);
+        assert!(
+            r_resp.starts_with("HTTP/1.1 200 OK"),
+            "/v1/responses failed: {r_resp}"
+        );
+        assert!(
+            r_resp.contains(r#""object":"response""#) && r_resp.contains(r#""output_text""#),
+            "/v1/responses payload unexpected: {r_resp}"
+        );
+
+        // 3b. OpenAI /v1/responses SSE streaming emits response.created + delta + completed.
+        let resp_sse_body = format!(
+            r#"{{"model":{model_json_str},"input":"hello","max_output_tokens":2,"temperature":0.0,"stream":true}}"#
+        );
+        let r_sse = post_json("/v1/responses", &resp_sse_body);
+        assert!(
+            r_sse.contains("event: response.created")
+                && r_sse.contains("event: response.completed"),
+            "/v1/responses SSE missing lifecycle events: {r_sse}"
+        );
+
+        // 3c. FIM suffix completion on /v1/completions and /api/generate.
+        let fim_body = format!(
+            r#"{{"model":{model_json_str},"prompt":"fn add(a: i32, b: i32) -> i32 {{\n    ","suffix":"\n}}","max_tokens":3,"temperature":0.0,"stream":false}}"#
+        );
+        let r_fim1 = post_json("/v1/completions", &fim_body);
+        assert!(r_fim1.starts_with("HTTP/1.1 200 OK"), "FIM /v1/completions failed: {r_fim1}");
+        let r_fim2 = post_json("/api/generate", &fim_body);
+        assert!(r_fim2.starts_with("HTTP/1.1 200 OK"), "FIM /api/generate failed: {r_fim2}");
+
+        // 3d. Native MCP JSON-RPC 2.0 over HTTP POST /mcp.
+        let mcp_init = post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        assert!(
+            mcp_init.contains("protocolVersion") && mcp_init.contains("\"cipanion\""),
+            "MCP initialize failed: {mcp_init}"
+        );
+        let mcp_tools = post_json("/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        assert!(
+            mcp_tools.contains("cipanion_generate")
+                && mcp_tools.contains("cipanion_systemone_decide")
+                && mcp_tools.contains("cipanion_memory_recall"),
+            "MCP tools/list missing core tools: {mcp_tools}"
+        );
+        let mcp_call = post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cipanion_systemone_decide","arguments":{"state":"Database server down urgent","questions":{"urgent":{"type":"noul","instructions":"Is this urgent?"}}}}}"#,
+        );
+        assert!(
+            mcp_call.contains("\"isError\":false") && mcp_call.contains("urgent"),
+            "MCP tools/call failed: {mcp_call}"
+        );
+
+        // 3e. `keep_alive: 0` unloads the model immediately so `/api/ps` becomes empty.
+        let ka_body = format!(
+            r#"{{"model":{model_json_str},"prompt":"hi","max_tokens":1,"temperature":0.0,"stream":false,"keep_alive":0}}"#
+        );
+        let r_ka = post_json("/api/generate", &ka_body);
+        assert!(r_ka.starts_with("HTTP/1.1 200 OK"), "keep_alive=0 request failed: {r_ka}");
+        let ps = http_exchange(
+            addr,
+            "GET /api/ps HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            ps.contains(r#""models":[]"#),
+            "keep_alive: 0 must unload model immediately, got: {ps}"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&base_dir);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

@@ -14,10 +14,10 @@ use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
-    LocalJsonMemoryBank, Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig,
-    StudioMemoryBackend, TapSystemOneEngine, delete_model_alias, json_string, list_model_aliases,
-    models_dir, offload_local_model, resolve_local_model_spec, save_model_alias, scan_local_models,
-    serve_http_optional,
+    LocalJsonMemoryBank, McpHostBridge, Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams,
+    ServerConfig, StudioMemoryBackend, TapSystemOneEngine, delete_model_alias, json_string,
+    list_model_aliases, models_dir, offload_local_model, resolve_local_model_spec,
+    run_mcp_stdio_loop, save_model_alias, scan_local_models, serve_http_optional,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -169,6 +169,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("mcp") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_mcp(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         None => {
             println!(
                 "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
@@ -209,6 +216,8 @@ fn main() {
             println!("                                                    Run sub-ms TAP System-1 decisions (JEV & Laya wire-compatible)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
             println!("                                                    Launch a coding agent pre-wired to local Cipanion");
+            println!("  cipanion mcp [<model.gguf>] [--profile eco|balanced|hpc]");
+            println!("                                                    Run native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server");
         }
     }
 }
@@ -2669,6 +2678,188 @@ fn cmd_systemone(flags: &[String]) -> std::result::Result<(), String> {
         .evaluate(&req, mem.as_ref())
         .map_err(|e| e.to_string())?;
     println!("{}", resp.to_json_string());
+    Ok(())
+}
+
+struct CliMcpBridge {
+    hw: HardwareProfile,
+    profile: RuntimeProfile,
+    runtime: std::sync::Mutex<Option<CipanionRuntime>>,
+    memory: Option<std::sync::Arc<dyn StudioMemoryBackend>>,
+    tap: TapSystemOneEngine,
+}
+
+impl McpHostBridge for CliMcpBridge {
+    fn tool_list_models(&self) -> std::result::Result<String, String> {
+        let local = scan_local_models(&self.hw);
+        let items = local
+            .iter()
+            .map(|m| {
+                format!(
+                    r#"{{"name":{},"source":{},"architecture":{},"size_bytes":{},"path":{}}}"#,
+                    json_string(&m.name),
+                    json_string(m.source),
+                    json_string(&m.architecture),
+                    m.size_bytes,
+                    json_string(&m.path),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!(r#"{{"models":[{items}]}}"#))
+    }
+
+    fn tool_generate(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        max_tokens: usize,
+        temperature: f32,
+    ) -> std::result::Result<String, String> {
+        let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none()
+            && let Some(req) = model
+            && let Some((path, _)) = resolve_local_model_spec(req)
+        {
+            let rt = CipanionRuntime::open(&path, RuntimeConfig::for_profile(self.profile))
+                .map_err(|e| e.to_string())?;
+            *guard = Some(rt);
+        }
+        let Some(rt) = guard.as_mut() else {
+            return Err("no model loaded; pass `cipanion mcp <model.gguf>` or specify `model`".to_owned());
+        };
+        let params = GenerationParams {
+            max_tokens,
+            sampling: SamplingParams {
+                temperature,
+                ..SamplingParams::default()
+            },
+            ..GenerationParams::default()
+        };
+        let stats = rt
+            .generate(prompt, &params, |_| true)
+            .map_err(|e| e.to_string())?;
+        Ok(stats.text)
+    }
+
+    fn tool_memory_recall(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        top_k: usize,
+    ) -> std::result::Result<String, String> {
+        let Some(ref mem) = self.memory else {
+            return Err("Memory Bank unavailable".to_owned());
+        };
+        let items = mem
+            .recall_scoped(query, scope, true, top_k)
+            .map_err(|e| e.to_string())?;
+        let rows = items
+            .iter()
+            .map(|m| {
+                format!(
+                    r#"{{"id":{},"topic":{},"scope":{},"content":{}}}"#,
+                    m.id,
+                    json_string(&m.topic),
+                    json_string(&m.scope),
+                    json_string(&m.content),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!(r#"{{"memories":[{rows}]}}"#))
+    }
+
+    fn tool_memory_store(
+        &self,
+        fact: &str,
+        category: &str,
+        scope: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        let Some(ref mem) = self.memory else {
+            return Err("Memory Bank unavailable".to_owned());
+        };
+        let sc = scope.unwrap_or("global");
+        let tags = vec![
+            format!("scope:{sc}"),
+            format!("topic:{category}"),
+            "source:mcp".to_owned(),
+        ];
+        let id = mem.remember(fact, 0.8, &tags).map_err(|e| e.to_string())?;
+        Ok(format!(
+            r#"{{"stored":true,"id":{id},"content":{}}}"#,
+            json_string(fact),
+        ))
+    }
+
+    fn tool_rag_query(
+        &self,
+        _project_id: &str,
+        _query: &str,
+        _top_k: usize,
+    ) -> std::result::Result<String, String> {
+        Err("Project RAG queries via MCP require the HTTP Studio server (`POST /mcp` on port 11434)".to_owned())
+    }
+
+    fn tool_systemone_decide(
+        &self,
+        raw_args: &cipanion_runtime::JsonValue,
+    ) -> std::result::Result<String, String> {
+        let req = self
+            .tap
+            .parse_request_json(&raw_args.to_json_string())
+            .map_err(|e| e.to_string())?;
+        let resp = self
+            .tap
+            .evaluate(&req, self.memory.as_ref())
+            .map_err(|e| e.to_string())?;
+        Ok(resp.to_json_string())
+    }
+}
+
+fn cmd_mcp(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut profile = RuntimeProfile::Balanced;
+    let mut model_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--profile" && i + 1 < args.len() {
+            if let Some(p) = RuntimeProfile::parse(&args[i + 1]) {
+                profile = p;
+            }
+            i += 2;
+        } else if !args[i].starts_with("--") && model_arg.is_none() {
+            model_arg = Some(args[i].clone());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    let initial_rt = if let Some(spec) = model_arg {
+        let resolved = resolve_local_model_spec(&spec)
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| PathBuf::from(&spec));
+        Some(CipanionRuntime::open(
+            &resolved,
+            RuntimeConfig::for_profile(profile),
+        )?)
+    } else {
+        None
+    };
+
+    let bridge = CliMcpBridge {
+        hw: HardwareProfile::detect(),
+        profile,
+        runtime: std::sync::Mutex::new(initial_rt),
+        memory: LocalJsonMemoryBank::open_default()
+            .ok()
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn StudioMemoryBackend>),
+        tap: TapSystemOneEngine::default(),
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_mcp_stdio_loop(&bridge, stdin.lock(), stdout.lock())?;
     Ok(())
 }
 

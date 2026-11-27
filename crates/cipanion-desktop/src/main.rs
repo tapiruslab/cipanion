@@ -10,9 +10,11 @@
 
 mod memory;
 mod projects;
+mod tray;
 
 use std::env;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,7 @@ use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, ResizeDirection, WindowBuilder};
+use tray::TrayAction;
 use wry::{WebContext, WebViewBuilder};
 
 #[derive(Debug)]
@@ -35,6 +38,9 @@ enum UserEvent {
     Minimize,
     ToggleMaximize,
     Close,
+    ShowWindow,
+    UnloadAll,
+    Quit,
     DragWindow,
     ResizeWindow(ResizeDirection),
     PickGgufFile,
@@ -44,7 +50,7 @@ enum UserEvent {
 }
 
 fn main() {
-    let (model_arg, profile) = parse_launch_args();
+    let (model_arg, profile, enable_tray, start_hidden) = parse_launch_args();
 
     // Bind local inference server (prefer standard 11434, fall back to an ephemeral port if busy).
     let (listener, port) = bind_local_port(11434);
@@ -110,7 +116,8 @@ fn main() {
         .with_inner_size(Size::Logical(LogicalSize::new(1280.0, 820.0)))
         .with_min_inner_size(Size::Logical(LogicalSize::new(820.0, 560.0)))
         .with_decorations(false)
-        .with_resizable(true);
+        .with_resizable(true)
+        .with_visible(!start_hidden);
 
     if let Some(icon) = build_app_icon() {
         wb = wb.with_window_icon(Some(icon));
@@ -182,6 +189,21 @@ fn main() {
             .expect("failed to initialize WebKitGTK WebView")
     };
 
+    let tray_handle = if enable_tray {
+        let tray_proxy = proxy.clone();
+        tray::spawn_tray(port, move |action| {
+            let ev = match action {
+                TrayAction::ShowWindow => UserEvent::ShowWindow,
+                TrayAction::UnloadAll => UserEvent::UnloadAll,
+                TrayAction::Quit => UserEvent::Quit,
+            };
+            let _ = tray_proxy.send_event(ev);
+        })
+    } else {
+        None
+    };
+    let has_tray = tray_handle.is_some();
+
     let _server_handle = server_handle;
     let _web_context = web_context;
     event_loop.run(move |event, _, control_flow| {
@@ -192,8 +214,12 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                shutdown.store(true, Ordering::Relaxed);
-                *control_flow = ControlFlow::Exit;
+                if has_tray {
+                    window.set_visible(false);
+                } else {
+                    shutdown.store(true, Ordering::Relaxed);
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(user_ev) => match user_ev {
                 UserEvent::Minimize => {
@@ -203,6 +229,34 @@ fn main() {
                     window.set_maximized(!window.is_maximized());
                 }
                 UserEvent::Close => {
+                    if has_tray {
+                        window.set_visible(false);
+                    } else {
+                        shutdown.store(true, Ordering::Relaxed);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                UserEvent::ShowWindow => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
+                UserEvent::UnloadAll => {
+                    thread::spawn(move || {
+                        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                            let body = r#"{"all":true}"#;
+                            let req = format!(
+                                "POST /api/models/unload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(req.as_bytes());
+                        }
+                    });
+                }
+                UserEvent::Quit => {
+                    if let Some(ref th) = tray_handle {
+                        th.shutdown();
+                    }
                     shutdown.store(true, Ordering::Relaxed);
                     *control_flow = ControlFlow::Exit;
                 }
@@ -259,10 +313,12 @@ fn main() {
     });
 }
 
-fn parse_launch_args() -> (Option<PathBuf>, RuntimeProfile) {
+fn parse_launch_args() -> (Option<PathBuf>, RuntimeProfile, bool, bool) {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut model_arg: Option<PathBuf> = None;
     let mut profile = RuntimeProfile::Balanced;
+    let mut enable_tray = true;
+    let mut start_hidden = false;
     let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--profile"
@@ -270,6 +326,17 @@ fn parse_launch_args() -> (Option<PathBuf>, RuntimeProfile) {
         {
             profile = p;
             i += 2;
+            continue;
+        }
+        if args[i] == "--no-tray" {
+            enable_tray = false;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--background" || args[i] == "--tray" {
+            start_hidden = true;
+            enable_tray = true;
+            i += 1;
             continue;
         }
         if !args[i].starts_with("--") && model_arg.is_none() {
@@ -280,7 +347,7 @@ fn parse_launch_args() -> (Option<PathBuf>, RuntimeProfile) {
         }
         i += 1;
     }
-    (model_arg, profile)
+    (model_arg, profile, enable_tray, start_hidden)
 }
 
 fn bind_local_port(preferred: u16) -> (TcpListener, u16) {

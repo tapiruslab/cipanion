@@ -1159,6 +1159,22 @@ impl ComputeEngine {
             .map_or(0, |c| c.gpu_resident_kv_bytes())
     }
 
+    /// Synchronizes GPU-resident FP16 KV-cache (`0..seq_len`) down to host [`crate::KvCache`].
+    pub fn gpu_sync_kv_to_host(&self, kv_cache: &mut crate::KvCache, seq_len: usize) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "gpu_sync_kv_to_host requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_sync_kv_to_host(kv_cache, seq_len)
+    }
+
+    /// Synchronizes a restored host [`crate::KvCache`] back up into GPU-resident FP16 VRAM.
+    pub fn gpu_sync_kv_from_host(&self, kv_cache: &crate::KvCache) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "gpu_sync_kv_from_host requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_sync_kv_from_host(kv_cache)
+    }
+
     /// Starts a zero-sync GPU-resident forward pass by uploading `hidden_batch` asynchronously to VRAM.
     pub fn gpu_begin_forward(
         &self,

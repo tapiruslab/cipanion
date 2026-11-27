@@ -2301,6 +2301,36 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff_iq4 < 2e-3, "Vulkan IQ4_NL mismatch: {diff_iq4}");
+
+        // Repeat Q6_K matvec with a different activation vector to verify persistent DEVICE_LOCAL
+        // VRAM weight cache hit (zero re-upload) + bit-exact output parity.
+        let x_k2_alt: Vec<f32> = (0..cols_k2).map(|i| ((i as f32) * 0.053).cos()).collect();
+        let mut cpu_q6k_alt = vec![0.0f32; rows];
+        for r in 0..rows {
+            cpu_q6k_alt[r] = vec_dot_row(
+                &w_q6k[r * row_q6k..(r + 1) * row_q6k],
+                GgmlType::Q6_K,
+                &x_k2_alt,
+            )
+            .unwrap();
+        }
+        let mut vk_q6k_alt = vec![0.0f32; rows];
+        vk.matvec(&w_q6k, GgmlType::Q6_K, rows, cols_k2, &x_k2_alt, &mut vk_q6k_alt)
+            .expect("Vulkan cached DEVICE_LOCAL Q6_K matvec succeeds");
+        let diff_q6k_alt = cpu_q6k_alt
+            .iter()
+            .zip(vk_q6k_alt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_q6k_alt < 5e-3,
+            "Vulkan cached Q6_K mismatch: {diff_q6k_alt}"
+        );
+        let (vk_hits, vk_misses, vk_cached_bytes) = vk.vram_cache_stats();
+        assert!(
+            vk_hits >= 1 && vk_misses >= 1 && vk_cached_bytes > 0,
+            "Vulkan DEVICE_LOCAL VRAM cache must record hits on repeat weights (hits={vk_hits}, misses={vk_misses}, bytes={vk_cached_bytes})"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,8 @@ pub struct LoadedModelSummary {
     pub model_id: String,
     pub path: Option<PathBuf>,
     pub last_used_ms: u64,
+    pub keep_alive_ms: i64,
+    pub expires_at_ms: Option<u64>,
     pub total_requests: u64,
     pub is_primary: bool,
     pub busy: bool,
@@ -41,6 +43,9 @@ struct PooledModelEntry {
     path: Option<PathBuf>,
     runtime: Arc<Mutex<CipanionRuntime>>,
     last_used_ms: AtomicU64,
+    /// Idle unload TTL in milliseconds: `-1` = keep forever, `0` = unload immediately when idle,
+    /// `> 0` = unload after `keep_alive_ms` ms without requests.
+    keep_alive_ms: AtomicI64,
     total_requests: AtomicU64,
 }
 
@@ -107,6 +112,7 @@ impl MultiModelPool {
             path,
             runtime: Arc::new(Mutex::new(runtime)),
             last_used_ms: AtomicU64::new(now),
+            keep_alive_ms: AtomicI64::new(-1),
             total_requests: AtomicU64::new(0),
         });
 
@@ -236,19 +242,94 @@ impl MultiModelPool {
         }
     }
 
+    /// Updates the `keep_alive_ms` idle TTL (`-1` = forever, `0` = immediate unload, `> 0` = ms)
+    /// for the matching pooled model (and refreshes its `last_used_ms` timestamp).
+    pub fn set_keep_alive(&self, requested: Option<&str>, keep_alive_ms: i64) -> bool {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let found = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = normalize_model_key(req);
+            map.get(&needle).cloned().or_else(|| {
+                map.values()
+                    .find(|e| {
+                        let ek = normalize_model_key(&e.model_id);
+                        let pk = e
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            .map(normalize_model_key)
+                            .unwrap_or_default();
+                        ek.contains(&needle)
+                            || needle.contains(&ek)
+                            || (!pk.is_empty() && (pk.contains(&needle) || needle.contains(&pk)))
+                    })
+                    .cloned()
+            })
+        } else {
+            let prim = self.primary_id.lock().unwrap_or_else(|e| e.into_inner());
+            prim.as_deref().and_then(|pk| map.get(pk).cloned())
+        };
+        if let Some(entry) = found {
+            entry.keep_alive_ms.store(keep_alive_ms, Ordering::Relaxed);
+            entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evicts any idle pooled models whose `keep_alive_ms` TTL has elapsed at `current_ms`.
+    pub fn reap_expired(&self, current_ms: u64) -> usize {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prim = self.primary_id.lock().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, e| {
+            let ttl = e.keep_alive_ms.load(Ordering::Relaxed);
+            if ttl < 0 {
+                return true;
+            }
+            if e.runtime.try_lock().is_err() {
+                return true; // busy serving an active request
+            }
+            let last = e.last_used_ms.load(Ordering::Relaxed);
+            current_ms.saturating_sub(last) < (ttl as u64)
+        });
+        let removed = before.saturating_sub(map.len());
+        if removed > 0 {
+            self.evictions.fetch_add(removed as u64, Ordering::Relaxed);
+            if let Some(pk) = prim.as_deref()
+                && !map.contains_key(pk)
+            {
+                *prim = map.keys().next().cloned();
+            }
+        }
+        removed
+    }
+
     /// Returns a snapshot of all currently resident models for `/api/ps`.
     pub fn list_loaded(&self) -> Vec<LoadedModelSummary> {
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let prim = self.primary_id.lock().unwrap_or_else(|e| e.into_inner());
         let mut list: Vec<LoadedModelSummary> = map
             .iter()
-            .map(|(k, e)| LoadedModelSummary {
-                model_id: e.model_id.clone(),
-                path: e.path.clone(),
-                last_used_ms: e.last_used_ms.load(Ordering::Relaxed),
-                total_requests: e.total_requests.load(Ordering::Relaxed),
-                is_primary: prim.as_deref() == Some(k.as_str()),
-                busy: e.runtime.try_lock().is_err(),
+            .map(|(k, e)| {
+                let last_used_ms = e.last_used_ms.load(Ordering::Relaxed);
+                let keep_alive_ms = e.keep_alive_ms.load(Ordering::Relaxed);
+                let expires_at_ms = if keep_alive_ms >= 0 {
+                    Some(last_used_ms.saturating_add(keep_alive_ms as u64))
+                } else {
+                    None
+                };
+                LoadedModelSummary {
+                    model_id: e.model_id.clone(),
+                    path: e.path.clone(),
+                    last_used_ms,
+                    keep_alive_ms,
+                    expires_at_ms,
+                    total_requests: e.total_requests.load(Ordering::Relaxed),
+                    is_primary: prim.as_deref() == Some(k.as_str()),
+                    busy: e.runtime.try_lock().is_err(),
+                }
             })
             .collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.last_used_ms));

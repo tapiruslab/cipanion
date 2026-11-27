@@ -3,6 +3,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ use cipanion_core::{
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
-use crate::json::json_string;
+use crate::json::{JsonValue, json_string, parse_json};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -542,6 +543,7 @@ pub struct LocalModelInfo {
     pub mmproj_path: Option<String>,
     pub mmproj_size_bytes: u64,
     pub managed: bool,
+    pub source: &'static str,
     pub catalog_id: Option<&'static str>,
     pub strategy: String,
     pub recommended_profile: &'static str,
@@ -713,8 +715,318 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
     }
 }
 
-/// Scans `models_dir()` and the current working directory for `.gguf` files,
-/// inspecting each file's GGUF header without loading tensor weights.
+/// External read-only GGUF model discovered from Ollama (`~/.ollama/models`) or LM Studio
+/// (`~/.lmstudio/models`), mounted directly with zero file copying.
+#[derive(Debug, Clone)]
+pub struct ExternalModelCandidate {
+    pub display_name: String,
+    pub path: PathBuf,
+    pub mmproj_path: Option<PathBuf>,
+    pub source: &'static str, // "ollama" | "lmstudio"
+}
+
+fn user_home_dir() -> PathBuf {
+    env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| env::temp_dir())
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Scans an Ollama models root (`<root>/manifests/` + `<root>/blobs/`) and resolves every GGUF
+/// model manifest directly to its underlying `sha256-*` blob without copying any bytes.
+pub fn scan_ollama_models_in_dir(ollama_root: &Path) -> Vec<ExternalModelCandidate> {
+    let manifests_root = ollama_root.join("manifests");
+    let blobs_root = ollama_root.join("blobs");
+    if !manifests_root.is_dir() || !blobs_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(manifests_root, Vec::new(), 0)];
+    while let Some((dir, parts, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let mut next_parts = parts.clone();
+            next_parts.push(name.to_owned());
+            if p.is_dir() {
+                stack.push((p, next_parts, depth + 1));
+            } else if p.is_file() && next_parts.len() >= 2 {
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(val) = parse_json(&raw) else {
+                    continue;
+                };
+                let Some(layers) = val.get("layers").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                let mut model_blob: Option<PathBuf> = None;
+                let mut projector_blob: Option<PathBuf> = None;
+                for layer in layers {
+                    let mt = layer
+                        .get("mediaType")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let Some(digest) = layer.get("digest").and_then(JsonValue::as_str) else {
+                        continue;
+                    };
+                    let blob_name = digest.replace(':', "-");
+                    if blob_name.contains('/') || blob_name.contains('\\') || blob_name.contains("..") {
+                        continue;
+                    }
+                    let blob_path = blobs_root.join(&blob_name);
+                    if !blob_path.is_file() {
+                        continue;
+                    }
+                    if mt == "application/vnd.ollama.image.model" && has_gguf_magic(&blob_path) {
+                        model_blob = Some(blob_path);
+                    } else if mt == "application/vnd.ollama.image.projector"
+                        && has_gguf_magic(&blob_path)
+                    {
+                        projector_blob = Some(blob_path);
+                    }
+                }
+                let Some(blob) = model_blob else {
+                    continue;
+                };
+                let tag = next_parts.last().cloned().unwrap_or_else(|| "latest".to_owned());
+                let model_name = next_parts[next_parts.len() - 2].clone();
+                let namespace = if next_parts.len() >= 3 {
+                    next_parts[next_parts.len() - 3].as_str()
+                } else {
+                    "library"
+                };
+                let display_name = if namespace.eq_ignore_ascii_case("library") {
+                    format!("{model_name}:{tag}")
+                } else {
+                    format!("{namespace}/{model_name}:{tag}")
+                };
+                out.push(ExternalModelCandidate {
+                    display_name,
+                    path: blob,
+                    mmproj_path: projector_blob,
+                    source: "ollama",
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    out
+}
+
+/// Recursively scans an LM Studio models directory (`~/.lmstudio/models` or `LMSTUDIO_MODELS_DIR`)
+/// for `.gguf` checkpoints without copying or modifying any files.
+pub fn scan_lmstudio_models_in_dir(lms_root: &Path) -> Vec<ExternalModelCandidate> {
+    if !lms_root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(lms_root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 5 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push((p, depth + 1));
+            } else if p.is_file() {
+                let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !ext.eq_ignore_ascii_case("gguf") {
+                    continue;
+                }
+                let filename = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.gguf");
+                if is_mmproj_filename(filename) || is_secondary_gguf_shard(&p) {
+                    continue;
+                }
+                let display_name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(filename)
+                    .to_owned();
+                let mmproj_path = find_companion_mmproj(&p);
+                out.push(ExternalModelCandidate {
+                    display_name,
+                    path: p,
+                    mmproj_path,
+                    source: "lmstudio",
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    out
+}
+
+/// Auto-discovers read-only GGUF libraries installed by Ollama (`OLLAMA_MODELS` / `~/.ollama/models`)
+/// and LM Studio (`LMSTUDIO_MODELS_DIR` / `~/.lmstudio/models` / `~/.cache/lm-studio/models`).
+pub fn discover_external_gguf_models() -> Vec<ExternalModelCandidate> {
+    let mut out = Vec::new();
+    let home = user_home_dir();
+
+    let ollama_root = env::var("OLLAMA_MODELS")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".ollama").join("models"));
+    out.extend(scan_ollama_models_in_dir(&ollama_root));
+
+    let mut lms_roots = Vec::new();
+    if let Ok(custom) = env::var("LMSTUDIO_MODELS_DIR")
+        && !custom.trim().is_empty()
+    {
+        lms_roots.push(PathBuf::from(custom.trim()));
+    } else {
+        lms_roots.push(home.join(".lmstudio").join("models"));
+        lms_roots.push(home.join(".cache").join("lm-studio").join("models"));
+    }
+    for root in lms_roots {
+        out.extend(scan_lmstudio_models_in_dir(&root));
+    }
+
+    out
+}
+
+fn inspect_model_candidate(
+    path: &Path,
+    override_name: Option<&str>,
+    override_mmproj: Option<PathBuf>,
+    managed: bool,
+    source: &'static str,
+    hw: &HardwareProfile,
+) -> Option<LocalModelInfo> {
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.gguf")
+        .to_owned();
+    let single_file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let path_str = path.to_string_lossy().into_owned();
+    let mmproj = override_mmproj.or_else(|| find_companion_mmproj(path));
+    let has_vision = mmproj.is_some();
+    let mmproj_size_bytes = mmproj
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mmproj_path = mmproj.map(|p| p.to_string_lossy().into_owned());
+    let catalog_id = CURATED_MODELS
+        .iter()
+        .find(|c| c.filename.eq_ignore_ascii_case(&filename))
+        .map(|c| c.id);
+
+    if let Ok(index) = GgufIndex::from_file(path, &ParseOptions::default()) {
+        let size_bytes = index.file_size.unwrap_or(single_file_bytes);
+        let shard_count = index.shard_count();
+        let layout = ModelLayout::from_gguf(&index);
+        if layout.arch.architecture.eq_ignore_ascii_case("clip") {
+            return None;
+        }
+        let plan = plan_execution(&layout, hw, &SchedulerConfig::default());
+        let name = override_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                layout
+                    .arch
+                    .model_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| filename.clone());
+        let is_moe = layout.layers.iter().any(|l| l.has_moe_experts());
+        let is_embedding_only = layout.arch.is_bidirectional_embedding()
+            || is_embedding_only_model(&name, &layout.arch.architecture);
+        let recommended_profile = recommend_profile(size_bytes, hw);
+        let lang_badge = infer_language_capability(&name, &layout.arch.architecture, size_bytes);
+        Some(LocalModelInfo {
+            name,
+            filename,
+            path: path_str,
+            size_bytes,
+            architecture: layout.arch.architecture,
+            layers: layout.layers.len(),
+            shard_count,
+            is_moe,
+            has_vision,
+            is_embedding_only,
+            mmproj_path,
+            mmproj_size_bytes,
+            managed,
+            source,
+            catalog_id,
+            strategy: plan.strategy.to_string(),
+            recommended_profile,
+            lang_badge,
+        })
+    } else {
+        let shards = discover_gguf_shards(path);
+        let shard_count = shards.len().max(1);
+        let size_bytes: u64 = shards
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .sum::<u64>()
+            .max(single_file_bytes);
+        let display_name = override_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| filename.clone());
+        let is_embedding_only = is_embedding_only_model(&display_name, "gguf");
+        let recommended_profile = recommend_profile(size_bytes, hw);
+        let lang_badge = infer_language_capability(&display_name, "gguf", size_bytes);
+        Some(LocalModelInfo {
+            name: display_name,
+            filename,
+            path: path_str,
+            size_bytes,
+            architecture: "gguf".to_owned(),
+            layers: 0,
+            shard_count,
+            is_moe: false,
+            has_vision,
+            is_embedding_only,
+            mmproj_path,
+            mmproj_size_bytes,
+            managed,
+            source,
+            catalog_id,
+            strategy: "Auto-3-Tier".to_owned(),
+            recommended_profile,
+            lang_badge,
+        })
+    }
+}
+
+/// Scans `models_dir()`, the current working directory, and zero-copy external Ollama / LM Studio
+/// libraries for `.gguf` files, inspecting each file's GGUF header without loading tensor weights.
 pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
     let managed_dir = models_dir();
     let canonical_managed = fs::canonicalize(&managed_dir).unwrap_or_else(|_| managed_dir.clone());
@@ -758,92 +1070,33 @@ pub fn scan_local_models(hw: &HardwareProfile) -> Vec<LocalModelInfo> {
             }
             let managed = canonical.starts_with(&canonical_managed);
             seen_paths.push(canonical);
-
-            let single_file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let path_str = path.to_string_lossy().into_owned();
-            let mmproj = find_companion_mmproj(&path);
-            let has_vision = mmproj.is_some();
-            let mmproj_size_bytes = mmproj
-                .as_ref()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let mmproj_path = mmproj.map(|p| p.to_string_lossy().into_owned());
-            let catalog_id = CURATED_MODELS
-                .iter()
-                .find(|c| c.filename.eq_ignore_ascii_case(&filename))
-                .map(|c| c.id);
-
-            if let Ok(index) = GgufIndex::from_file(&path, &ParseOptions::default()) {
-                let size_bytes = index.file_size.unwrap_or(single_file_bytes);
-                let shard_count = index.shard_count();
-                let layout = ModelLayout::from_gguf(&index);
-                if layout.arch.architecture.eq_ignore_ascii_case("clip") {
-                    continue;
-                }
-                let plan = plan_execution(&layout, hw, &SchedulerConfig::default());
-                let name = layout
-                    .arch
-                    .model_name
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| filename.clone());
-                let is_moe = layout.layers.iter().any(|l| l.has_moe_experts());
-                let is_embedding_only = layout.arch.is_bidirectional_embedding()
-                    || is_embedding_only_model(&name, &layout.arch.architecture);
-                let recommended_profile = recommend_profile(size_bytes, hw);
-                let lang_badge =
-                    infer_language_capability(&name, &layout.arch.architecture, size_bytes);
-                out.push(LocalModelInfo {
-                    name,
-                    filename,
-                    path: path_str,
-                    size_bytes,
-                    architecture: layout.arch.architecture,
-                    layers: layout.layers.len(),
-                    shard_count,
-                    is_moe,
-                    has_vision,
-                    is_embedding_only,
-                    mmproj_path,
-                    mmproj_size_bytes,
-                    managed,
-                    catalog_id,
-                    strategy: plan.strategy.to_string(),
-                    recommended_profile,
-                    lang_badge,
-                });
-            } else {
-                let shards = discover_gguf_shards(&path);
-                let shard_count = shards.len().max(1);
-                let size_bytes: u64 = shards
-                    .iter()
-                    .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-                    .sum::<u64>()
-                    .max(single_file_bytes);
-                let is_embedding_only = is_embedding_only_model(&filename, "gguf");
-                let recommended_profile = recommend_profile(size_bytes, hw);
-                let lang_badge = infer_language_capability(&filename, "gguf", size_bytes);
-                out.push(LocalModelInfo {
-                    name: filename.clone(),
-                    filename,
-                    path: path_str,
-                    size_bytes,
-                    architecture: "gguf".to_owned(),
-                    layers: 0,
-                    shard_count,
-                    is_moe: false,
-                    has_vision,
-                    is_embedding_only,
-                    mmproj_path,
-                    mmproj_size_bytes,
-                    managed,
-                    catalog_id,
-                    strategy: "Auto-3-Tier".to_owned(),
-                    recommended_profile,
-                    lang_badge,
-                });
+            let source = if managed { "cipanion" } else { "local" };
+            if let Some(info) = inspect_model_candidate(&path, None, None, managed, source, hw) {
+                out.push(info);
             }
+        }
+    }
+
+    for ext in discover_external_gguf_models() {
+        let canonical = fs::canonicalize(&ext.path).unwrap_or_else(|_| ext.path.clone());
+        if seen_paths.contains(&canonical) {
+            continue;
+        }
+        seen_paths.push(canonical);
+        let override_name = if ext.source == "ollama" {
+            Some(ext.display_name.as_str())
+        } else {
+            None
+        };
+        if let Some(info) = inspect_model_candidate(
+            &ext.path,
+            override_name,
+            ext.mmproj_path,
+            false,
+            ext.source,
+            hw,
+        ) {
+            out.push(info);
         }
     }
 
@@ -1471,7 +1724,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -1484,6 +1737,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 m.is_embedding_only,
                 m.mmproj_size_bytes,
                 m.managed,
+                json_string(m.source),
                 json_string(&m.strategy),
                 json_string(m.recommended_profile),
                 json_string(m.lang_badge),

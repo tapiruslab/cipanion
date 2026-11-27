@@ -156,6 +156,156 @@ kernel void cipanion_metal_matvec_iq4_nl(
     float total = reduce_tg32(smem, tid, acc);
     if (tid == 0) Y[row] = total;
 }
+
+inline void get_scale_min_k4(uint j, device const uint8_t* scales, thread uint& sc, thread uint& m) {
+    if (j < 4) {
+        sc = uint(scales[j] & 63);
+        m = uint(scales[j + 4] & 63);
+    } else {
+        sc = uint((scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4));
+        m = uint((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+
+struct BlockQ4_K {
+    half d;
+    half dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+
+kernel void cipanion_metal_matvec_q4_k(
+    device const BlockQ4_K* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockQ4_K* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        float dmin = float(wr[b].dmin);
+        uint x_base = b << 8;
+        for (uint ch = 0; ch < 4; ++ch) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(ch * 2, wr[b].scales, sc1, m1);
+            get_scale_min_k4(ch * 2 + 1, wr[b].scales, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+            uint8_t qbyte = wr[b].qs[ch * 32 + tid];
+            float q_lo = float(qbyte & 0x0F);
+            float q_hi = float(qbyte >> 4);
+            float x1 = X[x_base + ch * 64 + tid];
+            float x2 = X[x_base + ch * 64 + 32 + tid];
+            acc += (d1 * q_lo - min1) * x1 + (d2 * q_hi - min2) * x2;
+        }
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockQ5_K {
+    half d;
+    half dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+kernel void cipanion_metal_matvec_q5_k(
+    device const BlockQ5_K* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockQ5_K* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        float dmin = float(wr[b].dmin);
+        uint x_base = b << 8;
+        uint8_t qh_b = wr[b].qh[tid];
+        for (uint ch = 0; ch < 4; ++ch) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(ch * 2, wr[b].scales, sc1, m1);
+            get_scale_min_k4(ch * 2 + 1, wr[b].scales, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+            uint8_t qbyte = wr[b].qs[ch * 32 + tid];
+            uint h1 = ((uint(qh_b) >> (2 * ch)) & 1u) << 4;
+            uint h2 = ((uint(qh_b) >> (2 * ch + 1)) & 1u) << 4;
+            float q_lo = float((uint(qbyte & 0x0F)) | h1);
+            float q_hi = float((uint(qbyte >> 4)) | h2);
+            float x1 = X[x_base + ch * 64 + tid];
+            float x2 = X[x_base + ch * 64 + 32 + tid];
+            acc += (d1 * q_lo - min1) * x1 + (d2 * q_hi - min2) * x2;
+        }
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockQ6_K {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    half d;
+};
+
+kernel void cipanion_metal_matvec_q6_k(
+    device const BlockQ6_K* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockQ6_K* wr = W + (ulong)row * (ulong)nb;
+    uint is = tid >> 4;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        uint x_base = b << 8;
+        float blk_sum = 0.0f;
+        for (uint half_idx = 0; half_idx < 2; ++half_idx) {
+            device const uint8_t* ql_h = wr[b].ql + half_idx * 64;
+            device const uint8_t* qh_h = wr[b].qh + half_idx * 32;
+            device const int8_t* sc_h = wr[b].scales + half_idx * 8;
+            uint y_base = x_base + half_idx * 128;
+            uint8_t qh_b = qh_h[tid];
+            uint8_t ql0 = ql_h[tid];
+            uint8_t ql1 = ql_h[tid + 32];
+            int q1 = int((ql0 & 0x0F) | ((qh_b & 3) << 4)) - 32;
+            int q2 = int((ql1 & 0x0F) | (((qh_b >> 2) & 3) << 4)) - 32;
+            int q3 = int((ql0 >> 4) | (((qh_b >> 4) & 3) << 4)) - 32;
+            int q4 = int((ql1 >> 4) | (((qh_b >> 6) & 3) << 4)) - 32;
+            blk_sum += float(sc_h[is]) * float(q1) * X[y_base + tid]
+                     + float(sc_h[is + 2]) * float(q2) * X[y_base + tid + 32]
+                     + float(sc_h[is + 4]) * float(q3) * X[y_base + tid + 64]
+                     + float(sc_h[is + 6]) * float(q4) * X[y_base + tid + 96];
+        }
+        acc = fma(blk_sum, d, acc);
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
 "#;
 
 /// Discovered Apple Metal GPU metadata.
@@ -166,7 +316,7 @@ pub struct MetalDeviceInfo {
     pub has_unified_memory: bool,
 }
 
-/// Dynamic Apple Silicon Metal GPU compute accelerator.
+/// Dynamic Apple Silicon Metal GPU compute accelerator with persistent `MTLBuffer` weight cache.
 #[cfg(target_os = "macos")]
 pub struct MetalAccelerator {
     info: MetalDeviceInfo,
@@ -176,7 +326,68 @@ pub struct MetalAccelerator {
     pso_f16: *mut std::ffi::c_void,
     pso_q8_0: *mut std::ffi::c_void,
     pso_q4_0: *mut std::ffi::c_void,
+    pso_q4_k: *mut std::ffi::c_void,
+    pso_q5_k: *mut std::ffi::c_void,
+    pso_q6_k: *mut std::ffi::c_void,
     pso_iq4_nl: *mut std::ffi::c_void,
+    /// Content-addressed persistent `MTLBuffer` weight cache: `(byte_len, fingerprint_128) -> id<MTLBuffer>`.
+    weight_cache: std::sync::Mutex<std::collections::HashMap<(usize, u128), *mut std::ffi::c_void>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalAccelerator {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        unsafe {
+            const RTLD_NOW: i32 = 2;
+            unsafe extern "C" {
+                fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+            }
+            let objc = dlopen(b"/usr/lib/libobjc.A.dylib\0".as_ptr(), RTLD_NOW);
+            if objc.is_null() {
+                return;
+            }
+            let sel_reg_sym = dlsym(objc, b"sel_registerName\0".as_ptr());
+            let msg_sym = dlsym(objc, b"objc_msgSend\0".as_ptr());
+            if sel_reg_sym.is_null() || msg_sym.is_null() {
+                return;
+            }
+            let sel_register: unsafe extern "C" fn(*const u8) -> *mut c_void =
+                std::mem::transmute(sel_reg_sym);
+            let send0_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(msg_sym);
+            let sel_rel = sel_register(b"release\0".as_ptr());
+            if let Ok(mut cache) = self.weight_cache.lock() {
+                for (_, buf) in cache.drain() {
+                    if !buf.is_null() {
+                        send0_void(buf, sel_rel);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn metal_weight_fingerprint(bytes: &[u8]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64).rotate_left(17);
+    let stride = (bytes.len() / 64).max(1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i] as u64;
+        h1 ^= b;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= b.wrapping_add(i as u64);
+        h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95);
+        i = i.saturating_add(stride);
+    }
+    if let Some(&last) = bytes.last() {
+        h1 ^= last as u64;
+        h2 ^= (last as u64).rotate_left(8);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
 }
 
 #[cfg(target_os = "macos")]
@@ -339,7 +550,11 @@ impl MetalAccelerator {
                 pso_f16: make_pso(b"cipanion_metal_matvec_f16\0")?,
                 pso_q8_0: make_pso(b"cipanion_metal_matvec_q8_0\0")?,
                 pso_q4_0: make_pso(b"cipanion_metal_matvec_q4_0\0")?,
+                pso_q4_k: make_pso(b"cipanion_metal_matvec_q4_k\0")?,
+                pso_q5_k: make_pso(b"cipanion_metal_matvec_q5_k\0")?,
+                pso_q6_k: make_pso(b"cipanion_metal_matvec_q6_k\0")?,
                 pso_iq4_nl: make_pso(b"cipanion_metal_matvec_iq4_nl\0")?,
+                weight_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
         }
     }
@@ -351,7 +566,14 @@ impl MetalAccelerator {
     pub const fn supports_type(&self, ty: GgmlType) -> bool {
         matches!(
             ty,
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4_NL
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Q8_0
+                | GgmlType::Q4_0
+                | GgmlType::Q4_K
+                | GgmlType::Q5_K
+                | GgmlType::Q6_K
+                | GgmlType::IQ4_NL
         )
     }
 
@@ -390,6 +612,9 @@ impl MetalAccelerator {
                 GgmlType::F16 => self.pso_f16,
                 GgmlType::Q8_0 => self.pso_q8_0,
                 GgmlType::Q4_0 => self.pso_q4_0,
+                GgmlType::Q4_K => self.pso_q4_k,
+                GgmlType::Q5_K => self.pso_q5_k,
+                GgmlType::Q6_K => self.pso_q6_k,
                 GgmlType::IQ4_NL => self.pso_iq4_nl,
                 other => return Err(ComputeError::UnsupportedQuantType(other)),
             };
@@ -450,14 +675,30 @@ impl MetalAccelerator {
                     MtlSize,
                 ) = std::mem::transmute(msg);
 
-                // MTLResourceStorageModeShared = 0
-                let bw = new_buf_bytes(
-                    self.device,
-                    sel_register(b"newBufferWithBytes:length:options:\0".as_ptr()),
-                    weight_bytes.as_ptr() as *const c_void,
-                    weight_bytes.len().max(16),
-                    0,
-                );
+                // MTLResourceStorageModeShared = 0; reuse persistent cached MTLBuffer when possible.
+                let sel_rel = sel_register(b"release\0".as_ptr());
+                let cache_key = (weight_bytes.len(), metal_weight_fingerprint(weight_bytes));
+                let mut cached_bw = false;
+                let bw = {
+                    let mut cache = self.weight_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(&existing) = cache.get(&cache_key) {
+                        cached_bw = true;
+                        existing
+                    } else {
+                        let created = new_buf_bytes(
+                            self.device,
+                            sel_register(b"newBufferWithBytes:length:options:\0".as_ptr()),
+                            weight_bytes.as_ptr() as *const c_void,
+                            weight_bytes.len().max(16),
+                            0,
+                        );
+                        if !created.is_null() && cache.len() < 256 {
+                            cache.insert(cache_key, created);
+                            cached_bw = true;
+                        }
+                        created
+                    }
+                };
                 let bx = new_buf_bytes(
                     self.device,
                     sel_register(b"newBufferWithBytes:length:options:\0".as_ptr()),
@@ -508,8 +749,9 @@ impl MetalAccelerator {
                 if !out_ptr.is_null() {
                     std::ptr::copy_nonoverlapping(out_ptr, out.as_mut_ptr(), n_rows);
                 }
-                let sel_rel = sel_register(b"release\0".as_ptr());
-                send0_void(bw, sel_rel);
+                if !cached_bw && !bw.is_null() {
+                    send0_void(bw, sel_rel);
+                }
                 send0_void(bx, sel_rel);
                 send0_void(by, sel_rel);
                 Ok(())
@@ -529,6 +771,9 @@ mod tests {
             "cipanion_metal_matvec_f16",
             "cipanion_metal_matvec_q8_0",
             "cipanion_metal_matvec_q4_0",
+            "cipanion_metal_matvec_q4_k",
+            "cipanion_metal_matvec_q5_k",
+            "cipanion_metal_matvec_q6_k",
             "cipanion_metal_matvec_iq4_nl",
             "threadgroup_barrier",
         ] {

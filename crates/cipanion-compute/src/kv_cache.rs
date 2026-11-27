@@ -158,6 +158,146 @@ impl KvCache {
         self.v_data.get(start..start + len)
     }
 
+    /// Serializes the active prefix KV-cache (`0..seq_len`) and `token_ids` into a self-verifying
+    /// binary `.ckv` snapshot (`CKV00001` header + compressed K/V slabs + FNV-1a 64-bit checksum).
+    pub fn to_ckv_snapshot(&self, token_ids: &[u32], model_fingerprint: u64) -> Result<Vec<u8>> {
+        if token_ids.len() != self.seq_len {
+            return Err(ComputeError::DimensionMismatch {
+                context: "KvCache::to_ckv_snapshot token_ids vs seq_len",
+                expected: self.seq_len,
+                actual: token_ids.len(),
+            });
+        }
+        let layer_bytes = self.seq_len * self.pos_stride_bytes;
+        let payload_len =
+            8 + 8 + 6 * 4 + token_ids.len() * 4 + self.cfg.n_layers * layer_bytes * 2 + 8;
+        let mut out = Vec::with_capacity(payload_len);
+        out.extend_from_slice(b"CKV00001");
+        out.extend_from_slice(&model_fingerprint.to_le_bytes());
+        out.extend_from_slice(&(self.cfg.n_layers as u32).to_le_bytes());
+        out.extend_from_slice(&(self.cfg.n_kv_heads as u32).to_le_bytes());
+        out.extend_from_slice(&(self.cfg.head_dim as u32).to_le_bytes());
+        let prec_code: u32 = match self.cfg.precision {
+            KvCachePrecision::F32 => 0,
+            KvCachePrecision::F16 => 1,
+            KvCachePrecision::Q8_0 => 2,
+            KvCachePrecision::Q4_0 => 3,
+        };
+        out.extend_from_slice(&prec_code.to_le_bytes());
+        out.extend_from_slice(&(self.seq_len as u32).to_le_bytes());
+        out.extend_from_slice(&(token_ids.len() as u32).to_le_bytes());
+        for &tok in token_ids {
+            out.extend_from_slice(&tok.to_le_bytes());
+        }
+        for l in 0..self.cfg.n_layers {
+            let start = l * self.layer_stride_bytes;
+            out.extend_from_slice(&self.k_data[start..start + layer_bytes]);
+            out.extend_from_slice(&self.v_data[start..start + layer_bytes]);
+        }
+        let checksum = fnv1a_64(&out);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Restores a `.ckv` snapshot (`CKV00001`) directly into this KV-cache after verifying magic,
+    /// FNV-1a checksum, model fingerprint, geometry, and precision. Returns the restored `token_ids`.
+    pub fn load_ckv_snapshot(
+        &mut self,
+        bytes: &[u8],
+        expected_fingerprint: u64,
+    ) -> Result<Vec<u32>> {
+        const HEADER_LEN: usize = 8 + 8 + 6 * 4;
+        if bytes.len() < HEADER_LEN + 8 {
+            return Err(ComputeError::InvalidConfig("CKV snapshot file is truncated"));
+        }
+        if &bytes[0..8] != b"CKV00001" {
+            return Err(ComputeError::InvalidConfig("invalid CKV snapshot magic"));
+        }
+        let body = &bytes[..bytes.len() - 8];
+        let stored_sum = u64::from_le_bytes(
+            bytes[bytes.len() - 8..]
+                .try_into()
+                .map_err(|_| ComputeError::InvalidConfig("CKV checksum slice error"))?,
+        );
+        if fnv1a_64(body) != stored_sum {
+            return Err(ComputeError::InvalidConfig(
+                "CKV snapshot checksum mismatch (corrupted file)",
+            ));
+        }
+        let rd_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let fp = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        if fp != expected_fingerprint {
+            return Err(ComputeError::InvalidConfig(
+                "CKV snapshot belongs to a different model fingerprint",
+            ));
+        }
+        let n_layers = rd_u32(16) as usize;
+        let n_kv_heads = rd_u32(20) as usize;
+        let head_dim = rd_u32(24) as usize;
+        let prec_code = rd_u32(28);
+        let seq_len = rd_u32(32) as usize;
+        let token_count = rd_u32(36) as usize;
+
+        let expected_prec: u32 = match self.cfg.precision {
+            KvCachePrecision::F32 => 0,
+            KvCachePrecision::F16 => 1,
+            KvCachePrecision::Q8_0 => 2,
+            KvCachePrecision::Q4_0 => 3,
+        };
+        if n_layers != self.cfg.n_layers
+            || n_kv_heads != self.cfg.n_kv_heads
+            || head_dim != self.cfg.head_dim
+            || prec_code != expected_prec
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CKV snapshot geometry or KV precision does not match active runtime",
+            ));
+        }
+        if seq_len != token_count {
+            return Err(ComputeError::InvalidConfig(
+                "CKV snapshot seq_len and token_count mismatch",
+            ));
+        }
+        if seq_len > self.cfg.max_seq_len {
+            return Err(ComputeError::ContextOverflow {
+                position: seq_len,
+                max_seq_len: self.cfg.max_seq_len,
+            });
+        }
+        let layer_bytes = seq_len * self.pos_stride_bytes;
+        let expected_total =
+            HEADER_LEN + token_count * 4 + self.cfg.n_layers * layer_bytes * 2 + 8;
+        if bytes.len() != expected_total {
+            return Err(ComputeError::InvalidBufferSize {
+                context: "KvCache::load_ckv_snapshot",
+                expected: expected_total,
+                actual: bytes.len(),
+            });
+        }
+
+        let mut off = HEADER_LEN;
+        let mut tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            tokens.push(rd_u32(off));
+            off += 4;
+        }
+        for l in 0..self.cfg.n_layers {
+            let dst_start = l * self.layer_stride_bytes;
+            self.k_data[dst_start..dst_start + layer_bytes]
+                .copy_from_slice(&bytes[off..off + layer_bytes]);
+            off += layer_bytes;
+            self.v_data[dst_start..dst_start + layer_bytes]
+                .copy_from_slice(&bytes[off..off + layer_bytes]);
+            off += layer_bytes;
+        }
+        self.seq_len = seq_len;
+        Ok(tokens)
+    }
+
     /// Computes causal Grouped-Query Attention via **Online-Softmax Tiled FlashAttention**
     /// (`Bc = 64`, zero heap allocation, $O(1)$ stack scratch independent of sequence length).
     ///
@@ -1291,6 +1431,15 @@ impl RadixPrefixKvCache {
             }
         }
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(test)]

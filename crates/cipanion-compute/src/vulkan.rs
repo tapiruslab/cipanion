@@ -9,6 +9,7 @@
 
 #![allow(clippy::manual_c_str_literals, clippy::missing_transmute_annotations)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -46,6 +47,8 @@ const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
 const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
@@ -338,6 +341,13 @@ struct VkMemoryAllocateInfo {
 }
 
 #[repr(C)]
+struct VkBufferCopy {
+    src_offset: VkDeviceSize,
+    dst_offset: VkDeviceSize,
+    size: VkDeviceSize,
+}
+
+#[repr(C)]
 struct VkSubmitInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -411,6 +421,9 @@ struct VkComputeFns {
         *const u32,
     ),
     vk_cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
+    vk_cmd_copy_buffer: Option<
+        unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
+    >,
     vk_queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult,
     vk_queue_wait_idle: unsafe extern "C" fn(VkQueue) -> VkResult,
     vk_destroy_pipeline: unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void),
@@ -450,6 +463,14 @@ struct VkComputeState {
     buf_x: VkBufferAlloc,
     buf_y: VkBufferAlloc,
     buf_p: VkBufferAlloc,
+    /// Persistent content-addressed `DEVICE_LOCAL` VRAM weight cache `(byte_len, fingerprint_128)`
+    /// avoiding repeat PCIe uploads on every decoded token.
+    weight_cache: HashMap<(usize, u128), VkBufferAlloc>,
+    weight_cache_bytes: usize,
+    weight_cache_budget: usize,
+    weight_cache_hits: u64,
+    weight_cache_misses: u64,
+    bound_w_buf: VkBuffer,
     fns: VkComputeFns,
 }
 
@@ -459,6 +480,14 @@ impl Drop for VkComputeState {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.fns.vk_queue_wait_idle)(self.queue);
+            for (_, entry) in self.weight_cache.drain() {
+                if entry.buf != 0 {
+                    (self.fns.vk_destroy_buffer)(self.device, entry.buf, std::ptr::null());
+                }
+                if entry.mem != 0 {
+                    (self.fns.vk_free_memory)(self.device, entry.mem, std::ptr::null());
+                }
+            }
             for b in [&mut self.buf_w, &mut self.buf_x, &mut self.buf_y, &mut self.buf_p] {
                 if b.buf != 0 {
                     (self.fns.vk_destroy_buffer)(self.device, b.buf, std::ptr::null());
@@ -675,11 +704,13 @@ impl VulkanAccelerator {
                 .unwrap_or(0);
             let (phys_dev, best_mem_props, q_fam) = phys_handles[best_idx];
 
+            let best_vram = devices[best_idx].device_local_vram_bytes;
             let compute = init_vulkan_compute(
                 lib,
                 instance,
                 phys_dev,
                 best_mem_props,
+                best_vram,
                 q_fam,
                 vk_destroy_instance,
             )
@@ -707,6 +738,19 @@ impl VulkanAccelerator {
     /// Returns `true` when the SPIR-V compute pipelines compiled and are ready for live execution.
     pub fn has_compute_pipeline(&self) -> bool {
         self.compute.is_some()
+    }
+
+    /// Returns `(hits, misses, resident_bytes)` for the persistent Vulkan `DEVICE_LOCAL` weight cache.
+    pub fn vram_cache_stats(&self) -> (u64, u64, usize) {
+        let Some(ref comp_mtx) = self.compute else {
+            return (0, 0, 0);
+        };
+        let st = comp_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.weight_cache_hits,
+            st.weight_cache_misses,
+            st.weight_cache_bytes,
+        )
     }
 
     pub const fn supports_type(&self, ty: GgmlType) -> bool {
@@ -769,29 +813,109 @@ impl VulkanAccelerator {
             let y_size = std::mem::size_of_val(out).max(16);
             let p_size = 16usize;
 
-            let VkComputeState {
-                device,
-                mem_props,
-                buf_w,
-                buf_x,
-                buf_y,
-                buf_p,
-                fns,
-                ..
-            } = &mut *st;
+            let st_ref = &mut *st;
+            let device = st_ref.device;
+            let queue = st_ref.queue;
+            let cmd_buf = st_ref.cmd_buf;
+            let mem_props = &st_ref.mem_props;
+            let fns = &st_ref.fns;
 
             let mut resized = false;
-            resized |= ensure_vk_buf(fns, *device, mem_props, buf_w, w_size)?;
-            resized |= ensure_vk_buf(fns, *device, mem_props, buf_x, x_size)?;
-            resized |= ensure_vk_buf(fns, *device, mem_props, buf_y, y_size)?;
-            resized |= ensure_vk_buf(fns, *device, mem_props, buf_p, p_size)?;
+            resized |= ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_x,
+                x_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
+            resized |= ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_y,
+                y_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
+            resized |= ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_p,
+                p_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
 
-            if resized {
+            // Resolve persistent DEVICE_LOCAL VRAM weight buffer (upload once per unique tensor!).
+            let w_key = (weight_bytes.len(), vk_weight_fingerprint(weight_bytes));
+            let cached_pair = st_ref.weight_cache.get(&w_key).map(|c| (c.buf, c.cap));
+            let (active_w_buf, active_w_cap) = if let Some((cbuf, ccap)) = cached_pair {
+                st_ref.weight_cache_hits = st_ref.weight_cache_hits.saturating_add(1);
+                (cbuf, ccap)
+            } else {
+                st_ref.weight_cache_misses = st_ref.weight_cache_misses.saturating_add(1);
+                resized |= ensure_vk_buf(
+                    fns,
+                    device,
+                    mem_props,
+                    &mut st_ref.buf_w,
+                    w_size,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                )?;
+                upload_vk_buf(fns, device, &st_ref.buf_w, weight_bytes)?;
+
+                if w_size <= st_ref.weight_cache_budget && fns.vk_cmd_copy_buffer.is_some() {
+                    if st_ref.weight_cache.len() >= 256
+                        || st_ref.weight_cache_bytes.saturating_add(w_size)
+                            > st_ref.weight_cache_budget
+                    {
+                        for (_, entry) in st_ref.weight_cache.drain() {
+                            if entry.buf != 0 {
+                                (fns.vk_destroy_buffer)(device, entry.buf, std::ptr::null());
+                            }
+                            if entry.mem != 0 {
+                                (fns.vk_free_memory)(device, entry.mem, std::ptr::null());
+                            }
+                        }
+                        st_ref.weight_cache_bytes = 0;
+                        st_ref.bound_w_buf = 0;
+                    }
+                    if let Ok(dev_slot) = alloc_device_local_vk_buf(fns, device, mem_props, w_size) {
+                        if copy_vk_buf_sync(
+                            fns,
+                            queue,
+                            cmd_buf,
+                            st_ref.buf_w.buf,
+                            dev_slot.buf,
+                            w_size as u64,
+                        )
+                        .is_ok()
+                        {
+                            let buf_h = dev_slot.buf;
+                            let cap = dev_slot.cap;
+                            st_ref.weight_cache_bytes =
+                                st_ref.weight_cache_bytes.saturating_add(cap);
+                            st_ref.weight_cache.insert(w_key, dev_slot);
+                            (buf_h, cap)
+                        } else {
+                            (fns.vk_destroy_buffer)(device, dev_slot.buf, std::ptr::null());
+                            (fns.vk_free_memory)(device, dev_slot.mem, std::ptr::null());
+                            (st_ref.buf_w.buf, st_ref.buf_w.cap)
+                        }
+                    } else {
+                        (st_ref.buf_w.buf, st_ref.buf_w.cap)
+                    }
+                } else {
+                    (st_ref.buf_w.buf, st_ref.buf_w.cap)
+                }
+            };
+
+            if resized || st.bound_w_buf != active_w_buf {
                 let infos = [
                     VkDescriptorBufferInfo {
-                        buffer: st.buf_w.buf,
+                        buffer: active_w_buf,
                         offset: 0,
-                        range: st.buf_w.cap as u64,
+                        range: active_w_cap as u64,
                     },
                     VkDescriptorBufferInfo {
                         buffer: st.buf_x.buf,
@@ -866,10 +990,10 @@ impl VulkanAccelerator {
                     0,
                     std::ptr::null(),
                 );
+                st.bound_w_buf = active_w_buf;
             }
 
-            // Upload W, X, Params into host-coherent Vulkan storage buffers.
-            upload_vk_buf(&st.fns, st.device, &st.buf_w, weight_bytes)?;
+            // Upload X and Params into host-coherent Vulkan storage buffers (weights are already resident!).
             let x_bytes = std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x));
             upload_vk_buf(&st.fns, st.device, &st.buf_x, x_bytes)?;
             let params: [u32; 2] = [n_rows as u32, n_cols as u32];
@@ -952,6 +1076,26 @@ impl VulkanAccelerator {
     }
 }
 
+fn vk_weight_fingerprint(bytes: &[u8]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64).rotate_left(17);
+    let stride = (bytes.len() / 64).max(1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i] as u64;
+        h1 ^= b;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= b.wrapping_add(i as u64);
+        h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95);
+        i = i.saturating_add(stride);
+    }
+    if let Some(&last) = bytes.last() {
+        h1 ^= last as u64;
+        h2 ^= (last as u64).rotate_left(8);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
 unsafe fn find_host_visible_mem_type(
     mem_props: &VkPhysicalDeviceMemoryProperties,
     type_bits: u32,
@@ -963,12 +1107,145 @@ unsafe fn find_host_visible_mem_type(
     })
 }
 
+unsafe fn find_device_local_mem_type(
+    mem_props: &VkPhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<u32> {
+    // Prefer pure DEVICE_LOCAL VRAM on discrete GPUs, then any DEVICE_LOCAL type.
+    (0..mem_props.memory_type_count.min(32))
+        .find(|&i| {
+            let flags = mem_props.memory_types[i as usize].property_flags;
+            (type_bits & (1u32 << i)) != 0
+                && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+                && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0
+        })
+        .or_else(|| {
+            (0..mem_props.memory_type_count.min(32)).find(|&i| {
+                let flags = mem_props.memory_types[i as usize].property_flags;
+                (type_bits & (1u32 << i)) != 0
+                    && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+            })
+        })
+}
+
+unsafe fn alloc_device_local_vk_buf(
+    fns: &VkComputeFns,
+    device: VkDevice,
+    mem_props: &VkPhysicalDeviceMemoryProperties,
+    min_bytes: usize,
+) -> Result<VkBufferAlloc> {
+    let alloc_cap = min_bytes.next_multiple_of(4096);
+    let bci = VkBufferCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: alloc_cap as u64,
+        usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let mut buf: VkBuffer = 0;
+    if unsafe { (fns.vk_create_buffer)(device, &bci, std::ptr::null(), &mut buf) } != VK_SUCCESS {
+        return Err(ComputeError::InvalidConfig("vkCreateBuffer DEVICE_LOCAL failed"));
+    }
+    let mut reqs = VkMemoryRequirements::default();
+    unsafe {
+        (fns.vk_get_buffer_mem_reqs)(device, buf, &mut reqs);
+    }
+    let Some(mem_idx) = (unsafe { find_device_local_mem_type(mem_props, reqs.memory_type_bits) })
+    else {
+        unsafe {
+            (fns.vk_destroy_buffer)(device, buf, std::ptr::null());
+        }
+        return Err(ComputeError::InvalidConfig(
+            "no DEVICE_LOCAL Vulkan memory type",
+        ));
+    };
+    let mai = VkMemoryAllocateInfo {
+        s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        allocation_size: reqs.size,
+        memory_type_index: mem_idx,
+    };
+    let mut mem: VkDeviceMemory = 0;
+    if unsafe { (fns.vk_allocate_memory)(device, &mai, std::ptr::null(), &mut mem) } != VK_SUCCESS {
+        unsafe {
+            (fns.vk_destroy_buffer)(device, buf, std::ptr::null());
+        }
+        return Err(ComputeError::InvalidConfig("vkAllocateMemory DEVICE_LOCAL failed"));
+    }
+    if unsafe { (fns.vk_bind_buffer_memory)(device, buf, mem, 0) } != VK_SUCCESS {
+        unsafe {
+            (fns.vk_free_memory)(device, mem, std::ptr::null());
+            (fns.vk_destroy_buffer)(device, buf, std::ptr::null());
+        }
+        return Err(ComputeError::InvalidConfig("vkBindBufferMemory DEVICE_LOCAL failed"));
+    }
+    Ok(VkBufferAlloc {
+        buf,
+        mem,
+        cap: alloc_cap,
+    })
+}
+
+unsafe fn copy_vk_buf_sync(
+    fns: &VkComputeFns,
+    queue: VkQueue,
+    cmd_buf: VkCommandBuffer,
+    src: VkBuffer,
+    dst: VkBuffer,
+    size: u64,
+) -> Result<()> {
+    let Some(cmd_copy) = fns.vk_cmd_copy_buffer else {
+        return Err(ComputeError::InvalidConfig("vkCmdCopyBuffer unavailable"));
+    };
+    let begin_info = VkCommandBufferBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        p_inheritance_info: std::ptr::null(),
+    };
+    unsafe {
+        if (fns.vk_begin_command_buffer)(cmd_buf, &begin_info) != VK_SUCCESS {
+            return Err(ComputeError::InvalidConfig("vkBeginCommandBuffer copy failed"));
+        }
+        let region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size,
+        };
+        cmd_copy(cmd_buf, src, dst, 1, &region);
+        if (fns.vk_end_command_buffer)(cmd_buf) != VK_SUCCESS {
+            return Err(ComputeError::InvalidConfig("vkEndCommandBuffer copy failed"));
+        }
+        let submit_info = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: std::ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: std::ptr::null(),
+            p_wait_dst_stage_mask: std::ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cmd_buf,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: std::ptr::null(),
+        };
+        if (fns.vk_queue_submit)(queue, 1, &submit_info, 0) != VK_SUCCESS
+            || (fns.vk_queue_wait_idle)(queue) != VK_SUCCESS
+        {
+            return Err(ComputeError::InvalidConfig("Vulkan copy queue submit failed"));
+        }
+    }
+    Ok(())
+}
+
 unsafe fn ensure_vk_buf(
     fns: &VkComputeFns,
     device: VkDevice,
     mem_props: &VkPhysicalDeviceMemoryProperties,
     slot: &mut VkBufferAlloc,
     min_bytes: usize,
+    usage: u32,
 ) -> Result<bool> {
     if slot.buf != 0 && slot.cap >= min_bytes {
         return Ok(false);
@@ -991,7 +1268,7 @@ unsafe fn ensure_vk_buf(
         p_next: std::ptr::null(),
         flags: 0,
         size: alloc_cap as u64,
-        usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        usage,
         sharing_mode: 0,
         queue_family_index_count: 0,
         p_queue_family_indices: std::ptr::null(),
@@ -1064,6 +1341,7 @@ unsafe fn init_vulkan_compute(
     instance: VkInstance,
     phys_dev: VkPhysicalDevice,
     mem_props: VkPhysicalDeviceMemoryProperties,
+    device_local_vram_bytes: u64,
     queue_family: u32,
     vk_destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
 ) -> Option<VkComputeState> {
@@ -1177,6 +1455,8 @@ unsafe fn init_vulkan_compute(
                 b"vkCmdBindDescriptorSets\0",
             )?),
             vk_cmd_dispatch: std::mem::transmute(get_symbol(lib, b"vkCmdDispatch\0")?),
+            vk_cmd_copy_buffer: get_symbol(lib, b"vkCmdCopyBuffer\0")
+                .map(|p| std::mem::transmute(p)),
             vk_queue_submit: std::mem::transmute(get_symbol(lib, b"vkQueueSubmit\0")?),
             vk_queue_wait_idle: std::mem::transmute(get_symbol(lib, b"vkQueueWaitIdle\0")?),
             vk_destroy_pipeline,
@@ -1404,6 +1684,9 @@ unsafe fn init_vulkan_compute(
             return None;
         }
 
+        let weight_cache_budget = ((device_local_vram_bytes / 2) as usize)
+            .clamp(64 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+
         Some(VkComputeState {
             instance,
             device,
@@ -1427,6 +1710,12 @@ unsafe fn init_vulkan_compute(
             buf_x: VkBufferAlloc::default(),
             buf_y: VkBufferAlloc::default(),
             buf_p: VkBufferAlloc::default(),
+            weight_cache: HashMap::new(),
+            weight_cache_bytes: 0,
+            weight_cache_budget,
+            weight_cache_hits: 0,
+            weight_cache_misses: 0,
+            bound_w_buf: 0,
             fns,
         })
     }
