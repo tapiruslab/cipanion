@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
-    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, LoraAdapter, LoraAdapterStack,
-    RadixCacheStats, RadixPrefixKvCache, RecurrentStateCache, TransformerScratch,
-    dequantize_embedding_row, dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex,
-    forward_layer_ex, forward_layer_gpu_resident, forward_lm_head_with_softcap,
-    is_supported_quant, rms_norm,
+    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, KvShiftRopeParams, LoraAdapter,
+    LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache, RecurrentStateCache, RopeStyle,
+    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_bidirectional_layer,
+    forward_layer_batch_ex, forward_layer_ex, forward_layer_gpu_resident,
+    forward_lm_head_with_softcap, is_supported_quant, rms_norm, rope_scaling_for_arch,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -95,8 +95,10 @@ pub struct RuntimeConfig {
     pub context_len: Option<usize>,
     /// KV-cache storage precision (`F16` default halves memory vs `F32`; `Q8_0` quarters it).
     pub kv_precision: KvCachePrecision,
-    /// CPU compute worker thread count (`0` = auto-detect logical cores).
+    /// CPU compute worker thread count for prefill (`0` = auto-detect logical cores).
     pub num_threads: usize,
+    /// CPU compute worker thread count for single-token decode (`0` = auto physical cores).
+    pub decode_threads: usize,
     /// Enable dynamic CUDA/Vulkan GPU acceleration when available.
     pub use_gpu: bool,
     /// Minimum multiply-add element count (`n_rows * n_cols`) before GPU offload.
@@ -118,6 +120,12 @@ pub struct RuntimeConfig {
     pub draft_model_path: Option<PathBuf>,
     /// Number of candidate tokens drafted per speculative verification round (default: 5, clamped 1..=16).
     pub draft_tokens: usize,
+    /// Enable zero-RAM N-gram / prompt-lookup speculative decoding with adaptive draft length `K`
+    /// when no external draft model is attached (lossless acceleration for RAG, FIM, and code edits).
+    pub ngram_speculative: bool,
+    /// Number of leading Attention Sink tokens preserved during automatic in-place StreamingLLM
+    /// KV-cache context shifting when generation reaches `max_seq_len` (`4` default, `0` disables).
+    pub kv_shift_sinks: usize,
     /// Scheduler configuration (optional VRAM/RAM overrides).
     pub scheduler: SchedulerConfig,
 }
@@ -138,6 +146,7 @@ impl RuntimeConfig {
                     context_len: Some(2048),
                     kv_precision: KvCachePrecision::Q8_0,
                     num_threads: 0,
+                    decode_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
                     ring_slots: None,
@@ -147,6 +156,8 @@ impl RuntimeConfig {
                     mmproj_path: None,
                     draft_model_path: None,
                     draft_tokens: 5,
+                    ngram_speculative: true,
+                    kv_shift_sinks: 4,
                     scheduler,
                 }
             }
@@ -155,6 +166,7 @@ impl RuntimeConfig {
                 context_len: None,
                 kv_precision: KvCachePrecision::F16,
                 num_threads: 0,
+                decode_threads: 0,
                 use_gpu: true,
                 gpu_min_ops: 32_768,
                 ring_slots: None,
@@ -164,6 +176,8 @@ impl RuntimeConfig {
                 mmproj_path: None,
                 draft_model_path: None,
                 draft_tokens: 5,
+                ngram_speculative: true,
+                kv_shift_sinks: 4,
                 scheduler: SchedulerConfig::default(),
             },
             RuntimeProfile::Hpc => {
@@ -178,6 +192,7 @@ impl RuntimeConfig {
                     context_len: Some(8192),
                     kv_precision: KvCachePrecision::F16,
                     num_threads: 0,
+                    decode_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
                     ring_slots: None,
@@ -187,6 +202,8 @@ impl RuntimeConfig {
                     mmproj_path: None,
                     draft_model_path: None,
                     draft_tokens: 5,
+                    ngram_speculative: true,
+                    kv_shift_sinks: 4,
                     scheduler,
                 }
             }
@@ -258,6 +275,27 @@ pub struct GeneratedToken {
     pub index: usize,
 }
 
+/// Perplexity evaluation report produced by [`CipanionRuntime::evaluate_perplexity`].
+#[derive(Debug, Clone)]
+pub struct PerplexityReport {
+    /// Standard language-modeling perplexity `exp(mean_nll)` (lower is better).
+    pub perplexity: f64,
+    /// Mean negative log-likelihood in nats across `evaluated_tokens`.
+    pub mean_nll: f64,
+    /// Number of next-token predictions scored.
+    pub evaluated_tokens: usize,
+    /// Total input tokens in the corpus.
+    pub total_tokens: usize,
+    /// Active context window used per evaluation chunk.
+    pub context_len: usize,
+    /// Resident KV-cache footprint in bytes.
+    pub kv_cache_bytes: usize,
+    /// Wall-clock duration of perplexity evaluation.
+    pub eval_duration: Duration,
+    /// Effective evaluation throughput in tokens/sec.
+    pub tokens_per_sec: f64,
+}
+
 /// End-to-end performance and I/O telemetry for one generation call.
 #[derive(Debug, Clone)]
 pub struct GenerationStats {
@@ -275,10 +313,12 @@ pub struct GenerationStats {
     pub moe_cache_misses: u64,
     /// Number of speculative verification batches executed (0 when standard autoregressive).
     pub speculative_rounds: usize,
-    /// Total candidate tokens proposed by the draft model.
+    /// Total candidate tokens proposed by the draft model or N-gram drafter.
     pub speculative_drafted: usize,
     /// Total candidate tokens accepted losslessly by the target model.
     pub speculative_accepted: usize,
+    /// Number of in-place StreamingLLM KV-cache context shifts executed during long generation.
+    pub kv_context_shifts: usize,
 }
 
 impl GenerationStats {
@@ -374,6 +414,8 @@ pub struct CipanionRuntime {
     lora_adapters: LoraAdapterStack,
     draft_runtime: Option<Box<CipanionRuntime>>,
     draft_tokens: usize,
+    ngram_speculative: bool,
+    kv_shift_sinks: usize,
     engine: ComputeEngine,
     gpu_resident_active: bool,
     gpu_resident_status: &'static str,
@@ -490,7 +532,12 @@ impl CipanionRuntime {
         }
 
         // Load global tensors (`token_embd.weight`, `output_norm.weight`, optional `output.weight`).
-        let reader = GgufFileReader::open(&model_path, AccessPattern::Sequential)?;
+        let (_, _, initial_nvme_layers) = plan.layer_tier_counts();
+        let reader = GgufFileReader::open_with_mmap(
+            &model_path,
+            AccessPattern::Sequential,
+            initial_nvme_layers == 0,
+        )?;
         let globals = load_global_weights(&reader, &index, hidden_dim)?;
 
         // Load tokenizer from GGUF metadata (or fallback if absent in minimal/synthetic models).
@@ -547,6 +594,7 @@ impl CipanionRuntime {
             ring_slots: effective_ring_slots,
             io_workers: config.io_workers.clamp(1, 8),
             evict_os_page_cache: config.evict_os_page_cache && !keep_layers_warm,
+            use_mmap: keep_layers_warm,
             read_filter: if has_moe_layers {
                 LayerReadFilter::NonExpertOnly
             } else {
@@ -575,6 +623,7 @@ impl CipanionRuntime {
 
         let engine = ComputeEngine::new(ComputeConfig {
             num_threads: config.num_threads,
+            decode_threads: config.decode_threads,
             use_gpu: config.use_gpu,
             gpu_min_ops: config.gpu_min_ops,
             ..ComputeConfig::default()
@@ -738,13 +787,18 @@ impl CipanionRuntime {
         };
 
         let draft_tokens = config.draft_tokens.clamp(1, 16);
+        let ngram_speculative = config.ngram_speculative;
+        let kv_shift_sinks = config.kv_shift_sinks;
         let draft_runtime = if let Some(draft_path) = config.draft_model_path {
             let mut draft_cfg = RuntimeConfig::for_profile(config.profile);
             draft_cfg.context_len = Some(max_seq_len);
             draft_cfg.kv_precision = config.kv_precision;
             draft_cfg.num_threads = config.num_threads;
+            draft_cfg.decode_threads = config.decode_threads;
             draft_cfg.use_gpu = config.use_gpu;
             draft_cfg.draft_model_path = None;
+            draft_cfg.ngram_speculative = false;
+            draft_cfg.kv_shift_sinks = kv_shift_sinks;
             Some(Box::new(CipanionRuntime::open(&draft_path, draft_cfg)?))
         } else {
             None
@@ -769,6 +823,8 @@ impl CipanionRuntime {
             lora_adapters: LoraAdapterStack::new(),
             draft_runtime,
             draft_tokens,
+            ngram_speculative,
+            kv_shift_sinks,
             engine,
             gpu_resident_active,
             gpu_resident_status,
@@ -806,6 +862,113 @@ impl CipanionRuntime {
 
     pub fn draft_tokens(&self) -> usize {
         self.draft_tokens
+    }
+
+    /// Whether zero-RAM N-gram / prompt-lookup speculative decoding is enabled.
+    pub fn ngram_speculative(&self) -> bool {
+        self.ngram_speculative
+    }
+
+    /// Number of leading Attention Sink tokens preserved during StreamingLLM KV-cache context shifts (`0` = disabled).
+    pub fn kv_shift_sinks(&self) -> usize {
+        self.kv_shift_sinks
+    }
+
+    /// Active CPU thread count dedicated to memory-bandwidth-bound single-token decode (`batch_size == 1`).
+    pub fn decode_threads(&self) -> usize {
+        self.engine.decode_threads()
+    }
+
+    /// Returns true if this model architecture supports exact in-place StreamingLLM KV-cache shifting
+    /// (pure RoPE/NoPE attention layers; excludes recurrent SSM / Gated DeltaNet and compressed MLA caches).
+    fn supports_kv_context_shift(&self) -> bool {
+        if self.kv_shift_sinks == 0 || self.max_seq_len < 16 {
+            return false;
+        }
+        let arch = &self.layout.arch;
+        if matches!(
+            arch.architecture.as_str(),
+            "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
+        ) {
+            return false;
+        }
+        if self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l)) {
+            return false;
+        }
+        let has_mla = self.layout.layers.first().is_some_and(|l| {
+            l.tensors
+                .iter()
+                .any(|t| t.role == LayerTensorRole::AttnKB || t.role == LayerTensorRole::AttnKvB)
+        });
+        !has_mla
+    }
+
+    /// Shifts the active KV-cache in-place using StreamingLLM Attention Sinks (`0..keep_sinks`)
+    /// and exact per-layer RoPE delta rotation when generation reaches `max_seq_len`.
+    /// Works identically for both host KV-cache and GPU-resident CUDA FP16 KV-cache.
+    /// Returns `Ok(Some(new_pos))` if shifted, or `Ok(None)` if shifting is disabled/unsupported.
+    fn try_shift_kv_context(&mut self) -> Result<Option<usize>> {
+        if !self.supports_kv_context_shift() {
+            return Ok(None);
+        }
+        let cur_len = self.cached_tokens.len();
+        if cur_len < self.max_seq_len {
+            return Ok(None);
+        }
+        let keep_sinks = self.kv_shift_sinks.min(self.max_seq_len / 4).max(1);
+        let discard = ((cur_len.saturating_sub(keep_sinks)) / 2).max(1);
+        let new_len = cur_len.saturating_sub(discard);
+        if new_len <= keep_sinks || new_len >= cur_len {
+            return Ok(None);
+        }
+
+        let arch = &self.layout.arch;
+        let rope_scaling = rope_scaling_for_arch(arch);
+        let rope_style = RopeStyle::for_architecture(&arch.architecture);
+        let base_cfg = self.kv_cache.config();
+        let layer_ids = &self.layer_ids;
+
+        let make_layer_rope = |l_slot: usize| -> Option<KvShiftRopeParams> {
+            let layer_idx = layer_ids.get(l_slot).copied().unwrap_or(l_slot as u32);
+            if !arch.layer_uses_rope(layer_idx) {
+                return None;
+            }
+            let hd = arch.layer_head_dim(layer_idx).unwrap_or(base_cfg.head_dim);
+            if hd != base_cfg.head_dim || hd == 0 || (hd & 1) != 0 {
+                return None;
+            }
+            Some(KvShiftRopeParams {
+                rope_dim: arch.layer_rope_dim(layer_idx, hd),
+                freq_base: arch.layer_rope_freq_base(layer_idx),
+                scaling: rope_scaling,
+                style: rope_style,
+            })
+        };
+
+        if self.gpu_resident_active && self.kv_cache.config().max_seq_len < self.max_seq_len {
+            let tmp_cfg = KvCacheConfig {
+                n_layers: base_cfg.n_layers,
+                n_kv_heads: base_cfg.n_kv_heads,
+                head_dim: base_cfg.head_dim,
+                max_seq_len: cur_len.max(1),
+                precision: KvCachePrecision::F16,
+            };
+            let mut tmp_kv = KvCache::new(tmp_cfg)?;
+            self.engine.gpu_sync_kv_to_host(&mut tmp_kv, cur_len)?;
+            tmp_kv.shift_context_with_sinks_per_layer(keep_sinks, discard, make_layer_rope)?;
+            self.engine.gpu_sync_kv_from_host(&tmp_kv)?;
+        } else {
+            self.kv_cache
+                .shift_context_with_sinks_per_layer(keep_sinks, discard, make_layer_rope)?;
+        }
+
+        // Shift `cached_tokens` in lockstep (`[0..keep_sinks]` + `[keep_sinks+discard..cur_len]`).
+        let tail_start = keep_sinks + discard;
+        if tail_start <= self.cached_tokens.len() {
+            self.cached_tokens.drain(keep_sinks..tail_start);
+        }
+
+        Ok(Some(self.cached_tokens.len()))
     }
 
     /// Attaches a lightweight resident draft GGUF model for lossless Speculative Decoding.
@@ -2117,6 +2280,98 @@ impl CipanionRuntime {
         Ok((out, prompt_len))
     }
 
+    /// Evaluates standard sliding-window language-modeling perplexity (`exp(mean_nll)`) over `tokens`.
+    ///
+    /// Uses layer-major batched passes (`forward_tokens_batch_all_logits`) so every model layer is
+    /// read once per evaluation chunk, measuring both model quality (PPL) and throughput (tok/s).
+    pub fn evaluate_perplexity(
+        &mut self,
+        tokens: &[u32],
+        stride: usize,
+    ) -> Result<PerplexityReport> {
+        if tokens.len() < 2 {
+            return Err(RuntimeError::InvalidConfig(
+                "evaluate_perplexity requires at least 2 tokens",
+            ));
+        }
+        let ctx_len = self.max_seq_len.max(2);
+        let step = stride.clamp(1, ctx_len.saturating_sub(1).max(1));
+        let start = Instant::now();
+        let mut total_nll = 0.0f64;
+        let mut evaluated = 0usize;
+        let mut win_start = 0usize;
+        let mut prev_scored_end = 0usize;
+
+        while win_start + 1 < tokens.len() {
+            let win_end = (win_start + ctx_len).min(tokens.len());
+            let window = &tokens[win_start..win_end];
+            self.clear_kv_cache();
+
+            // Feed window in chunks of up to 128 tokens so peak scratch memory stays bounded.
+            const CHUNK: usize = 128;
+            let mut off = 0usize;
+            while off < window.len() {
+                let end = (off + CHUNK).min(window.len());
+                let chunk_logits = self.forward_tokens_batch_all_logits(&window[off..end], off)?;
+                for (j, logits) in chunk_logits.iter().enumerate() {
+                    let abs_src = win_start + off + j;
+                    let abs_target = abs_src + 1;
+                    if abs_target >= win_end || abs_target <= prev_scored_end {
+                        continue;
+                    }
+                    let target_id = tokens[abs_target] as usize;
+                    if target_id >= logits.len() {
+                        continue;
+                    }
+                    let max_l = logits
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let sum_exp: f64 = logits
+                        .iter()
+                        .map(|&v| ((v - max_l) as f64).exp())
+                        .sum();
+                    let log_prob = (logits[target_id] - max_l) as f64 - sum_exp.ln();
+                    total_nll += -log_prob;
+                    evaluated += 1;
+                }
+                off = end;
+            }
+
+            prev_scored_end = win_end - 1;
+            if win_end >= tokens.len() {
+                break;
+            }
+            win_start = win_start.saturating_add(step);
+        }
+
+        self.clear_kv_cache();
+        let eval_duration = start.elapsed();
+        let mean_nll = if evaluated > 0 {
+            total_nll / evaluated as f64
+        } else {
+            0.0
+        };
+        let perplexity = mean_nll.exp();
+        let secs = eval_duration.as_secs_f64();
+        let tokens_per_sec = if secs > 0.0 {
+            evaluated as f64 / secs
+        } else {
+            0.0
+        };
+
+        Ok(PerplexityReport {
+            perplexity,
+            mean_nll,
+            evaluated_tokens: evaluated,
+            total_tokens: tokens.len(),
+            context_len: ctx_len,
+            kv_cache_bytes: self.kv_cache_bytes(),
+            eval_duration,
+            tokens_per_sec,
+        })
+    }
+
     /// Generates autoregressive tokens starting from pre-tokenized `prompt_tokens`.
     ///
     /// Automatically detects and reuses any common prefix already present in the KV-cache,
@@ -2704,6 +2959,7 @@ impl CipanionRuntime {
                 speculative_rounds: 0,
                 speculative_drafted: 0,
                 speculative_accepted: 0,
+                kv_context_shifts: 0,
             });
         }
         Ok(results)
@@ -2737,6 +2993,8 @@ impl CipanionRuntime {
         let mut speculative_rounds = 0usize;
         let mut speculative_drafted = 0usize;
         let mut speculative_accepted = 0usize;
+        let mut kv_context_shifts = 0usize;
+        let mut adaptive = AdaptiveDraftController::new(self.draft_tokens, 16, false);
 
         // Temporarily take ownership of `draft_runtime` so we can mutably borrow both target & draft cleanly.
         let mut draft = self
@@ -2834,15 +3092,21 @@ impl CipanionRuntime {
             // 2. Speculative Decode Rounds: Draft K tokens in VRAM -> Verify K+1 tokens in 1 NVMe pass.
             while generated_tokens < params.max_tokens {
                 if base_pos >= self.max_seq_len {
-                    stop_reason = StopReason::ContextLimit;
-                    break;
+                    if let Some(new_pos) = self.try_shift_kv_context()? {
+                        kv_context_shifts += 1;
+                        base_pos = new_pos;
+                        draft.clear_kv_cache();
+                    } else {
+                        stop_reason = StopReason::ContextLimit;
+                        break;
+                    }
                 }
 
                 let rem_tokens = params.max_tokens - generated_tokens;
                 let rem_ctx = self.max_seq_len.saturating_sub(base_pos + 1);
                 let rem_draft_ctx = draft.max_seq_len.saturating_sub(base_pos + 1);
-                let k = self
-                    .draft_tokens
+                let k = adaptive
+                    .current_k()
                     .min(rem_tokens)
                     .min(rem_ctx)
                     .min(rem_draft_ctx);
@@ -2869,8 +3133,11 @@ impl CipanionRuntime {
                     continue;
                 }
 
-                // 2a. Sync Draft KV-cache up through `all_tokens` (`0..=base_pos`, ending at `last_accepted_tok`).
-                draft.sync_prefix_and_logits(&all_tokens)?;
+                // 2a. Sync Draft KV-cache up through current active context (`cached_tokens` + `last_accepted_tok`).
+                let mut draft_prefix = Vec::with_capacity(self.cached_tokens.len() + 1);
+                draft_prefix.extend_from_slice(&self.cached_tokens);
+                draft_prefix.push(last_accepted_tok);
+                draft.sync_prefix_and_logits(&draft_prefix)?;
 
                 // 2b. Draft `k` candidate tokens quickly in VRAM/RAM.
                 let mut draft_ids: Vec<u32> = Vec::with_capacity(k);
@@ -2978,6 +3245,9 @@ impl CipanionRuntime {
                     }
                 }
 
+                // Adapt future draft length dynamically based on live acceptance rate.
+                adaptive.record_round(actual_k, accepted);
+
                 // If every drafted token was accepted (and we didn't hit stop/max_tokens), emit the BONUS token!
                 if !stopped && accepted == actual_k && rejected_or_bonus_tok.is_none() {
                     let bonus = sampler.sample(&target_logits[actual_k], &all_tokens);
@@ -3056,6 +3326,7 @@ impl CipanionRuntime {
             speculative_rounds,
             speculative_drafted,
             speculative_accepted,
+            kv_context_shifts,
         })
     }
 
@@ -3078,6 +3349,7 @@ impl CipanionRuntime {
     {
         let decode_start = Instant::now();
         let mut sampler = Sampler::new(params.sampling);
+        let is_greedy = params.sampling.temperature <= 0.0 || params.sampling.top_k == 1;
         let mut json_constraint: Option<StructuredOutputConstraint> =
             if let Some(ref schema) = params.json_schema {
                 Some(StructuredOutputConstraint::JsonSchema(Box::new(
@@ -3094,21 +3366,110 @@ impl CipanionRuntime {
         let mut generated_tokens = 0usize;
         let mut pos = prompt_tokens;
         let mut stop_reason = StopReason::MaxTokens;
+        let mut speculative_rounds = 0usize;
+        let mut speculative_drafted = 0usize;
+        let mut speculative_accepted = 0usize;
+        let mut kv_context_shifts = 0usize;
+
+        // Zero-RAM N-gram / Prompt-Lookup Speculative Decoding is enabled when no structured JSON
+        // constraint is active and the model has pure-attention rewindable KV-cache.
+        let has_recurrent = self
+            .layer_ids
+            .iter()
+            .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            || matches!(
+                self.layout.arch.architecture.as_str(),
+                "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
+            );
+        let allow_ngram_spec = self.ngram_speculative
+            && json_constraint.is_none()
+            && !has_recurrent;
+        let mut adaptive = AdaptiveDraftController::new(self.draft_tokens, 16, true);
+        let mut pending_forced_tok: Option<u32> = None;
+
+        enum EmitOutcome {
+            Continue,
+            Stop(StopReason),
+        }
+
+        let mut emit_token = |tok: u32,
+                              tokenizer: &Tokenizer,
+                              json_constraint: &mut Option<StructuredOutputConstraint>,
+                              decoder: &mut Utf8StreamDecoder,
+                              generated_text: &mut String,
+                              all_tokens: &mut Vec<u32>,
+                              generated_tokens: &mut usize|
+         -> EmitOutcome {
+            if tokenizer.is_stop_token(tok) {
+                return EmitOutcome::Stop(StopReason::EndOfSequence);
+            }
+            let raw_bytes = tokenizer.token_to_bytes(tok, true);
+            if let Some(jc) = json_constraint.as_mut() {
+                jc.advance(&raw_bytes);
+            }
+            let mut delta = decoder.push_bytes(&raw_bytes);
+            let mut matched_stop = false;
+            if !params.stop_sequences.is_empty() && !delta.is_empty() {
+                let candidate = format!("{generated_text}{delta}");
+                for stop in &params.stop_sequences {
+                    if !stop.is_empty() && candidate.ends_with(stop.as_str()) {
+                        let keep_len = candidate.len().saturating_sub(stop.len());
+                        delta = if keep_len >= generated_text.len() {
+                            candidate[generated_text.len()..keep_len].to_owned()
+                        } else {
+                            String::new()
+                        };
+                        matched_stop = true;
+                        break;
+                    }
+                }
+            }
+            generated_text.push_str(&delta);
+            all_tokens.push(tok);
+            let token_index = *generated_tokens;
+            *generated_tokens += 1;
+
+            if !delta.is_empty() {
+                let event = GeneratedToken {
+                    id: tok,
+                    text: delta,
+                    index: token_index,
+                };
+                if !on_token(&event) {
+                    return EmitOutcome::Stop(StopReason::Cancelled);
+                }
+            }
+            if matched_stop {
+                return EmitOutcome::Stop(StopReason::StopSequence);
+            }
+            if *generated_tokens >= params.max_tokens {
+                return EmitOutcome::Stop(StopReason::MaxTokens);
+            }
+            EmitOutcome::Continue
+        };
 
         while generated_tokens < params.max_tokens {
             if pos >= self.max_seq_len {
-                stop_reason = StopReason::ContextLimit;
-                break;
+                if let Some(new_pos) = self.try_shift_kv_context()? {
+                    kv_context_shifts += 1;
+                    pos = new_pos;
+                } else {
+                    stop_reason = StopReason::ContextLimit;
+                    break;
+                }
             }
 
-            let next_tok = if let Some(ref jc) = json_constraint {
+            let next_tok = if let Some(forced) = pending_forced_tok.take() {
+                forced
+            } else if let Some(ref jc) = json_constraint {
                 if jc.is_complete() {
                     stop_reason = StopReason::EndOfSequence;
                     break;
                 }
                 masked_logits.resize(self.logits.len(), f32::NEG_INFINITY);
                 let mut any_valid = false;
-                for (tid, (&logit, dst)) in self.logits.iter().zip(masked_logits.iter_mut()).enumerate()
+                for (tid, (&logit, dst)) in
+                    self.logits.iter().zip(masked_logits.iter_mut()).enumerate()
                 {
                     let tid_u32 = tid as u32;
                     if self.tokenizer.is_stop_token(tid_u32) {
@@ -3135,68 +3496,131 @@ impl CipanionRuntime {
             } else {
                 sampler.sample(&self.logits, &all_tokens)
             };
-            if self.tokenizer.is_stop_token(next_tok) {
-                stop_reason = StopReason::EndOfSequence;
-                break;
-            }
 
-            let raw_bytes = self.tokenizer.token_to_bytes(next_tok, true);
-            if let Some(ref mut jc) = json_constraint {
-                jc.advance(&raw_bytes);
-            }
-            let mut delta = decoder.push_bytes(&raw_bytes);
-
-            let mut matched_stop = false;
-            if !params.stop_sequences.is_empty() && !delta.is_empty() {
-                let candidate = format!("{generated_text}{delta}");
-                for stop in &params.stop_sequences {
-                    if !stop.is_empty() && candidate.ends_with(stop.as_str()) {
-                        let keep_len = candidate.len().saturating_sub(stop.len());
-                        let trimmed_delta = if keep_len >= generated_text.len() {
-                            candidate[generated_text.len()..keep_len].to_owned()
-                        } else {
-                            String::new()
-                        };
-                        delta = trimmed_delta;
-                        matched_stop = true;
-                        break;
-                    }
-                }
-            }
-
-            generated_text.push_str(&delta);
-            all_tokens.push(next_tok);
-            let token_index = generated_tokens;
-            generated_tokens += 1;
-
-            if !delta.is_empty() {
-                let event = GeneratedToken {
-                    id: next_tok,
-                    text: delta,
-                    index: token_index,
-                };
-                if !on_token(&event) {
-                    stop_reason = StopReason::Cancelled;
+            match emit_token(
+                next_tok,
+                &self.tokenizer,
+                &mut json_constraint,
+                &mut decoder,
+                &mut generated_text,
+                &mut all_tokens,
+                &mut generated_tokens,
+            ) {
+                EmitOutcome::Continue => {}
+                EmitOutcome::Stop(r) => {
+                    stop_reason = r;
                     break;
                 }
             }
 
-            if matched_stop {
-                stop_reason = StopReason::StopSequence;
-                break;
-            }
-
-            if generated_tokens >= params.max_tokens {
-                stop_reason = StopReason::MaxTokens;
-                break;
-            }
             if pos >= self.max_seq_len {
-                stop_reason = StopReason::ContextLimit;
-                break;
+                if let Some(new_pos) = self.try_shift_kv_context()? {
+                    kv_context_shifts += 1;
+                    pos = new_pos;
+                } else {
+                    stop_reason = StopReason::ContextLimit;
+                    break;
+                }
             }
 
-            self.forward_token(next_tok, pos, true)?;
-            pos += 1;
+            // Try Zero-RAM N-Gram / Prompt-Lookup Speculative Verification when a matching
+            // phrase exists in the prompt or generated history (amortizes weight memory bandwidth).
+            let rem_tokens = params.max_tokens.saturating_sub(generated_tokens);
+            let rem_ctx = self.max_seq_len.saturating_sub(pos + 1);
+            let max_draft = adaptive.current_k().min(rem_tokens).min(rem_ctx);
+            let ngram_draft = if allow_ngram_spec && max_draft >= 1 && adaptive.can_probe() {
+                draft_ngram_candidates(&all_tokens, max_draft, 3, 5, &self.tokenizer)
+            } else {
+                Vec::new()
+            };
+
+            if !ngram_draft.is_empty() {
+                let actual_k = ngram_draft.len();
+                speculative_rounds += 1;
+                speculative_drafted += actual_k;
+
+                let mut verify_batch = Vec::with_capacity(actual_k + 1);
+                verify_batch.push(next_tok);
+                verify_batch.extend_from_slice(&ngram_draft);
+                let target_logits = self.forward_tokens_batch_all_logits(&verify_batch, pos)?;
+
+                let mut accepted = 0usize;
+                let mut stopped = false;
+
+                for (j, &cand) in ngram_draft.iter().enumerate() {
+                    let accept = if is_greedy {
+                        let target_tok = sampler.sample(&target_logits[j], &all_tokens);
+                        if target_tok == cand {
+                            true
+                        } else {
+                            pending_forced_tok = Some(target_tok);
+                            false
+                        }
+                    } else {
+                        // Provably unbiased delta-distribution rejection sampling:
+                        // q(cand) = 1, q(v != cand) = 0 -> accept with prob p(cand), else sample from p \ {cand}.
+                        let mut p_dist = sampler.probabilities(&target_logits[j], &all_tokens);
+                        let p_x = p_dist.get(cand as usize).copied().unwrap_or(0.0);
+                        if sampler.next_uniform() <= p_x {
+                            true
+                        } else {
+                            if let Some(slot) = p_dist.get_mut(cand as usize) {
+                                *slot = 0.0;
+                            }
+                            let res_sum: f32 = p_dist.iter().copied().sum();
+                            let corrected = if res_sum > 1e-9 {
+                                sampler.sample_from_probs(&p_dist)
+                            } else {
+                                sampler.sample(&target_logits[j], &all_tokens)
+                            };
+                            pending_forced_tok = Some(corrected);
+                            false
+                        }
+                    };
+
+                    if accept {
+                        accepted += 1;
+                        speculative_accepted += 1;
+                        match emit_token(
+                            cand,
+                            &self.tokenizer,
+                            &mut json_constraint,
+                            &mut decoder,
+                            &mut generated_text,
+                            &mut all_tokens,
+                            &mut generated_tokens,
+                        ) {
+                            EmitOutcome::Continue => {}
+                            EmitOutcome::Stop(r) => {
+                                stop_reason = r;
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                adaptive.record_round(actual_k, accepted);
+
+                let valid_kv_len = pos + 1 + accepted;
+                self.kv_cache.truncate(valid_kv_len);
+                self.cached_tokens.truncate(valid_kv_len);
+                pos = valid_kv_len;
+
+                if !stopped && accepted == actual_k {
+                    // Every drafted token matched: next iteration samples the free bonus token directly!
+                    self.logits.copy_from_slice(&target_logits[actual_k]);
+                }
+
+                if stopped {
+                    break;
+                }
+            } else {
+                self.forward_token(next_tok, pos, true)?;
+                pos += 1;
+            }
         }
 
         let tail = decoder.flush();
@@ -3227,9 +3651,10 @@ impl CipanionRuntime {
             nvme_bytes_read: io_after.saturating_sub(io_before),
             moe_cache_hits: moe_hits_after.saturating_sub(moe_hits_before),
             moe_cache_misses: moe_misses_after.saturating_sub(moe_misses_before),
-            speculative_rounds: 0,
-            speculative_drafted: 0,
-            speculative_accepted: 0,
+            speculative_rounds,
+            speculative_drafted,
+            speculative_accepted,
+            kv_context_shifts,
         })
     }
 
@@ -3680,9 +4105,158 @@ fn classify_or_sanitize_rag_rewrite(raw: &str, original: &str) -> RagRewriteOutc
     RagRewriteOutcome::Rewritten(final_q.to_owned())
 }
 
+/// Dynamically adapts speculative draft length `K` (`1..=max_k`) based on live acceptance rate,
+/// growing `K` when drafts match completely and shrinking / backing off on misses so creative prose
+/// never pays wasted verification overhead.
+struct AdaptiveDraftController {
+    cur_k: usize,
+    max_k: usize,
+    use_backoff: bool,
+    backoff_steps: usize,
+    consecutive_misses: usize,
+}
+
+impl AdaptiveDraftController {
+    fn new(initial_k: usize, max_k: usize, use_backoff: bool) -> Self {
+        let cap = max_k.max(1);
+        Self {
+            cur_k: initial_k.clamp(1, cap),
+            max_k: cap,
+            use_backoff,
+            backoff_steps: 0,
+            consecutive_misses: 0,
+        }
+    }
+
+    #[inline]
+    fn current_k(&self) -> usize {
+        self.cur_k
+    }
+
+    #[inline]
+    fn can_probe(&mut self) -> bool {
+        if self.backoff_steps > 0 {
+            self.backoff_steps -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_round(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        if accepted >= drafted {
+            self.consecutive_misses = 0;
+            self.backoff_steps = 0;
+            self.cur_k = (self.cur_k + 1).min(self.max_k);
+        } else if accepted == 0 {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            self.cur_k = (self.cur_k / 2).max(1);
+            if self.use_backoff {
+                self.backoff_steps = self.consecutive_misses.min(3);
+            }
+        } else {
+            self.consecutive_misses = 0;
+            self.backoff_steps = 0;
+            self.cur_k = (accepted + 1).clamp(1, self.max_k);
+        }
+    }
+}
+
+/// Zero-RAM N-gram / Prompt-Lookup speculative drafter:
+/// Searches backwards through `history` (preferring the most recent occurrence for RAG / code-edit
+/// locality) for the longest matching suffix of length `n` in `min_n..=max_n` and proposes up to
+/// `max_k` subsequent tokens. Returns an empty `Vec` when no matching n-gram exists.
+fn draft_ngram_candidates(
+    history: &[u32],
+    max_k: usize,
+    min_n: usize,
+    max_n: usize,
+    tokenizer: &Tokenizer,
+) -> Vec<u32> {
+    let len = history.len();
+    if max_k == 0 || min_n == 0 || len <= min_n {
+        return Vec::new();
+    }
+    // Bound backward scan to the most recent 8,192 tokens so lookup stays <5 microseconds even on 32K contexts.
+    let scan_start = len.saturating_sub(8192);
+    let hi_n = max_n.min(len.saturating_sub(1));
+
+    for n in (min_n..=hi_n).rev() {
+        let suffix = &history[len - n..len];
+        let search_end = len - n;
+        if search_end <= scan_start {
+            continue;
+        }
+        let mut i = search_end - 1;
+        loop {
+            if &history[i..i + n] == suffix {
+                let start = i + n;
+                let avail = (len - start).min(max_k);
+                if avail > 0 {
+                    let mut out = Vec::with_capacity(avail);
+                    for &tok in &history[start..start + avail] {
+                        out.push(tok);
+                        if tokenizer.is_stop_token(tok) {
+                            break;
+                        }
+                    }
+                    return out;
+                }
+            }
+            if i == scan_start {
+                break;
+            }
+            i -= 1;
+        }
+    }
+
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_draft_controller_scales_k_and_backs_off() {
+        let mut ctrl = AdaptiveDraftController::new(4, 12, true);
+        assert_eq!(ctrl.current_k(), 4);
+        assert!(ctrl.can_probe());
+
+        // Full acceptance grows K.
+        ctrl.record_round(4, 4);
+        assert_eq!(ctrl.current_k(), 5);
+        ctrl.record_round(5, 5);
+        assert_eq!(ctrl.current_k(), 6);
+
+        // Partial acceptance tracks accepted + 1.
+        ctrl.record_round(6, 2);
+        assert_eq!(ctrl.current_k(), 3);
+
+        // Complete miss halves K and activates brief backoff.
+        ctrl.record_round(3, 0);
+        assert_eq!(ctrl.current_k(), 1);
+        assert!(!ctrl.can_probe());
+        assert!(ctrl.can_probe());
+    }
+
+    #[test]
+    fn ngram_drafter_finds_most_recent_longest_match() {
+        let tok = Tokenizer::fallback(64).unwrap();
+        // Pattern [10, 11, 12] appears twice: earlier followed by [20, 21], recently followed by [30, 31, 32].
+        let history = vec![
+            10, 11, 12, 20, 21, 5, 6, 10, 11, 12, 30, 31, 32, 7, 10, 11, 12,
+        ];
+        let draft = draft_ngram_candidates(&history, 4, 3, 5, &tok);
+        assert_eq!(draft, vec![30, 31, 32, 7]);
+
+        // Unseen suffix returns empty with zero allocations.
+        let unique = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(draft_ngram_candidates(&unique, 4, 3, 5, &tok).is_empty());
+    }
 
     #[test]
     fn rag_rewrite_classifier_distinguishes_chitchat_from_formal_queries() {

@@ -28,6 +28,9 @@ pub struct PrefetchConfig {
     pub max_coalesce_gap_bytes: u64,
     /// Hint `POSIX_FADV_DONTNEED` after releasing cold streamed layers to avoid OS page-cache bloat.
     pub evict_os_page_cache: bool,
+    /// Use read-only OS `mmap` for instant zero-syscall loading when the model fits in RAM/VRAM.
+    /// Leave `false` for `ThreeTierStreaming` (model > RAM) to avoid virtual page-table bloat.
+    pub use_mmap: bool,
     /// Which tensor subset to stream per layer (default: `All`).
     pub read_filter: LayerReadFilter,
 }
@@ -39,6 +42,7 @@ impl Default for PrefetchConfig {
             io_workers: 2,
             max_coalesce_gap_bytes: DEFAULT_MAX_COALESCE_GAP_BYTES,
             evict_os_page_cache: true,
+            use_mmap: false,
             read_filter: LayerReadFilter::All,
         }
     }
@@ -258,8 +262,20 @@ impl LayerPrefetcher {
 
         let worker_count = config.io_workers.clamp(1, 8);
         let mut workers = Vec::with_capacity(worker_count);
+        let shared_mmap_reader = if config.use_mmap {
+            Some(Arc::new(GgufFileReader::open_with_mmap(
+                &path_buf,
+                AccessPattern::Sequential,
+                true,
+            )?))
+        } else {
+            None
+        };
         for worker_id in 0..worker_count {
-            let worker_reader = GgufFileReader::open(&path_buf, AccessPattern::Sequential)?;
+            let worker_reader = match &shared_mmap_reader {
+                Some(r) => Arc::clone(r),
+                None => Arc::new(GgufFileReader::open(&path_buf, AccessPattern::Sequential)?),
+            };
             let q = Arc::clone(&queue);
             let tx = completion_tx.clone();
             let handle = thread::Builder::new()
@@ -535,7 +551,7 @@ impl Drop for LayerPrefetcher {
 }
 
 fn io_worker_loop(
-    reader: GgufFileReader,
+    reader: Arc<GgufFileReader>,
     queue: Arc<JobQueue>,
     tx: Sender<IoCompletion>,
 ) {

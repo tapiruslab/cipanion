@@ -8,6 +8,8 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_0: u32 = 0x0001_0000;
 
 // SPIR-V Opcodes
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_CAPABILITY: u16 = 17;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
@@ -43,9 +45,11 @@ const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_U_DIV: u16 = 134;
+const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_U_GREATER_THAN_EQUAL: u16 = 173;
 const OP_U_LESS_THAN: u16 = 176;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -58,6 +62,12 @@ const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+
+// GLSL.std.450 extended instruction opcodes
+const GLSL_TANH: u32 = 21;
+const GLSL_EXP: u32 = 27;
+const GLSL_FMAX: u32 = 40;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
 // Capabilities / Modes / Storage Classes / Decorations
 const CAP_SHADER: u32 = 1;
@@ -3296,6 +3306,552 @@ pub fn build_spirv_matvec_iq4_nl() -> Vec<u32> {
     a.finish()
 }
 
+/// Generates a SPIR-V 1.0 compute shader for GQA Online-Softmax FlashAttention with `F32` KV-cache.
+///
+/// Bindings (identical 4-SSBO layout to matvec pipelines):
+/// - binding 0: `KV` (`f32[]`: K slab followed immediately by V slab at `p[5]`)
+/// - binding 1: `Q` (`f32[]`: `[n_heads, head_dim]`)
+/// - binding 2: `OUT` (`f32[]`: `[n_heads, head_dim]`)
+/// - binding 3: `P` (`u32[8]`: `[n_heads, n_kv_heads, head_dim, start_t, attend_len, v_offset, scale_bits, softcap_bits]`)
+pub fn build_spirv_flash_attn_f32() -> Vec<u32> {
+    build_spirv_flash_attn_impl(false)
+}
+
+/// Generates a SPIR-V 1.0 compute shader for GQA Online-Softmax FlashAttention with `F16` KV-cache
+/// using hardware `GLSL.std.450` `UnpackHalf2x16` (2× KV bandwidth efficiency, any even `head_dim`).
+pub fn build_spirv_flash_attn_f16() -> Vec<u32> {
+    build_spirv_flash_attn_impl(true)
+}
+
+fn build_spirv_flash_attn_impl(is_f16: bool) -> Vec<u32> {
+    let mut a = SpvAsm::new();
+
+    let ext_glsl = a.id();
+    let ty_void = a.id();
+    let ty_bool = a.id();
+    let ty_u32 = a.id();
+    let ty_f32 = a.id();
+    let ty_v2f32 = a.id();
+    let ty_v3u32 = a.id();
+    let ty_fn = a.id();
+
+    let ty_arr_f32 = a.id();
+    let ty_arr_u32 = a.id();
+    let ty_buf_f32 = a.id();
+    let ty_buf_u32 = a.id();
+
+    let ty_ptr_uni_buf_f32 = a.id();
+    let ty_ptr_uni_buf_u32 = a.id();
+    let ty_ptr_uni_f32 = a.id();
+    let ty_ptr_uni_u32 = a.id();
+    let ty_ptr_in_v3u32 = a.id();
+    let ty_ptr_fn_u32 = a.id();
+    let ty_ptr_fn_f32 = a.id();
+
+    let c_u32_0 = a.id();
+    let c_u32_1 = a.id();
+    let c_u32_2 = a.id();
+    let c_u32_3 = a.id();
+    let c_u32_4 = a.id();
+    let c_u32_5 = a.id();
+    let c_u32_6 = a.id();
+    let c_u32_7 = a.id();
+    let c_f32_0 = a.id();
+    let c_f32_1 = a.id();
+    let c_f32_neg_big = a.id();
+
+    let var_kv = a.id();
+    let var_q = a.id();
+    let var_out = a.id();
+    let var_p = a.id();
+    let var_gid = a.id();
+    let fn_main = a.id();
+
+    // Header
+    a.op(OP_CAPABILITY, &[CAP_SHADER]);
+    {
+        let mut ops = vec![ext_glsl];
+        encode_spv_string("GLSL.std.450", &mut ops);
+        a.op(OP_EXT_INST_IMPORT, &ops);
+    }
+    a.op(OP_MEMORY_MODEL, &[ADDR_LOGICAL, MEM_GLSL450]);
+    a.op_entry_point(fn_main, "main", &[var_gid]);
+    a.op(OP_EXECUTION_MODE, &[fn_main, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+
+    // Decorations
+    a.op(OP_DECORATE, &[ty_arr_f32, DEC_ARRAY_STRIDE, 4]);
+    a.op(OP_DECORATE, &[ty_arr_u32, DEC_ARRAY_STRIDE, 4]);
+    a.op(OP_DECORATE, &[ty_buf_f32, DEC_BUFFER_BLOCK]);
+    a.op(OP_MEMBER_DECORATE, &[ty_buf_f32, 0, DEC_OFFSET, 0]);
+    a.op(OP_DECORATE, &[ty_buf_u32, DEC_BUFFER_BLOCK]);
+    a.op(OP_MEMBER_DECORATE, &[ty_buf_u32, 0, DEC_OFFSET, 0]);
+    a.op(OP_DECORATE, &[var_kv, DEC_DESCRIPTOR_SET, 0]);
+    a.op(OP_DECORATE, &[var_kv, DEC_BINDING, 0]);
+    a.op(OP_DECORATE, &[var_q, DEC_DESCRIPTOR_SET, 0]);
+    a.op(OP_DECORATE, &[var_q, DEC_BINDING, 1]);
+    a.op(OP_DECORATE, &[var_out, DEC_DESCRIPTOR_SET, 0]);
+    a.op(OP_DECORATE, &[var_out, DEC_BINDING, 2]);
+    a.op(OP_DECORATE, &[var_p, DEC_DESCRIPTOR_SET, 0]);
+    a.op(OP_DECORATE, &[var_p, DEC_BINDING, 3]);
+    a.op(OP_DECORATE, &[var_gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID]);
+
+    // Types & Constants
+    a.op(OP_TYPE_VOID, &[ty_void]);
+    a.op(OP_TYPE_BOOL, &[ty_bool]);
+    a.op(OP_TYPE_INT, &[ty_u32, 32, 0]);
+    a.op(OP_TYPE_FLOAT, &[ty_f32, 32]);
+    a.op(OP_TYPE_VECTOR, &[ty_v2f32, ty_f32, 2]);
+    a.op(OP_TYPE_VECTOR, &[ty_v3u32, ty_u32, 3]);
+    a.op(OP_TYPE_FUNCTION, &[ty_fn, ty_void]);
+
+    a.op(OP_TYPE_RUNTIME_ARRAY, &[ty_arr_f32, ty_f32]);
+    a.op(OP_TYPE_RUNTIME_ARRAY, &[ty_arr_u32, ty_u32]);
+    a.op(OP_TYPE_STRUCT, &[ty_buf_f32, ty_arr_f32]);
+    a.op(OP_TYPE_STRUCT, &[ty_buf_u32, ty_arr_u32]);
+
+    a.op(OP_TYPE_POINTER, &[ty_ptr_uni_buf_f32, SC_UNIFORM, ty_buf_f32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_uni_buf_u32, SC_UNIFORM, ty_buf_u32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_uni_f32, SC_UNIFORM, ty_f32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_uni_u32, SC_UNIFORM, ty_u32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_in_v3u32, SC_INPUT, ty_v3u32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_fn_u32, SC_FUNCTION, ty_u32]);
+    a.op(OP_TYPE_POINTER, &[ty_ptr_fn_f32, SC_FUNCTION, ty_f32]);
+
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_0, 0]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_1, 1]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_2, 2]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_3, 3]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_4, 4]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_5, 5]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_6, 6]);
+    a.op(OP_CONSTANT, &[ty_u32, c_u32_7, 7]);
+    a.op(OP_CONSTANT, &[ty_f32, c_f32_0, 0.0f32.to_bits()]);
+    a.op(OP_CONSTANT, &[ty_f32, c_f32_1, 1.0f32.to_bits()]);
+    a.op(OP_CONSTANT, &[ty_f32, c_f32_neg_big, (-1.0e30f32).to_bits()]);
+
+    // Global variables
+    let kv_buf_ptr_ty = if is_f16 {
+        ty_ptr_uni_buf_u32
+    } else {
+        ty_ptr_uni_buf_f32
+    };
+    a.op(OP_VARIABLE, &[kv_buf_ptr_ty, var_kv, SC_UNIFORM]);
+    a.op(OP_VARIABLE, &[ty_ptr_uni_buf_f32, var_q, SC_UNIFORM]);
+    a.op(OP_VARIABLE, &[ty_ptr_uni_buf_f32, var_out, SC_UNIFORM]);
+    a.op(OP_VARIABLE, &[ty_ptr_uni_buf_u32, var_p, SC_UNIFORM]);
+    a.op(OP_VARIABLE, &[ty_ptr_in_v3u32, var_gid, SC_INPUT]);
+
+    // Function main()
+    a.op(OP_FUNCTION, &[ty_void, fn_main, 0, ty_fn]);
+    let lbl_entry = a.id();
+    let lbl_body = a.id();
+    let lbl_ret = a.id();
+    a.op(OP_LABEL, &[lbl_entry]);
+
+    // Function-scope variables (must appear at start of entry block per SPIR-V spec)
+    let var_d = a.id();
+    let var_t = a.id();
+    let var_m = a.id();
+    let var_l = a.id();
+    let var_dot = a.id();
+    let var_score = a.id();
+    a.op(OP_VARIABLE, &[ty_ptr_fn_u32, var_d, SC_FUNCTION]);
+    a.op(OP_VARIABLE, &[ty_ptr_fn_u32, var_t, SC_FUNCTION]);
+    a.op(OP_VARIABLE, &[ty_ptr_fn_f32, var_m, SC_FUNCTION]);
+    a.op(OP_VARIABLE, &[ty_ptr_fn_f32, var_l, SC_FUNCTION]);
+    a.op(OP_VARIABLE, &[ty_ptr_fn_f32, var_dot, SC_FUNCTION]);
+    a.op(OP_VARIABLE, &[ty_ptr_fn_f32, var_score, SC_FUNCTION]);
+
+    // Load head = gl_GlobalInvocationID.x and all 8 parameters
+    let gid_v = a.id();
+    let head = a.id();
+    a.op(OP_LOAD, &[ty_v3u32, gid_v, var_gid]);
+    a.op(OP_COMPOSITE_EXTRACT, &[ty_u32, head, gid_v, 0]);
+
+    let mut load_param = |idx_id: u32| -> u32 {
+        let p = a.id();
+        let v = a.id();
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_u32, p, var_p, c_u32_0, idx_id]);
+        a.op(OP_LOAD, &[ty_u32, v, p]);
+        v
+    };
+    let n_heads = load_param(c_u32_0);
+    let n_kv_heads = load_param(c_u32_1);
+    let head_dim = load_param(c_u32_2);
+    let start_t = load_param(c_u32_3);
+    let attend_len = load_param(c_u32_4);
+    let v_offset = load_param(c_u32_5);
+    let scale_u = load_param(c_u32_6);
+    let softcap_u = load_param(c_u32_7);
+
+    let scale_f = a.id();
+    let softcap_f = a.id();
+    a.op(OP_BITCAST, &[ty_f32, scale_f, scale_u]);
+    a.op(OP_BITCAST, &[ty_f32, softcap_f, softcap_u]);
+
+    // Bounds check: if head >= n_heads -> return
+    let oob = a.id();
+    a.op(OP_U_GREATER_THAN_EQUAL, &[ty_bool, oob, head, n_heads]);
+    a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[oob, lbl_ret, lbl_body]);
+
+    a.op(OP_LABEL, &[lbl_body]);
+    let head_mul_kv = a.id();
+    let kv_h = a.id();
+    let q_base = a.id();
+    let kv_stride_elems = a.id();
+    let half_dim = a.id();
+    let kv_stride_units = a.id();
+    let kv_head_off_units = a.id();
+    a.op(OP_I_MUL, &[ty_u32, head_mul_kv, head, n_kv_heads]);
+    a.op(OP_U_DIV, &[ty_u32, kv_h, head_mul_kv, n_heads]);
+    a.op(OP_I_MUL, &[ty_u32, q_base, head, head_dim]);
+    a.op(OP_I_MUL, &[ty_u32, kv_stride_elems, n_kv_heads, head_dim]);
+    if is_f16 {
+        a.op(OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, half_dim, head_dim, c_u32_1]);
+        a.op(OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, kv_stride_units, kv_stride_elems, c_u32_1]);
+        a.op(OP_I_MUL, &[ty_u32, kv_head_off_units, kv_h, half_dim]);
+    } else {
+        a.op(OP_I_ADD, &[ty_u32, half_dim, head_dim, c_u32_0]);
+        a.op(OP_I_ADD, &[ty_u32, kv_stride_units, kv_stride_elems, c_u32_0]);
+        a.op(OP_I_MUL, &[ty_u32, kv_head_off_units, kv_h, head_dim]);
+    }
+
+    // Zero-init OUT[q_base .. q_base + head_dim]
+    a.op(OP_STORE, &[var_d, c_u32_0]);
+    let lbl_z_hdr = a.id();
+    let lbl_z_body = a.id();
+    let lbl_z_cont = a.id();
+    let lbl_z_end = a.id();
+    a.op(OP_BRANCH, &[lbl_z_hdr]);
+    a.op(OP_LABEL, &[lbl_z_hdr]);
+    let zd = a.id();
+    let z_lt = a.id();
+    a.op(OP_LOAD, &[ty_u32, zd, var_d]);
+    a.op(OP_U_LESS_THAN, &[ty_bool, z_lt, zd, head_dim]);
+    a.op(OP_LOOP_MERGE, &[lbl_z_end, lbl_z_cont, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[z_lt, lbl_z_body, lbl_z_end]);
+    a.op(OP_LABEL, &[lbl_z_body]);
+    let zo_idx = a.id();
+    let zo_ptr = a.id();
+    a.op(OP_I_ADD, &[ty_u32, zo_idx, q_base, zd]);
+    a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, zo_ptr, var_out, c_u32_0, zo_idx]);
+    a.op(OP_STORE, &[zo_ptr, c_f32_0]);
+    a.op(OP_BRANCH, &[lbl_z_cont]);
+    a.op(OP_LABEL, &[lbl_z_cont]);
+    let zd_next = a.id();
+    a.op(OP_I_ADD, &[ty_u32, zd_next, zd, c_u32_1]);
+    a.op(OP_STORE, &[var_d, zd_next]);
+    a.op(OP_BRANCH, &[lbl_z_hdr]);
+
+    // Init online softmax state m = -1e30, l = 0, t = start_t
+    a.op(OP_LABEL, &[lbl_z_end]);
+    a.op(OP_STORE, &[var_m, c_f32_neg_big]);
+    a.op(OP_STORE, &[var_l, c_f32_0]);
+    a.op(OP_STORE, &[var_t, start_t]);
+
+    // Outer loop over t in start_t..attend_len
+    let lbl_t_hdr = a.id();
+    let lbl_t_body = a.id();
+    let lbl_t_cont = a.id();
+    let lbl_t_end = a.id();
+    a.op(OP_BRANCH, &[lbl_t_hdr]);
+    a.op(OP_LABEL, &[lbl_t_hdr]);
+    let cur_t = a.id();
+    let t_lt = a.id();
+    a.op(OP_LOAD, &[ty_u32, cur_t, var_t]);
+    a.op(OP_U_LESS_THAN, &[ty_bool, t_lt, cur_t, attend_len]);
+    a.op(OP_LOOP_MERGE, &[lbl_t_end, lbl_t_cont, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[t_lt, lbl_t_body, lbl_t_end]);
+
+    a.op(OP_LABEL, &[lbl_t_body]);
+    let t_stride = a.id();
+    let k_base = a.id();
+    let v_base = a.id();
+    a.op(OP_I_MUL, &[ty_u32, t_stride, cur_t, kv_stride_units]);
+    a.op(OP_I_ADD, &[ty_u32, k_base, t_stride, kv_head_off_units]);
+    a.op(OP_I_ADD, &[ty_u32, v_base, k_base, v_offset]);
+
+    // Inner loop 1: dot = Q[h] . K[t, kv_h]
+    a.op(OP_STORE, &[var_dot, c_f32_0]);
+    a.op(OP_STORE, &[var_d, c_u32_0]);
+    let lbl_k_hdr = a.id();
+    let lbl_k_body = a.id();
+    let lbl_k_cont = a.id();
+    let lbl_k_end = a.id();
+    a.op(OP_BRANCH, &[lbl_k_hdr]);
+    a.op(OP_LABEL, &[lbl_k_hdr]);
+    let kd = a.id();
+    let k_lt = a.id();
+    a.op(OP_LOAD, &[ty_u32, kd, var_d]);
+    a.op(OP_U_LESS_THAN, &[ty_bool, k_lt, kd, half_dim]);
+    a.op(OP_LOOP_MERGE, &[lbl_k_end, lbl_k_cont, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[k_lt, lbl_k_body, lbl_k_end]);
+
+    a.op(OP_LABEL, &[lbl_k_body]);
+    if is_f16 {
+        let k_idx = a.id();
+        let k_ptr = a.id();
+        let k_pack = a.id();
+        let k_v2 = a.id();
+        let k0 = a.id();
+        let k1 = a.id();
+        let d2 = a.id();
+        let q0_idx = a.id();
+        let q1_idx = a.id();
+        let q0_ptr = a.id();
+        let q1_ptr = a.id();
+        let q0 = a.id();
+        let q1 = a.id();
+        let p0 = a.id();
+        let p1 = a.id();
+        let psum = a.id();
+        let old_dot = a.id();
+        let new_dot = a.id();
+
+        a.op(OP_I_ADD, &[ty_u32, k_idx, k_base, kd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_u32, k_ptr, var_kv, c_u32_0, k_idx]);
+        a.op(OP_LOAD, &[ty_u32, k_pack, k_ptr]);
+        a.op(OP_EXT_INST, &[ty_v2f32, k_v2, ext_glsl, GLSL_UNPACK_HALF_2X16, k_pack]);
+        a.op(OP_COMPOSITE_EXTRACT, &[ty_f32, k0, k_v2, 0]);
+        a.op(OP_COMPOSITE_EXTRACT, &[ty_f32, k1, k_v2, 1]);
+        a.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u32, d2, kd, c_u32_1]);
+        a.op(OP_I_ADD, &[ty_u32, q0_idx, q_base, d2]);
+        a.op(OP_I_ADD, &[ty_u32, q1_idx, q0_idx, c_u32_1]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, q0_ptr, var_q, c_u32_0, q0_idx]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, q1_ptr, var_q, c_u32_0, q1_idx]);
+        a.op(OP_LOAD, &[ty_f32, q0, q0_ptr]);
+        a.op(OP_LOAD, &[ty_f32, q1, q1_ptr]);
+        a.op(OP_F_MUL, &[ty_f32, p0, q0, k0]);
+        a.op(OP_F_MUL, &[ty_f32, p1, q1, k1]);
+        a.op(OP_F_ADD, &[ty_f32, psum, p0, p1]);
+        a.op(OP_LOAD, &[ty_f32, old_dot, var_dot]);
+        a.op(OP_F_ADD, &[ty_f32, new_dot, old_dot, psum]);
+        a.op(OP_STORE, &[var_dot, new_dot]);
+    } else {
+        let k_idx = a.id();
+        let k_ptr = a.id();
+        let kv_val = a.id();
+        let q_idx = a.id();
+        let q_ptr = a.id();
+        let q_val = a.id();
+        let prod = a.id();
+        let old_dot = a.id();
+        let new_dot = a.id();
+
+        a.op(OP_I_ADD, &[ty_u32, k_idx, k_base, kd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, k_ptr, var_kv, c_u32_0, k_idx]);
+        a.op(OP_LOAD, &[ty_f32, kv_val, k_ptr]);
+        a.op(OP_I_ADD, &[ty_u32, q_idx, q_base, kd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, q_ptr, var_q, c_u32_0, q_idx]);
+        a.op(OP_LOAD, &[ty_f32, q_val, q_ptr]);
+        a.op(OP_F_MUL, &[ty_f32, prod, q_val, kv_val]);
+        a.op(OP_LOAD, &[ty_f32, old_dot, var_dot]);
+        a.op(OP_F_ADD, &[ty_f32, new_dot, old_dot, prod]);
+        a.op(OP_STORE, &[var_dot, new_dot]);
+    }
+    a.op(OP_BRANCH, &[lbl_k_cont]);
+    a.op(OP_LABEL, &[lbl_k_cont]);
+    let kd_next = a.id();
+    a.op(OP_I_ADD, &[ty_u32, kd_next, kd, c_u32_1]);
+    a.op(OP_STORE, &[var_d, kd_next]);
+    a.op(OP_BRANCH, &[lbl_k_hdr]);
+
+    // score = dot * scale; optional softcap
+    a.op(OP_LABEL, &[lbl_k_end]);
+    let raw_dot = a.id();
+    let scaled_score = a.id();
+    a.op(OP_LOAD, &[ty_f32, raw_dot, var_dot]);
+    a.op(OP_F_MUL, &[ty_f32, scaled_score, raw_dot, scale_f]);
+    a.op(OP_STORE, &[var_score, scaled_score]);
+
+    let has_cap = a.id();
+    let lbl_cap_do = a.id();
+    let lbl_cap_done = a.id();
+    a.op(OP_F_ORD_GREATER_THAN, &[ty_bool, has_cap, softcap_f, c_f32_0]);
+    a.op(OP_SELECTION_MERGE, &[lbl_cap_done, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[has_cap, lbl_cap_do, lbl_cap_done]);
+    a.op(OP_LABEL, &[lbl_cap_do]);
+    let ratio = a.id();
+    let th = a.id();
+    let capped = a.id();
+    a.op(OP_F_DIV, &[ty_f32, ratio, scaled_score, softcap_f]);
+    a.op(OP_EXT_INST, &[ty_f32, th, ext_glsl, GLSL_TANH, ratio]);
+    a.op(OP_F_MUL, &[ty_f32, capped, softcap_f, th]);
+    a.op(OP_STORE, &[var_score, capped]);
+    a.op(OP_BRANCH, &[lbl_cap_done]);
+
+    // Online softmax update: m_new = max(m, score); alpha = exp(m - m_new); beta = exp(score - m_new)
+    a.op(OP_LABEL, &[lbl_cap_done]);
+    let cur_score = a.id();
+    let cur_m = a.id();
+    let cur_l = a.id();
+    let m_new = a.id();
+    let dm = a.id();
+    let ds = a.id();
+    let alpha = a.id();
+    let beta = a.id();
+    let l_scaled = a.id();
+    let l_new = a.id();
+    a.op(OP_LOAD, &[ty_f32, cur_score, var_score]);
+    a.op(OP_LOAD, &[ty_f32, cur_m, var_m]);
+    a.op(OP_LOAD, &[ty_f32, cur_l, var_l]);
+    a.op(OP_EXT_INST, &[ty_f32, m_new, ext_glsl, GLSL_FMAX, cur_m, cur_score]);
+    a.op(OP_F_SUB, &[ty_f32, dm, cur_m, m_new]);
+    a.op(OP_F_SUB, &[ty_f32, ds, cur_score, m_new]);
+    a.op(OP_EXT_INST, &[ty_f32, alpha, ext_glsl, GLSL_EXP, dm]);
+    a.op(OP_EXT_INST, &[ty_f32, beta, ext_glsl, GLSL_EXP, ds]);
+    a.op(OP_F_MUL, &[ty_f32, l_scaled, cur_l, alpha]);
+    a.op(OP_F_ADD, &[ty_f32, l_new, l_scaled, beta]);
+    a.op(OP_STORE, &[var_m, m_new]);
+    a.op(OP_STORE, &[var_l, l_new]);
+
+    // Inner loop 2: OUT[q_base + d] = OUT[q_base + d] * alpha + beta * V[t, kv_h, d]
+    a.op(OP_STORE, &[var_d, c_u32_0]);
+    let lbl_v_hdr = a.id();
+    let lbl_v_body = a.id();
+    let lbl_v_cont = a.id();
+    let lbl_v_end = a.id();
+    a.op(OP_BRANCH, &[lbl_v_hdr]);
+    a.op(OP_LABEL, &[lbl_v_hdr]);
+    let vd = a.id();
+    let v_lt = a.id();
+    a.op(OP_LOAD, &[ty_u32, vd, var_d]);
+    a.op(OP_U_LESS_THAN, &[ty_bool, v_lt, vd, half_dim]);
+    a.op(OP_LOOP_MERGE, &[lbl_v_end, lbl_v_cont, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[v_lt, lbl_v_body, lbl_v_end]);
+
+    a.op(OP_LABEL, &[lbl_v_body]);
+    if is_f16 {
+        let v_idx = a.id();
+        let v_ptr = a.id();
+        let v_pack = a.id();
+        let v_v2 = a.id();
+        let v0 = a.id();
+        let v1 = a.id();
+        let d2 = a.id();
+        let o0_idx = a.id();
+        let o1_idx = a.id();
+        let o0_ptr = a.id();
+        let o1_ptr = a.id();
+        let o0 = a.id();
+        let o1 = a.id();
+        let o0_a = a.id();
+        let o1_a = a.id();
+        let v0_b = a.id();
+        let v1_b = a.id();
+        let n0 = a.id();
+        let n1 = a.id();
+
+        a.op(OP_I_ADD, &[ty_u32, v_idx, v_base, vd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_u32, v_ptr, var_kv, c_u32_0, v_idx]);
+        a.op(OP_LOAD, &[ty_u32, v_pack, v_ptr]);
+        a.op(OP_EXT_INST, &[ty_v2f32, v_v2, ext_glsl, GLSL_UNPACK_HALF_2X16, v_pack]);
+        a.op(OP_COMPOSITE_EXTRACT, &[ty_f32, v0, v_v2, 0]);
+        a.op(OP_COMPOSITE_EXTRACT, &[ty_f32, v1, v_v2, 1]);
+        a.op(OP_SHIFT_LEFT_LOGICAL, &[ty_u32, d2, vd, c_u32_1]);
+        a.op(OP_I_ADD, &[ty_u32, o0_idx, q_base, d2]);
+        a.op(OP_I_ADD, &[ty_u32, o1_idx, o0_idx, c_u32_1]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, o0_ptr, var_out, c_u32_0, o0_idx]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, o1_ptr, var_out, c_u32_0, o1_idx]);
+        a.op(OP_LOAD, &[ty_f32, o0, o0_ptr]);
+        a.op(OP_LOAD, &[ty_f32, o1, o1_ptr]);
+        a.op(OP_F_MUL, &[ty_f32, o0_a, o0, alpha]);
+        a.op(OP_F_MUL, &[ty_f32, o1_a, o1, alpha]);
+        a.op(OP_F_MUL, &[ty_f32, v0_b, v0, beta]);
+        a.op(OP_F_MUL, &[ty_f32, v1_b, v1, beta]);
+        a.op(OP_F_ADD, &[ty_f32, n0, o0_a, v0_b]);
+        a.op(OP_F_ADD, &[ty_f32, n1, o1_a, v1_b]);
+        a.op(OP_STORE, &[o0_ptr, n0]);
+        a.op(OP_STORE, &[o1_ptr, n1]);
+    } else {
+        let v_idx = a.id();
+        let v_ptr = a.id();
+        let v_val = a.id();
+        let o_idx = a.id();
+        let o_ptr = a.id();
+        let o_val = a.id();
+        let o_a = a.id();
+        let v_b = a.id();
+        let o_new = a.id();
+
+        a.op(OP_I_ADD, &[ty_u32, v_idx, v_base, vd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, v_ptr, var_kv, c_u32_0, v_idx]);
+        a.op(OP_LOAD, &[ty_f32, v_val, v_ptr]);
+        a.op(OP_I_ADD, &[ty_u32, o_idx, q_base, vd]);
+        a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, o_ptr, var_out, c_u32_0, o_idx]);
+        a.op(OP_LOAD, &[ty_f32, o_val, o_ptr]);
+        a.op(OP_F_MUL, &[ty_f32, o_a, o_val, alpha]);
+        a.op(OP_F_MUL, &[ty_f32, v_b, v_val, beta]);
+        a.op(OP_F_ADD, &[ty_f32, o_new, o_a, v_b]);
+        a.op(OP_STORE, &[o_ptr, o_new]);
+    }
+    a.op(OP_BRANCH, &[lbl_v_cont]);
+    a.op(OP_LABEL, &[lbl_v_cont]);
+    let vd_next = a.id();
+    a.op(OP_I_ADD, &[ty_u32, vd_next, vd, c_u32_1]);
+    a.op(OP_STORE, &[var_d, vd_next]);
+    a.op(OP_BRANCH, &[lbl_v_hdr]);
+
+    a.op(OP_LABEL, &[lbl_v_end]);
+    a.op(OP_BRANCH, &[lbl_t_cont]);
+    a.op(OP_LABEL, &[lbl_t_cont]);
+    let t_next = a.id();
+    a.op(OP_I_ADD, &[ty_u32, t_next, cur_t, c_u32_1]);
+    a.op(OP_STORE, &[var_t, t_next]);
+    a.op(OP_BRANCH, &[lbl_t_hdr]);
+
+    // Final normalization: OUT[q_base + d] *= inv_l
+    a.op(OP_LABEL, &[lbl_t_end]);
+    let final_l = a.id();
+    let l_pos = a.id();
+    let raw_inv = a.id();
+    let inv_l = a.id();
+    a.op(OP_LOAD, &[ty_f32, final_l, var_l]);
+    a.op(OP_F_ORD_GREATER_THAN, &[ty_bool, l_pos, final_l, c_f32_0]);
+    a.op(OP_F_DIV, &[ty_f32, raw_inv, c_f32_1, final_l]);
+    a.op(OP_SELECT, &[ty_f32, inv_l, l_pos, raw_inv, c_f32_0]);
+
+    a.op(OP_STORE, &[var_d, c_u32_0]);
+    let lbl_n_hdr = a.id();
+    let lbl_n_body = a.id();
+    let lbl_n_cont = a.id();
+    let lbl_n_end = a.id();
+    a.op(OP_BRANCH, &[lbl_n_hdr]);
+    a.op(OP_LABEL, &[lbl_n_hdr]);
+    let nd = a.id();
+    let n_lt = a.id();
+    a.op(OP_LOAD, &[ty_u32, nd, var_d]);
+    a.op(OP_U_LESS_THAN, &[ty_bool, n_lt, nd, head_dim]);
+    a.op(OP_LOOP_MERGE, &[lbl_n_end, lbl_n_cont, 0]);
+    a.op(OP_BRANCH_CONDITIONAL, &[n_lt, lbl_n_body, lbl_n_end]);
+    a.op(OP_LABEL, &[lbl_n_body]);
+    let no_idx = a.id();
+    let no_ptr = a.id();
+    let no_val = a.id();
+    let no_norm = a.id();
+    a.op(OP_I_ADD, &[ty_u32, no_idx, q_base, nd]);
+    a.op(OP_ACCESS_CHAIN, &[ty_ptr_uni_f32, no_ptr, var_out, c_u32_0, no_idx]);
+    a.op(OP_LOAD, &[ty_f32, no_val, no_ptr]);
+    a.op(OP_F_MUL, &[ty_f32, no_norm, no_val, inv_l]);
+    a.op(OP_STORE, &[no_ptr, no_norm]);
+    a.op(OP_BRANCH, &[lbl_n_cont]);
+    a.op(OP_LABEL, &[lbl_n_cont]);
+    let nd_next = a.id();
+    a.op(OP_I_ADD, &[ty_u32, nd_next, nd, c_u32_1]);
+    a.op(OP_STORE, &[var_d, nd_next]);
+    a.op(OP_BRANCH, &[lbl_n_hdr]);
+
+    a.op(OP_LABEL, &[lbl_n_end]);
+    a.op(OP_BRANCH, &[lbl_ret]);
+
+    a.op(OP_LABEL, &[lbl_ret]);
+    a.op(OP_RETURN, &[]);
+    a.op(OP_FUNCTION_END, &[]);
+
+    a.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3311,6 +3867,8 @@ mod tests {
             build_spirv_matvec_q5_k(),
             build_spirv_matvec_q6_k(),
             build_spirv_matvec_iq4_nl(),
+            build_spirv_flash_attn_f32(),
+            build_spirv_flash_attn_f16(),
         ] {
             assert!(spv.len() > 20);
             assert_eq!(spv[0], SPIRV_MAGIC);

@@ -306,6 +306,140 @@ kernel void cipanion_metal_matvec_q6_k(
     float total = reduce_tg32(smem, tid, acc);
     if (tid == 0) Y[row] = total;
 }
+
+struct FlashAttnParams {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_t;
+    uint attend_len;
+    float scale;
+    float softcap;
+};
+
+kernel void cipanion_metal_flash_attn_f32(
+    device const float* Q [[buffer(0)]],
+    device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]],
+    device float* OUT [[buffer(3)]],
+    constant FlashAttnParams& P [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (head >= P.n_heads || P.head_dim > 256) return;
+    threadgroup float smem[32];
+    uint kv_h = (head * P.n_kv_heads) / P.n_heads;
+    uint kv_stride = P.n_kv_heads * P.head_dim;
+    device const float* q_ptr = Q + (ulong)head * (ulong)P.head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    uint n_iters = (P.head_dim + 31) >> 5;
+    for (uint j = 0; j < n_iters; ++j) {
+        uint d = tid + j * 32;
+        q_reg[j] = (d < P.head_dim) ? q_ptr[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint t = P.start_t; t < P.attend_len; ++t) {
+        ulong kv_off = (ulong)t * (ulong)kv_stride + (ulong)kv_h * (ulong)P.head_dim;
+        device const float* k_ptr = K + kv_off;
+        device const float* v_ptr = V + kv_off;
+
+        float partial = 0.0f;
+        for (uint j = 0; j < n_iters; ++j) {
+            uint d = tid + j * 32;
+            if (d < P.head_dim) partial = fma(q_reg[j], k_ptr[d], partial);
+        }
+        float score = reduce_tg32(smem, tid, partial) * P.scale;
+        if (P.softcap > 0.0f) {
+            score = P.softcap * tanh(score / P.softcap);
+        }
+
+        float m_new = max(m_i, score);
+        float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        float beta = exp(score - m_new);
+        l_i = fma(l_i, alpha, beta);
+        m_i = m_new;
+
+        for (uint j = 0; j < n_iters; ++j) {
+            uint d = tid + j * 32;
+            if (d < P.head_dim) acc[j] = fma(acc[j], alpha, beta * v_ptr[d]);
+        }
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    device float* o_ptr = OUT + (ulong)head * (ulong)P.head_dim;
+    for (uint j = 0; j < n_iters; ++j) {
+        uint d = tid + j * 32;
+        if (d < P.head_dim) o_ptr[d] = acc[j] * inv_l;
+    }
+}
+
+kernel void cipanion_metal_flash_attn_f16(
+    device const float* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device const half* V [[buffer(2)]],
+    device float* OUT [[buffer(3)]],
+    constant FlashAttnParams& P [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (head >= P.n_heads || P.head_dim > 256) return;
+    threadgroup float smem[32];
+    uint kv_h = (head * P.n_kv_heads) / P.n_heads;
+    uint kv_stride = P.n_kv_heads * P.head_dim;
+    device const float* q_ptr = Q + (ulong)head * (ulong)P.head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    uint n_iters = (P.head_dim + 31) >> 5;
+    for (uint j = 0; j < n_iters; ++j) {
+        uint d = tid + j * 32;
+        q_reg[j] = (d < P.head_dim) ? q_ptr[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (uint t = P.start_t; t < P.attend_len; ++t) {
+        ulong kv_off = (ulong)t * (ulong)kv_stride + (ulong)kv_h * (ulong)P.head_dim;
+        device const half* k_ptr = K + kv_off;
+        device const half* v_ptr = V + kv_off;
+
+        float partial = 0.0f;
+        for (uint j = 0; j < n_iters; ++j) {
+            uint d = tid + j * 32;
+            if (d < P.head_dim) partial = fma(q_reg[j], float(k_ptr[d]), partial);
+        }
+        float score = reduce_tg32(smem, tid, partial) * P.scale;
+        if (P.softcap > 0.0f) {
+            score = P.softcap * tanh(score / P.softcap);
+        }
+
+        float m_new = max(m_i, score);
+        float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+        float beta = exp(score - m_new);
+        l_i = fma(l_i, alpha, beta);
+        m_i = m_new;
+
+        for (uint j = 0; j < n_iters; ++j) {
+            uint d = tid + j * 32;
+            if (d < P.head_dim) acc[j] = fma(acc[j], alpha, beta * float(v_ptr[d]));
+        }
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    device float* o_ptr = OUT + (ulong)head * (ulong)P.head_dim;
+    for (uint j = 0; j < n_iters; ++j) {
+        uint d = tid + j * 32;
+        if (d < P.head_dim) o_ptr[d] = acc[j] * inv_l;
+    }
+}
 "#;
 
 /// Discovered Apple Metal GPU metadata.
@@ -330,6 +464,8 @@ pub struct MetalAccelerator {
     pso_q5_k: *mut std::ffi::c_void,
     pso_q6_k: *mut std::ffi::c_void,
     pso_iq4_nl: *mut std::ffi::c_void,
+    pso_flash_attn_f32: *mut std::ffi::c_void,
+    pso_flash_attn_f16: *mut std::ffi::c_void,
     /// Content-addressed persistent `MTLBuffer` weight cache: `(byte_len, fingerprint_128) -> id<MTLBuffer>`.
     weight_cache: std::sync::Mutex<std::collections::HashMap<(usize, u128), *mut std::ffi::c_void>>,
 }
@@ -554,6 +690,8 @@ impl MetalAccelerator {
                 pso_q5_k: make_pso(b"cipanion_metal_matvec_q5_k\0")?,
                 pso_q6_k: make_pso(b"cipanion_metal_matvec_q6_k\0")?,
                 pso_iq4_nl: make_pso(b"cipanion_metal_matvec_iq4_nl\0")?,
+                pso_flash_attn_f32: make_pso(b"cipanion_metal_flash_attn_f32\0")?,
+                pso_flash_attn_f16: make_pso(b"cipanion_metal_flash_attn_f16\0")?,
                 weight_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
         }
@@ -758,6 +896,213 @@ impl MetalAccelerator {
             }
         }
     }
+
+    /// Executes GQA Online-Softmax FlashAttention directly on Apple Metal (`F32` or `F16` KV cache).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention(
+        &self,
+        is_f16: bool,
+        q: &[f32],
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_t: usize,
+        attend_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if head_dim == 0 || head_dim > 256 || n_heads == 0 || n_kv_heads == 0 {
+            return Err(ComputeError::InvalidConfig(
+                "MetalAccelerator::flash_attention invalid geometry",
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                is_f16,
+                q,
+                k_bytes,
+                v_bytes,
+                start_t,
+                attend_len,
+                scale,
+                logit_softcap,
+                out,
+            );
+            Err(ComputeError::InvalidConfig(
+                "Metal backend is only available on macOS",
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            if q.len() != n_heads * head_dim || out.len() != n_heads * head_dim {
+                return Err(ComputeError::DimensionMismatch {
+                    context: "MetalAccelerator::flash_attention",
+                    expected: n_heads * head_dim,
+                    actual: out.len(),
+                });
+            }
+            let pso = if is_f16 {
+                self.pso_flash_attn_f16
+            } else {
+                self.pso_flash_attn_f32
+            };
+            #[repr(C)]
+            struct MtlSize {
+                width: usize,
+                height: usize,
+                depth: usize,
+            }
+            #[repr(C)]
+            struct MetalFlashParams {
+                n_heads: u32,
+                n_kv_heads: u32,
+                head_dim: u32,
+                start_t: u32,
+                attend_len: u32,
+                scale: f32,
+                softcap: f32,
+            }
+            unsafe {
+                const RTLD_NOW: i32 = 2;
+                unsafe extern "C" {
+                    fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+                    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+                }
+                let objc = dlopen(b"/usr/lib/libobjc.A.dylib\0".as_ptr(), RTLD_NOW);
+                let sel_register: unsafe extern "C" fn(*const u8) -> *mut c_void =
+                    std::mem::transmute(dlsym(objc, b"sel_registerName\0".as_ptr()));
+                let msg = dlsym(objc, b"objc_msgSend\0".as_ptr());
+
+                let send0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(msg);
+                let send0_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(msg);
+                let new_buf_bytes: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(msg);
+                let new_buf_len: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(msg);
+                let set_pso: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(msg);
+                let set_buf: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                    usize,
+                ) = std::mem::transmute(msg);
+                let set_bytes: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) = std::mem::transmute(msg);
+                let dispatch_tg: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    MtlSize,
+                    MtlSize,
+                ) = std::mem::transmute(msg);
+
+                let sel_new_bytes = sel_register(b"newBufferWithBytes:length:options:\0".as_ptr());
+                let sel_rel = sel_register(b"release\0".as_ptr());
+                let bq = new_buf_bytes(
+                    self.device,
+                    sel_new_bytes,
+                    q.as_ptr() as *const c_void,
+                    std::mem::size_of_val(q).max(16),
+                    0,
+                );
+                let bk = new_buf_bytes(
+                    self.device,
+                    sel_new_bytes,
+                    k_bytes.as_ptr() as *const c_void,
+                    k_bytes.len().max(16),
+                    0,
+                );
+                let bv = new_buf_bytes(
+                    self.device,
+                    sel_new_bytes,
+                    v_bytes.as_ptr() as *const c_void,
+                    v_bytes.len().max(16),
+                    0,
+                );
+                let bo = new_buf_len(
+                    self.device,
+                    sel_register(b"newBufferWithLength:options:\0".as_ptr()),
+                    std::mem::size_of_val(out).max(16),
+                    0,
+                );
+
+                let cmd = send0(self.queue, sel_register(b"commandBuffer\0".as_ptr()));
+                let enc = send0(cmd, sel_register(b"computeCommandEncoder\0".as_ptr()));
+                set_pso(enc, sel_register(b"setComputePipelineState:\0".as_ptr()), pso);
+                let sel_set_buf = sel_register(b"setBuffer:offset:atIndex:\0".as_ptr());
+                set_buf(enc, sel_set_buf, bq, 0, 0);
+                set_buf(enc, sel_set_buf, bk, 0, 1);
+                set_buf(enc, sel_set_buf, bv, 0, 2);
+                set_buf(enc, sel_set_buf, bo, 0, 3);
+                let params = MetalFlashParams {
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    start_t: start_t as u32,
+                    attend_len: attend_len as u32,
+                    scale,
+                    softcap: logit_softcap.unwrap_or(0.0),
+                };
+                set_bytes(
+                    enc,
+                    sel_register(b"setBytes:length:atIndex:\0".as_ptr()),
+                    (&params as *const MetalFlashParams) as *const c_void,
+                    std::mem::size_of::<MetalFlashParams>(),
+                    4,
+                );
+                dispatch_tg(
+                    enc,
+                    sel_register(b"dispatchThreadgroups:threadsPerThreadgroup:\0".as_ptr()),
+                    MtlSize {
+                        width: n_heads,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MtlSize {
+                        width: 32,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                send0_void(enc, sel_register(b"endEncoding\0".as_ptr()));
+                send0_void(cmd, sel_register(b"commit\0".as_ptr()));
+                send0_void(cmd, sel_register(b"waitUntilCompleted\0".as_ptr()));
+
+                let out_ptr = send0(bo, sel_register(b"contents\0".as_ptr())) as *const f32;
+                if !out_ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(out_ptr, out.as_mut_ptr(), out.len());
+                }
+                for b in [bq, bk, bv, bo] {
+                    if !b.is_null() {
+                        send0_void(b, sel_rel);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -775,6 +1120,8 @@ mod tests {
             "cipanion_metal_matvec_q5_k",
             "cipanion_metal_matvec_q6_k",
             "cipanion_metal_matvec_iq4_nl",
+            "cipanion_metal_flash_attn_f32",
+            "cipanion_metal_flash_attn_f16",
             "threadgroup_barrier",
         ] {
             assert!(

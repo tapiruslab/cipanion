@@ -887,13 +887,20 @@ body.is-desktop .main{height:100%;min-height:0}
           <button class="btn btn-primary" id="btnLoadPath" data-i18n="loadBtn">Load Model</button>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-          <span style="font-size:11.5px;color:var(--text-muted);font-weight:600">Speculative Draft (3x–5x 70B Speedup):</span>
+          <span style="font-size:11.5px;color:var(--text-muted);font-weight:600">Speculative Draft (3x–5x Speedup):</span>
           <select id="selDraftPath" style="flex:1;min-width:180px;padding:6px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
-            <option value="">Off (Standard Autoregressive)</option>
+            <option value="">Auto (Zero-RAM N-Gram Lookup)</option>
           </select>
-          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)">
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)" title="Initial adaptive draft length K (1–16)">
             <span>K:</span>
             <input type="number" id="inDraftK" min="1" max="16" value="5" style="width:48px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-muted)" title="Zero-RAM N-gram / prompt-lookup speculative decoding with adaptive K (lossless acceleration for RAG &amp; code)">
+            <input type="checkbox" id="chkNgramSpec" checked> N-Gram Spec
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)" title="StreamingLLM Attention Sink tokens preserved during in-place KV-cache context shifting (0 disables)">
+            <span>KV Sinks:</span>
+            <input type="number" id="inKvSinks" min="0" max="64" value="4" style="width:48px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
           </label>
           <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-muted)" title="Keep previously loaded models resident in MultiModelPool (e.g. LLM + Embedding)">
             <input type="checkbox" id="chkKeepExisting"> Keep Co-Resident
@@ -1522,7 +1529,9 @@ body.is-desktop .main{height:100%;min-height:0}
       $("statVision").textContent = visionReady ? (d.model.vision_projector || "SigLIP Ready") : "Text-only";
       $("statSpec").textContent = (loaded && d.model?.speculative_active)
         ? `${d.model.draft_model || "Draft"} (K=${d.model.draft_tokens || 5})`
-        : "Off";
+        : (loaded && d.model?.ngram_speculative)
+          ? `N-Gram Auto (0 MB • K=${d.model.draft_tokens || 5})`
+          : "Off";
       const faCalls = d.telemetry?.flash_attn_calls || 0;
       const shardNote = (loaded && (d.model?.shards || 1) > 1) ? ` • ${d.model.shards} shards` : "";
       $("statFlashAttn").textContent = `Online-Softmax (${faCalls})${shardNote}`;
@@ -1540,14 +1549,20 @@ body.is-desktop .main{height:100%;min-height:0}
         `<span><i style="background:var(--text)"></i>RAM: ${rL}</span>` +
         `<span><i style="background:var(--amber)"></i>NVMe: ${nL}</span>`;
 
+      const sinksN = d.model?.kv_shift_sinks || 0;
       const kvStr = `${d.model?.cached_tokens || 0} / ${d.model?.max_seq_len || 0}`;
-      $("statKv").textContent = kvStr;
+      $("statKv").textContent = sinksN > 0 ? `${kvStr} • Sinks:${sinksN}` : kvStr;
       $("kvMini").textContent = "KV: " + kvStr;
       $("statKvMem").textContent = fmtBytes(d.model?.kv_cache_bytes || 0);
       $("statNvme").textContent = fmtBytes(d.telemetry?.nvme_bytes_read || 0);
 
       $("simdBadge").textContent = d.hardware?.simd_isa || "CPU";
-      $("statCpu").textContent = `${d.hardware?.num_threads || 0} / ${d.hardware?.cpu_cores || 0} threads`;
+      const decT = d.hardware?.decode_threads || d.hardware?.num_threads || 0;
+      const preT = d.hardware?.num_threads || 0;
+      const physC = d.hardware?.physical_cpu_cores || d.hardware?.cpu_cores || 0;
+      $("statCpu").textContent = (decT && decT !== preT)
+        ? `Prefill ${preT} • Decode ${decT} (${physC} phys)`
+        : `${preT} / ${d.hardware?.cpu_cores || 0} threads (${physC} phys)`;
       $("statRam").textContent = `${fmtBytes(d.hardware?.ram_available_bytes)} free / ${fmtBytes(d.hardware?.ram_total_bytes)}`;
 
       const cuda = d.hardware?.cuda;
@@ -1658,7 +1673,7 @@ body.is-desktop .main{height:100%;min-height:0}
     const selDraft = $("selDraftPath");
     if (selDraft) {
       const prevVal = selDraft.value;
-      selDraft.innerHTML = `<option value="">Off (Standard Autoregressive)</option>` +
+      selDraft.innerHTML = `<option value="">Auto (Zero-RAM N-Gram Lookup)</option>` +
         (hubData.local_models || []).map(m =>
           `<option value="${esc(m.path)}">${esc(m.name)} (${fmtBytes(m.size_bytes)})</option>`
         ).join("");
@@ -1778,10 +1793,18 @@ body.is-desktop .main{height:100%;min-height:0}
     try {
       const draftPath = $("selDraftPath")?.value?.trim() || "";
       const draftK = Math.max(1, Math.min(16, Number($("inDraftK")?.value || 5)));
-      const payload = { path, profile: state.profile, keep_existing: !!$("chkKeepExisting")?.checked };
+      const ngramSpec = $("chkNgramSpec") ? !!$("chkNgramSpec").checked : true;
+      const kvSinks = Math.max(0, Math.min(256, Number($("inKvSinks")?.value ?? 4)));
+      const payload = {
+        path,
+        profile: state.profile,
+        keep_existing: !!$("chkKeepExisting")?.checked,
+        draft_tokens: draftK,
+        ngram_speculative: ngramSpec,
+        kv_shift_sinks: kvSinks
+      };
       if (draftPath && draftPath !== path) {
         payload.draft_path = draftPath;
-        payload.draft_tokens = draftK;
       }
       const res = await fetch("/api/models/load", {
         method: "POST",

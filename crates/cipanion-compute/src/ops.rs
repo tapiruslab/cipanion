@@ -519,6 +519,100 @@ pub fn apply_rope_yarn_inplace(
     Ok(())
 }
 
+/// Applies an exact signed relative RoPE delta rotation (`pos_new - pos_old = delta_pos`)
+/// in-place to already-rotated cached Key vectors (for StreamingLLM / KV-cache context shifting).
+///
+/// Because RoPE is an orthogonal 2D rotation group (`R(p_old + delta) = R(delta) * R(p_old)`),
+/// shifting cached Keys down by `discard` positions requires only rotating by `delta_pos = -discard`
+/// with unit magnitude (`mscale = 1.0`, since YaRN magnitude scaling was already applied once).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_rope_delta_inplace(
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    delta_pos: i32,
+    freq_base: f32,
+    scaling: RopeScalingCfg,
+    style: RopeStyle,
+) -> Result<()> {
+    if delta_pos == 0 {
+        return Ok(());
+    }
+    let expected = n_heads.saturating_mul(head_dim);
+    if vec.len() != expected {
+        return Err(ComputeError::DimensionMismatch {
+            context: "apply_rope_delta_inplace",
+            expected,
+            actual: vec.len(),
+        });
+    }
+    let active_dim = rope_dim.clamp(2, head_dim);
+    if head_dim == 0 || head_dim % 2 != 0 || active_dim % 2 != 0 {
+        return Err(ComputeError::InvalidConfig(
+            "RoPE head_dim and rope_dim must be positive even integers",
+        ));
+    }
+
+    let half = active_dim / 2;
+    let scale = if scaling.freq_scale.is_finite() && scaling.freq_scale > 0.0 {
+        scaling.freq_scale
+    } else {
+        1.0
+    };
+    let delta_f = delta_pos as f32;
+    let inv_dim = -2.0 / active_dim as f32;
+    let ln_base = freq_base.ln();
+
+    let use_yarn = scaling.is_yarn && (scale - 1.0).abs() > 1e-6;
+    let (corr_low, corr_high, ext_factor) = if use_yarn {
+        let orig_ctx = scaling.orig_ctx_len.max(1);
+        let low = rope_yarn_corr_dim(active_dim, orig_ctx, scaling.beta_fast, freq_base)
+            .floor()
+            .clamp(0.0, (active_dim - 1) as f32);
+        let high = rope_yarn_corr_dim(active_dim, orig_ctx, scaling.beta_slow, freq_base)
+            .ceil()
+            .clamp(0.0, (active_dim - 1) as f32);
+        (low, high, scaling.ext_factor.max(0.0))
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    for h in 0..n_heads {
+        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let inv_freq = (i as f32 * inv_dim * ln_base).exp();
+            let theta_extrap = delta_f * inv_freq;
+            let theta_interp = theta_extrap / scale;
+            let theta = if use_yarn && ext_factor != 0.0 {
+                let y = ((i as f32) - corr_low) / (corr_high - corr_low).max(0.001);
+                let ramp = 1.0 - y.clamp(0.0, 1.0);
+                let ramp_mix = ramp * ext_factor;
+                theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix
+            } else {
+                theta_interp
+            };
+            let (sin_t, cos_t) = theta.sin_cos();
+            match style {
+                RopeStyle::Interleaved => {
+                    let x0 = head[2 * i];
+                    let x1 = head[2 * i + 1];
+                    head[2 * i] = x0 * cos_t - x1 * sin_t;
+                    head[2 * i + 1] = x0 * sin_t + x1 * cos_t;
+                }
+                RopeStyle::NeoX => {
+                    let x0 = head[i];
+                    let x1 = head[i + half];
+                    head[i] = x0 * cos_t - x1 * sin_t;
+                    head[i + half] = x0 * sin_t + x1 * cos_t;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// In-place elementwise vector addition: `dst[i] += src[i]`.
 pub fn add_assign(dst: &mut [f32], src: &[f32]) -> Result<()> {
     if dst.len() != src.len() {

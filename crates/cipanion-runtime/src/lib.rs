@@ -74,8 +74,8 @@ pub use server::{
     serve_on_listener_optional_with_backends, serve_on_listener_optional_with_memory,
 };
 pub use session::{
-    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, RagRewriteOutcome,
-    RuntimeConfig, RuntimeProfile, StopReason, preflight_validate_gguf,
+    CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, PerplexityReport,
+    RagRewriteOutcome, RuntimeConfig, RuntimeProfile, StopReason, preflight_validate_gguf,
 };
 pub use system_one::{
     BitNetLinear, GroundingEvidence, MAX_CHOICE_OPTIONS, MAX_SYSTEM_ONE_QUESTIONS,
@@ -1451,6 +1451,7 @@ mod tests {
             use_gpu: false,
             ring_slots: Some(1),
             io_workers: 1,
+            ngram_speculative: false,
             ..RuntimeConfig::default()
         };
         let mut baseline_rt = CipanionRuntime::open(&path, base_cfg.clone()).unwrap();
@@ -4268,6 +4269,168 @@ mod tests {
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn physical_decode_threads_streaming_kv_shift_and_ngram_speculative_work_end_to_end() {
+        use cipanion_compute::{ComputeConfig, ComputeEngine};
+        use cipanion_scheduler::HardwareProfile;
+
+        let path = temp_gguf_path("v031_three_upgrades");
+        write_synthetic_model(&path, false, false);
+
+        // 1. Physical-core prefill vs decode thread separation.
+        let hw = HardwareProfile::detect();
+        assert!(hw.physical_cpu_cores >= 1);
+        assert!(hw.physical_cpu_cores <= hw.cpu_cores);
+        assert_eq!(hw.recommended_prefill_threads(), hw.cpu_cores.max(1));
+        assert_eq!(
+            hw.recommended_decode_threads(),
+            hw.physical_cpu_cores.max(1).min(hw.cpu_cores.max(1))
+        );
+        let auto_engine = ComputeEngine::new(ComputeConfig {
+            num_threads: 0,
+            decode_threads: 0,
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+        assert!(auto_engine.decode_threads() >= 1);
+        assert!(auto_engine.decode_threads() <= auto_engine.num_threads());
+        let custom_engine = ComputeEngine::new(ComputeConfig {
+            num_threads: 4,
+            decode_threads: 2,
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+        assert_eq!(custom_engine.num_threads(), 4);
+        assert_eq!(custom_engine.decode_threads(), 2);
+
+        // 2. StreamingLLM KV-cache Context Shift: generate 36 tokens inside a tiny `max_seq_len = 24` window!
+        //    Without KV shift (`kv_shift_sinks = 0`), generation stops at ContextLimit (< 24 tokens).
+        //    With KV shift (`kv_shift_sinks = 4`), generation seamlessly shifts KV in-place and produces all 36 tokens!
+        let mut no_shift_cfg = RuntimeConfig {
+            context_len: Some(24),
+            kv_precision: KvCachePrecision::F16,
+            num_threads: 2,
+            decode_threads: 1,
+            use_gpu: false,
+            ngram_speculative: false,
+            kv_shift_sinks: 0,
+            ..RuntimeConfig::default()
+        };
+        let mut rt_no_shift = CipanionRuntime::open(&path, no_shift_cfg.clone()).unwrap();
+        assert_eq!(rt_no_shift.decode_threads(), 1);
+        let long_params = GenerationParams {
+            max_tokens: 36,
+            sampling: SamplingParams::greedy(),
+            stop_sequences: Vec::new(),
+            add_bos: Some(true),
+            ..GenerationParams::default()
+        };
+        let stats_capped = rt_no_shift.generate("hello", &long_params, |_| true).unwrap();
+        assert_eq!(stats_capped.stop_reason, StopReason::ContextLimit);
+        assert_eq!(stats_capped.kv_context_shifts, 0);
+        assert!(stats_capped.generated_tokens < 24);
+
+        no_shift_cfg.kv_shift_sinks = 4;
+        let mut rt_shift = CipanionRuntime::open(&path, no_shift_cfg).unwrap();
+        let stats_shifted = rt_shift.generate("hello", &long_params, |_| true).unwrap();
+        assert_eq!(stats_shifted.stop_reason, StopReason::MaxTokens);
+        assert_eq!(stats_shifted.generated_tokens, 36);
+        assert!(
+            stats_shifted.kv_context_shifts >= 2,
+            "expected >= 2 in-place StreamingLLM KV shifts for 36 tokens in 24-ctx window, got {}",
+            stats_shifted.kv_context_shifts
+        );
+
+        // 3. Zero-RAM N-Gram / Prompt-Lookup Speculative Decoding + Adaptive K:
+        //    Must be 100% bit-exact with non-speculative greedy baseline AND reduce NVMe streaming reads!
+        let base_cfg = RuntimeConfig {
+            context_len: Some(64),
+            kv_precision: KvCachePrecision::F32,
+            num_threads: 1,
+            decode_threads: 1,
+            use_gpu: false,
+            ring_slots: Some(1),
+            io_workers: 1,
+            ngram_speculative: false,
+            kv_shift_sinks: 4,
+            ..RuntimeConfig::default()
+        };
+        let mut base_rt = CipanionRuntime::open(&path, base_cfg.clone()).unwrap();
+        let spec_params = GenerationParams {
+            max_tokens: 20,
+            sampling: SamplingParams::greedy(),
+            stop_sequences: Vec::new(),
+            add_bos: Some(true),
+            ..GenerationParams::default()
+        };
+        let base_stats = base_rt
+            .generate("hello world hello world hello world", &spec_params, |_| true)
+            .unwrap();
+        assert_eq!(base_stats.speculative_rounds, 0);
+
+        let mut ngram_cfg = base_cfg;
+        ngram_cfg.ngram_speculative = true;
+        ngram_cfg.draft_tokens = 4;
+        let mut ngram_rt = CipanionRuntime::open(&path, ngram_cfg).unwrap();
+        let ngram_stats = ngram_rt
+            .generate("hello world hello world hello world", &spec_params, |_| true)
+            .unwrap();
+
+        // Bit-exact greedy parity!
+        assert_eq!(ngram_stats.text, base_stats.text);
+        assert_eq!(ngram_stats.generated_tokens, base_stats.generated_tokens);
+        assert!(
+            ngram_stats.speculative_rounds > 0,
+            "expected N-gram speculative rounds > 0 on repetitive prompt/output"
+        );
+        assert!(
+            ngram_stats.speculative_accepted > 0,
+            "expected N-gram speculative accepted tokens > 0"
+        );
+        assert!(
+            ngram_stats.nvme_bytes_read < base_stats.nvme_bytes_read,
+            "expected N-gram speculative NVMe I/O ({}) < baseline ({})",
+            ngram_stats.nvme_bytes_read,
+            base_stats.nvme_bytes_read
+        );
+
+        // 4. Stochastic temperature > 0 N-gram delta-distribution rejection sampling runs cleanly.
+        let stoch_params = GenerationParams {
+            max_tokens: 14,
+            sampling: SamplingParams {
+                temperature: 0.7,
+                top_k: 4,
+                top_p: 0.95,
+                repeat_penalty: 1.0,
+                seed: 2026,
+                ..SamplingParams::default()
+            },
+            stop_sequences: Vec::new(),
+            add_bos: Some(true),
+            ..GenerationParams::default()
+        };
+        ngram_rt.clear_kv_cache();
+        let stoch_stats = ngram_rt
+            .generate("hello world hello world hello world", &stoch_params, |_| true)
+            .unwrap();
+        assert!(stoch_stats.generated_tokens >= 1 && stoch_stats.generated_tokens <= 14);
+        assert!(matches!(
+            stoch_stats.stop_reason,
+            StopReason::MaxTokens | StopReason::EndOfSequence
+        ));
+
+        // 5. Sliding-window Perplexity evaluation (`cipanion bench-ppl` core engine).
+        let ppl_tokens = ngram_rt
+            .tokenizer()
+            .encode("hello world hello world hello world hello world", Some(true));
+        let ppl = ngram_rt.evaluate_perplexity(&ppl_tokens, 4).unwrap();
+        assert!(ppl.perplexity.is_finite() && ppl.perplexity >= 1.0);
+        assert!(ppl.mean_nll.is_finite() && ppl.mean_nll >= 0.0);
+        assert_eq!(ppl.evaluated_tokens, ppl_tokens.len() - 1);
+
+        let _ = fs::remove_file(&path);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

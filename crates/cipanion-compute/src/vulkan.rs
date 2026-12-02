@@ -18,9 +18,10 @@ use cipanion_core::GgmlType;
 use crate::error::{ComputeError, Result};
 use crate::quant::row_byte_size;
 use crate::spirv::{
-    build_spirv_matvec_f16, build_spirv_matvec_f32, build_spirv_matvec_iq4_nl,
-    build_spirv_matvec_q4_0, build_spirv_matvec_q4_k, build_spirv_matvec_q5_k,
-    build_spirv_matvec_q6_k, build_spirv_matvec_q8_0,
+    build_spirv_flash_attn_f16, build_spirv_flash_attn_f32, build_spirv_matvec_f16,
+    build_spirv_matvec_f32, build_spirv_matvec_iq4_nl, build_spirv_matvec_q4_0,
+    build_spirv_matvec_q4_k, build_spirv_matvec_q5_k, build_spirv_matvec_q6_k,
+    build_spirv_matvec_q8_0,
 };
 
 type VkResult = i32;
@@ -458,6 +459,8 @@ struct VkComputeState {
     pipe_q5_k: VkPipeline,
     pipe_q6_k: VkPipeline,
     pipe_iq4_nl: VkPipeline,
+    pipe_flash_attn_f32: VkPipeline,
+    pipe_flash_attn_f16: VkPipeline,
     mem_props: VkPhysicalDeviceMemoryProperties,
     buf_w: VkBufferAlloc,
     buf_x: VkBufferAlloc,
@@ -505,6 +508,8 @@ impl Drop for VkComputeState {
                 self.pipe_q5_k,
                 self.pipe_q6_k,
                 self.pipe_iq4_nl,
+                self.pipe_flash_attn_f32,
+                self.pipe_flash_attn_f16,
             ] {
                 if pipe != 0 {
                     (self.fns.vk_destroy_pipeline)(self.device, pipe, std::ptr::null());
@@ -1074,6 +1079,294 @@ impl VulkanAccelerator {
             Ok(())
         }
     }
+
+    /// Executes GQA Online-Softmax FlashAttention (`F32` or `F16` KV-cache) natively on the
+    /// Vulkan 1.1+ GPU using pure-Rust SPIR-V 1.0 compute shaders (`GLSL.std.450`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention(
+        &self,
+        is_f16: bool,
+        q: &[f32],
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_t: usize,
+        attend_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || (is_f16 && (head_dim & 1) != 0) {
+            return Err(ComputeError::InvalidConfig(
+                "VulkanAccelerator::flash_attention invalid geometry",
+            ));
+        }
+        if q.len() != n_heads * head_dim || out.len() != n_heads * head_dim {
+            return Err(ComputeError::DimensionMismatch {
+                context: "VulkanAccelerator::flash_attention",
+                expected: n_heads * head_dim,
+                actual: out.len(),
+            });
+        }
+        if k_bytes.len() != v_bytes.len() || k_bytes.is_empty() {
+            return Err(ComputeError::InvalidBufferSize {
+                context: "VulkanAccelerator::flash_attention K/V",
+                expected: k_bytes.len(),
+                actual: v_bytes.len(),
+            });
+        }
+        let Some(state_mtx) = &self.compute else {
+            return Err(ComputeError::InvalidConfig(
+                "Vulkan compute pipeline unavailable on this device",
+            ));
+        };
+        let mut st = state_mtx
+            .lock()
+            .map_err(|_| ComputeError::InvalidConfig("Vulkan compute mutex poisoned"))?;
+
+        let kv_total_bytes = k_bytes.len().saturating_add(v_bytes.len()).max(16);
+        let q_size = std::mem::size_of_val(q).max(16);
+        let o_size = std::mem::size_of_val(out).max(16);
+        let p_size = 32usize; // 8 * u32
+
+        unsafe {
+            let st_ref = &mut *st;
+            let fns = &st_ref.fns;
+            let device = st_ref.device;
+            let mem_props = &st_ref.mem_props;
+
+            ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_w,
+                kv_total_bytes,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            )?;
+            ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_x,
+                q_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
+            ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_y,
+                o_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
+            ensure_vk_buf(
+                fns,
+                device,
+                mem_props,
+                &mut st_ref.buf_p,
+                p_size,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            )?;
+
+            // Upload [K, V] contiguously into staging buf_w.
+            let mut kv_mapped: *mut c_void = std::ptr::null_mut();
+            if (fns.vk_map_memory)(
+                device,
+                st_ref.buf_w.mem,
+                0,
+                kv_total_bytes as u64,
+                0,
+                &mut kv_mapped,
+            ) != VK_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "vkMapMemory KV upload failed",
+                ));
+            }
+            std::ptr::copy_nonoverlapping(k_bytes.as_ptr(), kv_mapped as *mut u8, k_bytes.len());
+            std::ptr::copy_nonoverlapping(
+                v_bytes.as_ptr(),
+                (kv_mapped as *mut u8).add(k_bytes.len()),
+                v_bytes.len(),
+            );
+            (fns.vk_unmap_memory)(device, st_ref.buf_w.mem);
+
+            let q_bytes =
+                std::slice::from_raw_parts(q.as_ptr() as *const u8, std::mem::size_of_val(q));
+            upload_vk_buf(fns, device, &st_ref.buf_x, q_bytes)?;
+
+            let v_offset_units = (k_bytes.len() / 4) as u32;
+            let params: [u32; 8] = [
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+                start_t as u32,
+                attend_len as u32,
+                v_offset_units,
+                scale.to_bits(),
+                logit_softcap.unwrap_or(0.0).to_bits(),
+            ];
+            let p_bytes = std::slice::from_raw_parts(params.as_ptr() as *const u8, 32);
+            upload_vk_buf(fns, device, &st_ref.buf_p, p_bytes)?;
+
+            // Bind buf_w (KV), buf_x (Q), buf_y (OUT), buf_p (Params) to descriptor set 0.
+            let infos = [
+                VkDescriptorBufferInfo {
+                    buffer: st.buf_w.buf,
+                    offset: 0,
+                    range: st.buf_w.cap as u64,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: st.buf_x.buf,
+                    offset: 0,
+                    range: st.buf_x.cap as u64,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: st.buf_y.buf,
+                    offset: 0,
+                    range: st.buf_y.cap as u64,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: st.buf_p.buf,
+                    offset: 0,
+                    range: st.buf_p.cap as u64,
+                },
+            ];
+            let writes = [
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: std::ptr::null(),
+                    dst_set: st.desc_set,
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: std::ptr::null(),
+                    p_buffer_info: &infos[0],
+                    p_texel_buffer_view: std::ptr::null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: std::ptr::null(),
+                    dst_set: st.desc_set,
+                    dst_binding: 1,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: std::ptr::null(),
+                    p_buffer_info: &infos[1],
+                    p_texel_buffer_view: std::ptr::null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: std::ptr::null(),
+                    dst_set: st.desc_set,
+                    dst_binding: 2,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: std::ptr::null(),
+                    p_buffer_info: &infos[2],
+                    p_texel_buffer_view: std::ptr::null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: std::ptr::null(),
+                    dst_set: st.desc_set,
+                    dst_binding: 3,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: std::ptr::null(),
+                    p_buffer_info: &infos[3],
+                    p_texel_buffer_view: std::ptr::null(),
+                },
+            ];
+            (st.fns.vk_update_descriptor_sets)(
+                st.device,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+            // Force next matvec to re-bind its weight cache buffer cleanly.
+            st.bound_w_buf = 0;
+
+            let pipe = if is_f16 {
+                st.pipe_flash_attn_f16
+            } else {
+                st.pipe_flash_attn_f32
+            };
+            let begin_info = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: std::ptr::null(),
+            };
+            if (st.fns.vk_begin_command_buffer)(st.cmd_buf, &begin_info) != VK_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "vkBeginCommandBuffer flash_attn failed",
+                ));
+            }
+            (st.fns.vk_cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            (st.fns.vk_cmd_bind_descriptor_sets)(
+                st.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                st.pipe_layout,
+                0,
+                1,
+                &st.desc_set,
+                0,
+                std::ptr::null(),
+            );
+            (st.fns.vk_cmd_dispatch)(st.cmd_buf, n_heads as u32, 1, 1);
+            if (st.fns.vk_end_command_buffer)(st.cmd_buf) != VK_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "vkEndCommandBuffer flash_attn failed",
+                ));
+            }
+
+            let submit_info = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: std::ptr::null(),
+                p_wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &st.cmd_buf,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: std::ptr::null(),
+            };
+            if (st.fns.vk_queue_submit)(st.queue, 1, &submit_info, 0) != VK_SUCCESS
+                || (st.fns.vk_queue_wait_idle)(st.queue) != VK_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "Vulkan flash_attn queue submit failed",
+                ));
+            }
+
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            let o_bytes_len = std::mem::size_of_val(out);
+            if (st.fns.vk_map_memory)(
+                st.device,
+                st.buf_y.mem,
+                0,
+                o_bytes_len as u64,
+                0,
+                &mut mapped,
+            ) != VK_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "vkMapMemory flash_attn readback failed",
+                ));
+            }
+            std::ptr::copy_nonoverlapping(mapped as *const f32, out.as_mut_ptr(), out.len());
+            (st.fns.vk_unmap_memory)(st.device, st.buf_y.mem);
+            Ok(())
+        }
+    }
 }
 
 fn vk_weight_fingerprint(bytes: &[u8]) -> u128 {
@@ -1582,8 +1875,10 @@ unsafe fn init_vulkan_compute(
             build_spirv_matvec_q5_k(),
             build_spirv_matvec_q6_k(),
             build_spirv_matvec_iq4_nl(),
+            build_spirv_flash_attn_f32(),
+            build_spirv_flash_attn_f16(),
         ];
-        let mut pipes = [0u64; 8];
+        let mut pipes = [0u64; 10];
         let destroy_pipes = |created: &[VkPipeline]| {
             for &p in created {
                 if p != 0 {
@@ -1612,6 +1907,8 @@ unsafe fn init_vulkan_compute(
             pipe_q5_k,
             pipe_q6_k,
             pipe_iq4_nl,
+            pipe_flash_attn_f32,
+            pipe_flash_attn_f16,
         ] = pipes;
 
         let pool_size = VkDescriptorPoolSize {
@@ -1705,6 +2002,8 @@ unsafe fn init_vulkan_compute(
             pipe_q5_k,
             pipe_q6_k,
             pipe_iq4_nl,
+            pipe_flash_attn_f32,
+            pipe_flash_attn_f16,
             mem_props,
             buf_w: VkBufferAlloc::default(),
             buf_x: VkBufferAlloc::default(),

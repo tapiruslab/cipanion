@@ -196,17 +196,187 @@ pub fn build_layer_read_plan(
     })
 }
 
+/// Read-only OS virtual memory mapping (`CreateFileMappingW`/`MapViewOfFile` on Windows,
+/// `mmap` on Unix) with zero external dependencies for instant cold-start on resident models.
+struct MappedFile {
+    ptr: *const u8,
+    len: usize,
+    #[cfg(target_os = "windows")]
+    mapping_handle: *mut std::ffi::c_void,
+}
+
+// SAFETY: A read-only OS memory mapping points to immutable file pages safe to read concurrently.
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.ptr` is a valid read-only OS mapping of `self.len` bytes until `Drop`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    fn try_map(file: &File, file_size: u64) -> Option<Self> {
+        let len = usize::try_from(file_size).ok()?;
+        if len == 0 {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::io::AsRawHandle;
+
+            const PAGE_READONLY: u32 = 0x02;
+            const FILE_MAP_READ: u32 = 0x04;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateFileMappingW(
+                    h_file: *mut c_void,
+                    lp_attrs: *const c_void,
+                    fl_protect: u32,
+                    dw_max_size_high: u32,
+                    dw_max_size_low: u32,
+                    lp_name: *const u16,
+                ) -> *mut c_void;
+                fn MapViewOfFile(
+                    h_file_mapping_object: *mut c_void,
+                    dw_desired_access: u32,
+                    dw_file_offset_high: u32,
+                    dw_file_offset_low: u32,
+                    dw_number_of_bytes_to_map: usize,
+                ) -> *mut c_void;
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+
+            let h_file = file.as_raw_handle();
+            // SAFETY: Valid open read-only file handle; mapping entire file read-only.
+            let h_map = unsafe {
+                CreateFileMappingW(
+                    h_file,
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if h_map.is_null() {
+                return None;
+            }
+            // SAFETY: `h_map` is a valid file mapping object; mapping `len` bytes read-only.
+            let view = unsafe { MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, len) };
+            if view.is_null() {
+                unsafe {
+                    CloseHandle(h_map);
+                }
+                return None;
+            }
+            Some(Self {
+                ptr: view as *const u8,
+                len,
+                mapping_handle: h_map,
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::c_void;
+            use std::os::unix::io::AsRawFd;
+
+            const PROT_READ: i32 = 0x01;
+            const MAP_PRIVATE: i32 = 0x02;
+
+            unsafe extern "C" {
+                fn mmap(
+                    addr: *mut c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut c_void;
+            }
+
+            // SAFETY: Valid open file descriptor; read-only private mapping of `len` bytes from offset 0.
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr.is_null() || ptr == (usize::MAX as *mut c_void) {
+                return None;
+            }
+            Some(Self {
+                ptr: ptr as *const u8,
+                len,
+            })
+        }
+
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            let _ = (file, len);
+            None
+        }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+                fn CloseHandle(h_object: *mut c_void) -> i32;
+            }
+            unsafe {
+                if !self.ptr.is_null() {
+                    UnmapViewOfFile(self.ptr as *const c_void);
+                }
+                if !self.mapping_handle.is_null() {
+                    CloseHandle(self.mapping_handle);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::c_void;
+            unsafe extern "C" {
+                fn munmap(addr: *mut c_void, length: usize) -> i32;
+            }
+            if !self.ptr.is_null() && self.len > 0 {
+                unsafe {
+                    munmap(self.ptr as *mut c_void, self.len);
+                }
+            }
+        }
+    }
+}
+
 struct ShardHandle {
     path: PathBuf,
     file: File,
     file_size: u64,
+    mmap: Option<MappedFile>,
 }
 
-/// Platform-native positioned GGUF file reader with OS page-cache hinting and multi-shard support.
+/// Platform-native positioned GGUF file reader with hybrid zero-copy `mmap`, OS page-cache hinting,
+/// and multi-shard support.
 ///
 /// Uses lock-free positioned reads (`FileExt::seek_read` on Windows, `FileExt::read_at` on Unix)
-/// so streaming never mutates a shared seek cursor. Automatically opens all sibling shards for
-/// split GGUF models (`*-00001-of-0000N.gguf`).
+/// for NVMe streaming (`ThreeTierStreaming`), and optional zero-copy read-only OS `mmap` for
+/// instant cold-start when models fit in RAM/VRAM (`FullRam`/`HybridVramRam`).
 pub struct GgufFileReader {
     shards: Vec<ShardHandle>,
     total_size: u64,
@@ -216,12 +386,30 @@ pub struct GgufFileReader {
 impl GgufFileReader {
     /// Opens a GGUF file (and any sibling split shards) with OS hints tuned for `pattern`.
     pub fn open<P: AsRef<Path>>(path: P, pattern: AccessPattern) -> Result<Self> {
+        Self::open_with_mmap(path, pattern, false)
+    }
+
+    /// Opens a GGUF file (and sibling split shards) with optional read-only OS memory mapping.
+    pub fn open_with_mmap<P: AsRef<Path>>(
+        path: P,
+        pattern: AccessPattern,
+        enable_mmap: bool,
+    ) -> Result<Self> {
         let shard_paths = discover_gguf_shards(path.as_ref());
-        Self::open_shards(&shard_paths, pattern)
+        Self::open_shards_with_mmap(&shard_paths, pattern, enable_mmap)
     }
 
     /// Opens an explicit ordered list of GGUF shard paths with OS hints tuned for `pattern`.
     pub fn open_shards<P: AsRef<Path>>(paths: &[P], pattern: AccessPattern) -> Result<Self> {
+        Self::open_shards_with_mmap(paths, pattern, false)
+    }
+
+    /// Opens an explicit ordered list of GGUF shard paths with optional read-only OS memory mapping.
+    pub fn open_shards_with_mmap<P: AsRef<Path>>(
+        paths: &[P],
+        pattern: AccessPattern,
+        enable_mmap: bool,
+    ) -> Result<Self> {
         if paths.is_empty() {
             return Err(StreamError::InvalidConfig(
                 "GgufFileReader::open_shards requires at least one shard path",
@@ -240,11 +428,17 @@ impl GgufFileReader {
             let file = open_with_pattern(&path_buf, pattern)?;
             let file_size = file.metadata()?.len();
             advise_platform(&file, 0, file_size, hint);
+            let mmap = if enable_mmap {
+                MappedFile::try_map(&file, file_size)
+            } else {
+                None
+            };
             total_size = total_size.saturating_add(file_size);
             shards.push(ShardHandle {
                 path: path_buf,
                 file,
                 file_size,
+                mmap,
             });
         }
 
@@ -253,6 +447,23 @@ impl GgufFileReader {
             total_size,
             max_chunk_bytes: DEFAULT_MAX_READ_CHUNK_BYTES,
         })
+    }
+
+    /// Returns `true` if every shard is backed by a live read-only OS `mmap` view.
+    #[inline]
+    pub fn is_mmap_active(&self) -> bool {
+        !self.shards.is_empty() && self.shards.iter().all(|s| s.mmap.is_some())
+    }
+
+    /// Returns a zero-copy byte slice for `tensor` directly from the OS page mapping when `mmap` is active.
+    #[inline]
+    pub fn mapped_tensor_slice(&self, tensor: &TensorInfo) -> Option<&[u8]> {
+        let shard = self.shards.get(tensor.shard_index as usize)?;
+        let map = shard.mmap.as_ref()?;
+        let start = usize::try_from(tensor.abs_offset).ok()?;
+        let len = usize::try_from(tensor.byte_size).ok()?;
+        let end = start.checked_add(len)?;
+        map.as_slice().get(start..end)
     }
 
     /// Sets the maximum byte length per individual OS read syscall (default: 4 MiB).
@@ -312,6 +523,15 @@ impl GgufFileReader {
                 len: total as u64,
                 file_size: shard.file_size,
             });
+        }
+
+        // Fast path: zero-syscall read directly from OS read-only virtual page mapping (`mmap`).
+        if let Some(ref map) = shard.mmap
+            && let (Ok(s), Ok(e)) = (usize::try_from(offset), usize::try_from(end))
+            && let Some(src) = map.as_slice().get(s..e)
+        {
+            dst.copy_from_slice(src);
+            return Ok(0);
         }
 
         let mut done = 0usize;

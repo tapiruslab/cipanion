@@ -74,6 +74,17 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("bench-ppl") => {
+            let Some(path) = args.next() else {
+                eprintln!("Usage: cipanion bench-ppl <model.gguf> [--text \"...\" | --file <path>] [--ctx N] [--stride N] [--kv-prec f16|q8|q4|f32] [--profile eco|balanced|hpc]");
+                process::exit(2);
+            };
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_bench_ppl(&path, &rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("pull") => {
             let Some(target) = args.next() else {
                 eprintln!("Usage: cipanion pull <catalog-id | hf://owner/repo/file.gguf>");
@@ -199,6 +210,7 @@ fn main() {
             println!("  cipanion bench-compute [--rows N] [--cols N] [--iters N] [--threads N]");
             println!("                                                    Benchmark quantized CPU SIMD matvec & matmul kernels");
             println!("  cipanion bench-model [<model.gguf> | --synthetic dense|moe] [--prompt-tokens N] [--gen-tokens N]");
+            println!("  cipanion bench-ppl <model.gguf> [--text \"...\" | --file <path>] [--ctx N] [--stride N] [--kv-prec f16|q8|q4|f32]");
             println!("                                                    Benchmark end-to-end batched prefill, decode & KV reuse");
             println!("  cipanion pull <id | hf://org/repo/file.gguf>      Pull a GGUF model into local Model Hub");
             println!("  cipanion list (ls)                                List local GGUF models & Modelfile aliases");
@@ -225,7 +237,13 @@ fn main() {
 fn cmd_hw() {
     let hw = HardwareProfile::detect();
     println!("Cipanion Hardware Profile ({})", hw.detected_via);
-    println!("  CPU logical cores : {}", hw.cpu_cores);
+    println!(
+        "  CPU cores         : {} physical / {} logical (prefill={}, decode={})",
+        hw.physical_cpu_cores,
+        hw.cpu_cores,
+        hw.recommended_prefill_threads(),
+        hw.recommended_decode_threads()
+    );
     println!(
         "  System RAM        : {:.2} GiB total | {:.2} GiB available",
         hw.ram_total_bytes as f64 / GIB,
@@ -836,6 +854,121 @@ fn cmd_bench_compute(flags: &[String]) -> cipanion_compute::Result<()> {
     Ok(())
 }
 
+fn cmd_bench_ppl(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut rt_cfg = runtime_config_from_profile_flag(flags);
+    let mut text: Option<String> = None;
+    let mut stride: Option<usize> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--text" => {
+                if let Some(val) = flags.get(i + 1) {
+                    text = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--file" => {
+                if let Some(val) = flags.get(i + 1) {
+                    let content = std::fs::read_to_string(val).map_err(|e| {
+                        cipanion_runtime::RuntimeError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("failed to read --file {val}: {e}"),
+                        ))
+                    })?;
+                    text = Some(content);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.context_len = Some(val.max(16));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--stride" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    stride = Some(val.max(1));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-prec" => {
+                if let Some(p) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
+                    rt_cfg.kv_precision = p;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    rt_cfg.num_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--no-gpu" => {
+                rt_cfg.use_gpu = false;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let resolved = resolve_local_model_spec(path)
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    let open_start = Instant::now();
+    let mut runtime = CipanionRuntime::open(&resolved, rt_cfg)?;
+    let load_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+
+    let sample = text.unwrap_or_else(|| {
+        "Local inference engines optimize memory bandwidth, KV-cache quantization, prefix reuse, and speculative decoding so large language models run efficiently on ordinary personal computers without cloud latency."
+            .to_owned()
+    });
+    let tokens = runtime.tokenizer().encode(&sample, Some(true));
+    let eff_stride = stride.unwrap_or_else(|| (runtime.max_seq_len() / 2).max(1));
+    let report = runtime.evaluate_perplexity(&tokens, eff_stride)?;
+
+    println!("Cipanion Perplexity & Quality Benchmark");
+    println!(
+        "  Model             : {} ({}, {} layers)",
+        runtime.model_id(),
+        runtime.arch().architecture,
+        runtime.execution_plan().layers.len()
+    );
+    println!(
+        "  Hardware          : {} | prefill={} decode={} threads | load={:.1} ms",
+        runtime.compute_engine().simd_isa(),
+        runtime.compute_engine().num_threads(),
+        runtime.decode_threads(),
+        load_ms
+    );
+    println!(
+        "  Context / KV RAM  : ctx={} | KV cache={:.2} MiB",
+        report.context_len,
+        report.kv_cache_bytes as f64 / MIB
+    );
+    println!(
+        "  Perplexity (PPL)  : {:.4} (mean NLL = {:.4} nats over {}/{} tokens)",
+        report.perplexity,
+        report.mean_nll,
+        report.evaluated_tokens,
+        report.total_tokens
+    );
+    println!(
+        "  Throughput        : {:.2} tok/s ({:.2} s total)",
+        report.tokens_per_sec,
+        report.eval_duration.as_secs_f64()
+    );
+    Ok(())
+}
+
 fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
     let mut model_path: Option<String> = None;
     let mut synthetic_kind = "dense".to_owned();
@@ -1232,10 +1365,16 @@ fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
                     let existing_mmproj = cfg.mmproj_path.take();
                     let existing_draft = cfg.draft_model_path.take();
                     let existing_draft_tokens = cfg.draft_tokens;
+                    let existing_decode_threads = cfg.decode_threads;
+                    let existing_kv_shift_sinks = cfg.kv_shift_sinks;
+                    let existing_ngram = cfg.ngram_speculative;
                     cfg = RuntimeConfig::for_profile(profile);
                     cfg.mmproj_path = existing_mmproj;
                     cfg.draft_model_path = existing_draft;
                     cfg.draft_tokens = existing_draft_tokens;
+                    cfg.decode_threads = existing_decode_threads;
+                    cfg.kv_shift_sinks = existing_kv_shift_sinks;
+                    cfg.ngram_speculative = existing_ngram;
                     i += 2;
                     continue;
                 }
@@ -1260,6 +1399,30 @@ fn runtime_config_from_profile_flag(flags: &[String]) -> RuntimeConfig {
                     i += 2;
                     continue;
                 }
+            }
+            "--decode-threads" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    cfg.decode_threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--kv-shift-sinks" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    cfg.kv_shift_sinks = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--no-ngram-speculative" => {
+                cfg.ngram_speculative = false;
+                i += 1;
+                continue;
+            }
+            "--ngram-speculative" => {
+                cfg.ngram_speculative = true;
+                i += 1;
+                continue;
             }
             _ => {}
         }
@@ -1509,8 +1672,13 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     } else {
         String::new()
     };
+    let shift_note = if stats.kv_context_shifts > 0 {
+        format!(" | KV shifts={}", stats.kv_context_shifts)
+    } else {
+        String::new()
+    };
     eprintln!(
-        "\n[Cipanion] prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}{}",
+        "\n[Cipanion] prompt={} tok (cached={} tok | {:.1} tok/s) | gen={} tok ({:.2} tok/s) | TTFT={:.0} ms | NVMe={:.2} MiB | MoE hits={}/{}{}{}",
         stats.prompt_tokens,
         stats.prefix_cache_tokens,
         stats.prefill_tok_per_sec(),
@@ -1521,6 +1689,7 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         stats.moe_cache_hits,
         stats.moe_cache_hits + stats.moe_cache_misses,
         spec_note,
+        shift_note,
     );
 
     Ok(())

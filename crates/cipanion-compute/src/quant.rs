@@ -199,13 +199,20 @@ pub(crate) fn vec_dot_row_unchecked(row_bytes: &[u8], ty: GgmlType, x: &[f32]) -
     }
 }
 
-/// Computes the dot product of two equal-length `f32` slices, using AVX2+FMA or ARM64 NEON when available.
+/// Computes the dot product of two equal-length `f32` slices, using AVX-512F, AVX2+FMA, or ARM64 NEON when available.
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if a.len() >= 32
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Guarded by runtime CPU feature detection (`avx512f` + `fma`).
+            return unsafe { dot_f32_avx512f(a, b) };
+        }
         if a.len() >= 16
             && std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
@@ -254,6 +261,54 @@ pub(crate) fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
 use std::arch::x86 as x86_intrinsics;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64 as x86_intrinsics;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_f32_avx512f(a: &[f32], b: &[f32]) -> f32 {
+    use x86_intrinsics::*;
+
+    let n = a.len().min(b.len());
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+
+    let mut i = 0usize;
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, so both 512-bit unaligned loads are strictly in-bounds.
+        unsafe {
+            let va0 = _mm512_loadu_ps(pa.add(i));
+            let vb0 = _mm512_loadu_ps(pb.add(i));
+            acc0 = _mm512_fmadd_ps(va0, vb0, acc0);
+
+            let va1 = _mm512_loadu_ps(pa.add(i + 16));
+            let vb1 = _mm512_loadu_ps(pb.add(i + 16));
+            acc1 = _mm512_fmadd_ps(va1, vb1, acc1);
+        }
+        i += 32;
+    }
+
+    acc0 = _mm512_add_ps(acc0, acc1);
+
+    if i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let va = _mm512_loadu_ps(pa.add(i));
+            let vb = _mm512_loadu_ps(pb.add(i));
+            acc0 = _mm512_fmadd_ps(va, vb, acc0);
+        }
+        i += 16;
+    }
+
+    let mut total = _mm512_reduce_add_ps(acc0);
+    while i < n {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    total
+}
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -747,6 +802,10 @@ unsafe fn dot_bf16_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
 fn dot_q4_0(row_bytes: &[u8], x: &[f32]) -> f32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Guarded by runtime CPU feature detection (`avx512f` + `fma`).
+            return unsafe { dot_q4_0_avx512f(row_bytes, x) };
+        }
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // SAFETY: Guarded by runtime CPU feature detection (`avx2` + `fma`).
             return unsafe { dot_q4_0_avx2_fma(row_bytes, x) };
@@ -759,6 +818,37 @@ fn dot_q4_0(row_bytes: &[u8], x: &[f32]) -> f32 {
     }
     #[allow(unreachable_code)]
     dot_q4_0_scalar(row_bytes, x)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_q4_0_avx512f(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm512_setzero_ps();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let bias_8 = _mm_set1_epi8(8);
+
+    for (blk, xb) in row_bytes.chunks_exact(18).zip(x.chunks_exact(32)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let vd = _mm512_set1_ps(d);
+        unsafe {
+            let bytes = _mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i);
+            let lo_i8 = _mm_sub_epi8(_mm_and_si128(bytes, mask_low), bias_8);
+            let hi_i8 = _mm_sub_epi8(
+                _mm_and_si128(_mm_srli_epi16(bytes, 4), mask_low),
+                bias_8,
+            );
+            let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+            let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+            let x0 = _mm512_loadu_ps(xb.as_ptr());
+            let x1 = _mm512_loadu_ps(xb.as_ptr().add(16));
+            let s_blk = _mm512_fmadd_ps(q0, x0, _mm512_mul_ps(q1, x1));
+            acc = _mm512_fmadd_ps(s_blk, vd, acc);
+        }
+    }
+
+    _mm512_reduce_add_ps(acc)
 }
 
 pub(crate) fn dot_q4_0_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
@@ -1058,6 +1148,10 @@ unsafe fn dot_q5_0_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
 fn dot_q8_0(row_bytes: &[u8], x: &[f32]) -> f32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Guarded by runtime CPU feature detection (`avx512f` + `fma`).
+            return unsafe { dot_q8_0_avx512f(row_bytes, x) };
+        }
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // SAFETY: Guarded by runtime CPU feature detection (`avx2` + `fma`).
             return unsafe { dot_q8_0_avx2_fma(row_bytes, x) };
@@ -1070,6 +1164,32 @@ fn dot_q8_0(row_bytes: &[u8], x: &[f32]) -> f32 {
     }
     #[allow(unreachable_code)]
     dot_q8_0_scalar(row_bytes, x)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx512f", enable = "fma")]
+unsafe fn dot_q8_0_avx512f(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm512_setzero_ps();
+
+    for (blk, xb) in row_bytes.chunks_exact(34).zip(x.chunks_exact(32)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let vd = _mm512_set1_ps(d);
+        unsafe {
+            let p = blk.as_ptr().add(2);
+            let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p as *const __m128i)));
+            let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                p.add(16) as *const __m128i
+            )));
+            let x0 = _mm512_loadu_ps(xb.as_ptr());
+            let x1 = _mm512_loadu_ps(xb.as_ptr().add(16));
+            let s_blk = _mm512_fmadd_ps(q0, x0, _mm512_mul_ps(q1, x1));
+            acc = _mm512_fmadd_ps(s_blk, vd, acc);
+        }
+    }
+
+    _mm512_reduce_add_ps(acc)
 }
 
 pub(crate) fn dot_q8_0_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {

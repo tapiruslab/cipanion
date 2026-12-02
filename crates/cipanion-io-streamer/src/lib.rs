@@ -556,4 +556,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hybrid_mmap_reader_serves_zero_syscall_exact_slices() {
+        let (tmp, _expected) = build_synthetic_dense_gguf(2);
+        let index = GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap();
+        let layout = ModelLayout::from_gguf(&index);
+
+        let reader = GgufFileReader::open_with_mmap(&tmp.path, AccessPattern::Sequential, true)
+            .unwrap();
+        assert!(reader.is_mmap_active());
+
+        let t0 = &index.tensors[0];
+        let zero_copy = reader.mapped_tensor_slice(t0).expect("mmap slice present");
+        let mut read_buf = vec![0u8; t0.byte_size as usize];
+        let m = reader.read_tensor(t0, &mut read_buf).unwrap();
+        assert_eq!(m.read_syscalls, 0);
+        assert_eq!(zero_copy, read_buf.as_slice());
+
+        let mut prefetcher = LayerPrefetcher::open(
+            &tmp.path,
+            &index,
+            &layout,
+            PrefetchConfig {
+                ring_slots: 2,
+                io_workers: 2,
+                use_mmap: true,
+                evict_os_page_cache: false,
+                ..PrefetchConfig::default()
+            },
+        )
+        .unwrap();
+        let l0 = prefetcher.take_layer(0).unwrap();
+        assert_eq!(l0.read_syscalls, 0);
+        assert!(!l0.raw_bytes().is_empty());
+        prefetcher.release_layer(l0, true).unwrap();
+    }
 }

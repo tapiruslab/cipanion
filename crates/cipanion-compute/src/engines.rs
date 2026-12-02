@@ -52,7 +52,7 @@ pub(crate) struct LayerVector<'a> {
 }
 
 #[inline]
-pub(crate) fn rope_scaling_for_arch(arch: &ModelArchMeta) -> RopeScalingCfg {
+pub fn rope_scaling_for_arch(arch: &ModelArchMeta) -> RopeScalingCfg {
     let freq_scale = arch.rope_freq_scale.unwrap_or(1.0);
     let is_yarn = arch.has_yarn_rope();
     RopeScalingCfg {

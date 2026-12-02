@@ -25,13 +25,15 @@ pub mod spirv;
 pub mod vulkan;
 pub mod wgsl;
 
-pub use backend::{ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa};
+pub use backend::{
+    ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa, detect_physical_cpu_cores,
+};
 pub use cipanion_core::GgmlType;
 pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
     GpuMatrixRef, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
 };
-pub use engines::forward_bidirectional_layer;
+pub use engines::{forward_bidirectional_layer, rope_scaling_for_arch};
 pub use error::{ComputeError, Result};
 pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
@@ -40,8 +42,8 @@ pub use executor::{
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{
-    KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, RadixCacheStats,
-    RadixPrefixKvCache,
+    KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, KvShiftRopeParams,
+    RadixCacheStats, RadixPrefixKvCache,
 };
 pub use lora::{LoraAdapter, LoraAdapterStack, LoraLayerPair};
 pub use moe::{
@@ -49,12 +51,12 @@ pub use moe::{
     resolve_expert_ffn_weights, route_top_k, route_top_k_ex,
 };
 pub use ops::{
-    RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_inplace,
-    apply_rope_scaled_inplace, apply_rope_yarn_inplace, dequantize_embedding_row, geglu_inplace,
-    gelu_tanh, l2_norm_heads_inplace, layer_norm, relu_sqr_inplace, rms_norm,
-    rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, rms_norm_unweighted_inplace,
-    sigmoid, silu, softcap_logits_inplace, softmax_inplace, softplus, swiglu_inplace,
-    swiglu_oai_inplace,
+    RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_delta_inplace,
+    apply_rope_inplace, apply_rope_scaled_inplace, apply_rope_yarn_inplace,
+    dequantize_embedding_row, geglu_inplace, gelu_tanh, l2_norm_heads_inplace, layer_norm,
+    relu_sqr_inplace, rms_norm, rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace,
+    rms_norm_unweighted_inplace, sigmoid, silu, softcap_logits_inplace, softmax_inplace, softplus,
+    swiglu_inplace, swiglu_oai_inplace,
 };
 pub use quant::{
     KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,
@@ -2410,5 +2412,93 @@ mod tests {
             diff_q8_mm < 2e-3,
             "ComputeEngine::matmul Q8_0 mismatch vs CPU: {diff_q8_mm}"
         );
+    }
+
+    #[test]
+    fn vulkan_spirv_flash_attention_f32_and_f16_match_cpu() {
+        let Some(vk) = crate::vulkan::VulkanAccelerator::try_init() else {
+            return;
+        };
+        if !vk.has_compute_pipeline() {
+            return;
+        }
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let seq_len = 24usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+            .collect();
+
+        for (prec, is_f16, tol) in [
+            (KvCachePrecision::F32, false, 1e-4f32),
+            (KvCachePrecision::F16, true, 5e-3f32),
+        ] {
+            let mut kv = KvCache::new(KvCacheConfig {
+                n_layers: 1,
+                n_kv_heads,
+                head_dim,
+                max_seq_len: seq_len,
+                precision: prec,
+            })
+            .unwrap();
+            for t in 0..seq_len {
+                let k: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|i| (((t * 17 + i) as f32) * 0.07).cos() * 0.5)
+                    .collect();
+                let v: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|i| (((t * 11 + i) as f32) * 0.09).sin() * 0.6)
+                    .collect();
+                kv.append(0, t, &k, &v).unwrap();
+            }
+
+            let pos = seq_len - 1;
+            let mut out_cpu = vec![0.0f32; n_heads * head_dim];
+            let mut out_vk = vec![0.0f32; n_heads * head_dim];
+            let softcap = Some(30.0f32);
+            let window_size = 12usize;
+            kv.compute_flash_attention_gqa_with_scale(
+                0,
+                pos,
+                &q,
+                n_heads,
+                softcap,
+                Some(window_size),
+                Some(scale),
+                1,
+                &mut out_cpu,
+            )
+            .unwrap();
+
+            let k_bytes = kv.layer_k_bytes(0, seq_len).unwrap();
+            let v_bytes = kv.layer_v_bytes(0, seq_len).unwrap();
+            let start_t = pos.saturating_sub(window_size - 1);
+            vk.flash_attention(
+                is_f16,
+                &q,
+                k_bytes,
+                v_bytes,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                start_t,
+                seq_len,
+                scale,
+                softcap,
+                &mut out_vk,
+            )
+            .expect("Vulkan SPIR-V FlashAttention dispatch succeeds");
+
+            let max_diff = out_vk
+                .iter()
+                .zip(out_cpu.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "Vulkan SPIR-V FlashAttention ({prec:?}) mismatch vs CPU: {max_diff} >= {tol}"
+            );
+        }
     }
 }

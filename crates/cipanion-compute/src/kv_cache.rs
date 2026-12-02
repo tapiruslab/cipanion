@@ -9,7 +9,7 @@ use cipanion_core::GgmlType;
 
 use crate::error::{ComputeError, Result};
 use crate::float16::{f16_to_f32, f32_to_f16};
-use crate::ops::softcap_logits_inplace;
+use crate::ops::{RopeScalingCfg, RopeStyle, apply_rope_delta_inplace, softcap_logits_inplace};
 use crate::quant::{
     dot_f32, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size, vec_dot_row_unchecked,
 };
@@ -43,6 +43,16 @@ impl KvCachePrecision {
             Self::Q4_0 => GgmlType::Q4_0,
         }
     }
+}
+
+/// RoPE geometry parameters required to re-rotate shifted Key vectors in-place during
+/// StreamingLLM KV-cache context shifting (`R(-discard) * K(p_old) = K(p_old - discard)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvShiftRopeParams {
+    pub rope_dim: usize,
+    pub freq_base: f32,
+    pub scaling: RopeScalingCfg,
+    pub style: RopeStyle,
 }
 
 /// Configuration for constructing a [`KvCache`].
@@ -127,6 +137,105 @@ impl KvCache {
         if new_len < self.seq_len {
             self.seq_len = new_len;
         }
+    }
+
+    /// Performs in-place StreamingLLM KV-cache context shifting using uniform RoPE parameters across layers.
+    pub fn shift_context_with_sinks(
+        &mut self,
+        keep_sinks: usize,
+        discard_count: usize,
+        rope: Option<KvShiftRopeParams>,
+    ) -> Result<usize> {
+        self.shift_context_with_sinks_per_layer(keep_sinks, discard_count, |_| rope)
+    }
+
+    /// Performs in-place StreamingLLM KV-cache context shifting with per-layer RoPE configuration
+    /// (supporting dual local/global RoPE bases in Gemma 3/4 and NoPE layers in Llama 4):
+    /// - Keeps the leading `keep_sinks` positions (`0..keep_sinks`) intact (Attention Sinks + pinned system prompt).
+    /// - Evicts `discard_count` oldest non-sink positions (`keep_sinks..keep_sinks + discard_count`).
+    /// - Compacts surviving recent positions `(keep_sinks + discard_count)..self.seq_len` down to
+    ///   `keep_sinks..(self.seq_len - discard_count)` across all layers.
+    /// - When `layer_rope(layer_idx)` returns `Some`, applies an exact relative RoPE delta rotation
+    ///   (`delta_pos = -(discard_count as i32)`) to every shifted Key vector in that layer.
+    ///
+    /// Returns the new logical `seq_len`.
+    pub fn shift_context_with_sinks_per_layer<F>(
+        &mut self,
+        keep_sinks: usize,
+        discard_count: usize,
+        mut layer_rope: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(usize) -> Option<KvShiftRopeParams>,
+    {
+        if discard_count == 0 || self.seq_len <= keep_sinks {
+            return Ok(self.seq_len);
+        }
+        let max_discard = self.seq_len.saturating_sub(keep_sinks);
+        let discard = discard_count.min(max_discard);
+        if discard == 0 {
+            return Ok(self.seq_len);
+        }
+
+        let new_seq_len = self.seq_len - discard;
+        let tail_count = new_seq_len.saturating_sub(keep_sinks);
+        let pos_bytes = self.pos_stride_bytes;
+        let head_bytes = self.head_stride_bytes;
+        let hd = self.cfg.head_dim;
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let delta_pos = -(discard as i32);
+
+        let mut k_f32_buf = Vec::new();
+
+        for l in 0..self.cfg.n_layers {
+            let layer_base = l * self.layer_stride_bytes;
+            if tail_count > 0 {
+                let src_start = layer_base + (keep_sinks + discard) * pos_bytes;
+                let src_end = src_start + tail_count * pos_bytes;
+                let dst_start = layer_base + keep_sinks * pos_bytes;
+                self.k_data.copy_within(src_start..src_end, dst_start);
+                self.v_data.copy_within(src_start..src_end, dst_start);
+
+                if let Some(rp) = layer_rope(l) {
+                    if k_f32_buf.len() != n_kv_heads * hd {
+                        k_f32_buf.resize(n_kv_heads * hd, 0.0);
+                    }
+                    for pos in keep_sinks..new_seq_len {
+                        for h in 0..n_kv_heads {
+                            let off = layer_base + pos * pos_bytes + h * head_bytes;
+                            let dst_head = &mut k_f32_buf[h * hd..(h + 1) * hd];
+                            decode_head(
+                                self.cfg.precision,
+                                &self.k_data[off..off + head_bytes],
+                                dst_head,
+                            );
+                        }
+                        apply_rope_delta_inplace(
+                            &mut k_f32_buf,
+                            n_kv_heads,
+                            hd,
+                            rp.rope_dim,
+                            delta_pos,
+                            rp.freq_base,
+                            rp.scaling,
+                            rp.style,
+                        )?;
+                        for h in 0..n_kv_heads {
+                            let off = layer_base + pos * pos_bytes + h * head_bytes;
+                            let src_head = &k_f32_buf[h * hd..(h + 1) * hd];
+                            encode_head(
+                                self.cfg.precision,
+                                src_head,
+                                &mut self.k_data[off..off + head_bytes],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.seq_len = new_seq_len;
+        Ok(new_seq_len)
     }
 
     #[inline]
@@ -1085,6 +1194,43 @@ fn encode_head(precision: KvCachePrecision, src: &[f32], dst: &mut [u8]) -> Resu
     Ok(())
 }
 
+fn decode_head(precision: KvCachePrecision, src: &[u8], dst: &mut [f32]) {
+    match precision {
+        KvCachePrecision::F32 => {
+            for (chunk, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        KvCachePrecision::F16 => {
+            for (chunk, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
+                *out = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        KvCachePrecision::Q8_0 => {
+            for (blk, out_blk) in src.chunks_exact(34).zip(dst.chunks_exact_mut(32)) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..34];
+                for j in 0..32 {
+                    out_blk[j] = (qs[j] as i8) as f32 * scale;
+                }
+            }
+        }
+        KvCachePrecision::Q4_0 => {
+            for (blk, out_blk) in src.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let lo = ((b & 0x0F) as i32 - 8) as f32;
+                    let hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    out_blk[j] = lo * scale;
+                    out_blk[j + 16] = hi * scale;
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn dot_f32_le_bytes(bytes: &[u8], q: &[f32]) -> f32 {
     #[cfg(target_endian = "little")]
@@ -1555,5 +1701,119 @@ mod tests {
         assert_eq!(radix.commit_from_kv(&session_c, &kv), 1);
         assert!(radix.stats().evictions >= 1);
         assert!(radix.stats().resident_bytes <= page_bytes * 3);
+    }
+
+    #[test]
+    fn streaming_llm_kv_shift_preserves_sinks_and_exact_rope_phases() {
+        use crate::ops::apply_rope_yarn_inplace;
+
+        for (prec, tol) in [
+            (KvCachePrecision::F32, 1e-4f32),
+            (KvCachePrecision::F16, 1e-2f32),
+            (KvCachePrecision::Q8_0, 3e-2f32),
+            (KvCachePrecision::Q4_0, 0.25f32),
+        ] {
+            let cfg = KvCacheConfig {
+                n_layers: 2,
+                n_kv_heads: 2,
+                head_dim: 32,
+                max_seq_len: 16,
+                precision: prec,
+            };
+            let mut kv_shifted = KvCache::new(cfg).unwrap();
+            let mut kv_ref = KvCache::new(cfg).unwrap();
+            let rope_params = KvShiftRopeParams {
+                rope_dim: 32,
+                freq_base: 10_000.0,
+                scaling: RopeScalingCfg::linear(1.0),
+                style: RopeStyle::NeoX,
+            };
+            let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+            // Populate 16 tokens in `kv_shifted`; keep sinks = 4, discard = 6 -> new_seq_len = 10.
+            let keep_sinks = 4usize;
+            let discard = 6usize;
+            for pos in 0..16 {
+                let base_k: Vec<f32> = (0..kv_dim)
+                    .map(|i| (((pos * 13 + i * 7) % 29) as f32 - 14.0) * 0.05)
+                    .collect();
+                let v: Vec<f32> = (0..kv_dim)
+                    .map(|i| (((pos * 11 + i * 5) % 23) as f32 - 11.0) * 0.04)
+                    .collect();
+
+                let mut k_rot = base_k.clone();
+                apply_rope_yarn_inplace(
+                    &mut k_rot,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    rope_params.rope_dim,
+                    pos,
+                    rope_params.freq_base,
+                    rope_params.scaling,
+                    rope_params.style,
+                )
+                .unwrap();
+                for l in 0..cfg.n_layers {
+                    kv_shifted.append(l, pos, &k_rot, &v).unwrap();
+                }
+
+                // Reference cache receives sinks at 0..4 and tail tokens freshly rotated at 4..10.
+                if pos < keep_sinks {
+                    for l in 0..cfg.n_layers {
+                        kv_ref.append(l, pos, &k_rot, &v).unwrap();
+                    }
+                } else if pos >= keep_sinks + discard {
+                    let new_pos = pos - discard;
+                    let mut k_new = base_k;
+                    apply_rope_yarn_inplace(
+                        &mut k_new,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        rope_params.rope_dim,
+                        new_pos,
+                        rope_params.freq_base,
+                        rope_params.scaling,
+                        rope_params.style,
+                    )
+                    .unwrap();
+                    for l in 0..cfg.n_layers {
+                        kv_ref.append(l, new_pos, &k_new, &v).unwrap();
+                    }
+                }
+            }
+
+            let new_len = kv_shifted
+                .shift_context_with_sinks(keep_sinks, discard, Some(rope_params))
+                .unwrap();
+            assert_eq!(new_len, 10);
+            assert_eq!(kv_shifted.seq_len(), 10);
+
+            // Sinks (0..4) and all Values (0..10) must be bit-identical!
+            assert_eq!(
+                kv_shifted.layer_v_bytes(0, 10).unwrap(),
+                kv_ref.layer_v_bytes(0, 10).unwrap()
+            );
+            assert_eq!(
+                kv_shifted.layer_k_bytes(0, keep_sinks).unwrap(),
+                kv_ref.layer_k_bytes(0, keep_sinks).unwrap()
+            );
+
+            // Attention output at pos=9 must match fresh reference cache within quantization tolerance!
+            let q: Vec<f32> = (0..2 * 32).map(|i| ((i % 17) as f32 - 8.0) * 0.08).collect();
+            let mut out_shifted = vec![0.0f32; q.len()];
+            let mut out_ref = vec![0.0f32; q.len()];
+            kv_shifted
+                .compute_flash_attention_gqa(0, 9, &q, 2, None, None, 1, &mut out_shifted)
+                .unwrap();
+            kv_ref
+                .compute_flash_attention_gqa(0, 9, &q, 2, None, None, 1, &mut out_ref)
+                .unwrap();
+            for (&a, &b) in out_shifted.iter().zip(out_ref.iter()) {
+                assert!(
+                    (a - b).abs() < tol,
+                    "StreamingLLM KV shift mismatch for {prec:?}: shifted={a}, ref={b}, tol={tol}"
+                );
+            }
+        }
     }
 }

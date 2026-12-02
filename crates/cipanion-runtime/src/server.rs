@@ -4638,6 +4638,15 @@ fn handle_model_load(
     if let Some(dt) = json.get("draft_tokens").and_then(JsonValue::as_u64) {
         cfg.draft_tokens = (dt as usize).clamp(1, 16);
     }
+    if let Some(ng) = json.get("ngram_speculative").and_then(JsonValue::as_bool) {
+        cfg.ngram_speculative = ng;
+    }
+    if let Some(sinks) = json.get("kv_shift_sinks").and_then(JsonValue::as_u64) {
+        cfg.kv_shift_sinks = (sinks as usize).min(256);
+    }
+    if let Some(dth) = json.get("decode_threads").and_then(JsonValue::as_u64) {
+        cfg.decode_threads = dth as usize;
+    }
 
     if shared.generating.load(Ordering::Relaxed) {
         write_json_response(
@@ -7708,9 +7717,11 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let draft_active = rt.has_draft_model();
     let draft_id = rt.draft_model_id().unwrap_or("");
     let draft_tokens = rt.draft_tokens();
+    let ngram_spec = rt.ngram_speculative();
+    let kv_shift_sinks = rt.kv_shift_sinks();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"num_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -7738,7 +7749,9 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         plan.moe_cache_budget_bytes,
         warnings_json,
         hw.cpu_cores,
+        hw.physical_cpu_cores,
         engine.num_threads(),
+        engine.decode_threads(),
         json_string(&engine.simd_isa().to_string()),
         hw.ram_total_bytes,
         hw.ram_available_bytes,

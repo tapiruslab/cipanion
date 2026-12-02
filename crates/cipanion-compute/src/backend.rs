@@ -38,6 +38,7 @@ use crate::vulkan::VulkanAccelerator;
 pub enum SimdIsa {
     Scalar,
     Avx2Fma,
+    Avx512F,
     Neon,
 }
 
@@ -46,6 +47,9 @@ impl SimdIsa {
     pub fn detect() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+                return Self::Avx512F;
+            }
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 return Self::Avx2Fma;
             }
@@ -63,6 +67,7 @@ impl fmt::Display for SimdIsa {
         match self {
             Self::Scalar => f.write_str("Scalar-Unrolled"),
             Self::Avx2Fma => f.write_str("x86_64 AVX2+FMA"),
+            Self::Avx512F => f.write_str("x86_64 AVX-512F+FMA"),
             Self::Neon => f.write_str("ARM64 NEON"),
         }
     }
@@ -71,8 +76,13 @@ impl fmt::Display for SimdIsa {
 /// Configuration for [`ComputeEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComputeConfig {
-    /// Worker thread count for row-sharded quantized matvec (`0` = auto-detect CPU cores).
+    /// Worker thread count for compute-bound batched prefill (`0` = auto-detect logical CPU cores).
     pub num_threads: usize,
+    /// Worker thread count for memory-bandwidth-bound single-token decode (`batch_size == 1`).
+    /// When `0` and `num_threads == 0`, auto-detects physical CPU cores (excluding SMT siblings)
+    /// to eliminate Hyper-Threading cache thrashing and barrier overhead during decode.
+    /// When `0` and `num_threads > 0`, inherits `num_threads`.
+    pub decode_threads: usize,
     /// Minimum multiply-add element count (`n_rows * n_cols`) before fanning out across threads.
     pub parallel_min_ops: usize,
     /// Automatically offload large supported `matvec` projections to CUDA GPU VRAM when available.
@@ -85,6 +95,7 @@ impl Default for ComputeConfig {
     fn default() -> Self {
         Self {
             num_threads: 0,
+            decode_threads: 0,
             parallel_min_ops: 32_768,
             use_gpu: true,
             gpu_min_ops: 32_768,
@@ -436,6 +447,7 @@ impl Drop for PersistentWorkerPool {
 /// Multi-threaded CPU SIMD, dynamic NVIDIA CUDA PTX, & Vulkan Compute engine executing fused quantized matrix projections.
 pub struct ComputeEngine {
     num_threads: usize,
+    decode_threads: usize,
     parallel_min_ops: usize,
     use_gpu: bool,
     gpu_min_ops: usize,
@@ -464,6 +476,15 @@ impl ComputeEngine {
             cfg.num_threads
         }
         .max(1);
+        let decode_threads = if cfg.decode_threads > 0 {
+            cfg.decode_threads.min(num_threads).max(1)
+        } else if cfg.num_threads == 0 {
+            detect_physical_cpu_cores(detected_threads)
+                .min(num_threads)
+                .max(1)
+        } else {
+            num_threads
+        };
 
         let pool = if num_threads > 1 {
             Some(PersistentWorkerPool::new(num_threads))
@@ -489,6 +510,7 @@ impl ComputeEngine {
 
         Self {
             num_threads,
+            decode_threads,
             parallel_min_ops: cfg.parallel_min_ops,
             use_gpu: cfg.use_gpu,
             gpu_min_ops: cfg.gpu_min_ops,
@@ -507,6 +529,12 @@ impl ComputeEngine {
     #[inline]
     pub const fn num_threads(&self) -> usize {
         self.num_threads
+    }
+
+    /// Active CPU thread count used for memory-bandwidth-bound single-token decode (`batch_size == 1`).
+    #[inline]
+    pub const fn decode_threads(&self) -> usize {
+        self.decode_threads
     }
 
     #[inline]
@@ -613,11 +641,12 @@ impl ComputeEngine {
         let ops = n_rows.saturating_mul(n_cols);
 
         if let Some(pool) = &self.pool
+            && self.decode_threads > 1
             && n_rows >= 8
             && ops >= self.parallel_min_ops
         {
-            let rows_per_chunk = n_rows.div_ceil(self.num_threads);
-            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.num_threads);
+            let rows_per_chunk = n_rows.div_ceil(self.decode_threads);
+            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.decode_threads);
             pool.execute_matvec_q8(
                 weight_bytes,
                 weight_type,
@@ -821,9 +850,15 @@ impl ComputeEngine {
         } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops
+            && (batch_size > 1 || self.decode_threads > 1)
         {
-            let rows_per_chunk = n_rows.div_ceil(self.num_threads);
-            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.num_threads);
+            let thread_budget = if batch_size == 1 {
+                self.decode_threads
+            } else {
+                self.num_threads
+            };
+            let rows_per_chunk = n_rows.div_ceil(thread_budget);
+            let active_workers = n_rows.div_ceil(rows_per_chunk).min(thread_budget);
             pool.execute_matvec(
                 weight_bytes,
                 weight_type,
@@ -1011,6 +1046,83 @@ impl ComputeEngine {
             }
         }
 
+        // Apple Silicon Metal GPU FlashAttention (zero-copy Unified Memory — benefits from >= 1024 ctx).
+        #[cfg(target_os = "macos")]
+        if self.use_gpu
+            && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
+            && cfg.head_dim <= 256
+            && active_len >= 1024
+            && let Some(metal) = &self.metal
+            && let (Some(k_bytes), Some(v_bytes)) = (
+                kv_cache.layer_k_bytes(layer_idx, attend_len),
+                kv_cache.layer_v_bytes(layer_idx, attend_len),
+            )
+        {
+            let scale = match attn_scale {
+                Some(s) if s.is_finite() && s > 0.0 => s,
+                _ => 1.0 / (cfg.head_dim.max(1) as f32).sqrt(),
+            };
+            if metal
+                .flash_attention(
+                    cfg.precision == KvCachePrecision::F16,
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    scale,
+                    logit_softcap,
+                    out,
+                )
+                .is_ok()
+            {
+                self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+
+        // Vulkan SPIR-V 1.0 GPU FlashAttention (AMD / Intel / NVIDIA / MoltenVK for long contexts >= 4096).
+        if self.use_gpu
+            && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
+            && cfg.head_dim > 0
+            && (cfg.head_dim & 1) == 0
+            && active_len >= 4096
+            && let Some(vk) = &self.vulkan
+            && vk.has_compute_pipeline()
+            && let (Some(k_bytes), Some(v_bytes)) = (
+                kv_cache.layer_k_bytes(layer_idx, attend_len),
+                kv_cache.layer_v_bytes(layer_idx, attend_len),
+            )
+        {
+            let scale = match attn_scale {
+                Some(s) if s.is_finite() && s > 0.0 => s,
+                _ => 1.0 / (cfg.head_dim.max(1) as f32).sqrt(),
+            };
+            if vk
+                .flash_attention(
+                    cfg.precision == KvCachePrecision::F16,
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    scale,
+                    logit_softcap,
+                    out,
+                )
+                .is_ok()
+            {
+                self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+
         kv_cache.compute_flash_attention_gqa_with_scale(
             layer_idx,
             pos,
@@ -1019,7 +1131,7 @@ impl ComputeEngine {
             logit_softcap,
             sliding_window,
             attn_scale,
-            self.num_threads,
+            self.decode_threads,
             out,
         )?;
         self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
@@ -1107,7 +1219,7 @@ impl ComputeEngine {
             sliding_window,
             attn_scale,
             sinks,
-            self.num_threads,
+            self.decode_threads,
             out,
         )?;
         self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
@@ -1261,4 +1373,123 @@ impl ComputeEngine {
         self.total_flops.store(0, Ordering::Relaxed);
         self.total_matvec_ns.store(0, Ordering::Relaxed);
     }
+}
+
+/// Detects physical CPU core count (excluding SMT / Hyper-Threading siblings) using zero-dependency
+/// native OS queries so memory-bandwidth-bound decode avoids SMT cache thrashing.
+pub fn detect_physical_cpu_cores(logical_fallback: usize) -> usize {
+    let fallback = logical_fallback.max(1);
+
+    #[cfg(target_os = "windows")]
+    {
+        const RELATION_PROCESSOR_CORE: u32 = 0;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformationEx(
+                relationship_type: u32,
+                buffer: *mut u8,
+                returned_length: *mut u32,
+            ) -> i32;
+        }
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                std::ptr::null_mut(),
+                &mut needed,
+            );
+        }
+        if (8..=4 * 1024 * 1024).contains(&needed) {
+            let mut buf = vec![0u8; needed as usize];
+            let mut len = needed;
+            let ok = unsafe {
+                GetLogicalProcessorInformationEx(
+                    RELATION_PROCESSOR_CORE,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+            if ok != 0 && (len as usize) <= buf.len() {
+                let total = len as usize;
+                let mut off = 0usize;
+                let mut cores = 0usize;
+                while off + 8 <= total {
+                    let rel =
+                        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                    let rec_size = u32::from_ne_bytes([
+                        buf[off + 4],
+                        buf[off + 5],
+                        buf[off + 6],
+                        buf[off + 7],
+                    ]) as usize;
+                    if rec_size < 8 || off + rec_size > total {
+                        break;
+                    }
+                    if rel == RELATION_PROCESSOR_CORE {
+                        cores += 1;
+                    }
+                    off += rec_size;
+                }
+                if cores > 0 {
+                    return cores.min(fallback);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut pairs = std::collections::HashSet::<(u32, u32)>::new();
+            let mut phys_id: Option<u32> = None;
+            let mut core_id: Option<u32> = None;
+            let mut cpu_cores_field: Option<usize> = None;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    if let (Some(p), Some(c)) = (phys_id.take(), core_id.take()) {
+                        pairs.insert((p, c));
+                    }
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    match k.trim() {
+                        "physical id" => phys_id = v.trim().parse::<u32>().ok(),
+                        "core id" => core_id = v.trim().parse::<u32>().ok(),
+                        "cpu cores" if cpu_cores_field.is_none() => {
+                            cpu_cores_field = v.trim().parse::<usize>().ok();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(p), Some(c)) = (phys_id, core_id) {
+                pairs.insert((p, c));
+            }
+            if !pairs.is_empty() {
+                return pairs.len().max(1).min(fallback);
+            }
+            if let Some(c) = cpu_cores_field.filter(|&c| c > 0) {
+                return c.min(fallback);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.physicalcpu"])
+            .output()
+            && out.status.success()
+            && let Ok(s) = std::str::from_utf8(&out.stdout)
+            && let Ok(c) = s.trim().parse::<usize>()
+            && c > 0
+        {
+            return c.min(fallback);
+        }
+    }
+
+    fallback
 }

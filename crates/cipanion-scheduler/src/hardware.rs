@@ -65,6 +65,9 @@ pub struct GpuInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareProfile {
     pub cpu_cores: usize,
+    /// Detected physical CPU cores (excluding SMT / Hyper-Threading siblings).
+    /// Decode (`batch_size == 1`) is memory-bandwidth bound and performs best on physical cores.
+    pub physical_cpu_cores: usize,
     pub ram_total_bytes: u64,
     pub ram_available_bytes: u64,
     pub gpus: Vec<GpuInfo>,
@@ -79,8 +82,10 @@ impl HardwareProfile {
         ram_available_bytes: u64,
         gpus: Vec<GpuInfo>,
     ) -> Self {
+        let cores = cpu_cores.max(1);
         Self {
-            cpu_cores: cpu_cores.max(1),
+            cpu_cores: cores,
+            physical_cpu_cores: cores,
             ram_total_bytes,
             ram_available_bytes: ram_available_bytes.min(ram_total_bytes),
             gpus,
@@ -88,22 +93,36 @@ impl HardwareProfile {
         }
     }
 
-    /// Auto-detects host CPU cores, system RAM, and GPU/VRAM without external runtime dependencies.
+    /// Auto-detects host CPU cores (logical & physical), system RAM, and GPU/VRAM without external runtime dependencies.
     pub fn detect() -> Self {
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+        let physical_cpu_cores = detect_physical_cpu_cores(cpu_cores);
 
         let (ram_total_bytes, ram_available_bytes, ram_src) = detect_system_memory();
         let (gpus, gpu_src) = detect_gpus(ram_total_bytes, ram_available_bytes);
 
         Self {
             cpu_cores,
+            physical_cpu_cores,
             ram_total_bytes,
             ram_available_bytes,
             gpus,
             detected_via: format!("ram:{ram_src}, gpu:{gpu_src}"),
         }
+    }
+
+    /// Recommended CPU thread count for compute-bound batched prompt prefill (`batch_size > 1`).
+    #[inline]
+    pub fn recommended_prefill_threads(&self) -> usize {
+        self.cpu_cores.max(1)
+    }
+
+    /// Recommended CPU thread count for memory-bandwidth-bound single-token decode (`batch_size == 1`).
+    #[inline]
+    pub fn recommended_decode_threads(&self) -> usize {
+        self.physical_cpu_cores.max(1).min(self.cpu_cores.max(1))
     }
 
     /// Returns the primary GPU adapter (largest VRAM pool), if any.
@@ -153,6 +172,144 @@ impl HardwareProfile {
         };
         ((base as f64) * (1.0 - ratio)) as u64
     }
+}
+
+/// Detects physical CPU core count (excluding SMT / Hyper-Threading siblings) using zero-dependency
+/// native OS APIs (`GetLogicalProcessorInformationEx` on Windows, `/proc/cpuinfo` on Linux,
+/// `sysctl hw.physicalcpu` on macOS).
+pub fn detect_physical_cpu_cores(logical_fallback: usize) -> usize {
+    let fallback = logical_fallback.max(1);
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(cores) = windows_physical_cpu_cores() {
+            return cores.max(1).min(fallback);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(cores) = linux_physical_cpu_cores() {
+            return cores.max(1).min(fallback);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cores) = macos_physical_cpu_cores() {
+            return cores.max(1).min(fallback);
+        }
+    }
+
+    fallback
+}
+
+#[cfg(target_os = "windows")]
+fn windows_physical_cpu_cores() -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut needed: u32 = 0;
+    // SAFETY: Querying required buffer length with null pointer is explicitly documented by Win32.
+    unsafe {
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            std::ptr::null_mut(),
+            &mut needed,
+        );
+    }
+    if !(8..=4 * 1024 * 1024).contains(&needed) {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let mut len = needed;
+    // SAFETY: `buf` has exact capacity `len` bytes.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 || (len as usize) > buf.len() {
+        return None;
+    }
+    let total = len as usize;
+    let mut off = 0usize;
+    let mut cores = 0usize;
+    while off + 8 <= total {
+        let rel = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let rec_size =
+            u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if rec_size < 8 || off + rec_size > total {
+            break;
+        }
+        if rel == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        off += rec_size;
+    }
+    (cores > 0).then_some(cores)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_physical_cpu_cores() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut pairs = std::collections::HashSet::<(u32, u32)>::new();
+    let mut phys_id: Option<u32> = None;
+    let mut core_id: Option<u32> = None;
+    let mut cpu_cores_field: Option<usize> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let (Some(p), Some(c)) = (phys_id.take(), core_id.take()) {
+                pairs.insert((p, c));
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "physical id" => phys_id = val.parse::<u32>().ok(),
+                "core id" => core_id = val.parse::<u32>().ok(),
+                "cpu cores" if cpu_cores_field.is_none() => {
+                    cpu_cores_field = val.parse::<usize>().ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    if let (Some(p), Some(c)) = (phys_id, core_id) {
+        pairs.insert((p, c));
+    }
+    if !pairs.is_empty() {
+        Some(pairs.len())
+    } else {
+        cpu_cores_field.filter(|&c| c > 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_physical_cpu_cores() -> Option<usize> {
+    let out = Command::new("sysctl")
+        .args(["-n", "hw.physicalcpu"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout)
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&c| c > 0)
 }
 
 fn detect_system_memory() -> (u64, u64, &'static str) {
