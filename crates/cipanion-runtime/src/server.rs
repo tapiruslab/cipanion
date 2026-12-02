@@ -29,6 +29,9 @@ use crate::governance::{
     AuditEvent, AuditLogger, AuthPrincipal, RbacAuthorizer, required_role_for_route,
     verify_audit_log_chain,
 };
+use crate::hf_discover::{
+    DiscoveryCache, discover_live_models_json, inspect_live_repo_json, is_safe_model_download_url,
+};
 use crate::json::{JsonValue, json_string, parse_json};
 use crate::mcp::{McpClientRegistry, McpHostBridge, McpServerEntry, handle_mcp_jsonrpc};
 use crate::pool::MultiModelPool;
@@ -277,6 +280,7 @@ pub fn serve_on_listener(
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
+        discovery_cache: DiscoveryCache::new(),
         memory: LocalJsonMemoryBank::open_default()
             .ok()
             .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>),
@@ -384,6 +388,7 @@ pub fn serve_on_listener_optional_with_backends(
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
+        discovery_cache: DiscoveryCache::new(),
         memory: resolved_memory,
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag,
@@ -550,6 +555,7 @@ struct ServerShared {
     host_hw: HardwareProfile,
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
+    discovery_cache: DiscoveryCache,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
     memory_worker: AsyncMemoryBankWorker,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
@@ -1440,6 +1446,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             let live_hw = HardwareProfile::detect();
             let body = format_models_hub_json(&live_hw, &shared.downloader);
             write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("GET", "/api/models/discover") => {
+            handle_models_discover(stream, shared, &req.path)?;
+        }
+        ("GET", "/api/models/hf-repo") => {
+            handle_models_hf_repo(stream, shared, &req.path)?;
         }
         ("POST", "/api/models/load") => {
             handle_model_load(stream, shared, &req.body)?;
@@ -4824,6 +4836,84 @@ fn handle_model_lora_attach(
     Ok(())
 }
 
+fn handle_models_discover(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let query = query_param_from_path(raw_path, "q").unwrap_or_default();
+    let sort = query_param_from_path(raw_path, "sort").unwrap_or_else(|| "trending".to_owned());
+    let trusted_only = query_param_from_path(raw_path, "trusted")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
+    let only_supported = query_param_from_path(raw_path, "supported")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let force_refresh = query_param_from_path(raw_path, "refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    match discover_live_models_json(
+        &shared.discovery_cache,
+        &query,
+        &sort,
+        trusted_only,
+        only_supported,
+        force_refresh,
+    ) {
+        Ok(body) => write_json_response(stream, 200, "OK", &body)?,
+        Err(msg) => write_json_response(
+            stream,
+            502,
+            "Bad Gateway",
+            &format!(
+                r#"{{"error":{{"message":{},"type":"upstream_error"}}}}"#,
+                json_string(&msg)
+            ),
+        )?,
+    }
+    Ok(())
+}
+
+fn handle_models_hf_repo(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let Some(repo) = query_param_from_path(raw_path, "repo").filter(|s| !s.trim().is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `repo` (e.g. unsloth/Qwen3.5-4B-GGUF)","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let force_refresh = query_param_from_path(raw_path, "refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let live_hw = HardwareProfile::detect();
+
+    match inspect_live_repo_json(&shared.discovery_cache, &repo, force_refresh, &live_hw) {
+        Ok(body) => write_json_response(stream, 200, "OK", &body)?,
+        Err(msg) => {
+            let (code, status) = if msg.starts_with("invalid HuggingFace repository") {
+                (400, "Bad Request")
+            } else {
+                (502, "Bad Gateway")
+            };
+            write_json_response(
+                stream,
+                code,
+                status,
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"upstream_error"}}}}"#,
+                    json_string(&msg)
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn handle_model_download(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -4868,7 +4958,51 @@ fn handle_model_download(
         json.get("url").and_then(JsonValue::as_str),
         json.get("filename").and_then(JsonValue::as_str),
     ) {
-        ("custom", filename, url, 0, None)
+        if !is_safe_model_download_url(url) {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                r#"{"error":{"message":"download URL must be HTTPS on huggingface.co or an official mirror","type":"invalid_request_error"}}"#,
+            )?;
+            return Ok(());
+        }
+        let custom_id = json
+            .get("model_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("hf-custom");
+        let size_bytes = json
+            .get("size_bytes")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let comp = match (
+            json.get("mmproj_filename")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty()),
+            json.get("mmproj_url")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(mm_file), Some(mm_url)) => {
+                if !is_safe_model_download_url(mm_url) {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"companion mmproj URL must be HTTPS on huggingface.co","type":"invalid_request_error"}}"#,
+                    )?;
+                    return Ok(());
+                }
+                let mm_bytes = json
+                    .get("mmproj_size_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                Some((mm_file, mm_url, mm_bytes))
+            }
+            _ => None,
+        };
+        (custom_id, filename, url, size_bytes, comp)
     } else {
         write_json_response(
             stream,

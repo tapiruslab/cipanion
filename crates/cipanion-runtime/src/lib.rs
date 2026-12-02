@@ -4,6 +4,7 @@ pub mod emeans;
 pub mod error;
 pub mod governance;
 pub mod grammar;
+pub mod hf_discover;
 pub mod json;
 pub mod mcp;
 pub mod memory_bank;

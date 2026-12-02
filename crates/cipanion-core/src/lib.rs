@@ -11,7 +11,8 @@ pub use gguf::{
     parse_split_gguf_filename,
 };
 pub use layout::{
-    LayerOffsetMap, LayerTensorRef, LayerTensorRole, ModelArchMeta, ModelLayout,
+    ArchSupportInfo, ArchSupportTier, LayerOffsetMap, LayerTensorRef, LayerTensorRole,
+    ModelArchMeta, ModelLayout, classify_architecture_support,
 };
 
 #[cfg(test)]
@@ -366,5 +367,45 @@ mod tests {
         let default_scale_arch = ModelArchMeta::default();
         assert!(!default_scale_arch.has_yarn_rope());
         assert!((default_scale_arch.effective_attn_scale(64) - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn classifies_supported_experimental_and_unsupported_architectures() {
+        assert_eq!(
+            classify_architecture_support("qwen35").tier,
+            ArchSupportTier::Supported
+        );
+        assert_eq!(
+            classify_architecture_support("gemma4").tier,
+            ArchSupportTier::Supported
+        );
+        assert_eq!(
+            classify_architecture_support("mamba2").tier,
+            ArchSupportTier::Supported
+        );
+        assert_eq!(
+            classify_architecture_support("inkling2_loop").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("qwen4exp").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("deepseek41").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("qwen_image21").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("mamba").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("").tier,
+            ArchSupportTier::Experimental
+        );
     }
 }

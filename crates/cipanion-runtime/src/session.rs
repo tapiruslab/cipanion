@@ -3695,11 +3695,18 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         ));
     }
 
+    if arch_lower.contains("inkling") || arch_lower.contains("loop") {
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "architecture `{arch_raw}` uses looped transformer layers which require a newer Cipanion engine release"
+        )));
+    }
+
     if matches!(
         arch_lower.as_str(),
         "mamba"
             | "rwkv"
             | "rwkv6"
+            | "rwkv7"
             | "jamba"
             | "gpt2"
             | "gptj"

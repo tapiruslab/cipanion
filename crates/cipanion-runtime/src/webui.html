@@ -940,19 +940,52 @@ body.is-desktop .main{height:100%;min-height:0}
         <div class="hub-grid" id="localModelsGrid"></div>
       </div>
 
-      <!-- 1-Click Curated HuggingFace Model Hub -->
+      <!-- 1-Click Curated HuggingFace Model Hub & Live Auto-Discovery -->
       <div>
         <div class="card-title" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
           <span data-i18n="curatedHubTitle">1-Click Model Hub (Smart Hardware Fit Advisor)</span>
           <div class="presets" id="hubCatTabs">
-            <button class="pill active" data-cat="all">All (19)</button>
+            <button class="pill active" data-cat="all" id="tabCatAll">All</button>
+            <button class="pill" data-cat="discover" id="tabDiscoverLive" style="border-color:var(--accent);color:var(--accent-bright)">✦ Live Discover (HF)</button>
             <button class="pill" data-cat="vision">Vision (Multimodal)</button>
             <button class="pill" data-cat="edge">Edge &amp; Lite</button>
-            <button class="pill" data-cat="latest">Latest (Qwen3 / Gemma 3 / R1)</button>
+            <button class="pill" data-cat="latest">Latest (Qwen3.5 / Gemma 4 / R1)</button>
             <button class="pill" data-cat="embedding">Embeddings</button>
             <button class="pill" data-cat="frontier">MoE &amp; Frontier (Kimi / 30B+)</button>
           </div>
         </div>
+
+        <!-- Live HuggingFace Auto-Discovery & Smart Quant Inspector -->
+        <div id="hfDiscoverPanel" style="display:none;flex-direction:column;gap:10px">
+          <div class="card" style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <input type="text" id="inHfQuery" style="flex:1;min-width:220px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12.5px" placeholder="Search live GGUFs (e.g. Qwen3.8, Gemma 4) or paste owner/repo (unsloth/Inkling-2-Mini-GGUF)...">
+              <select id="selHfSort" style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                <option value="trending">Trending</option>
+                <option value="newest">Newest</option>
+                <option value="downloads">Most Downloaded</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="btnHfSearch" data-i18n="hfSearchBtn">Search HF</button>
+              <button class="btn btn-sm" id="btnHfRefresh" title="Bypass 15m cache and fetch fresh list from HuggingFace">↻</button>
+            </div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--text-muted)">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Prioritize verified GGUF publishers (unsloth, ggml-org, bartowski, Qwen, lmstudio-community)">
+                <input type="checkbox" id="chkHfTrusted" checked> <span data-i18n="hfTrustedOnly">Trusted Publishers Only (Unsloth, ggml-org, bartowski, Qwen)</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Hide architectures that require a future Cipanion engine update (e.g. Looped MoE)">
+                <input type="checkbox" id="chkHfSupportedOnly"> <span data-i18n="hfSupportedOnly">Engine-Compatible Only</span>
+              </label>
+              <span id="hfDiscoverStatus" style="margin-left:auto;font-family:var(--font-mono);font-size:11px;color:var(--text-dim)"></span>
+            </div>
+          </div>
+
+          <!-- Inline Smart Quant Auto-Picker Drawer -->
+          <div id="hfRepoInspector" class="card" style="display:none;flex-direction:column;gap:10px;border-color:var(--accent)"></div>
+
+          <!-- Discovered HuggingFace Repositories Grid -->
+          <div class="hub-grid" id="hfDiscoverGrid"></div>
+        </div>
+
         <div class="hub-grid" id="catalogModelsGrid"></div>
       </div>
     </div>
@@ -987,6 +1020,16 @@ body.is-desktop .main{height:100%;min-height:0}
       noLocalModels: "No .gguf files found in your models folder yet. Download one below in 1 click!",
       downloadBtn: "1-Click Download", activeModelBadge: "Active",
       offloadBtn: "Offload", cancelDlBtn: "✕ Cancel", onSsd: "on SSD", externalFile: "External",
+      hfSearchBtn: "Search HF",
+      hfTrustedOnly: "Trusted Publishers Only (Unsloth, ggml-org, bartowski, Qwen)",
+      hfSupportedOnly: "Engine-Compatible Only",
+      hfInspectBtn: "Inspect Quants & Download",
+      hfSupportedBadge: "✓ Supported",
+      hfExperimentalBadge: "⚠ Experimental",
+      hfUnsupportedBadge: "✕ Engine Update Needed",
+      hfBestFitBadge: "★ Best Fit",
+      hfLoading: "Discovering live GGUF models from HuggingFace...",
+      hfNoResults: "No matching GGUF repositories found. Try another keyword or uncheck Trusted Publishers.",
       q1t: "Explain Simply", q1d: "How does NVMe streaming let a normal PC run huge AI models?",
       q1p: "Explain in simple terms how 3-tier VRAM, RAM, and NVMe streaming lets an everyday computer run large AI models.",
       q2t: "Write Clean Code", q2d: "Generate a fast, idiomatic Rust function with unit tests",
@@ -1036,6 +1079,16 @@ body.is-desktop .main{height:100%;min-height:0}
       noLocalModels: "Belum ada fail .gguf dalam folder model anda. Muat turun di bawah dengan 1 klik!",
       downloadBtn: "Muat Turun 1-Klik", activeModelBadge: "Aktif",
       offloadBtn: "Offload", cancelDlBtn: "✕ Batal", onSsd: "di SSD", externalFile: "Luar",
+      hfSearchBtn: "Cari HF",
+      hfTrustedOnly: "Penerbit Dipercayai Sahaja (Unsloth, ggml-org, bartowski, Qwen)",
+      hfSupportedOnly: "Serasi Enjin Sahaja",
+      hfInspectBtn: "Semak Quant & Muat Turun",
+      hfSupportedBadge: "✓ Disokong",
+      hfExperimentalBadge: "⚠ Eksperimental",
+      hfUnsupportedBadge: "✕ Perlu Kemas Kini Enjin",
+      hfBestFitBadge: "★ Pilihan Terbaik",
+      hfLoading: "Sedang mengesan model GGUF terkini daripada HuggingFace...",
+      hfNoResults: "Tiada repositori GGUF ditemui. Cuba kata kunci lain atau nyahtanda Penerbit Dipercayai.",
       q1t: "Terangkan Secara Mudah", q1d: "Bagaimana PC biasa boleh jalankan model AI besar?",
       q1p: "Terangkan dengan bahasa mudah bagaimana aliran memori 3-tier (VRAM, RAM, dan NVMe) membolehkan PC biasa menjalankan model AI besar.",
       q2t: "Tulis Kod Pantas", q2d: "Jana fungsi Rust yang kemas lengkap dengan ujian unit",
@@ -1735,7 +1788,26 @@ body.is-desktop .main{height:100%;min-height:0}
       });
     }
 
+    const catAllBtn = $("tabCatAll");
+    if (catAllBtn && Array.isArray(hubData.catalog)) {
+      catAllBtn.textContent = `All (${hubData.catalog.length})`;
+    }
+
+    const discPanel = $("hfDiscoverPanel");
     const catEl = $("catalogModelsGrid");
+    if (hubCategory === "discover") {
+      if (discPanel) discPanel.style.display = "flex";
+      if (catEl) catEl.style.display = "none";
+      if (!hfDiscoverData && !hfDiscoverLoading) {
+        fetchHfDiscovery(false);
+      } else {
+        renderHfDiscovery();
+      }
+      return;
+    }
+    if (discPanel) discPanel.style.display = "none";
+    if (catEl) catEl.style.display = "";
+
     const filteredCat = (hubData.catalog || []).filter(c => {
       if (hubCategory === "all") return true;
       if (hubCategory === "vision") return !!(c.has_vision || c.category === "vision");
@@ -1782,6 +1854,244 @@ body.is-desktop .main{height:100%;min-height:0}
         startCatalogDownload(btn.dataset.catDl);
       });
     });
+  }
+
+  let hfDiscoverData = null;
+  let hfDiscoverLoading = false;
+  let hfInspectedRepo = null;
+
+  function fmtCompactNum(n) {
+    const num = Number(n || 0);
+    if (num >= 1e6) return (num / 1e6).toFixed(1) + "M";
+    if (num >= 1e3) return (num / 1e3).toFixed(1) + "K";
+    return String(num);
+  }
+
+  function fmtCtxLen(n) {
+    const num = Number(n || 0);
+    if (!num) return "";
+    if (num >= 1048576) return Math.round(num / 1048576) + "M ctx";
+    if (num >= 1024) return Math.round(num / 1024) + "K ctx";
+    return num + " ctx";
+  }
+
+  function supportBadgeMeta(status) {
+    if (status === "supported") return { cls: "green", label: t("hfSupportedBadge") };
+    if (status === "unsupported") return { cls: "rose", label: t("hfUnsupportedBadge") };
+    return { cls: "amber", label: t("hfExperimentalBadge") };
+  }
+
+  async function fetchHfDiscovery(forceRefresh) {
+    const grid = $("hfDiscoverGrid");
+    const statusEl = $("hfDiscoverStatus");
+    if (!grid) return;
+    hfDiscoverLoading = true;
+    const q = ($("inHfQuery")?.value || "").trim();
+    const sort = $("selHfSort")?.value || "trending";
+    const trusted = $("chkHfTrusted") ? ($("chkHfTrusted").checked ? "1" : "0") : "1";
+    const supported = $("chkHfSupportedOnly")?.checked ? "1" : "0";
+    if (statusEl) statusEl.textContent = t("hfLoading");
+    grid.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("hfLoading"))}</div>`;
+
+    try {
+      const qs = new URLSearchParams({
+        q,
+        sort,
+        trusted,
+        supported,
+        refresh: forceRefresh ? "1" : "0"
+      });
+      const res = await fetch("/api/models/discover?" + qs.toString(), { cache: "no-store" });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      hfDiscoverData = d;
+      renderHfDiscovery();
+      if (d.direct_repo) {
+        inspectHfRepo(d.direct_repo, !!forceRefresh);
+      }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = "Offline / HF error";
+      grid.innerHTML = `<div class="card danger-box" style="grid-column:1/-1">HuggingFace discovery unavailable: ${esc(e.message)}</div>`;
+    } finally {
+      hfDiscoverLoading = false;
+    }
+  }
+
+  function renderHfDiscovery() {
+    const grid = $("hfDiscoverGrid");
+    const statusEl = $("hfDiscoverStatus");
+    if (!grid || !hfDiscoverData) return;
+    const models = hfDiscoverData.models || [];
+    if (statusEl) {
+      const fb = hfDiscoverData.trusted_fallback ? " • community fallback" : "";
+      statusEl.textContent = `${models.length} live GGUF repos (${hfDiscoverData.sort || "trending"}${fb})`;
+    }
+    if (!models.length) {
+      grid.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("hfNoResults"))}</div>`;
+      return;
+    }
+    grid.innerHTML = models.map(m => {
+      const sup = supportBadgeMeta(m.support_status);
+      const reason = state.lang === "bm" ? m.support_reason_bm : m.support_reason_en;
+      const metaParts = [
+        m.author,
+        m.architecture || "gguf",
+        m.params_label || "",
+        fmtCtxLen(m.context_length),
+        m.downloads ? `↓${fmtCompactNum(m.downloads)}` : "",
+        m.likes ? `♥${fmtCompactNum(m.likes)}` : ""
+      ].filter(Boolean).join(" • ");
+      const warnBox = m.support_status === "unsupported"
+        ? `<div class="danger-box" style="margin-top:6px;font-size:11.5px">${esc(reason)}</div>`
+        : (m.support_status === "experimental"
+            ? `<div class="warn-box" style="margin-top:6px;font-size:11.5px">${esc(reason)}</div>`
+            : "");
+      return `<div class="hub-card">
+        <div>
+          <div class="hub-card-top">
+            <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_moe ? ` <span class="badge" style="margin-left:4px">MoE</span>` : ""}</strong>
+            <span class="badge ${sup.cls}">${esc(sup.label)}</span>
+          </div>
+          <div class="hub-meta">${esc(metaParts)}</div>
+          ${m.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--text-muted);font-size:11.5px">${esc(m.lang_badge)}</div>` : ""}
+          ${warnBox}
+        </div>
+        <div class="hub-actions">
+          <span class="badge ${m.trusted ? "green" : ""}">${m.trusted ? "✓ Trusted" : "Community"}</span>
+          <button class="btn btn-sm ${m.support_status === "unsupported" ? "" : "btn-primary"}" data-hf-inspect="${esc(m.repo_id)}">${esc(t("hfInspectBtn"))}</button>
+        </div>
+      </div>`;
+    }).join("");
+
+    grid.querySelectorAll("[data-hf-inspect]").forEach(btn => {
+      btn.addEventListener("click", () => inspectHfRepo(btn.dataset.hfInspect, false));
+    });
+  }
+
+  async function inspectHfRepo(repoId, forceRefresh) {
+    const panel = $("hfRepoInspector");
+    if (!panel || !repoId) return;
+    panel.style.display = "flex";
+    panel.innerHTML = `<div style="font-size:12px;color:var(--text-muted)">Inspecting <code>${esc(repoId)}</code> GGUF quants &amp; hardware fit...</div>`;
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    try {
+      const qs = new URLSearchParams({ repo: repoId, refresh: forceRefresh ? "1" : "0" });
+      const res = await fetch("/api/models/hf-repo?" + qs.toString(), { cache: "no-store" });
+      const rep = await res.json();
+      if (!res.ok) throw new Error(rep.error?.message || ("HTTP " + res.status));
+      hfInspectedRepo = rep;
+      renderHfRepoInspector(rep);
+    } catch (e) {
+      panel.innerHTML = `<div class="danger-box">Failed to inspect ${esc(repoId)}: ${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderHfRepoInspector(rep) {
+    const panel = $("hfRepoInspector");
+    if (!panel) return;
+    const sup = supportBadgeMeta(rep.support_status);
+    const reason = state.lang === "bm" ? rep.support_reason_bm : rep.support_reason_en;
+    const bannerCls = rep.support_status === "unsupported" ? "danger-box" : (rep.support_status === "experimental" ? "warn-box" : "");
+    const mmNote = rep.mmproj
+      ? `<div style="font-size:11.5px;color:var(--emerald);background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.25);padding:6px 9px;border-radius:var(--radius)">${ICO.eye} Vision projector auto-bundled: <code>${esc(rep.mmproj.filename)}</code> (${fmtBytes(rep.mmproj.size_bytes)})</div>`
+      : "";
+    const quants = rep.quants || [];
+    const quantRows = quants.length
+      ? quants.map((q, idx) => {
+          const fitCls = q.fit_level === "optimal" ? "green" : (q.fit_level === "heavy_warning" ? "rose" : (q.fit_level === "eco_stream" ? "amber" : ""));
+          const splitBadge = q.is_split ? ` <span class="badge amber">${q.shard_count} shards</span>` : "";
+          const bestBadge = q.recommended ? ` <span class="badge green">${esc(t("hfBestFitBadge"))}</span>` : "";
+          const btnHtml = q.installed
+            ? `<span class="badge green">✓ Installed</span>`
+            : `<button class="btn btn-sm ${rep.support_status === "unsupported" ? "" : (q.recommended ? "btn-emerald" : "btn-primary")}" data-hf-dl-idx="${idx}">${esc(t("downloadBtn"))}</button>`;
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 9px;border:1px solid ${q.recommended ? "var(--emerald)" : "var(--border)"};border-radius:var(--radius);background:var(--bg-elevated);flex-wrap:wrap">
+            <div style="display:flex;flex-direction:column;gap:2px;min-width:190px;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong style="font-size:12.5px;font-family:var(--font-mono)">${esc(q.quant)}</strong>${bestBadge}${splitBadge}
+                <span class="badge ${fitCls}">${esc(q.fit_badge)}</span>
+              </div>
+              <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono)">${esc(q.filename)} • ${fmtBytes(q.size_bytes)} • Rec: ${esc(q.recommended_profile)}</div>
+            </div>
+            <div>${btnHtml}</div>
+          </div>`;
+        }).join("")
+      : `<div style="font-size:12px;color:var(--text-muted)">No .gguf files found in this repository.</div>`;
+
+    panel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+        <div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:14px">${esc(rep.name)}</strong>
+            <span class="badge ${sup.cls}">${esc(sup.label)}</span>
+            <span class="badge ${rep.trusted ? "green" : ""}">${rep.trusted ? "✓ " + esc(rep.author) : esc(rep.author)}</span>
+          </div>
+          <div class="hub-meta" style="margin-top:3px">
+            <code>${esc(rep.repo_id)}</code> • arch: <strong>${esc(rep.architecture)}</strong>${rep.params_label ? " • " + esc(rep.params_label) : ""}${rep.context_length ? " • " + esc(fmtCtxLen(rep.context_length)) : ""} • <a href="${esc(rep.hf_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">HuggingFace ↗</a>
+          </div>
+        </div>
+        <button class="btn btn-sm" id="btnCloseHfInspector">✕</button>
+      </div>
+      ${bannerCls ? `<div class="${bannerCls}" style="font-size:12px">${esc(reason)}</div>` : `<div style="font-size:11.5px;color:var(--emerald)">${esc(reason)}</div>`}
+      ${mmNote}
+      <div style="display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto;padding-right:2px">${quantRows}</div>
+    `;
+
+    $("btnCloseHfInspector")?.addEventListener("click", () => {
+      panel.style.display = "none";
+      hfInspectedRepo = null;
+    });
+    panel.querySelectorAll("[data-hf-dl-idx]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const q = quants[Number(btn.dataset.hfDlIdx)];
+        if (q) startDiscoveredDownload(rep, q);
+      });
+    });
+  }
+
+  async function startDiscoveredDownload(rep, q) {
+    const isBm = state.lang === "bm";
+    if (rep.support_status === "unsupported") {
+      const reason = isBm ? rep.support_reason_bm : rep.support_reason_en;
+      const prompt = isBm
+        ? `AMARAN KESERASIAN ENJIN:\n\n${rep.name} (arch: ${rep.architecture})\n${reason}\n\nEnjin Cipanion semasa belum dapat menjalankan seni bina ini. Teruskan muat turun juga?`
+        : `ENGINE COMPATIBILITY WARNING:\n\n${rep.name} (arch: ${rep.architecture})\n${reason}\n\nThis Cipanion release cannot run this architecture yet. Download anyway?`;
+      if (!window.confirm(prompt)) return;
+    } else if (q.is_split) {
+      const prompt = isBm
+        ? `Fail ini ialah GGUF berpecah (${q.shard_count} shard). Muat turun 1-klik hanya memuat turun shard pertama; pilih quant 1-fail jika tersedia. Teruskan?`
+        : `This quant is a split GGUF (${q.shard_count} shards). 1-click download fetches the primary shard; pick a single-file quant when available. Continue anyway?`;
+      if (!window.confirm(prompt)) return;
+    } else if (q.fit_warning) {
+      if (!window.confirm(`Hardware Capability Warning:\n\n${q.fit_warning}\n\nProceed to download ${q.filename} (${fmtBytes(q.size_bytes)})?`)) return;
+    }
+
+    const payload = {
+      model_id: rep.repo_id,
+      filename: q.filename,
+      url: q.download_url,
+      size_bytes: q.size_bytes
+    };
+    if (rep.mmproj && rep.mmproj.download_url && rep.mmproj.filename) {
+      payload.mmproj_filename = rep.mmproj.filename;
+      payload.mmproj_url = rep.mmproj.download_url;
+      payload.mmproj_size_bytes = rep.mmproj.size_bytes || 0;
+    }
+
+    try {
+      const res = await fetch("/api/models/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+      await fetchHubData();
+    } catch (e) {
+      const msg = $("hubStatusMsg");
+      msg.style.display = "block";
+      msg.style.color = "var(--rose)";
+      msg.textContent = "Download error: " + e.message;
+    }
   }
 
   async function loadModelByPath(path) {
@@ -2720,6 +3030,14 @@ body.is-desktop .main{height:100%;min-height:0}
       renderHubModal();
     });
   });
+  $("btnHfSearch")?.addEventListener("click", () => fetchHfDiscovery(false));
+  $("btnHfRefresh")?.addEventListener("click", () => fetchHfDiscovery(true));
+  $("inHfQuery")?.addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); fetchHfDiscovery(false); }
+  });
+  $("selHfSort")?.addEventListener("change", () => fetchHfDiscovery(false));
+  $("chkHfTrusted")?.addEventListener("change", () => fetchHfDiscovery(false));
+  $("chkHfSupportedOnly")?.addEventListener("change", () => fetchHfDiscovery(false));
   $("btnLoadPath").addEventListener("click", () => loadModelByPath($("inCustomPath").value.trim()));
   $("btnCancelDownload")?.addEventListener("click", cancelActiveDownload);
   $("btnUnloadModel").addEventListener("click", async () => {

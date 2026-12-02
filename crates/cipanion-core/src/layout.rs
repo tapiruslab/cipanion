@@ -847,3 +847,170 @@ fn parse_block_tensor_name(name: &str) -> Option<(u32, &str)> {
     let layer_idx = idx_str.parse::<u32>().ok()?;
     Some((layer_idx, suffix))
 }
+
+/// Compatibility classification of a GGUF `general.architecture` string against the current
+/// Cipanion inference engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchSupportTier {
+    /// Natively supported and verified in the Cipanion forward pass.
+    Supported,
+    /// Unknown or emerging transformer derivative; may work if standard GQA/SwiGLU, test cautiously.
+    Experimental,
+    /// Known non-standard or non-LLM architecture (e.g., looped-layer MoE, RWKV, legacy Mamba-1,
+    /// media/diffusion checkpoints) requiring an engine update before inference will work.
+    RequiresEngineUpdate,
+}
+
+/// Engine compatibility report used by both local preflight validation and live Model Hub discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchSupportInfo {
+    pub tier: ArchSupportTier,
+    pub status_str: &'static str,
+    pub reason_en: &'static str,
+    pub reason_bm: &'static str,
+}
+
+/// Classifies whether a GGUF `general.architecture` value is natively supported by Cipanion.
+pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
+    let a = arch.trim().to_ascii_lowercase();
+    if a.is_empty() || a == "unknown" || a == "gguf" {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::Experimental,
+            status_str: "experimental",
+            reason_en: "Architecture metadata not listed by HuggingFace yet; inspect GGUF quants or test cautiously.",
+            reason_bm: "Metadata seni bina belum disenaraikan di HuggingFace; semak fail GGUF dahulu.",
+        };
+    }
+
+    if matches!(
+        a.as_str(),
+        "llama"
+            | "llama4"
+            | "mistral"
+            | "mistral3"
+            | "mixtral"
+            | "smollm3"
+            | "qwen2"
+            | "qwen2moe"
+            | "qwen2vl"
+            | "qwen25vl"
+            | "qwen3"
+            | "qwen3moe"
+            | "qwen3vl"
+            | "qwen3vlmoe"
+            | "qwen35"
+            | "qwen35moe"
+            | "qwen3next"
+            | "gemma"
+            | "gemma2"
+            | "gemma3"
+            | "gemma3n"
+            | "gemma4"
+            | "gemma4-assistant"
+            | "gemma-embedding"
+            | "gemma-embedding2"
+            | "deepseek"
+            | "deepseek2"
+            | "gpt-oss"
+            | "gpt_oss"
+            | "nemotron"
+            | "nemotron_h"
+            | "nemotron_h_moe"
+            | "mamba2"
+            | "phi3"
+            | "phimoe"
+            | "starcoder2"
+            | "olmo2"
+            | "olmoe"
+            | "granite"
+            | "granitemoe"
+            | "internlm2"
+            | "minicpm"
+            | "minicpm3"
+            | "yi"
+            | "solar"
+            | "seed_oss"
+    ) {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::Supported,
+            status_str: "supported",
+            reason_en: "Natively supported by the Cipanion zero-dependency engine.",
+            reason_bm: "Disokong secara asli oleh enjin Cipanion tanpa kebergantungan.",
+        };
+    }
+
+    if a.contains("inkling") || a.contains("loop") {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::RequiresEngineUpdate,
+            status_str: "unsupported",
+            reason_en: "Uses looped transformer layers (e.g. Inkling 2 Mini) which require a future Cipanion engine update.",
+            reason_bm: "Menggunakan seni bina lapisan berulang (Looped Transformer seperti Inkling 2 Mini) — perlukan kemas kini enjin Cipanion.",
+        };
+    }
+
+    if matches!(
+        a.as_str(),
+        "qwen38" | "qwen38moe" | "qwen3_8" | "qwen4exp" | "deepseek4" | "deepseek41"
+    ) || a.starts_with("qwen38")
+        || a.starts_with("qwen4")
+        || a.starts_with("deepseek4")
+    {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::RequiresEngineUpdate,
+            status_str: "unsupported",
+            reason_en: "Next-gen architecture not yet enabled in this Cipanion release.",
+            reason_bm: "Seni bina generasi baharu belum diaktifkan dalam versi Cipanion ini.",
+        };
+    }
+
+    if a.contains("image") || a.contains("diffusion") {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::RequiresEngineUpdate,
+            status_str: "unsupported",
+            reason_en: "Image or media generation checkpoint (not a text LLM).",
+            reason_bm: "Checkpoint penjanaan imej/media (bukan LLM teks).",
+        };
+    }
+
+    if matches!(
+        a.as_str(),
+        "mamba"
+            | "rwkv"
+            | "rwkv6"
+            | "rwkv7"
+            | "xrwkv"
+            | "jamba"
+            | "gpt2"
+            | "gptj"
+            | "bloom"
+            | "bert"
+            | "nomic-bert"
+            | "jina-bert-v2"
+            | "xlm-roberta"
+            | "t5"
+            | "t5encoder"
+            | "falcon"
+            | "command-r"
+            | "cohere2"
+            | "clip"
+            | "whisper"
+            | "flux"
+            | "sd3"
+            | "wan"
+            | "ltxv"
+    ) {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::RequiresEngineUpdate,
+            status_str: "unsupported",
+            reason_en: "Architecture is not supported by the current Cipanion inference engine.",
+            reason_bm: "Seni bina ini belum disokong oleh enjin inferens Cipanion semasa.",
+        };
+    }
+
+    ArchSupportInfo {
+        tier: ArchSupportTier::Experimental,
+        status_str: "experimental",
+        reason_en: "Unverified GGUF architecture; may work if standard GQA/SwiGLU, otherwise requires an engine update.",
+        reason_bm: "Seni bina GGUF belum disahkan; mungkin berfungsi jika GQA/SwiGLU standard, atau perlukan kemas kini enjin.",
+    }
+}
