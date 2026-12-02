@@ -7,117 +7,132 @@
 # ==============================================================================
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = if ($env:CIPANION_REPO) { $env:CIPANION_REPO } else { "tapiruslab/cipanion" }
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.3" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.4" }
+$BaseUrl = if ($env:CIPANION_BASE_URL) { $env:CIPANION_BASE_URL.TrimEnd('/') } else { "https://tapirusdb.com/downloads/cipanion/v$Version" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
-$BuildFromSource = ($env:CIPANION_FROM_SOURCE -eq "1")
-$FallbackSiteZipUrl = "https://tapirusdb.com/downloads/Cipanion-Studio-$Version-Windows-x64.zip"
-$FallbackSiteSha256 = "3FBF2D3C2155644A00CBE73AF86C81D5364D31DFDE1BA63AA2A4A73704EFC454"
+$Asset = "Cipanion-Studio-$Version-Windows-x64.zip"
+
+function Download-File {
+    param([string]$Url, [string]$OutFile)
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fsSL --retry 3 --retry-delay 1 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download $Url (curl exit code $LASTEXITCODE)"
+        }
+    } else {
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+    }
+}
 
 Write-Host "`n==> Cipanion Windows Installer (v$Version)" -ForegroundColor Cyan
 Write-Host "Zero-dependency local & 3-tier NVMe AI engine + Cipanion Studio Desktop.`n"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$archOk = ($env:PROCESSOR_ARCHITECTURE -eq "AMD64" -or $env:PROCESSOR_ARCHITEW6432 -eq "AMD64")
-if ($BuildFromSource -or -not $archOk) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -or -not (Get-Command git -ErrorAction SilentlyContinue)) {
-        throw "Building from source requires both git and Rust cargo (https://rustup.rs)."
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cipanion-bin-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+try {
+    $zipPath = Join-Path $tmp $Asset
+    $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+
+    Write-Host "==> Downloading $Asset..." -ForegroundColor Cyan
+    Download-File -Url "$BaseUrl/$Asset" -OutFile $zipPath
+
+    if ($env:CIPANION_SKIP_VERIFY -ne "1") {
+        Write-Host "==> Verifying SHA-256 checksum..." -ForegroundColor Cyan
+        Download-File -Url "$BaseUrl/SHA256SUMS.txt" -OutFile $sumsPath
+        $line = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ([regex]::Escape($Asset) + '$') } | Select-Object -First 1
+        if (-not $line) {
+            throw "Checksum entry for $Asset not found in SHA256SUMS.txt"
+        }
+        $expectedHash = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+        $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 checksum mismatch! Expected=$expectedHash Actual=$actualHash"
+        }
+        Write-Host "==> SHA-256 checksum verified ($actualHash)." -ForegroundColor Green
     }
-    Write-Host "==> Building Cipanion CLI & Studio Desktop from source..." -ForegroundColor Cyan
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cipanion-src-" + [System.Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    Push-Location
-    try {
-        git clone --depth 1 "https://github.com/$Repo.git" "$tmp\src" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "git clone failed." }
-        Set-Location "$tmp\src"
-        cargo build --release --locked -p cipanion-cli
-        if ($LASTEXITCODE -ne 0) { throw "cargo build (cipanion-cli) failed." }
-        Copy-Item "target\release\cipanion.exe" (Join-Path $InstallDir "cipanion.exe") -Force
-        if (Test-Path "crates\cipanion-desktop\Cargo.toml") {
-            cargo build --release --locked --manifest-path "crates\cipanion-desktop\Cargo.toml"
-            if ($LASTEXITCODE -eq 0 -and (Test-Path "crates\cipanion-desktop\target\release\cipanion-studio.exe")) {
-                Copy-Item "crates\cipanion-desktop\target\release\cipanion-studio.exe" (Join-Path $InstallDir "cipanion-studio.exe") -Force
-            }
-        }
-    } finally {
-        Pop-Location
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+    $unpacked = Join-Path $tmp "unpacked"
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked -Force
+    Get-ChildItem -LiteralPath $unpacked -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
     }
-} else {
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cipanion-bin-" + [System.Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-    try {
-        $zipPath = Join-Path $tmp "Cipanion-Windows-x64.zip"
-        $ghBase = if ($Version -eq "latest") {
-            "https://github.com/$Repo/releases/latest/download"
-        } else {
-            "https://github.com/$Repo/releases/download/v$Version"
-        }
-        $ghStudioUrl = "$ghBase/Cipanion-Studio-$Version-Windows-x64.zip"
-        $downloaded = $false
-        $expectedHash = $null
+} finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
 
-        try {
-            Write-Host "==> Downloading Cipanion Windows x64 bundle..." -ForegroundColor Cyan
-            Invoke-WebRequest -Uri $ghStudioUrl -OutFile $zipPath -UseBasicParsing
-            $downloaded = $true
-            try {
-                $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
-                Invoke-WebRequest -Uri "$ghBase/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
-                $line = Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match "Cipanion-Studio-.*-Windows-x64\.zip$" } | Select-Object -First 1
-                if ($line) { $expectedHash = ($line.Trim() -split '\s+')[0] }
-            } catch {}
-        } catch {
-            Write-Host "    GitHub Release archive not available yet; using TapirusDB mirror..." -ForegroundColor Yellow
-            Invoke-WebRequest -Uri $FallbackSiteZipUrl -OutFile $zipPath -UseBasicParsing
-            $downloaded = $true
-            $expectedHash = $FallbackSiteSha256
-        }
-
-        if (-not $downloaded -or -not (Test-Path $zipPath)) {
-            throw "Failed to download Cipanion Windows package."
-        }
-        if ($expectedHash -and ($expectedHash -match '^[0-9a-fA-F]{64}$')) {
-            $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
-            if ($actualHash.ToUpperInvariant() -ne $expectedHash.ToUpperInvariant()) {
-                throw "SHA-256 checksum mismatch! Expected=$expectedHash Actual=$actualHash"
-            }
-            Write-Host "==> SHA-256 checksum verified." -ForegroundColor Green
-        }
-
-        $unpacked = Join-Path $tmp "unpacked"
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked -Force
-        Get-ChildItem -LiteralPath $unpacked -File | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
-        }
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if ($env:CIPANION_NO_MODIFY_PATH -ne "1") {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
+    $pathEntries = @($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if (-not ($pathEntries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
+        $newPath = (@($pathEntries + $InstallDir) -join ';')
+        [Environment]::SetEnvironmentVariable("Path", $newPath, [EnvironmentVariableTarget]::User)
+        $env:PATH = "$env:PATH;$InstallDir"
+        Write-Host "==> Added $InstallDir to User PATH." -ForegroundColor Green
     }
 }
 
-$userPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
-$pathEntries = @($userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if (-not ($pathEntries | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
-    $newPath = (@($pathEntries + $InstallDir) -join ';')
-    [Environment]::SetEnvironmentVariable("Path", $newPath, [EnvironmentVariableTarget]::User)
-    $env:PATH = "$env:PATH;$InstallDir"
-    Write-Host "==> Added $InstallDir to User PATH." -ForegroundColor Green
+$icoPath = Join-Path $InstallDir "cipanion.ico"
+try {
+    if (-not (Test-Path -LiteralPath $icoPath)) {
+        Download-File -Url "https://tapirusdb.com/cipanion/studio/cipanion.ico" -OutFile $icoPath
+    }
+} catch {
+    # Optional icon download; fall back to executable icon if offline
+}
+
+$vbsPath = Join-Path $InstallDir "Cipanion-Studio-PWA.vbs"
+$cipExePath = Join-Path $InstallDir "cipanion.exe"
+$vbsContent = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run Chr(34) & "$cipExePath" & Chr(34) & " ui --app", 0, False
+"@
+Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII
+
+if ($env:CIPANION_NO_SHORTCUT -ne "1") {
+    try {
+        $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+        New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+        $lnkPath = Join-Path $startMenuDir "Cipanion Studio.lnk"
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($lnkPath)
+        $sc.TargetPath = (Join-Path $env:SystemRoot "System32\wscript.exe")
+        $sc.Arguments = "//B `"$vbsPath`""
+        $sc.WorkingDirectory = $InstallDir
+        $sc.Description = "Cipanion Studio (Local Standalone PWA App Window)"
+        if (Test-Path -LiteralPath $icoPath) {
+            $sc.IconLocation = "$icoPath,0"
+        } else {
+            $sc.IconLocation = "$cipExePath,0"
+        }
+        $sc.Save()
+        Write-Host "==> Created Start Menu shortcut: Cipanion Studio (Local Standalone PWA)." -ForegroundColor Green
+    } catch {
+        Write-Host "==> Note: Skipped Start Menu shortcut creation ($($_.Exception.Message))." -ForegroundColor Yellow
+    }
 }
 
 Write-Host @"
 
-Cipanion installed successfully!
+Cipanion v$Version installed successfully!
   Install folder : $InstallDir
   CLI engine     : $InstallDir\cipanion.exe
   Desktop Studio : $InstallDir\cipanion-studio.exe
+  PWA Launcher   : Start Menu -> "Cipanion Studio" (Standalone App Window, zero browser bars)
 
 Quick start:
   cipanion hw
-  cipanion ui                        # Open Cipanion Studio Web UI & Model Hub
+  cipanion ui                        # Open Cipanion Studio in Standalone PWA App Window
+  cipanion ui --tab                  # Open Cipanion Studio in a regular browser tab
   cipanion launch claude             # Connect Claude Code to local Cipanion
   cipanion launch codex              # Connect Codex CLI to local Cipanion
   cipanion launch opencode           # Connect OpenCode to local Cipanion
+
+Hosted PWA (connect to local or remote LAN/Cloud engine from any device):
+  https://tapirusdb.com/cipanion/studio/
 "@ -ForegroundColor Green

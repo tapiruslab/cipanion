@@ -1,4 +1,4 @@
-Cipanion Studio v0.3.3 (Windows x64)
+Cipanion Studio v0.3.4 (Windows x64)
 ======================================
 
 Quick Start

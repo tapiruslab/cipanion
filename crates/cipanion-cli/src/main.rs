@@ -223,8 +223,8 @@ fn main() {
             println!("  cipanion run <model> [--prompt \"...\"] [--lora p]  Run 1-shot generation or interactive chat REPL");
             println!("  cipanion chat <model> [--profile eco|balanced|hpc] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
-            println!("  cipanion ui [<model>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
-            println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
+            println!("  cipanion ui [<model>] [--app|--tab] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
+            println!("                                                    Launch Cipanion Studio in standalone PWA app window (or --tab for browser tab)");
             println!("  cipanion serve [<model>] [--tapisaurus-url URL] [--tapisaurus-token JWT] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
             println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1 + TapisaurusDB)");
             println!("  cipanion systemone [--state S --questions JSON | --file F | --route PROMPT | --bench N]");
@@ -1933,6 +1933,7 @@ fn cmd_serve(
     let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut srv_cfg = ServerConfig::default();
     let mut open_ui = auto_open;
+    let mut app_window = true;
     let mut tapisaurus_cfg = TapisaurusClientConfig::from_env();
     let mut tapisaurus_url_flag: Option<String> = None;
     let mut tapisaurus_token_flag: Option<String> = None;
@@ -1943,6 +1944,18 @@ fn cmd_serve(
         match flags[i].as_str() {
             "--open" => {
                 open_ui = true;
+                i += 1;
+                continue;
+            }
+            "--app" | "--pwa" => {
+                open_ui = true;
+                app_window = true;
+                i += 1;
+                continue;
+            }
+            "--tab" | "--browser" => {
+                open_ui = true;
+                app_window = false;
                 i += 1;
                 continue;
             }
@@ -2107,13 +2120,6 @@ fn cmd_serve(
             .to_owned()
     };
 
-    let default_profile = rt_cfg.profile;
-    let runtime_opt = if let Some(p) = path {
-        Some(CipanionRuntime::open(p, rt_cfg)?)
-    } else {
-        None
-    };
-
     let browse_host = if srv_cfg.host == "0.0.0.0" || srv_cfg.host == "::" {
         "127.0.0.1"
     } else {
@@ -2121,11 +2127,33 @@ fn cmd_serve(
     };
     let ui_url = format!("http://{browse_host}:{}/", srv_cfg.port);
 
+    // Single-instance convenience for `cipanion ui`: if an engine is already listening on this
+    // port and no explicit model file was requested, simply open the Studio window to it.
+    if open_ui && path.is_none() && is_local_engine_reachable(browse_host, srv_cfg.port) {
+        println!("Cipanion Studio engine already running at {ui_url} — opening window...");
+        open_ui_window(&ui_url, app_window);
+        return Ok(());
+    }
+
+    let default_profile = rt_cfg.profile;
+    let runtime_opt = if let Some(p) = path {
+        Some(CipanionRuntime::open(p, rt_cfg)?)
+    } else {
+        None
+    };
+
     println!(
         "Cipanion Universal AI Gateway listening on http://{}:{}",
         srv_cfg.host, srv_cfg.port
     );
-    println!("  Web UI   : {ui_url}");
+    println!(
+        "  Web UI   : {ui_url} ({})",
+        if app_window {
+            "Local PWA / Standalone App Window"
+        } else {
+            "Browser Tab"
+        }
+    );
     println!("  Storage  : {storage_banner}");
     println!(
         "  Security : {}",
@@ -2162,7 +2190,7 @@ fn cmd_serve(
         let url_clone = ui_url.clone();
         let _ = thread::spawn(move || {
             thread::sleep(Duration::from_millis(180));
-            open_browser(&url_clone);
+            open_ui_window(&url_clone, app_window);
         });
     }
 
@@ -2173,6 +2201,121 @@ fn cmd_serve(
         memory_backend,
         rag_backend,
     )
+}
+
+fn is_local_engine_reachable(host: &str, port: u16) -> bool {
+    let Ok(mut addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            text.contains("\"engine\":\"cipanion\"") || text.starts_with("HTTP/1.1 200")
+        }
+        _ => false,
+    }
+}
+
+fn open_ui_window(url: &str, app_mode: bool) {
+    if app_mode && try_open_chromium_app_window(url) {
+        return;
+    }
+    open_browser(url);
+}
+
+fn try_open_chromium_app_window(url: &str) -> bool {
+    let app_arg = format!("--app={url}");
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for env_var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Ok(base) = env::var(env_var) {
+                candidates.push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+                candidates.push(PathBuf::from(&base).join(r"Google\Chrome\Application\chrome.exe"));
+                candidates.push(
+                    PathBuf::from(&base).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                );
+            }
+        }
+        for bin in candidates {
+            if bin.is_file()
+                && process::Command::new(&bin)
+                    .args([&app_arg, "--window-size=1320,860"])
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        for bin_name in ["msedge.exe", "chrome.exe", "brave.exe"] {
+            if process::Command::new(bin_name)
+                .args([&app_arg, "--window-size=1320,860"])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+        for bin in candidates {
+            if Path::new(bin).is_file()
+                && process::Command::new(bin)
+                    .args([&app_arg, "--window-size=1320,860"])
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates = [
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+        ];
+        for bin in candidates {
+            if process::Command::new(bin)
+                .args([&app_arg, "--window-size=1320,860"])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn open_browser(url: &str) {

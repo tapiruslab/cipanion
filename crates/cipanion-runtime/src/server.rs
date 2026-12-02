@@ -62,7 +62,7 @@ use crate::tools::{
     extract_tool_calls, format_assistant_tool_calls_for_prompt, inject_tools_into_messages,
     parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
 };
-use crate::webui::INDEX_HTML;
+use crate::webui::{ICON_192_PNG, ICON_512_PNG, INDEX_HTML, MANIFEST_JSON, SERVICE_WORKER_JS};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 72 * 1024 * 1024;
@@ -1242,8 +1242,10 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
     if req.method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\n\
             Access-Control-Allow-Origin: *\r\n\
-            Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n\
+            Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS\r\n\
             Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title\r\n\
+            Access-Control-Allow-Private-Network: true\r\n\
+            Access-Control-Max-Age: 600\r\n\
             Content-Length: 0\r\n\
             Connection: close\r\n\r\n";
         stream.write_all(resp.as_bytes())?;
@@ -1368,6 +1370,24 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("GET", "/") | ("GET", "/index.html") => {
             write_html_response(stream, 200, "OK", INDEX_HTML)?;
+        }
+        ("GET", "/manifest.webmanifest") | ("GET", "/manifest.json") => {
+            write_text_response(
+                stream,
+                200,
+                "OK",
+                "application/manifest+json; charset=utf-8",
+                MANIFEST_JSON,
+            )?;
+        }
+        ("GET", "/sw.js") => {
+            write_service_worker_response(stream, SERVICE_WORKER_JS)?;
+        }
+        ("GET", "/icons/icon-192.png") => {
+            write_binary_response(stream, 200, "OK", "image/png", ICON_192_PNG)?;
+        }
+        ("GET", "/icons/icon-512.png") => {
+            write_binary_response(stream, 200, "OK", "image/png", ICON_512_PNG)?;
         }
         ("HEAD", "/") => {
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -8026,12 +8046,51 @@ fn write_text_response(
          Content-Type: {content_type}\r\n\
          Cache-Control: no-cache\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn write_service_worker_response(stream: &mut TcpStream, body: &str) -> io::Result<()> {
+    record_http_status(200);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/javascript; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         Service-Worker-Allowed: /\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn write_binary_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    record_http_status(status_code);
+    let header = format!(
+        "HTTP/1.1 {status_code} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Cache-Control: public, max-age=86400\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
     stream.flush()
 }
 
@@ -8066,6 +8125,7 @@ fn write_json_response(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: application/json\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
          {body}",
@@ -8081,6 +8141,7 @@ fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
         Content-Type: text/event-stream\r\n\
         Cache-Control: no-cache\r\n\
         Access-Control-Allow-Origin: *\r\n\
+        Access-Control-Allow-Private-Network: true\r\n\
         Connection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()
@@ -8092,6 +8153,7 @@ fn write_ndjson_headers(stream: &mut TcpStream) -> io::Result<()> {
         Content-Type: application/x-ndjson\r\n\
         Cache-Control: no-cache\r\n\
         Access-Control-Allow-Origin: *\r\n\
+        Access-Control-Allow-Private-Network: true\r\n\
         Connection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()
@@ -8872,6 +8934,87 @@ mod tests {
 
         let r4 = send("GET", "/metrics", "");
         assert!(r4.contains("cipanion_tap_requests_total 2"), "r4={r4}");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_pwa_assets_and_pna_cors_headers_served() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(Duration::from_secs(5)),
+            api_key: None,
+            rbac_file: None,
+            audit_log: None,
+            max_loaded_models: 2,
+            num_parallel: 4,
+        };
+        let handle = std::thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+            );
+        });
+
+        let send_bytes = |method: &str, path: &str| -> Vec<u8> {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://tapirusdb.com\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            resp
+        };
+
+        let opt = String::from_utf8(send_bytes("OPTIONS", "/api/status")).unwrap();
+        assert!(opt.starts_with("HTTP/1.1 204 No Content"), "opt={opt}");
+        assert!(
+            opt.contains("Access-Control-Allow-Private-Network: true"),
+            "missing PNA header: {opt}"
+        );
+        assert!(opt.contains("Access-Control-Allow-Origin: *"), "opt={opt}");
+
+        let manifest = String::from_utf8(send_bytes("GET", "/manifest.webmanifest")).unwrap();
+        assert!(manifest.starts_with("HTTP/1.1 200 OK"), "manifest={manifest}");
+        assert!(
+            manifest.contains("application/manifest+json"),
+            "manifest={manifest}"
+        );
+        assert!(manifest.contains("\"display\": \"standalone\""), "manifest={manifest}");
+
+        let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
+        assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
+        assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v1"), "sw={sw}");
+
+        let icon192 = send_bytes("GET", "/icons/icon-192.png");
+        let split192 = icon192
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header separator");
+        let head192 = std::str::from_utf8(&icon192[..split192]).unwrap();
+        let body192 = &icon192[split192 + 4..];
+        assert!(head192.starts_with("HTTP/1.1 200 OK"), "head192={head192}");
+        assert!(head192.contains("Content-Type: image/png"), "head192={head192}");
+        assert_eq!(&body192[..8], b"\x89PNG\r\n\x1a\n");
+
+        let icon512 = send_bytes("GET", "/icons/icon-512.png");
+        let split512 = icon512
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header separator");
+        let body512 = &icon512[split512 + 4..];
+        assert_eq!(&body512[..8], b"\x89PNG\r\n\x1a\n");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
