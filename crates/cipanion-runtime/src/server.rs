@@ -211,21 +211,35 @@ pub fn serve_http_optional(
     default_profile: RuntimeProfile,
     config: ServerConfig,
 ) -> Result<()> {
+    serve_http_optional_with_backends(runtime, default_profile, config, None, None)
+}
+
+/// Binds `{host}:{port}` and serves Cipanion Studio Web UI + Universal AI Gateway with optional
+/// pluggable persistent Memory Bank and Project RAG backends (e.g., remote **TapisaurusDB** or
+/// embedded **TapirusDB**).
+pub fn serve_http_optional_with_backends(
+    runtime: Option<CipanionRuntime>,
+    default_profile: RuntimeProfile,
+    config: ServerConfig,
+    memory: Option<Arc<dyn StudioMemoryBackend>>,
+    rag: Option<Arc<dyn StudioProjectRagBackend>>,
+) -> Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    let default_rag: Option<Arc<dyn StudioProjectRagBackend>> =
+    let resolved_rag = rag.or_else(|| {
         LocalJsonProjectRagStore::open_default()
             .ok()
-            .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
+            .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>)
+    });
     serve_on_listener_optional_with_backends(
         listener,
         Arc::new(Mutex::new(runtime)),
         default_profile,
         config,
         shutdown,
-        None,
-        default_rag,
+        memory,
+        resolved_rag,
     )
 }
 

@@ -28,6 +28,7 @@ use cipanion_runtime::{
     is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor,
     unix_timestamp_secs,
 };
+use tapirus::vector::{DiskBackedIvfEmeansIndex, DistanceMetric, IvfConfig};
 use tapirus::{
     Connection, DeterministicHashEmbedder, EmbeddingEngine, MemoryDeleteScope, MemoryDocument,
     MemoryFusion, MemorySearch, Value,
@@ -54,13 +55,15 @@ struct CachedTapirusEMeans {
     index: EMeansIndex,
 }
 
-/// Studio-only Project Folder Manager & Local RAG store powered by embedded **TapirusDB**
-/// with **E-Means** topic clustering & IVF acceleration.
+/// Studio-only Project Folder Manager & Local RAG store powered by embedded **TapirusDB v1.3.0**
+/// with on-disk **IVF-EMEANS (`TPIVFE01`)** paged vector indexing and **E-Means** topic clustering.
 pub struct TapirusProjectRagStore {
     db: Connection,
     embedder: DeterministicHashEmbedder,
     backend_label: String,
     storage_path: String,
+    ivf_dir: PathBuf,
+    disk_ivf: Mutex<HashMap<String, DiskBackedIvfEmeansIndex>>,
     emeans_cache: Mutex<HashMap<String, CachedTapirusEMeans>>,
 }
 
@@ -109,22 +112,138 @@ impl TapirusProjectRagStore {
             RuntimeError::Http(format!("TapirusDB init studio_project_docs failed: {e}"))
         })?;
 
+        let ivf_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("studio_projects_ivf");
+        let _ = fs::create_dir_all(&ivf_dir);
+
         Ok(Self {
             db,
             embedder: DeterministicHashEmbedder::new(EMBED_DIMS),
             backend_label: format!(
-                "TapirusDB v{} (SQL + Hybrid RRF + E-Means)",
+                "TapirusDB v{} (SQL + Hybrid RRF + Disk IVF-EMEANS)",
                 tapirus::VERSION
             ),
             storage_path: path.to_string_lossy().into_owned(),
+            ivf_dir,
+            disk_ivf: Mutex::new(HashMap::new()),
             emeans_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn project_ivf_path(&self, project_id: &str) -> PathBuf {
+        let safe: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if safe.is_empty() { "default" } else { &safe };
+        self.ivf_dir.join(format!("{stem}.tpivf"))
     }
 
     fn invalidate_emeans(&self, project_id: &str) {
         if let Ok(mut cache) = self.emeans_cache.lock() {
             cache.remove(project_id);
         }
+    }
+
+    /// Rebuilds and flushes the per-project on-disk **TapirusDB v1.3.0 `DiskBackedIvfEmeansIndex`**
+    /// (`TPIVFE01` CRC32-verified cluster pages) so full `f32` vectors stay on disk while only
+    /// compact E-Means centroids and cluster offsets remain in RAM.
+    fn rebuild_and_flush_disk_ivf(&self, project_id: &str) {
+        let mut entries: Vec<(u64, Vec<f32>)> = Vec::new();
+        {
+            let mem = self.db.memory_engine().read();
+            for (&entry_id, e) in mem.all_entries() {
+                if !e
+                    .namespace
+                    .as_deref()
+                    .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+                {
+                    continue;
+                }
+                if !is_readable_grounding_text(&e.content) {
+                    continue;
+                }
+                let vec = e
+                    .vector
+                    .clone()
+                    .filter(|v| v.len() == EMBED_DIMS)
+                    .unwrap_or_else(|| self.embedder.embed_text(&e.content));
+                entries.push((entry_id, vec));
+            }
+        }
+
+        let ivf_path = self.project_ivf_path(project_id);
+        if entries.is_empty() {
+            if let Ok(mut guard) = self.disk_ivf.lock() {
+                guard.remove(project_id);
+            }
+            let _ = fs::remove_file(&ivf_path);
+            return;
+        }
+
+        let _ = fs::create_dir_all(&self.ivf_dir);
+        let num_clusters = ((entries.len() as f32).sqrt().round() as usize).clamp(1, 64);
+        let default_n_probe = (num_clusters / 3).clamp(1, 8);
+        let config = IvfConfig {
+            dimensions: EMBED_DIMS,
+            num_clusters,
+            default_n_probe,
+            metric: DistanceMetric::Cosine,
+        };
+        let mut idx = DiskBackedIvfEmeansIndex::new(config, ivf_path, None);
+        for (entry_id, vec) in entries {
+            idx.insert(entry_id, vec);
+        }
+        if idx.flush_to_disk().is_ok()
+            && let Ok(mut guard) = self.disk_ivf.lock()
+        {
+            guard.insert(project_id.to_owned(), idx);
+        }
+    }
+
+    fn remove_disk_ivf(&self, project_id: &str) {
+        if let Ok(mut guard) = self.disk_ivf.lock() {
+            guard.remove(project_id);
+        }
+        let _ = fs::remove_file(self.project_ivf_path(project_id));
+    }
+
+    fn search_disk_ivf(&self, project_id: &str, q_vec: &[f32], top_k: usize) -> Vec<(u64, f32)> {
+        if let Ok(guard) = self.disk_ivf.lock()
+            && let Some(idx) = guard.get(project_id)
+        {
+            let n_probe = idx.config.default_n_probe.max(2);
+            return idx.search(q_vec, top_k, n_probe).unwrap_or_default();
+        }
+
+        let ivf_path = self.project_ivf_path(project_id);
+        if ivf_path.exists()
+            && let Ok(loaded) = DiskBackedIvfEmeansIndex::load_from_disk(&ivf_path, 4, None)
+        {
+            let n_probe = loaded.config.default_n_probe.max(2);
+            let res = loaded.search(q_vec, top_k, n_probe).unwrap_or_default();
+            if let Ok(mut guard) = self.disk_ivf.lock() {
+                guard.insert(project_id.to_owned(), loaded);
+            }
+            return res;
+        }
+
+        self.rebuild_and_flush_disk_ivf(project_id);
+        if let Ok(guard) = self.disk_ivf.lock()
+            && let Some(idx) = guard.get(project_id)
+        {
+            let n_probe = idx.config.default_n_probe.max(2);
+            return idx.search(q_vec, top_k, n_probe).unwrap_or_default();
+        }
+        Vec::new()
     }
 
     fn get_or_build_emeans(
@@ -390,6 +509,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             )
             .map_err(|e| RuntimeError::Http(format!("TapirusDB delete project failed: {e}")))?;
         self.invalidate_emeans(id);
+        self.remove_disk_ivf(id);
         Ok(true)
     }
 
@@ -576,9 +696,10 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         );
 
         self.invalidate_emeans(project_id);
+        self.rebuild_and_flush_disk_ivf(project_id);
         on_progress(
             "done",
-            &format!("Indexed {total_chunks} chunks into TapirusDB"),
+            &format!("Indexed {total_chunks} chunks into TapirusDB Disk IVF-EMEANS"),
             total_chunks,
             total_chunks,
             100,
@@ -617,6 +738,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             .map_err(|e| RuntimeError::Http(format!("TapirusDB delete doc failed: {e}")))?;
         if affected > 0 {
             self.invalidate_emeans(project_id);
+            self.rebuild_and_flush_disk_ivf(project_id);
         }
         Ok(affected > 0)
     }
@@ -760,6 +882,16 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         }
 
         let q_vec = self.embedder.embed_text(q);
+        let ivf_candidates = self.search_disk_ivf(project_id, &q_vec, (k * 4).clamp(12, 64));
+        let ivf_rank_map: HashMap<u64, (usize, f32)> = ivf_candidates
+            .iter()
+            .enumerate()
+            .map(|(rank, &(entry_id, dist))| {
+                let sim = (1.0 - dist).clamp(0.0, 1.0);
+                (entry_id, (rank, sim))
+            })
+            .collect();
+
         let tags: Vec<String> = doc_ids
             .map(|ids| ids.iter().map(|id| format!("doc:{id}")).collect())
             .unwrap_or_default();
@@ -789,8 +921,10 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             .search_memories(&search)
             .map_err(|e| RuntimeError::Http(format!("TapirusDB RAG search failed: {e}")))?;
 
-        let mut hits = Vec::with_capacity(results.len());
+        let mut seen_entry_ids: HashSet<u64> = HashSet::with_capacity(results.len() + ivf_candidates.len());
+        let mut hits = Vec::with_capacity(results.len() + ivf_candidates.len());
         for r in results {
+            seen_entry_ids.insert(r.entry.id);
             // Filter out corrupted legacy non-Unicode PDF glyph-soup chunks even if already stored
             // in an older TapirusDB index before re-syncing.
             if !is_readable_grounding_text(&r.entry.content) {
@@ -810,8 +944,14 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                     continue;
                 }
             }
+            // Boost semantic score with on-disk TapirusDB v1.3.0 DiskBackedIvfEmeansIndex RRF signal.
+            let (ivf_rrf_boost, ivf_sim) = ivf_rank_map
+                .get(&r.entry.id)
+                .map(|&(rank, sim)| (0.20 / (20.0 + rank as f32 + 1.0), sim))
+                .unwrap_or((0.0, 0.0));
+            let semantic_score = r.semantic_score.max(ivf_sim);
             // Drop pure-noise RRF hits with zero BM25 lexical overlap and weak hash cosine.
-            if r.lexical_score <= 0.0 && r.semantic_score < 0.55 {
+            if r.lexical_score <= 0.0 && semantic_score < 0.55 {
                 continue;
             }
             let mut doc_id = r.entry.session_id.clone().unwrap_or_default();
@@ -844,11 +984,81 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 section_title,
                 chunk_index,
                 content: r.entry.content,
-                score: r.combined_score,
+                score: r.combined_score + ivf_rrf_boost,
                 lexical_score: r.lexical_score,
-                semantic_score: r.semantic_score,
+                semantic_score,
             });
         }
+
+        // Fuse high-similarity Disk IVF-EMEANS candidates not already surfaced by top-k BM25/RRF.
+        if !ivf_candidates.is_empty() {
+            let allowed_docs: Option<HashSet<&str>> = doc_ids
+                .map(|ids| ids.iter().map(String::as_str).collect());
+            let mem = self.db.memory_engine().read();
+            let all = mem.all_entries();
+            for (rank, (entry_id, dist)) in ivf_candidates.into_iter().enumerate() {
+                if seen_entry_ids.contains(&entry_id) {
+                    continue;
+                }
+                let sim = (1.0 - dist).clamp(0.0, 1.0);
+                if sim < 0.58 {
+                    continue;
+                }
+                let Some(entry) = all.get(&entry_id) else {
+                    continue;
+                };
+                if !is_readable_grounding_text(&entry.content)
+                    || is_cross_script_hash_mismatch(q, &entry.content)
+                {
+                    continue;
+                }
+                let mut doc_id = entry.session_id.clone().unwrap_or_default();
+                let mut filename = String::new();
+                let mut rel_path = String::new();
+                let mut section_title = String::new();
+                let mut chunk_index = 0usize;
+                for tag in &entry.tags {
+                    if let Some(v) = tag.strip_prefix("doc:") {
+                        doc_id = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("file:") {
+                        filename = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("rel:") {
+                        rel_path = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("sec:") {
+                        section_title = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("idx:") {
+                        chunk_index = v.parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if let Some(ref allow) = allowed_docs
+                    && !allow.contains(doc_id.as_str())
+                {
+                    continue;
+                }
+                if rel_path.is_empty() {
+                    rel_path = filename.clone();
+                }
+                hits.push(RagHit {
+                    doc_id,
+                    project_id: project_id.to_owned(),
+                    filename,
+                    rel_path,
+                    section_title,
+                    chunk_index,
+                    content: entry.content.clone(),
+                    score: 0.45 / (20.0 + rank as f32 + 1.0) + sim * 0.25,
+                    lexical_score: 0.0,
+                    semantic_score: sim,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(k);
 
         // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
         // following chunk (`chunk_index + 1`) in TapirusDB belongs to the same document and same
@@ -885,10 +1095,11 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
     ) -> Result<RagClusterSummary> {
         let cached = self.get_or_build_emeans(project_id, max_clusters);
         let total_chunks = cached.snapshots.len();
+        let disk_ivf_exists = self.project_ivf_path(project_id).exists();
         if total_chunks == 0 {
             return Ok(RagClusterSummary {
                 project_id: project_id.to_owned(),
-                algorithm: "e-means (EMA mini-batch)".to_owned(),
+                algorithm: "TapirusDB v1.3 Disk IVF-EMEANS (TPIVFE01)".to_owned(),
                 total_chunks: 0,
                 cluster_count: 0,
                 epochs: 0.0,
@@ -928,13 +1139,13 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
 
         Ok(RagClusterSummary {
             project_id: project_id.to_owned(),
-            algorithm: "e-means (EMA mini-batch)".to_owned(),
+            algorithm: "TapirusDB v1.3 Disk IVF-EMEANS (TPIVFE01)".to_owned(),
             total_chunks,
             cluster_count: clusters.len(),
             epochs: cached.index.epochs_run,
             fit_ms: cached.index.fit_ms,
             revived_clusters: cached.index.revived_clusters,
-            ivf_active: total_chunks >= EMEANS_IVF_THRESHOLD,
+            ivf_active: disk_ivf_exists || total_chunks >= EMEANS_IVF_THRESHOLD,
             clusters,
         })
     }
@@ -1219,6 +1430,11 @@ mod tests {
 
         let db_path = base.join("studio_projects.tapir");
         let store = TapirusProjectRagStore::open(db_path.clone()).unwrap();
+        assert!(
+            store.backend_name().contains("Disk IVF-EMEANS"),
+            "expected Disk IVF-EMEANS label, got {}",
+            store.backend_name()
+        );
 
         let proj = store
             .create_project(
@@ -1230,17 +1446,35 @@ mod tests {
             .unwrap();
         assert_eq!(proj.name, "Fakta Malaysia");
 
-        // Sync linked folder into TapirusDB SQL + AI Brain hybrid index.
+        // Sync linked folder into TapirusDB SQL + AI Brain hybrid index + Disk IVF-EMEANS.
         let sync1 = store.sync_project_folder(&proj.id).unwrap();
         assert_eq!(sync1.ingested_files, 1);
         assert_eq!(sync1.skipped_unchanged, 0);
+
+        // Verify TapirusDB v1.3.0 TPIVFE01 Disk IVF-EMEANS cluster page file exists on disk.
+        let ivf_file = store.project_ivf_path(&proj.id);
+        assert!(
+            ivf_file.exists(),
+            "expected TPIVFE01 Disk IVF-EMEANS index file at {}",
+            ivf_file.display()
+        );
+        let ivf_bytes = fs::read(&ivf_file).unwrap();
+        assert!(
+            ivf_bytes.starts_with(tapirus::vector::TAPIR_IVF_EMEANS_MAGIC),
+            "expected TPIVFE01 magic header in {}",
+            ivf_file.display()
+        );
+
+        let cluster_summary = store.cluster_project(&proj.id, None).unwrap();
+        assert!(cluster_summary.ivf_active);
+        assert!(cluster_summary.algorithm.contains("Disk IVF-EMEANS"));
 
         // Re-syncing unchanged folder skips via SHA-256 deduplication.
         let sync2 = store.sync_project_folder(&proj.id).unwrap();
         assert_eq!(sync2.ingested_files, 0);
         assert_eq!(sync2.skipped_unchanged, 1);
 
-        // Hybrid BM25 + 256-dim Vector RRF query finds Kelantan / Kota Bharu.
+        // Hybrid BM25 + 256-dim Vector RRF + Disk IVF-EMEANS query finds Kelantan / Kota Bharu.
         let hits = store
             .query_project(&proj.id, "Kelantan kat mana dan apa ibu negeri?", 3, None)
             .unwrap();
@@ -1250,7 +1484,7 @@ mod tests {
             "expected Kota Bharu in hits: {hits:?}"
         );
 
-        // Reopen database from disk to verify persistence across restarts.
+        // Reopen database from disk to verify persistence across restarts (reloads .tpivf from disk).
         drop(store);
         let reopened = TapirusProjectRagStore::open(db_path).unwrap();
         let projects = reopened.list_projects().unwrap();
@@ -1293,6 +1527,10 @@ mod tests {
 
         assert!(reopened.delete_project(&proj.id).unwrap());
         assert!(reopened.list_projects().unwrap().is_empty());
+        assert!(
+            !ivf_file.exists(),
+            "expected TPIVFE01 Disk IVF-EMEANS file to be cleaned up on delete_project"
+        );
         drop(reopened);
         let _ = fs::remove_dir_all(&base);
     }

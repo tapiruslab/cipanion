@@ -22,7 +22,8 @@ use std::thread;
 
 use cipanion_runtime::{
     CipanionRuntime, RuntimeConfig, RuntimeProfile, ServerConfig, StudioMemoryBackend,
-    StudioProjectRagBackend, json_string, serve_on_listener_optional_with_backends,
+    StudioProjectRagBackend, TapisaurusClientConfig, TapisaurusRemoteMemoryBank,
+    TapisaurusRemoteProjectRagStore, json_string, serve_on_listener_optional_with_backends,
 };
 use memory::TapirusStudioMemory;
 use projects::TapirusProjectRagStore;
@@ -70,13 +71,25 @@ fn main() {
         ..ServerConfig::default()
     };
 
-    let memory_backend: Option<Arc<dyn StudioMemoryBackend>> = TapirusStudioMemory::open_default()
-        .ok()
-        .map(|m| Arc::new(m) as Arc<dyn StudioMemoryBackend>);
-    let rag_backend: Option<Arc<dyn StudioProjectRagBackend>> =
-        TapirusProjectRagStore::open_default()
+    // Use shared team TapisaurusDB cluster when CIPANION_TAPISAURUS_URL is configured;
+    // otherwise default to embedded TapirusDB v1.3.0 (SQL + Hybrid RRF + Disk IVF-EMEANS).
+    let memory_backend: Option<Arc<dyn StudioMemoryBackend>>;
+    let rag_backend: Option<Arc<dyn StudioProjectRagBackend>>;
+    if let Some(tapi_cfg) = TapisaurusClientConfig::from_env() {
+        memory_backend = TapisaurusRemoteMemoryBank::connect(tapi_cfg.clone())
+            .ok()
+            .map(|m| Arc::new(m) as Arc<dyn StudioMemoryBackend>);
+        rag_backend = TapisaurusRemoteProjectRagStore::connect(tapi_cfg)
             .ok()
             .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
+    } else {
+        memory_backend = TapirusStudioMemory::open_default()
+            .ok()
+            .map(|m| Arc::new(m) as Arc<dyn StudioMemoryBackend>);
+        rag_backend = TapirusProjectRagStore::open_default()
+            .ok()
+            .map(|r| Arc::new(r) as Arc<dyn StudioProjectRagBackend>);
+    }
 
     // Pre-warm TapirusDB hybrid BM25/Vector indices asynchronously at startup so the user's
     // very first RAG or Memory query runs instantaneously without cold-load latency.

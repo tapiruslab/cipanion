@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,11 @@ use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
     LocalJsonMemoryBank, McpHostBridge, Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams,
-    ServerConfig, StudioMemoryBackend, TapSystemOneEngine, delete_model_alias, json_string,
-    list_model_aliases, models_dir, offload_local_model, resolve_local_model_spec,
-    run_mcp_stdio_loop, save_model_alias, scan_local_models, serve_http_optional,
+    ServerConfig, StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine,
+    TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
+    delete_model_alias, json_string, list_model_aliases, models_dir, offload_local_model,
+    resolve_local_model_spec, run_mcp_stdio_loop, save_model_alias, scan_local_models,
+    serve_http_optional_with_backends,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -222,8 +225,8 @@ fn main() {
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
             println!("  cipanion ui [<model>] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
             println!("                                                    Launch zero-CLI Cipanion Studio Web UI & Model Hub");
-            println!("  cipanion serve [<model>] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
-            println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1)");
+            println!("  cipanion serve [<model>] [--tapisaurus-url URL] [--tapisaurus-token JWT] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
+            println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1 + TapisaurusDB)");
             println!("  cipanion systemone [--state S --questions JSON | --file F | --route PROMPT | --bench N]");
             println!("                                                    Run sub-ms TAP System-1 decisions (JEV & Laya wire-compatible)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
@@ -1930,6 +1933,10 @@ fn cmd_serve(
     let mut rt_cfg = runtime_config_from_profile_flag(flags);
     let mut srv_cfg = ServerConfig::default();
     let mut open_ui = auto_open;
+    let mut tapisaurus_cfg = TapisaurusClientConfig::from_env();
+    let mut tapisaurus_url_flag: Option<String> = None;
+    let mut tapisaurus_token_flag: Option<String> = None;
+    let mut tapisaurus_ns_flag: Option<String> = None;
 
     let mut i = 0;
     while i < flags.len() {
@@ -1967,6 +1974,33 @@ fn cmd_serve(
                     && !val.trim().is_empty()
                 {
                     srv_cfg.api_key = Some(val.trim().to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--tapisaurus-url" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    tapisaurus_url_flag = Some(val.trim().to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--tapisaurus-token" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    tapisaurus_token_flag = Some(val.trim().to_owned());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--tapisaurus-namespace" => {
+                if let Some(val) = flags.get(i + 1)
+                    && !val.trim().is_empty()
+                {
+                    tapisaurus_ns_flag = Some(val.trim().to_owned());
                     i += 2;
                     continue;
                 }
@@ -2036,6 +2070,43 @@ fn cmd_serve(
         i += 1;
     }
 
+    if let Some(url) = tapisaurus_url_flag {
+        let mut cfg = TapisaurusClientConfig::new(url, tapisaurus_token_flag.clone());
+        if let Some(ns) = tapisaurus_ns_flag.clone() {
+            cfg.namespace = ns;
+        }
+        tapisaurus_cfg = Some(cfg);
+    } else if let Some(ref mut cfg) = tapisaurus_cfg {
+        if let Some(tok) = tapisaurus_token_flag {
+            cfg.token = Some(tok);
+        }
+        if let Some(ns) = tapisaurus_ns_flag {
+            cfg.namespace = ns;
+        }
+    }
+
+    let mut memory_backend: Option<Arc<dyn StudioMemoryBackend>> = None;
+    let mut rag_backend: Option<Arc<dyn StudioProjectRagBackend>> = None;
+    let storage_banner = if let Some(cfg) = tapisaurus_cfg {
+        cfg.validate()?;
+        let mem = TapisaurusRemoteMemoryBank::connect(cfg.clone())?;
+        let rag = TapisaurusRemoteProjectRagStore::connect(cfg.clone())?;
+        let health_note = match mem.health_check() {
+            Ok(_) => "connected",
+            Err(_) => "unreachable at startup — will retry on request",
+        };
+        let banner = format!(
+            "TapisaurusDB Remote ({} | ns={} | {health_note})",
+            cfg.base_url, cfg.namespace
+        );
+        memory_backend = Some(Arc::new(mem));
+        rag_backend = Some(Arc::new(rag));
+        banner
+    } else {
+        "Local JSON (~/.cipanion/ | pass --tapisaurus-url <URL> for shared TapisaurusDB)"
+            .to_owned()
+    };
+
     let default_profile = rt_cfg.profile;
     let runtime_opt = if let Some(p) = path {
         Some(CipanionRuntime::open(p, rt_cfg)?)
@@ -2055,6 +2126,7 @@ fn cmd_serve(
         srv_cfg.host, srv_cfg.port
     );
     println!("  Web UI   : {ui_url}");
+    println!("  Storage  : {storage_banner}");
     println!(
         "  Security : {}",
         if srv_cfg.api_key.is_some() {
@@ -2094,7 +2166,13 @@ fn cmd_serve(
         });
     }
 
-    serve_http_optional(runtime_opt, default_profile, srv_cfg)
+    serve_http_optional_with_backends(
+        runtime_opt,
+        default_profile,
+        srv_cfg,
+        memory_backend,
+        rag_backend,
+    )
 }
 
 fn open_browser(url: &str) {

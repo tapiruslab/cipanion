@@ -16,6 +16,7 @@ pub mod sampler;
 pub mod server;
 pub mod session;
 pub mod system_one;
+pub mod tapisaurus;
 pub mod tokenizer;
 pub mod tools;
 pub mod vision;
@@ -70,8 +71,9 @@ pub use rag::{
 };
 pub use sampler::{JsonConstraint, Rng, Sampler, SamplingParams};
 pub use server::{
-    ServerConfig, serve_http, serve_http_optional, serve_on_listener, serve_on_listener_optional,
-    serve_on_listener_optional_with_backends, serve_on_listener_optional_with_memory,
+    ServerConfig, serve_http, serve_http_optional, serve_http_optional_with_backends,
+    serve_on_listener, serve_on_listener_optional, serve_on_listener_optional_with_backends,
+    serve_on_listener_optional_with_memory,
 };
 pub use session::{
     CipanionRuntime, GeneratedToken, GenerationParams, GenerationStats, PerplexityReport,
@@ -82,6 +84,10 @@ pub use system_one::{
     QuestionCriteria, QuestionType, SystemOneAnswer, SystemOneEngineMode, SystemOneQuestion,
     SystemOneRequest, SystemOneResponse, SystemOneUsage, TAP_MODEL_MAGIC, TapEngineTelemetry,
     TapSystemOneConfig, TapSystemOneEngine, TapTokenizer, TapWeights, TernaryVal,
+};
+pub use tapisaurus::{
+    TapisaurusClientConfig, TapisaurusHttpClient, TapisaurusRemoteMemoryBank,
+    TapisaurusRemoteProjectRagStore,
 };
 pub use tokenizer::{
     ChatMessage, ChatRole, MultimodalMessage, Tokenizer, TokenizerKind, Utf8StreamDecoder,
