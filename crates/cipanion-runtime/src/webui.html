@@ -2270,7 +2270,7 @@
           <span class="dot off"></span>
           <strong id="engineBannerTitle">Engine not connected</strong>
           <span style="color:var(--text-muted)">Target: <code
-              id="engineBannerTarget">http://127.0.0.1:8080</code></span>
+              id="engineBannerTarget">http://127.0.0.1:11434</code></span>
           <span style="color:var(--text-muted)">Run <code>cipanion serve</code> locally or connect a remote
             server.</span>
         </div>
@@ -2481,8 +2481,8 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <input type="url" id="inEngineUrl"
                 style="flex:1;min-width:220px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-family:var(--font-mono);font-size:12px"
-                placeholder="http://127.0.0.1:8080">
-              <button class="btn btn-sm" id="btnPresetLocalEngine" type="button">Local :8080</button>
+                placeholder="http://127.0.0.1:11434">
+              <button class="btn btn-sm" id="btnPresetLocalEngine" type="button">Local :11434</button>
               <button class="btn btn-sm" id="btnPresetSameOrigin" type="button">Same Origin</button>
             </div>
           </div>
@@ -2540,7 +2540,7 @@ curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh
 cipanion ui
 
 # Headless LAN / Cloud Engine (connect from Hosted PWA without any local .exe):
-cipanion serve --host 0.0.0.0 --port 8080 --api-key &lt;YOUR_SECRET&gt;</pre>
+cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         </div>
       </div>
     </div>
@@ -3093,7 +3093,7 @@ cipanion serve --host 0.0.0.0 --port 8080 --api-key &lt;YOUR_SECRET&gt;</pre>
       // === PWA & Dynamic Local/Remote Engine Connection Layer ===
       const ENGINE_URL_KEY = "cipanion_engine_url_v1";
       const ENGINE_KEY_KEY = "cipanion_engine_api_key_v1";
-      const DEFAULT_LOCAL_ENGINE = "http://127.0.0.1:8080";
+      const DEFAULT_LOCAL_ENGINE = "http://127.0.0.1:11434";
       const _nativeFetch = window.fetch.bind(window);
 
       function isLocalServedOrigin() {
@@ -3865,6 +3865,18 @@ cipanion serve --host 0.0.0.0 --port 8080 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           if (!activeChat().messages.length) renderMessages();
         } catch (_) {
+          // Auto-probe alternate default local port (11434 <-> 8080) when running Hosted PWA
+          const curBase = getEngineBase();
+          if (curBase === "http://127.0.0.1:11434" || curBase === "http://127.0.0.1:8080") {
+            const altBase = curBase === "http://127.0.0.1:11434" ? "http://127.0.0.1:8080" : "http://127.0.0.1:11434";
+            try {
+              const altRes = await _nativeFetch(altBase + "/api/status", { cache: "no-store", mode: "cors" });
+              if (altRes.ok) {
+                try { localStorage.setItem(ENGINE_URL_KEY, altBase); } catch (_) { }
+                return pollStatus();
+              }
+            } catch (_) { }
+          }
           engineWasOnline = false;
           const wantPreview = new URLSearchParams(location.search).get("preview") === "1";
           if (wantPreview) {
@@ -6876,7 +6888,9 @@ cipanion serve --host 0.0.0.0 --port 8080 --api-key &lt;YOUR_SECRET&gt;</pre>
           msg.style.color = "var(--emerald)";
         } catch (e) {
           badge.textContent = "Unreachable"; badge.className = "badge rose";
-          msg.textContent = `Cannot reach engine (${e.message}). Start cipanion serve locally or check CORS/URL.`;
+          msg.textContent = state.lang === "bm"
+            ? `Enjin tidak ditemui (${e.message}). Pastikan Cipanion v0.3.4+ sedang berjalan (cipanion serve — port lalai 11434) & benarkan kebenaran Local Network jika diminta pelayar.`
+            : `Cannot reach engine (${e.message}). Make sure Cipanion v0.3.4+ is running (cipanion serve — default port 11434) and allow Local Network access if prompted.`;
           msg.style.color = "var(--rose)";
         }
       });

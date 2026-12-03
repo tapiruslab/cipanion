@@ -8995,7 +8995,7 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v1"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v2"), "sw={sw}");
 
         let icon192 = send_bytes("GET", "/icons/icon-192.png");
         let split192 = icon192
