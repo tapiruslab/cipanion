@@ -2131,8 +2131,11 @@
     }
 
     @media (max-width:1080px) {
-      .app {
-        grid-template-columns: 0 minmax(0, 1fr) 0
+      .app,
+      .app.hide-left,
+      .app.hide-right,
+      .app.hide-left.hide-right {
+        grid-template-columns: minmax(0, 1fr)
       }
 
       .mobile-only-btn {
@@ -5771,9 +5774,20 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       });
       $("inSystem").addEventListener("input", e => { state.params.system = e.target.value; saveState(); });
 
-      if (window.innerWidth <= 1080) {
+      let wasCompactViewport = window.innerWidth <= 1080;
+      if (wasCompactViewport) {
         $("app").classList.add("hide-left", "hide-right");
       }
+      window.addEventListener("resize", () => {
+        const isCompact = window.innerWidth <= 1080;
+        if (isCompact && !wasCompactViewport) {
+          $("app").classList.add("hide-left", "hide-right");
+        } else if (!isCompact && wasCompactViewport) {
+          $("app").classList.remove("hide-left");
+          $("app").classList.toggle("hide-right", state.mode === "simple");
+        }
+        wasCompactViewport = isCompact;
+      });
 
       // Native Desktop Window (Win32 WebView2 / macOS WKWebView / Linux WebKitGTK) integration
       const isDesktopApp = !!(
