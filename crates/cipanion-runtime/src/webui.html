@@ -3590,8 +3590,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function getSavedEngineKey() {
         try { return (localStorage.getItem(ENGINE_KEY_KEY) || "").trim(); } catch (_) { return ""; }
       }
+      // On Android/iPhone opening Hosted Studio, a stale loopback URL (127.0.0.1/localhost)
+      // can never reach a PC engine and only produces confusing offline errors — clear it automatically.
+      if (IS_MOBILE_DEVICE && !isLocalServedOrigin()) {
+        const initSaved = getSavedEngineBase();
+        if (initSaved && isLoopbackUrl(initSaved)) {
+          try { localStorage.removeItem(ENGINE_URL_KEY); } catch (_) { }
+        }
+      }
       function isMobileUnconfiguredHosted() {
-        return IS_MOBILE_DEVICE && !isLocalServedOrigin() && !getSavedEngineBase();
+        if (!IS_MOBILE_DEVICE || isLocalServedOrigin()) return false;
+        const saved = getSavedEngineBase();
+        return !saved || isLoopbackUrl(saved);
       }
       function getEngineBase() {
         const saved = getSavedEngineBase();
@@ -4120,47 +4130,45 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const chat = activeChat();
         const el = $("messages");
         const wrapEl = $("messagesWrap");
-        if (wrapEl) wrapEl.classList.toggle("is-empty", !chat.messages.length);
-        if (!chat.messages.length) {
-          if (isMobileUnconfiguredHosted() && !engineWasOnline && !statusData) {
-            const isBm = state.lang === "bm";
-            el.innerHTML = `
+        const composerEl = document.querySelector(".composer-area");
+        const mobileGate = isMobileUnconfiguredHosted() && !engineWasOnline && !statusData;
+        if (composerEl) composerEl.style.display = mobileGate ? "none" : "";
+        if (wrapEl) wrapEl.classList.toggle("is-empty", mobileGate || !chat.messages.length);
+        if (mobileGate) {
+          const isBm = state.lang === "bm";
+          el.innerHTML = `
         <div class="empty">
           <div class="mobile-onboard">
             <div class="mobile-onboard-head">
               <div class="empty-icon">${BRAND_ICON ? `<img src="${BRAND_ICON}" alt="Cipanion">` : "C"}</div>
-              <h1>${isBm ? "Cipanion Studio — Mod Jauh Telefon" : "Cipanion Studio — Mobile Remote"}</h1>
+              <h1>${isBm ? "Cipanion Berjalan di PC, Mac &amp; Linux" : "Cipanion Runs on PC, Mac &amp; Linux"}</h1>
               <p>${isBm
-                ? "Seperti Ollama &amp; LM Studio, enjin AI Cipanion berjalan 100% lokal di komputer anda (Windows, macOS atau Linux). Di telefon, Studio ini bertindak sebagai skrin kawalan jauh ke PC atau server anda."
-                : "Like Ollama &amp; LM Studio, the Cipanion AI engine runs 100% locally on your computer (Windows, macOS, or Linux). On mobile, Studio acts as a private remote screen for your PC or server."}</p>
+                ? "Seperti Ollama &amp; LM Studio, enjin AI Cipanion tidak berjalan secara langsung di dalam pelayar telefon. Pasang Cipanion di komputer anda untuk AI 100% lokal, atau sambungkan telefon ini ke PC/server anda."
+                : "Like Ollama &amp; LM Studio, the Cipanion AI engine cannot run directly inside a phone browser. Install Cipanion on your computer for 100% private local AI, or connect this phone remotely to your PC/server."}</p>
             </div>
             <div class="mobile-onboard-actions">
-              <button class="btn btn-primary" id="btnMobConnectEngine" type="button">${isBm ? "Sambung ke PC / Server Anda" : "Connect to Your PC / Server"}</button>
-              <button class="btn" id="btnMobShareToPc" type="button">${isBm ? "Hantar Link Muat Turun ke PC / Laptop" : "Send Download Link to PC / Laptop"}</button>
-              <button class="btn" id="btnMobTryPreview" type="button">${isBm ? "Lihat Pratonton UI Interaktif" : "Explore Interactive UI Preview"}</button>
+              <button class="btn btn-primary" id="btnMobShareToPc" type="button">${isBm ? "Hantar Link Muat Turun ke PC / Laptop" : "Send Download Link to PC / Laptop"}</button>
+              <button class="btn" id="btnMobConnectEngine" type="button">${isBm ? "Sudah Ada di PC/Server? Sambung Enjin Jauh" : "Already Running on PC/Server? Connect Remote"}</button>
+              <a class="btn" href="https://tapirusdb.com/cipanion">${isBm ? "Kembali ke Laman Utama Cipanion" : "Back to Cipanion Website"}</a>
             </div>
             <div class="mobile-steps">
-              <div><strong>${isBm ? "Cara Sambung Telefon dalam 5 Saat:" : "Pair Your Phone in 5 Seconds:"}</strong></div>
+              <div><strong>${isBm ? "Cara Guna Dari Telefon (Remote Companion):" : "How to Chat From Your Phone (Remote Companion):"}</strong></div>
               <div>1. ${isBm
-                ? "Pasang &amp; buka Cipanion di PC/Mac anda (<code>tapirusdb.com/cipanion</code>) dan jalankan dengan <code>cipanion ui --host 0.0.0.0</code>."
-                : "Install &amp; open Cipanion on your PC/Mac (<code>tapirusdb.com/cipanion</code>) and run <code>cipanion ui --host 0.0.0.0</code>."}</div>
+                ? "Pasang &amp; buka Cipanion di PC/Mac anda (<code>tapirusdb.com/cipanion</code>) dengan <code>cipanion ui --host 0.0.0.0</code>."
+                : "Install &amp; start Cipanion on your PC/Mac (<code>tapirusdb.com/cipanion</code>) with <code>cipanion ui --host 0.0.0.0</code>."}</div>
               <div>2. ${isBm
-                ? "Di Studio PC, klik <strong>📱 QR</strong> (atau <strong>Connect Phone</strong>) dan imbas kod QR dengan kamera iPhone/Android anda."
-                : "In your PC's Cipanion Studio, click <strong>📱 QR</strong> (or <strong>Connect Phone</strong>) and scan with your iPhone/Android camera."}</div>
-              <div>3. ${isBm
-                ? "Untuk guna dari luar rumah (4G/5G), sambungkan melalui Cloudflare Tunnel, Tailscale, atau server HTTPS Cipanion anda."
-                : "For access away from Wi-Fi (4G/5G), connect via Cloudflare Tunnel, Tailscale, or your HTTPS Cipanion server."}</div>
+                ? "Di Studio PC, klik <strong>📱 QR</strong> dan imbas kod QR dengan kamera iPhone/Android anda untuk sambung automatik."
+                : "In your PC's Cipanion Studio, click <strong>📱 QR</strong> and scan the QR code with your iPhone/Android camera to auto-connect."}</div>
             </div>
           </div>
         </div>`;
-            const bConn = $("btnMobConnectEngine");
-            if (bConn) bConn.addEventListener("click", openEngineModal);
-            const bShare = $("btnMobShareToPc");
-            if (bShare) bShare.addEventListener("click", () => shareCipanionLinkToPc(bShare));
-            const bPrev = $("btnMobTryPreview");
-            if (bPrev) bPrev.addEventListener("click", () => enableWebPreviewMode());
-            return;
-          }
+          const bShare = $("btnMobShareToPc");
+          if (bShare) bShare.addEventListener("click", () => shareCipanionLinkToPc(bShare));
+          const bConn = $("btnMobConnectEngine");
+          if (bConn) bConn.addEventListener("click", openEngineModal);
+          return;
+        }
+        if (!chat.messages.length) {
           const loaded = statusData?.loaded !== false && !!statusData?.model;
           const chips = [];
           if (loaded) {
@@ -4342,7 +4350,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             $("strategyBadge").textContent = "Remote";
             const offBanner = $("engineOfflineBanner");
             if (offBanner) offBanner.classList.remove("show");
-            if (!activeChat().messages.length) renderMessages();
+            renderMessages();
           }
           return;
         }
@@ -7933,6 +7941,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       if ($("btnSaveEngine")) $("btnSaveEngine").addEventListener("click", async () => {
         const norm = normalizeEngineBase($("inEngineUrl").value);
         const key = ($("inEngineApiKey").value || "").trim();
+        if (IS_MOBILE_DEVICE && !isLocalServedOrigin() && norm && isLoopbackUrl(norm)) {
+          const badge = $("engineTestBadge");
+          const msg = $("engineTestMsg");
+          if (badge) { badge.textContent = "Invalid on Phone"; badge.className = "badge rose"; }
+          if (msg) {
+            msg.textContent = state.lang === "bm"
+              ? "127.0.0.1 ialah telefon anda sendiri. Masukkan IP Wi-Fi PC (cth. http://192.168.1.25:11434) atau URL HTTPS server anda."
+              : "127.0.0.1 is your phone itself. Enter your PC's Wi-Fi IP (e.g. http://192.168.1.25:11434) or your HTTPS server URL.";
+            msg.style.color = "var(--rose)";
+          }
+          return;
+        }
         try {
           if (norm) localStorage.setItem(ENGINE_URL_KEY, norm);
           else localStorage.removeItem(ENGINE_URL_KEY);
