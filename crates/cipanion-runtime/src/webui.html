@@ -2313,6 +2313,7 @@
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
           <button class="btn btn-sm btn-primary" id="btnBannerConfigEngine">Connect Engine</button>
+          <a class="btn btn-sm btn-emerald" id="lnkBannerOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" title="Open same-origin Local Studio PWA directly (bypasses Edge/Chrome Local Network Access blocks)">Open Local Studio ↗</a>
           <button class="btn btn-sm" id="btnBannerCopyInstall" title="Copy Windows PowerShell 1-line installer">Copy
             Install Cmd</button>
           <button class="btn btn-sm" id="btnBannerRetryEngine">Retry</button>
@@ -2546,12 +2547,14 @@
           </div>
           <div
             style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px">
-            <div id="engineTestMsg" style="font-size:12px;color:var(--text-muted)"></div>
-            <div style="display:inline-flex;gap:8px">
+            <div id="engineTestMsg" style="font-size:12px;color:var(--text-muted);flex:1;min-width:200px"></div>
+            <div style="display:inline-flex;gap:8px;flex-wrap:wrap">
+              <a class="btn btn-sm btn-emerald" id="lnkModalOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" style="display:none" title="Open same-origin Local Studio PWA directly (0 browser LNA blocks)">Open Local Studio ↗</a>
               <button class="btn btn-sm" id="btnTestEngine" type="button">Test Connection</button>
               <button class="btn btn-sm btn-primary" id="btnSaveEngine" type="button">Save &amp; Connect</button>
             </div>
           </div>
+          <div id="engineLnaTip" style="display:none;margin-top:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber-border);font-size:11.5px;line-height:1.55;color:var(--text)"></div>
         </div>
 
         <div class="card">
@@ -3218,6 +3221,28 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return !!(window.__CIPANION_DESKTOP__ || window.__TAURI__ || window.ipc);
       }
 
+      function inferTargetAddressSpace(baseUrl) {
+        if (!baseUrl || location.protocol !== "https:") return undefined;
+        try {
+          const u = new URL(baseUrl);
+          const h = (u.hostname || "").toLowerCase();
+          if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return "loopback";
+          if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h) || h.endsWith(".local")) return "local";
+        } catch (_) { }
+        return undefined;
+      }
+
+      async function detectLocalNetworkPermissionState() {
+        if (!navigator.permissions || !navigator.permissions.query) return "unknown";
+        for (const name of ["local-network-access", "loopback-network", "local-network"]) {
+          try {
+            const st = await navigator.permissions.query({ name });
+            if (st && st.state) return st.state;
+          } catch (_) { }
+        }
+        return "unknown";
+      }
+
       window.fetch = function (input, init) {
         let url = input;
         let opts = init ? Object.assign({}, init) : undefined;
@@ -3227,6 +3252,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             url = base + url;
             opts = opts || {};
             if (!opts.mode) opts.mode = "cors";
+            const space = inferTargetAddressSpace(base);
+            if (space && !opts.targetAddressSpace) opts.targetAddressSpace = space;
           }
           const apiKey = getSavedEngineKey();
           if (apiKey) {
@@ -3959,7 +3986,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           const offBanner = $("engineOfflineBanner");
           const targetEl = $("engineBannerTarget");
-          if (targetEl) targetEl.textContent = getEngineDisplayUrl();
+          const openLocalEl = $("lnkBannerOpenLocal");
+          const dispUrl = getEngineDisplayUrl();
+          if (targetEl) targetEl.textContent = dispUrl;
+          if (openLocalEl) {
+            openLocalEl.href = dispUrl.replace(/\/+$/, "") + "/";
+            openLocalEl.style.display = isLocalServedOrigin() ? "none" : "inline-flex";
+          }
           if (offBanner) offBanner.classList.add("show");
         }
       }
@@ -6893,6 +6926,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (keyInput) keyInput.value = getSavedEngineKey();
         const msg = $("engineTestMsg");
         if (msg) { msg.textContent = ""; msg.style.color = "var(--text-muted)"; }
+        const lnaTip = $("engineLnaTip");
+        if (lnaTip) lnaTip.style.display = "none";
+        const modalLocal = $("lnkModalOpenLocal");
+        if (modalLocal) {
+          const targetUrl = (urlInput?.value || DEFAULT_LOCAL_ENGINE).replace(/\/+$/, "") + "/";
+          modalLocal.href = targetUrl;
+          modalLocal.style.display = (!isLocalServedOrigin() && !engineWasOnline) ? "inline-flex" : "none";
+        }
         const badge = $("engineTestBadge");
         if (badge) {
           badge.textContent = engineWasOnline ? "Connected" : "Offline";
@@ -6907,8 +6948,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const target = (base || location.origin) + "/api/status";
         const headers = {};
         if (rawKey && rawKey.trim()) headers["Authorization"] = "Bearer " + rawKey.trim();
+        const fetchOpts = { cache: "no-store", mode: base ? "cors" : "same-origin", headers };
+        const space = inferTargetAddressSpace(base);
+        if (space) fetchOpts.targetAddressSpace = space;
         const t0 = performance.now();
-        const res = await _nativeFetch(target, { cache: "no-store", mode: base ? "cors" : "same-origin", headers });
+        const res = await _nativeFetch(target, fetchOpts);
         const ms = Math.round(performance.now() - t0);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
@@ -6945,20 +6989,42 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       if ($("btnTestEngine")) $("btnTestEngine").addEventListener("click", async () => {
         const msg = $("engineTestMsg");
         const badge = $("engineTestBadge");
+        const lnaTip = $("engineLnaTip");
+        const modalLocal = $("lnkModalOpenLocal");
         badge.textContent = "Testing..."; badge.className = "badge amber";
         msg.textContent = "Connecting..."; msg.style.color = "var(--text-muted)";
+        if (lnaTip) lnaTip.style.display = "none";
+        const rawUrl = $("inEngineUrl").value;
+        const normUrl = normalizeEngineBase(rawUrl);
+        if (modalLocal && normUrl) modalLocal.href = normUrl + "/";
         try {
-          const { data, ms, url } = await testEngineEndpoint($("inEngineUrl").value, $("inEngineApiKey").value);
+          const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
           msg.textContent = `Connected to Cipanion v${data.version || "0.3.5"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
+          if (modalLocal) modalLocal.style.display = "none";
         } catch (e) {
           badge.textContent = "Unreachable"; badge.className = "badge rose";
-          msg.textContent = state.lang === "bm"
-            ? `Enjin tidak ditemui (${e.message}). Pastikan Cipanion v0.3.5+ sedang berjalan (cipanion serve — port lalai 11434) & benarkan kebenaran Local Network jika diminta pelayar.`
-            : `Cannot reach engine (${e.message}). Make sure Cipanion v0.3.5+ is running (cipanion serve — default port 11434) and allow Local Network access if prompted.`;
+          const isHttpsToLocal = location.protocol === "https:" && !!inferTargetAddressSpace(normUrl || DEFAULT_LOCAL_ENGINE);
+          const lnaState = isHttpsToLocal ? await detectLocalNetworkPermissionState() : "unknown";
+          if (isHttpsToLocal && lnaState === "denied") {
+            msg.textContent = state.lang === "bm"
+              ? "Disekat oleh Edge/Chrome (Local Network Access: Denied)."
+              : "Blocked by Edge/Chrome (Local Network Access: Denied).";
+          } else {
+            msg.textContent = state.lang === "bm"
+              ? `Enjin tidak dapat dicapai (${e.message}).`
+              : `Cannot reach engine (${e.message}).`;
+          }
           msg.style.color = "var(--rose)";
+          if (isHttpsToLocal && lnaTip) {
+            lnaTip.style.display = "block";
+            lnaTip.innerHTML = state.lang === "bm"
+              ? `<strong>Petua Edge / Chrome v142+ (Local Network Access):</strong> Jika <code>cipanion serve</code> sudah berjalan di port <code>11434</code> tetapi masih gagal, pelayar menyekat sambungan dari HTTPS awam ke <code>127.0.0.1</code>.<br>• <strong>Cara 1 (Paling mudah):</strong> Klik <strong>Open Local Studio ↗</strong> atau buka <strong>Start Menu → Cipanion Studio</strong> (Local PWA — 0 sekatan, 100% offline).<br>• <strong>Cara 2 (Kekal guna Hosted PWA):</strong> Klik menu <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, kemudian tekan <code>Ctrl+R</code>.`
+              : `<strong>Edge / Chrome v142+ Local Network Access Tip:</strong> If <code>cipanion serve</code> is already running on port <code>11434</code>, your browser is blocking public HTTPS → <code>127.0.0.1</code> requests.<br>• <strong>Fastest fix:</strong> Click <strong>Open Local Studio ↗</strong> or open <strong>Start Menu → Cipanion Studio</strong> (same-origin Local PWA — 0 blocks, 100% offline).<br>• <strong>Keep using Hosted PWA:</strong> Click <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, then press <code>Ctrl+R</code>.`;
+          }
+          if (modalLocal && isHttpsToLocal) modalLocal.style.display = "inline-flex";
         }
       });
       if ($("btnSaveEngine")) $("btnSaveEngine").addEventListener("click", async () => {
