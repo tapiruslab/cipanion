@@ -205,7 +205,7 @@ pub fn parse_official_feed_json(raw_json: &str, current_version: &str) -> Result
         .filter(|s| s.starts_with("https://"))
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            format!("https://github.com/tapiruslab/cipanion/releases/tag/v{latest_version}")
+            format!("https://tapirusdb.com/cipanion/releases/#v{latest_version}")
         });
     let download_page = val
         .get("download_page")
@@ -257,14 +257,7 @@ pub fn parse_github_release_json(raw_json: &str, current_version: &str) -> Resul
         .chars()
         .take(10)
         .collect::<String>();
-    let release_url = val
-        .get("html_url")
-        .and_then(JsonValue::as_str)
-        .filter(|s| s.starts_with("https://"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!("https://github.com/tapiruslab/cipanion/releases/tag/v{latest_version}")
-        });
+    let release_url = format!("https://tapirusdb.com/cipanion/releases/#v{latest_version}");
     let summary = val
         .get("name")
         .and_then(JsonValue::as_str)
@@ -298,7 +291,7 @@ pub fn check_for_updates_live() -> UpdateInfo {
             update_available: false,
             released_at: String::new(),
             release_url: format!(
-                "https://github.com/tapiruslab/cipanion/releases/tag/v{CURRENT_VERSION}"
+                "https://tapirusdb.com/cipanion/releases/#v{CURRENT_VERSION}"
             ),
             download_page: OFFICIAL_DOWNLOAD_PAGE.to_owned(),
             notes_en: String::new(),
@@ -338,7 +331,7 @@ pub fn check_for_updates_live() -> UpdateInfo {
         update_available: false,
         released_at: String::new(),
         release_url: format!(
-            "https://github.com/tapiruslab/cipanion/releases/tag/v{CURRENT_VERSION}"
+            "https://tapirusdb.com/cipanion/releases/#v{CURRENT_VERSION}"
         ),
         download_page: OFFICIAL_DOWNLOAD_PAGE.to_owned(),
         notes_en: String::new(),
@@ -616,7 +609,7 @@ mod tests {
           "latest_version": "0.3.5",
           "min_pwa_engine_version": "0.3.4",
           "released_at": "2026-12-03",
-          "release_url": "https://github.com/tapiruslab/cipanion/releases/tag/v0.3.5",
+          "release_url": "https://tapirusdb.com/cipanion/releases/#v0.3.5",
           "download_page": "https://tapirusdb.com/cipanion",
           "notes_en": "Auto-update notifications & 1-click self-updater.",
           "notes_bm": "Notifikasi kemas kini automatik & 1-klik self-updater."

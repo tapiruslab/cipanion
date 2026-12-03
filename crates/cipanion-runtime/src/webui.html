@@ -2651,7 +2651,7 @@
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
           <button class="btn btn-sm btn-emerald" id="btnBannerUpdateNow">Update Now</button>
           <button class="btn btn-sm" id="btnBannerCopyUpdate" title="Copy SHA-256 verified update command">Copy Cmd</button>
-          <a class="btn btn-sm" id="lnkBannerRelease" href="https://github.com/tapiruslab/cipanion/releases" target="_blank" rel="noopener">Notes ↗</a>
+          <a class="btn btn-sm" id="lnkBannerRelease" href="https://tapirusdb.com/cipanion/releases/" target="_blank" rel="noopener">Notes ↗</a>
           <button class="btn btn-sm" id="btnBannerDismissUpdate" title="Dismiss until next version">✕</button>
         </div>
       </div>
@@ -2945,7 +2945,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn btn-sm" id="btnCheckUpdatesNow" type="button">Check for Updates</button>
             <button class="btn btn-sm btn-emerald" id="btnModalUpdateNow" type="button" style="display:none">Update Engine Now</button>
-            <a class="btn btn-sm" id="lnkModalRelease" href="https://github.com/tapiruslab/cipanion/releases" target="_blank" rel="noopener" style="display:none">Release Notes ↗</a>
+            <a class="btn btn-sm" id="lnkModalRelease" href="https://tapirusdb.com/cipanion/releases/" target="_blank" rel="noopener" style="display:none">Release Notes ↗</a>
           </div>
           <div id="updModalStatus" style="font-size:11.5px;color:var(--text-muted);margin-top:8px"></div>
         </div>
@@ -8052,8 +8052,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           mBtn.style.display = (info.update_available && canSelfUpdate) ? "inline-flex" : "none";
           mBtn.textContent = isBm ? `Kemas Kini ke v${info.latest_version}` : `Update to v${info.latest_version}`;
         }
+        const publicRelUrl = (!info.release_url || /github\.com\/tapiruslab\/cipanion/i.test(info.release_url))
+          ? `https://tapirusdb.com/cipanion/releases/${info.latest_version ? "#v" + info.latest_version : ""}`
+          : info.release_url;
         if (mRel) {
-          mRel.href = info.release_url || "https://github.com/tapiruslab/cipanion/releases";
+          mRel.href = publicRelUrl;
           mRel.style.display = info.latest_version ? "inline-flex" : "none";
         }
 
@@ -8067,7 +8070,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             bUpdateBtn.style.display = canSelfUpdate ? "inline-flex" : "none";
             bUpdateBtn.textContent = isBm ? "Kemas Kini Sekarang" : "Update Now";
           }
-          if (bRel) bRel.href = info.release_url || "https://github.com/tapiruslab/cipanion/releases";
+          if (bRel) bRel.href = publicRelUrl;
           if (banner && dismissedVer !== info.latest_version) {
             banner.classList.add("show");
           }
@@ -8114,7 +8117,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               min_pwa_engine_version: feed.min_pwa_engine_version || "0.3.4",
               update_available: isSemverNewer(curVer, latestVer),
               released_at: feed.released_at || "",
-              release_url: feed.release_url || `https://github.com/tapiruslab/cipanion/releases/tag/v${latestVer}`,
+              release_url: feed.release_url || `https://tapirusdb.com/cipanion/releases/#v${latestVer}`,
               download_page: feed.download_page || "https://tapirusdb.com/cipanion",
               notes_en: feed.notes_en || "",
               notes_bm: feed.notes_bm || feed.notes_en || "",
