@@ -2931,6 +2931,7 @@
             </button>
             <span id="pwaInstallHint" style="font-size:11.5px;color:var(--text-dim)"></span>
           </div>
+          <div id="pwaInstallGuide" style="display:none;margin-top:10px;padding:10px 12px;border-radius:var(--radius);background:var(--bg-subtle);border:1px solid var(--border-strong);font-size:11.5px;line-height:1.55;color:var(--text)"></div>
         </div>
 
         <div class="card">
@@ -3704,11 +3705,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (btn && !isStandalonePwa() && !isNativeDesktopHost()) {
           btn.style.display = "inline-flex";
         }
+        if (typeof refreshPwaUiState === "function") refreshPwaUiState();
       });
       window.addEventListener("appinstalled", () => {
         deferredInstallPrompt = null;
         const btn = document.getElementById("btnInstallPwa");
         if (btn) btn.style.display = "none";
+        if (typeof refreshPwaUiState === "function") refreshPwaUiState();
       });
 
       if ("serviceWorker" in navigator && !isNativeDesktopHost() && (location.protocol === "https:" || location.protocol === "http:")) {
@@ -7592,16 +7595,65 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       let cachedNetInfo = null;
+      let lastNetPairStatus = "idle";
       async function fetchNetworkPairInfo() {
-        if (!engineWasOnline) return null;
+        if (!engineWasOnline) {
+          lastNetPairStatus = "offline";
+          return null;
+        }
         try {
           const res = await fetch("/api/system/network", { cache: "no-store" });
           if (res.ok) {
             cachedNetInfo = await res.json();
+            lastNetPairStatus = cachedNetInfo?.lan_url ? "ok" : "no_lan_ip";
             return cachedNetInfo;
           }
-        } catch (_) { }
+          if (res.status === 404 || res.status === 405) {
+            lastNetPairStatus = "unsupported";
+            return null;
+          }
+          lastNetPairStatus = "error";
+        } catch (_) {
+          lastNetPairStatus = "error";
+        }
         return cachedNetInfo;
+      }
+
+      async function copyTextReliable(text) {
+        if (!text) return false;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch (_) { }
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          return !!ok;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function highlightInputWarning(el) {
+        if (!el) return;
+        el.focus();
+        const prevBorder = el.style.borderColor;
+        const prevShadow = el.style.boxShadow;
+        el.style.borderColor = "var(--amber)";
+        el.style.boxShadow = "0 0 0 3px var(--amber-soft)";
+        setTimeout(() => {
+          el.style.borderColor = prevBorder;
+          el.style.boxShadow = prevShadow;
+        }, 1800);
       }
 
       function computePhonePairingTarget(rawInput) {
@@ -7637,6 +7689,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           return;
         }
         card.style.display = "block";
+        if (hint) hint.style.color = "var(--text-muted)";
         const isBm = state.lang === "bm";
         const { qrUrl, mode } = computePhonePairingTarget(inp.value);
         if (!qrUrl) {
@@ -7756,19 +7809,79 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
-      async function triggerPwaInstall() {
+      function buildBrowserInstallGuideHtml() {
+        const ua = navigator.userAgent || "";
+        const isEdge = /Edg\//i.test(ua);
+        const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|Edg\//i.test(ua);
+        const isFirefox = /Firefox/i.test(ua);
+        const isBm = state.lang === "bm";
+        if (isSafari) {
+          return isBm
+            ? `<strong>Safari (macOS):</strong> Klik <strong>File → Add to Dock</strong> (atau ikon <strong>Share → Add to Dock</strong>) untuk buka Cipanion Studio dalam tetingkap aplikasinya sendiri.`
+            : `<strong>Safari (macOS):</strong> Click <strong>File → Add to Dock</strong> (or <strong>Share → Add to Dock</strong>) to launch Cipanion Studio in its own desktop window.`;
+        }
+        if (isFirefox) {
+          return isBm
+            ? `<strong>Pelayar Desktop:</strong> Untuk aplikasi desktop kendiri, buka pautan ini di <strong>Edge / Chrome</strong> atau jalankan <code>cipanion ui</code> dari terminal untuk buka tetingkap tempatan.`
+            : `<strong>Desktop App:</strong> For a standalone desktop window, open this page in <strong>Edge / Chrome</strong> or run <code>cipanion ui</code> in your terminal.`;
+        }
+        const browserName = isEdge ? "Edge" : "Chrome";
+        const menuPath = isEdge
+          ? (isBm ? "menu <strong>⋯ → Apps → Install this site as an app</strong>" : "menu <strong>⋯ → Apps → Install this site as an app</strong>")
+          : (isBm ? "menu <strong>⋮ → Cast, save, and share → Install page as app</strong>" : "menu <strong>⋮ → Cast, save, and share → Install page as app</strong>");
+        return isBm
+          ? `<strong>Sudah dipasang di ${browserName}?</strong> Jika anda nampak ikon <strong>Open in app ↗</strong> di bar alamat (atas kanan), klik ikon tersebut untuk terus buka aplikasi Cipanion Studio.<br><strong>Belum dipasang?</strong> Klik ikon <strong>Install</strong> di hujung bar alamat atau buka ${menuPath}.`
+          : `<strong>Already installed in ${browserName}?</strong> If you see the <strong>Open in app ↗</strong> icon in the address bar (top right), click it to launch Cipanion Studio in its own window.<br><strong>Not installed yet?</strong> Click the <strong>Install</strong> icon in the address bar, or open ${menuPath}.`;
+      }
+
+      async function triggerPwaInstall(fromModal = false) {
+        const hint = $("pwaInstallHint");
+        const guide = $("pwaInstallGuide");
+        const modalBtn = $("btnInstallPwaModal");
         if (deferredInstallPrompt) {
+          if (modalBtn) modalBtn.disabled = true;
           try {
             deferredInstallPrompt.prompt();
             const choice = await deferredInstallPrompt.userChoice;
             if (choice && choice.outcome === "accepted") {
               deferredInstallPrompt = null;
+              if (hint) {
+                hint.textContent = state.lang === "bm" ? "Aplikasi dipasang! Anda boleh buka dari Taskbar / Start Menu." : "App installed! Launch Cipanion Studio from your Taskbar or Start Menu.";
+                hint.style.color = "var(--emerald)";
+              }
+            } else if (hint) {
+              hint.textContent = state.lang === "bm" ? "Pemasangan dibatalkan. Anda boleh klik semula bila-bila masa." : "Install dismissed. You can click again anytime.";
+              hint.style.color = "var(--text-muted)";
             }
           } catch (_) { }
+          finally {
+            if (modalBtn) modalBtn.disabled = false;
+          }
           refreshPwaUiState();
           return;
         }
-        openEngineModal();
+        if (!fromModal) {
+          openEngineModal();
+          setTimeout(() => {
+            const card = $("pwaInstallCard");
+            if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+          }, 60);
+        }
+        if (guide) {
+          guide.innerHTML = buildBrowserInstallGuideHtml();
+          guide.style.display = "block";
+          guide.style.borderColor = "var(--accent, #2563eb)";
+          setTimeout(() => { guide.style.borderColor = "var(--border-strong)"; }, 1800);
+          guide.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        if (modalBtn) {
+          const span = modalBtn.querySelector("span");
+          if (span) {
+            const prev = span.textContent;
+            span.textContent = state.lang === "bm" ? "Lihat Langkah ↓" : "See Steps Below ↓";
+            setTimeout(() => { span.textContent = prev; }, 1800);
+          }
+        }
       }
 
       function openEngineModal() {
@@ -7787,6 +7900,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (msg) { msg.textContent = ""; msg.style.color = "var(--text-muted)"; }
         const lnaTip = $("engineLnaTip");
         if (lnaTip) lnaTip.style.display = "none";
+        const pwaGuide = $("pwaInstallGuide");
+        if (pwaGuide) pwaGuide.style.display = "none";
         const modalLocal = $("lnkModalOpenLocal");
         if (modalLocal) {
           const targetUrl = (urlInput?.value || DEFAULT_LOCAL_ENGINE).replace(/\/+$/, "") + "/";
@@ -7825,21 +7940,83 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       if ($("inPhonePairUrl")) $("inPhonePairUrl").addEventListener("input", renderPhonePairQr);
       if ($("chkPairIncludeKey")) $("chkPairIncludeKey").addEventListener("change", renderPhonePairQr);
       if ($("btnPairUseLan")) $("btnPairUseLan").addEventListener("click", async () => {
-        const net = await fetchNetworkPairInfo();
-        if ($("inPhonePairUrl") && net?.lan_url) {
-          $("inPhonePairUrl").value = net.lan_url;
-          renderPhonePairQr();
+        const btn = $("btnPairUseLan");
+        const inp = $("inPhonePairUrl");
+        const hint = $("phonePairHint");
+        const isBm = state.lang === "bm";
+        const prevText = btn ? btn.textContent : "";
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = isBm ? "Mengesan..." : "Detecting...";
+        }
+        try {
+          const net = await fetchNetworkPairInfo();
+          if (inp && net?.lan_url) {
+            inp.value = net.lan_url;
+            renderPhonePairQr();
+            if (btn) btn.textContent = isBm ? "IP Wi-Fi Diisi ✓" : "Wi-Fi IP Filled ✓";
+            setTimeout(() => { if (btn) btn.textContent = prevText; }, 1600);
+            return;
+          }
+          // Fallback: if page or saved engine is already a non-loopback LAN/HTTPS URL, use it
+          const curOrigin = (!isLoopbackUrl(location.origin) && isLocalServedOrigin()) ? location.origin : "";
+          const curSaved = getSavedEngineBase();
+          const fallbackUrl = curOrigin || (curSaved && !isLoopbackUrl(curSaved) ? curSaved : "");
+          if (inp && fallbackUrl) {
+            inp.value = fallbackUrl;
+            renderPhonePairQr();
+            if (btn) btn.textContent = isBm ? "URL Diisi ✓" : "URL Filled ✓";
+            setTimeout(() => { if (btn) btn.textContent = prevText; }, 1600);
+            return;
+          }
+          if (hint) {
+            hint.style.color = "var(--amber)";
+            if (lastNetPairStatus === "unsupported") {
+              hint.innerHTML = isBm
+                ? "Auto-kesan IP memerlukan enjin Cipanion v0.3.7+. Taip IP Wi-Fi PC anda secara manual di atas (semak dengan <code>ipconfig</code> di Windows atau <code>ifconfig</code> di macOS/Linux, cth. <code>http://192.168.1.25:11434</code>)."
+                : "Auto-detect requires Cipanion v0.3.7+. Enter your PC Wi-Fi IP manually above (run <code>ipconfig</code> on Windows or <code>ifconfig</code> on macOS/Linux, e.g. <code>http://192.168.1.25:11434</code>).";
+            } else if (lastNetPairStatus === "offline") {
+              hint.innerHTML = isBm
+                ? "Enjin tempatan belum bersambung. Mulakan <code>cipanion ui --host 0.0.0.0</code> dahulu, atau taip IP Wi-Fi / URL Tunnel HTTPS anda di atas."
+                : "Local engine is offline. Start <code>cipanion ui --host 0.0.0.0</code> first, or enter your Wi-Fi IP / HTTPS Tunnel URL above.";
+            } else {
+              hint.innerHTML = isBm
+                ? "IP Wi-Fi LAN tidak dapat dikesan secara automatik. Taip IP Wi-Fi PC anda (cth. <code>http://192.168.1.25:11434</code>) atau URL Tunnel HTTPS di atas."
+                : "Could not auto-detect a LAN Wi-Fi IP. Enter your PC Wi-Fi IP (e.g. <code>http://192.168.1.25:11434</code>) or an HTTPS Tunnel URL above.";
+            }
+          }
+          highlightInputWarning(inp);
+          if (btn) btn.textContent = prevText;
+        } finally {
+          if (btn) btn.disabled = false;
         }
       });
       if ($("btnCopyPairUrl")) $("btnCopyPairUrl").addEventListener("click", async () => {
-        const { qrUrl } = computePhonePairingTarget($("inPhonePairUrl")?.value || "");
-        if (!qrUrl) return;
-        try { await navigator.clipboard?.writeText(qrUrl); } catch (_) { }
+        const inp = $("inPhonePairUrl");
+        const hint = $("phonePairHint");
         const btn = $("btnCopyPairUrl");
+        const isBm = state.lang === "bm";
+        const { qrUrl } = computePhonePairingTarget(inp?.value || "");
+        if (!qrUrl) {
+          if (hint) {
+            hint.style.color = "var(--amber)";
+            hint.innerHTML = isBm
+              ? "Masukkan IP Wi-Fi PC anda (cth. <code>http://192.168.1.25:11434</code>) atau URL Tunnel HTTPS di atas dahulu untuk salin pautan telefon."
+              : "Enter your PC Wi-Fi IP (e.g. <code>http://192.168.1.25:11434</code>) or HTTPS Tunnel URL above first to copy the phone link.";
+          }
+          highlightInputWarning(inp);
+          if (btn) {
+            const prev = btn.textContent;
+            btn.textContent = isBm ? "Isi URL Dahulu" : "Enter URL First";
+            setTimeout(() => { btn.textContent = prev; }, 1600);
+          }
+          return;
+        }
+        const ok = await copyTextReliable(qrUrl);
         if (btn) {
           const prev = btn.textContent;
-          btn.textContent = t("copied");
-          setTimeout(() => { btn.textContent = prev; }, 1400);
+          btn.textContent = ok ? t("copied") : (isBm ? "Gagal Salin" : "Copy Failed");
+          setTimeout(() => { btn.textContent = prev; }, 1500);
         }
       });
       if ($("btnBannerConfigEngine")) $("btnBannerConfigEngine").addEventListener("click", openEngineModal);
@@ -7847,8 +8024,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       if ($("engineModal")) $("engineModal").addEventListener("click", (e) => {
         if (e.target === $("engineModal")) $("engineModal").classList.remove("open");
       });
-      if ($("btnInstallPwa")) $("btnInstallPwa").addEventListener("click", triggerPwaInstall);
-      if ($("btnInstallPwaModal")) $("btnInstallPwaModal").addEventListener("click", triggerPwaInstall);
+      if ($("btnInstallPwa")) $("btnInstallPwa").addEventListener("click", () => triggerPwaInstall(false));
+      if ($("btnInstallPwaModal")) $("btnInstallPwaModal").addEventListener("click", () => triggerPwaInstall(true));
       if ($("btnBannerRetryEngine")) $("btnBannerRetryEngine").addEventListener("click", () => pollStatus());
       if ($("btnBannerCopyInstall")) $("btnBannerCopyInstall").addEventListener("click", () => {
         const cmd = /Mac|Linux/i.test(navigator.platform || "")
@@ -7869,6 +8046,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         $("inEngineUrl").value = "";
       });
       if ($("btnTestEngine")) $("btnTestEngine").addEventListener("click", async () => {
+        const btn = $("btnTestEngine");
         const msg = $("engineTestMsg");
         const badge = $("engineTestBadge");
         const lnaTip = $("engineLnaTip");
@@ -7885,6 +8063,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           msg.style.color = "var(--amber)";
           return;
         }
+        const prevBtnText = btn ? btn.textContent : "";
+        if (btn) { btn.disabled = true; btn.textContent = state.lang === "bm" ? "Menguji..." : "Testing..."; }
         badge.textContent = "Testing..."; badge.className = "badge amber";
         msg.textContent = "Connecting..."; msg.style.color = "var(--text-muted)";
         if (modalLocal && normUrl) modalLocal.href = normUrl + "/";
@@ -7928,14 +8108,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               : `<strong>Edge / Chrome v142+ Local Network Access Tip:</strong> If <code>cipanion serve</code> is already running on port <code>11434</code>, your browser is blocking public HTTPS → <code>127.0.0.1</code> requests.<br>• <strong>Fastest fix:</strong> Click <strong>Open Local Studio ↗</strong> or open <strong>Start Menu → Cipanion Studio</strong> (same-origin Local Studio — 0 blocks, 100% offline).<br>• <strong>Keep using Studio Web App:</strong> Click <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, then press <code>Ctrl+R</code>.`;
             if (modalLocal) modalLocal.style.display = "inline-flex";
           }
+        } finally {
+          if (btn) { btn.disabled = false; btn.textContent = prevBtnText; }
         }
       });
       if ($("btnSaveEngine")) $("btnSaveEngine").addEventListener("click", async () => {
+        const btn = $("btnSaveEngine");
+        const badge = $("engineTestBadge");
+        const msg = $("engineTestMsg");
         const norm = normalizeEngineBase($("inEngineUrl").value);
         const key = ($("inEngineApiKey").value || "").trim();
         if (IS_MOBILE_DEVICE && !isLocalServedOrigin() && norm && isLoopbackUrl(norm)) {
-          const badge = $("engineTestBadge");
-          const msg = $("engineTestMsg");
           if (badge) { badge.textContent = "Invalid on Phone"; badge.className = "badge rose"; }
           if (msg) {
             msg.textContent = state.lang === "bm"
@@ -7944,6 +8127,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             msg.style.color = "var(--rose)";
           }
           return;
+        }
+        const prevBtnText = btn ? btn.textContent : "";
+        if (btn) { btn.disabled = true; btn.textContent = state.lang === "bm" ? "Menyambung..." : "Connecting..."; }
+        if (badge) { badge.textContent = "Connecting..."; badge.className = "badge amber"; }
+        if (msg) {
+          msg.textContent = state.lang === "bm" ? "Menyimpan & menyambung ke enjin..." : "Saving & connecting to engine...";
+          msg.style.color = "var(--text-muted)";
         }
         try {
           if (norm) localStorage.setItem(ENGINE_URL_KEY, norm);
@@ -7954,17 +8144,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         engineWasOnline = false;
         statusData = null;
         refreshPwaUiState();
-        await pollStatus();
-        if (engineWasOnline) {
-          $("engineModal").classList.remove("open");
-        } else {
-          const badge = $("engineTestBadge");
-          const msg = $("engineTestMsg");
-          if (badge) { badge.textContent = "Saved • Offline"; badge.className = "badge amber"; }
-          if (msg) {
-            msg.textContent = `Saved ${getEngineDisplayUrl()}. Studio will auto-connect as soon as the engine starts.`;
-            msg.style.color = "var(--amber)";
+        try {
+          await pollStatus();
+          if (engineWasOnline) {
+            $("engineModal").classList.remove("open");
+          } else {
+            if (badge) { badge.textContent = "Saved • Offline"; badge.className = "badge amber"; }
+            if (msg) {
+              msg.textContent = `Saved ${getEngineDisplayUrl()}. Studio will auto-connect as soon as the engine starts.`;
+              msg.style.color = "var(--amber)";
+            }
           }
+        } finally {
+          if (btn) { btn.disabled = false; btn.textContent = prevBtnText; }
         }
       });
 
