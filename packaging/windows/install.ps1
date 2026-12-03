@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.4" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.5" }
 $BaseUrl = if ($env:CIPANION_BASE_URL) { $env:CIPANION_BASE_URL.TrimEnd('/') } else { "https://tapirusdb.com/downloads/cipanion/v$Version" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
 $Asset = "Cipanion-Studio-$Version-Windows-x64.zip"
@@ -59,6 +59,19 @@ try {
 
     $unpacked = Join-Path $tmp "unpacked"
     Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked -Force
+
+    # Stop any running Cipanion processes inside $InstallDir so Windows releases file locks cleanly during updates
+    $normInstall = $InstallDir.TrimEnd('\')
+    Get-Process -Name "cipanion","cipanion-studio" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.Path -and $_.Path.StartsWith($normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Host "==> Stopping running $($_.ProcessName) (PID $($_.Id)) before updating..." -ForegroundColor Yellow
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 350
+
     Get-ChildItem -LiteralPath $unpacked -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $InstallDir $_.Name) -Force
     }

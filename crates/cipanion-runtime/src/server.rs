@@ -62,6 +62,9 @@ use crate::tools::{
     extract_tool_calls, format_assistant_tool_calls_for_prompt, inject_tools_into_messages,
     parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
 };
+use crate::updater::{
+    UpdateCheckCache, format_update_info_json, trigger_self_update,
+};
 use crate::webui::{ICON_192_PNG, ICON_512_PNG, INDEX_HTML, MANIFEST_JSON, SERVICE_WORKER_JS};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -281,6 +284,7 @@ pub fn serve_on_listener(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         discovery_cache: DiscoveryCache::new(),
+        update_cache: UpdateCheckCache::new(),
         memory: LocalJsonMemoryBank::open_default()
             .ok()
             .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>),
@@ -389,6 +393,7 @@ pub fn serve_on_listener_optional_with_backends(
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
         discovery_cache: DiscoveryCache::new(),
+        update_cache: UpdateCheckCache::new(),
         memory: resolved_memory,
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag,
@@ -556,6 +561,7 @@ struct ServerShared {
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
     discovery_cache: DiscoveryCache,
+    update_cache: UpdateCheckCache,
     memory: Option<Arc<dyn StudioMemoryBackend>>,
     memory_worker: AsyncMemoryBankWorker,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
@@ -1401,6 +1407,71 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 "OK",
                 r#"{"status":"ok","engine":"cipanion"}"#,
             )?;
+        }
+        ("GET", "/api/system/update-check") => {
+            let force_refresh = req.path.contains("refresh=1") || req.path.contains("refresh=true");
+            let info = shared.update_cache.check(force_refresh);
+            let body = format_update_info_json(&info);
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/system/update") => {
+            let parsed = if req.body.trim().is_empty() {
+                None
+            } else {
+                parse_json(&req.body).ok()
+            };
+            let requested_version = parsed
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let restart_ui = parsed
+                .as_ref()
+                .and_then(|v| v.get("restart_ui"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            let force = parsed
+                .as_ref()
+                .and_then(|v| v.get("force"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            let info = shared.update_cache.check(true);
+            if !force && requested_version.is_none() && !info.update_available {
+                let body = format!(
+                    r#"{{"started":false,"from_version":{},"to_version":{},"message":{}}}"#,
+                    json_string(&info.current_version),
+                    json_string(&info.latest_version),
+                    json_string(&format!(
+                        "Already up to date on Cipanion v{}.",
+                        info.current_version
+                    ))
+                );
+                write_json_response(stream, 200, "OK", &body)?;
+            } else {
+                let target_ver = requested_version.unwrap_or(info.latest_version.as_str());
+                match trigger_self_update(Some(target_ver), restart_ui, true) {
+                    Ok(rep) => {
+                        let body = format!(
+                            r#"{{"started":{},"from_version":{},"to_version":{},"detached":{},"message":{}}}"#,
+                            rep.started,
+                            json_string(&rep.from_version),
+                            json_string(&rep.to_version),
+                            rep.detached,
+                            json_string(&rep.message)
+                        );
+                        write_json_response(stream, 200, "OK", &body)?;
+                    }
+                    Err(e) => {
+                        let body = format!(
+                            r#"{{"error":{{"message":{},"type":"update_error"}}}}"#,
+                            json_string(&e.to_string())
+                        );
+                        write_json_response(stream, 400, "Bad Request", &body)?;
+                    }
+                }
+            }
         }
         ("GET", "/metrics") => {
             let is_gen = shared.generating.load(Ordering::Relaxed);
@@ -8995,7 +9066,7 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v2"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v3"), "sw={sw}");
 
         let icon192 = send_bytes("GET", "/icons/icon-192.png");
         let split192 = icon192
@@ -9015,6 +9086,27 @@ mod tests {
             .expect("header separator");
         let body512 = &icon512[split512 + 4..];
         assert_eq!(&body512[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Verify /api/system/update-check & strict version validation on POST /api/system/update
+        let upd_check = String::from_utf8(send_bytes("GET", "/api/system/update-check")).unwrap();
+        assert!(upd_check.starts_with("HTTP/1.1 200 OK"), "upd_check={upd_check}");
+        assert!(
+            upd_check.contains("\"self_update_supported\":true"),
+            "upd_check={upd_check}"
+        );
+        let mut s_bad = TcpStream::connect(addr).expect("connect");
+        let bad_body = r#"{"version":"0.3.5; calc.exe","force":true}"#;
+        let bad_req = format!(
+            "POST /api/system/update HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        s_bad.write_all(bad_req.as_bytes()).unwrap();
+        let mut bad_resp = String::new();
+        s_bad.read_to_string(&mut bad_resp).unwrap();
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "bad_resp={bad_resp}"
+        );
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();

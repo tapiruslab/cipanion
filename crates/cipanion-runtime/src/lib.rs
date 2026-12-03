@@ -20,6 +20,7 @@ pub mod system_one;
 pub mod tapisaurus;
 pub mod tokenizer;
 pub mod tools;
+pub mod updater;
 pub mod vision;
 pub mod webui;
 
@@ -97,6 +98,11 @@ pub use tools::{
     ParsedToolCall, ReasoningChunk, ReasoningStreamSplitter, StreamToolEvent,
     StreamingToolCallParser, ToolDef, build_tools_system_prompt, extract_tool_calls,
     inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
+};
+pub use updater::{
+    CURRENT_VERSION, SelfUpdateReport, UpdateCheckCache, UpdateInfo, check_for_updates_live,
+    compare_semver, format_update_info_json, is_newer_version, is_update_check_disabled,
+    sanitize_strict_version, trigger_self_update,
 };
 pub use vision::{
     ImageCacheStats, RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta,

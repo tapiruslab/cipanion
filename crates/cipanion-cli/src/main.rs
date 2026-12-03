@@ -20,7 +20,8 @@ use cipanion_runtime::{
     TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
     delete_model_alias, json_string, list_model_aliases, models_dir, offload_local_model,
     resolve_local_model_spec, run_mcp_stdio_loop, save_model_alias, scan_local_models,
-    serve_http_optional_with_backends,
+    serve_http_optional_with_backends, check_for_updates_live, is_update_check_disabled,
+    trigger_self_update,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -190,6 +191,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("update") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_update(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         None => {
             println!(
                 "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
@@ -233,6 +241,8 @@ fn main() {
             println!("                                                    Launch a coding agent pre-wired to local Cipanion");
             println!("  cipanion mcp [<model.gguf>] [--profile eco|balanced|hpc]");
             println!("                                                    Run native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server");
+            println!("  cipanion update [--check] [--force] [--version X.Y.Z]");
+            println!("                                                    Check for newer Cipanion releases or self-update with SHA-256 verification");
         }
     }
 }
@@ -2194,6 +2204,18 @@ fn cmd_serve(
         });
     }
 
+    if !is_update_check_disabled() {
+        let _ = thread::spawn(|| {
+            let info = check_for_updates_live();
+            if info.update_available {
+                println!(
+                    "  Update   : v{} available (current v{}) — run `cipanion update` or click Update in Studio UI",
+                    info.latest_version, info.current_version
+                );
+            }
+        });
+    }
+
     serve_http_optional_with_backends(
         runtime_opt,
         default_profile,
@@ -2201,6 +2223,75 @@ fn cmd_serve(
         memory_backend,
         rag_backend,
     )
+}
+
+fn cmd_update(flags: &[String]) -> cipanion_runtime::Result<()> {
+    let mut check_only = false;
+    let mut force = false;
+    let mut target_version: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--check" | "-c" => {
+                check_only = true;
+                i += 1;
+            }
+            "--force" | "-f" => {
+                force = true;
+                i += 1;
+            }
+            "--version" | "-v" => {
+                if let Some(val) = flags.get(i + 1) {
+                    target_version = Some(val.trim().to_owned());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    println!("Checking for Cipanion updates (current: v{})...", env!("CARGO_PKG_VERSION"));
+    let info = check_for_updates_live();
+    if let Some(ref err) = info.error {
+        eprintln!("Warning: could not reach update feed ({err}).");
+        if target_version.is_none() {
+            return Ok(());
+        }
+    } else {
+        println!("  Current version : v{}", info.current_version);
+        println!("  Latest version  : v{} (source: {})", info.latest_version, info.source);
+        if !info.notes_en.is_empty() {
+            println!("  Release notes   : {}", info.notes_en);
+        }
+        println!("  Release page    : {}", info.release_url);
+    }
+
+    if check_only {
+        if info.update_available {
+            println!("\nUpdate available! Run `cipanion update` to upgrade with SHA-256 verification.");
+        } else {
+            println!("\nYou are already running the latest version of Cipanion.");
+        }
+        return Ok(());
+    }
+
+    if !force && target_version.is_none() && !info.update_available {
+        println!("\nAlready up to date (v{}). Pass `--force` to reinstall.", info.current_version);
+        return Ok(());
+    }
+
+    let ver_to_install = target_version
+        .as_deref()
+        .unwrap_or(info.latest_version.as_str());
+    println!("\nInstalling Cipanion v{ver_to_install} (SHA-256 verified)...");
+    let report = trigger_self_update(Some(ver_to_install), false, false)?;
+    println!("{}", report.message);
+    Ok(())
 }
 
 fn is_local_engine_reachable(host: &str, port: u16) -> bool {

@@ -403,6 +403,7 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/studio/memory/sleep"
             | "/v1/admin/governance"
             | "/v1/admin/audit/verify"
+            | "/api/system/update"
     ) {
         return Some(ApiRole::Admin);
     }

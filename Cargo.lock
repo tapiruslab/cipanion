@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cipanion-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cipanion-compute",
  "cipanion-core",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-compute"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cipanion-core",
  "cipanion-io-streamer",
@@ -23,11 +23,11 @@ dependencies = [
 
 [[package]]
 name = "cipanion-core"
-version = "0.3.4"
+version = "0.3.5"
 
 [[package]]
 name = "cipanion-io-streamer"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cipanion-core",
  "cipanion-scheduler",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-runtime"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cipanion-compute",
  "cipanion-core",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-scheduler"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "cipanion-core",
 ]

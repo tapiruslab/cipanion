@@ -476,6 +476,33 @@
       display: flex
     }
 
+    .update-banner {
+      flex-shrink: 0;
+      padding: 8px 16px;
+      background: var(--emerald-soft);
+      border-bottom: 1px solid var(--emerald-border);
+      color: var(--text);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px
+    }
+
+    .update-banner.show {
+      display: flex
+    }
+
+    .update-banner code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong)
+    }
+
     .engine-banner code {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -2233,6 +2260,16 @@
           </div>
         </div>
         <div class="top-right">
+          <button class="btn btn-sm btn-emerald" id="btnUpdatePill" style="display:none"
+            title="New Cipanion engine update available">
+            <svg class="ico ico-sm" viewBox="0 0 24 24">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span id="updatePillText">Update</span>
+          </button>
           <button class="btn btn-sm" id="btnInstallPwa" style="display:none"
             title="Install Cipanion Studio as a standalone desktop app (PWA — zero browser bars, zero publisher warning)">
             <svg class="ico ico-sm" viewBox="0 0 24 24">
@@ -2279,6 +2316,20 @@
           <button class="btn btn-sm" id="btnBannerCopyInstall" title="Copy Windows PowerShell 1-line installer">Copy
             Install Cmd</button>
           <button class="btn btn-sm" id="btnBannerRetryEngine">Retry</button>
+        </div>
+      </div>
+
+      <div class="update-banner" id="updateBanner">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+          <span class="badge green" id="updateBannerVer">v0.0.0</span>
+          <strong id="updateBannerTitle">Cipanion update available</strong>
+          <span id="updateBannerNotes" style="color:var(--text-muted)"></span>
+        </div>
+        <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
+          <button class="btn btn-sm btn-emerald" id="btnBannerUpdateNow">Update Now</button>
+          <button class="btn btn-sm" id="btnBannerCopyUpdate" title="Copy SHA-256 verified update command">Copy Cmd</button>
+          <a class="btn btn-sm" id="lnkBannerRelease" href="https://github.com/tapiruslab/cipanion/releases" target="_blank" rel="noopener">Notes ↗</a>
+          <button class="btn btn-sm" id="btnBannerDismissUpdate" title="Dismiss until next version">✕</button>
         </div>
       </div>
 
@@ -2523,6 +2574,22 @@
             </button>
             <span id="pwaInstallHint" style="font-size:11.5px;color:var(--text-dim)"></span>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span id="updCardTitle">Engine Updates (SHA-256 Verified)</span>
+            <span class="badge" id="updModalBadge">Not checked</span>
+          </div>
+          <div id="updModalSummary" style="font-size:12px;color:var(--text-muted);line-height:1.55;margin-bottom:10px">
+            Check whether a newer Cipanion engine release is available.
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-sm" id="btnCheckUpdatesNow" type="button">Check for Updates</button>
+            <button class="btn btn-sm btn-emerald" id="btnModalUpdateNow" type="button" style="display:none">Update Engine Now</button>
+            <a class="btn btn-sm" id="lnkModalRelease" href="https://github.com/tapiruslab/cipanion/releases" target="_blank" rel="noopener" style="display:none">Release Notes ↗</a>
+          </div>
+          <div id="updModalStatus" style="font-size:11.5px;color:var(--text-muted);margin-top:8px"></div>
         </div>
 
         <div class="card">
@@ -3799,7 +3866,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             fetchStudioMemory();
             fetchStudioProjects();
           }
-          $("versionTag").textContent = `v${d.version || "0.3.4"} • Zero-Dep`;
+          $("versionTag").textContent = `v${d.version || "0.3.5"} • Zero-Dep`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           $("strategyBadge").textContent = d.plan?.strategy || "Standby";
           const visionReady = !!(loaded && d.model?.vision_ready);
@@ -3901,7 +3968,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.4",
+          version: "0.3.5",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -6884,13 +6951,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint($("inEngineUrl").value, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.4"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.5"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
         } catch (e) {
           badge.textContent = "Unreachable"; badge.className = "badge rose";
           msg.textContent = state.lang === "bm"
-            ? `Enjin tidak ditemui (${e.message}). Pastikan Cipanion v0.3.4+ sedang berjalan (cipanion serve — port lalai 11434) & benarkan kebenaran Local Network jika diminta pelayar.`
-            : `Cannot reach engine (${e.message}). Make sure Cipanion v0.3.4+ is running (cipanion serve — default port 11434) and allow Local Network access if prompted.`;
+            ? `Enjin tidak ditemui (${e.message}). Pastikan Cipanion v0.3.5+ sedang berjalan (cipanion serve — port lalai 11434) & benarkan kebenaran Local Network jika diminta pelayar.`
+            : `Cannot reach engine (${e.message}). Make sure Cipanion v0.3.5+ is running (cipanion serve — default port 11434) and allow Local Network access if prompted.`;
           msg.style.color = "var(--rose)";
         }
       });
@@ -6920,10 +6987,246 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       });
 
+      // === Engine Auto-Update Notification & 1-Click Self-Updater ===
+      const UPDATE_DISMISS_KEY = "cipanion_dismissed_update_ver_v1";
+      const OFFICIAL_VERSION_FEED = "https://tapirusdb.com/cipanion/version.json";
+      let latestUpdateInfo = null;
+
+      function parseSemverParts(v) {
+        const clean = String(v || "").trim().replace(/^v/i, "").split(/[-+]/)[0];
+        const parts = clean.split(".").map(n => parseInt(n, 10));
+        if (parts.length < 2 || parts.some(Number.isNaN)) return null;
+        return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+      }
+
+      function isSemverNewer(currentVer, latestVer) {
+        const a = parseSemverParts(currentVer);
+        const b = parseSemverParts(latestVer);
+        if (!a || !b) return false;
+        for (let i = 0; i < 3; i++) {
+          if (b[i] !== a[i]) return b[i] > a[i];
+        }
+        return false;
+      }
+
+      function getUpdateCommandText() {
+        return /Mac|Linux/i.test(navigator.platform || "")
+          ? "curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh"
+          : "irm https://tapirusdb.com/cipanion/install.ps1 | iex";
+      }
+
+      function renderUpdateUi(info) {
+        latestUpdateInfo = info;
+        const pill = $("btnUpdatePill");
+        const pillTxt = $("updatePillText");
+        const banner = $("updateBanner");
+        const verBadge = $("updateBannerVer");
+        const bTitle = $("updateBannerTitle");
+        const bNotes = $("updateBannerNotes");
+        const bUpdateBtn = $("btnBannerUpdateNow");
+        const bRel = $("lnkBannerRelease");
+        const mBadge = $("updModalBadge");
+        const mSum = $("updModalSummary");
+        const mBtn = $("btnModalUpdateNow");
+        const mRel = $("lnkModalRelease");
+        if (!info) return;
+
+        const isBm = state.lang === "bm";
+        const notes = (isBm ? (info.notes_bm || info.notes_en) : (info.notes_en || info.notes_bm)) || "";
+        const canSelfUpdate = !!info.self_update_supported && engineWasOnline;
+        const dismissedVer = (() => { try { return localStorage.getItem(UPDATE_DISMISS_KEY) || ""; } catch (_) { return ""; } })();
+
+        if (mBadge) {
+          if (info.source === "disabled") {
+            mBadge.textContent = isBm ? "Dimatikan" : "Disabled";
+            mBadge.className = "badge";
+          } else if (info.source === "offline") {
+            mBadge.textContent = isBm ? "Luar Talian" : "Offline";
+            mBadge.className = "badge amber";
+          } else if (info.update_available) {
+            mBadge.textContent = `v${info.latest_version} Available`;
+            mBadge.className = "badge green";
+          } else {
+            mBadge.textContent = isBm ? `Terkini (v${info.current_version})` : `Up to Date (v${info.current_version})`;
+            mBadge.className = "badge green";
+          }
+        }
+        if (mSum) {
+          if (info.update_available) {
+            mSum.textContent = isBm
+              ? `Versi enjin baharu v${info.latest_version} tersedia (semasa: v${info.current_version}). ${notes}`
+              : `New engine release v${info.latest_version} available (current: v${info.current_version}). ${notes}`;
+          } else if (info.source === "offline") {
+            mSum.textContent = isBm
+              ? `Semakan luar talian (versi semasa: v${info.current_version}). Sambung internet untuk semak kemas kini.`
+              : `Update feed unreachable offline (current: v${info.current_version}).`;
+          } else {
+            mSum.textContent = isBm
+              ? `Anda sedang menggunakan Cipanion versi terkini v${info.current_version}.`
+              : `You are running the latest Cipanion engine v${info.current_version}.`;
+          }
+        }
+        if (mBtn) {
+          mBtn.style.display = (info.update_available && canSelfUpdate) ? "inline-flex" : "none";
+          mBtn.textContent = isBm ? `Kemas Kini ke v${info.latest_version}` : `Update to v${info.latest_version}`;
+        }
+        if (mRel) {
+          mRel.href = info.release_url || "https://github.com/tapiruslab/cipanion/releases";
+          mRel.style.display = info.latest_version ? "inline-flex" : "none";
+        }
+
+        if (info.update_available) {
+          if (pill) pill.style.display = "inline-flex";
+          if (pillTxt) pillTxt.textContent = isBm ? `Kemas Kini v${info.latest_version}` : `Update v${info.latest_version}`;
+          if (verBadge) verBadge.textContent = `v${info.current_version} → v${info.latest_version}`;
+          if (bTitle) bTitle.textContent = isBm ? "Kemas kini enjin Cipanion tersedia" : "Cipanion engine update available";
+          if (bNotes) bNotes.textContent = notes;
+          if (bUpdateBtn) {
+            bUpdateBtn.style.display = canSelfUpdate ? "inline-flex" : "none";
+            bUpdateBtn.textContent = isBm ? "Kemas Kini Sekarang" : "Update Now";
+          }
+          if (bRel) bRel.href = info.release_url || "https://github.com/tapiruslab/cipanion/releases";
+          if (banner && dismissedVer !== info.latest_version) {
+            banner.classList.add("show");
+          }
+        } else {
+          if (pill) pill.style.display = "none";
+          if (banner) banner.classList.remove("show");
+        }
+      }
+
+      async function checkForEngineUpdates(forceRefresh = false) {
+        const mStatus = $("updModalStatus");
+        if (forceRefresh && mStatus) {
+          mStatus.textContent = state.lang === "bm" ? "Menyemak versi terkini..." : "Checking for updates...";
+          mStatus.style.color = "var(--text-muted)";
+        }
+        // 1. Prefer engine's built-in /api/system/update-check (v0.3.5+)
+        if (engineWasOnline) {
+          try {
+            const url = "/api/system/update-check" + (forceRefresh ? "?refresh=1" : "");
+            const res = await fetch(url, { cache: "no-store" });
+            if (res.ok) {
+              const info = await res.json();
+              renderUpdateUi(info);
+              if (forceRefresh && mStatus) {
+                mStatus.textContent = info.update_available
+                  ? (state.lang === "bm" ? `Versi baharu v${info.latest_version} ditemui!` : `New version v${info.latest_version} found!`)
+                  : (state.lang === "bm" ? "Tiada kemas kini baharu." : "Already on the latest version.");
+                mStatus.style.color = "var(--emerald)";
+              }
+              return info;
+            }
+          } catch (_) { }
+        }
+        // 2. Fallback: fetch official tapirusdb.com/cipanion/version.json directly (covers older engines & Hosted PWA!)
+        try {
+          const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
+          if (feedRes.ok) {
+            const feed = await feedRes.json();
+            const curVer = statusData?.version || "0.3.5";
+            const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
+            const info = {
+              current_version: curVer,
+              latest_version: latestVer,
+              min_pwa_engine_version: feed.min_pwa_engine_version || "0.3.4",
+              update_available: isSemverNewer(curVer, latestVer),
+              released_at: feed.released_at || "",
+              release_url: feed.release_url || `https://github.com/tapiruslab/cipanion/releases/tag/v${latestVer}`,
+              download_page: feed.download_page || "https://tapirusdb.com/cipanion",
+              notes_en: feed.notes_en || "",
+              notes_bm: feed.notes_bm || feed.notes_en || "",
+              source: "tapirusdb-direct",
+              self_update_supported: false
+            };
+            renderUpdateUi(info);
+            if (forceRefresh && mStatus) {
+              mStatus.textContent = info.update_available
+                ? (state.lang === "bm"
+                    ? `Enjin tempatan v${curVer} lama — salin arahan kemas kini ke v${latestVer}.`
+                    : `Local engine v${curVer} is outdated — copy the update command to upgrade to v${latestVer}.`)
+                : (state.lang === "bm" ? "Versi terkini disahkan." : "Latest version verified.");
+              mStatus.style.color = info.update_available ? "var(--amber)" : "var(--emerald)";
+            }
+            return info;
+          }
+        } catch (_) { }
+        if (forceRefresh && mStatus) {
+          mStatus.textContent = state.lang === "bm" ? "Gagal menyemak kemas kini (luar talian)." : "Could not check updates (offline).";
+          mStatus.style.color = "var(--amber)";
+        }
+        return null;
+      }
+
+      async function triggerStudioSelfUpdate() {
+        const targetVer = latestUpdateInfo?.latest_version || "";
+        const mStatus = $("updModalStatus");
+        const bBtn = $("btnBannerUpdateNow");
+        const mBtn = $("btnModalUpdateNow");
+        if (bBtn) { bBtn.disabled = true; bBtn.textContent = state.lang === "bm" ? "Mengemas kini..." : "Updating..."; }
+        if (mBtn) { mBtn.disabled = true; mBtn.textContent = state.lang === "bm" ? "Mengemas kini..." : "Updating..."; }
+        if (mStatus) {
+          mStatus.textContent = state.lang === "bm"
+            ? `Memuat turun & mengesahkan SHA-256 untuk v${targetVer}...`
+            : `Downloading & SHA-256 verifying Cipanion v${targetVer}...`;
+          mStatus.style.color = "var(--amber)";
+        }
+        try {
+          const res = await fetch("/api/system/update", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ version: targetVer || undefined, restart_ui: true })
+          });
+          const d = await res.json();
+          if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
+          if (mStatus) {
+            mStatus.textContent = d.message || "Update started. Studio will reconnect shortly...";
+            mStatus.style.color = "var(--emerald)";
+          }
+          if ($("updateBannerNotes")) {
+            $("updateBannerNotes").textContent = state.lang === "bm"
+              ? "Sedang memasang (SHA-256 disahkan)... Studio akan bersambung semula secara automatik."
+              : "Installing (SHA-256 verified)... Studio will reconnect automatically.";
+          }
+        } catch (e) {
+          if (bBtn) { bBtn.disabled = false; bBtn.textContent = state.lang === "bm" ? "Kemas Kini Sekarang" : "Update Now"; }
+          if (mBtn) { mBtn.disabled = false; mBtn.textContent = state.lang === "bm" ? "Kemas Kini Enjin" : "Update Engine Now"; }
+          if (mStatus) {
+            mStatus.textContent = `Update failed: ${e.message}. Use CLI: ${getUpdateCommandText()}`;
+            mStatus.style.color = "var(--rose)";
+          }
+        }
+      }
+
+      if ($("btnUpdatePill")) $("btnUpdatePill").addEventListener("click", () => {
+        openEngineModal();
+        if (!latestUpdateInfo) checkForEngineUpdates(false);
+      });
+      if ($("btnCheckUpdatesNow")) $("btnCheckUpdatesNow").addEventListener("click", () => checkForEngineUpdates(true));
+      if ($("btnBannerUpdateNow")) $("btnBannerUpdateNow").addEventListener("click", triggerStudioSelfUpdate);
+      if ($("btnModalUpdateNow")) $("btnModalUpdateNow").addEventListener("click", triggerStudioSelfUpdate);
+      if ($("btnBannerCopyUpdate")) $("btnBannerCopyUpdate").addEventListener("click", () => {
+        navigator.clipboard?.writeText(getUpdateCommandText());
+        const btn = $("btnBannerCopyUpdate");
+        if (btn) {
+          const prev = btn.textContent;
+          btn.textContent = t("copied");
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        }
+      });
+      if ($("btnBannerDismissUpdate")) $("btnBannerDismissUpdate").addEventListener("click", () => {
+        if (latestUpdateInfo?.latest_version) {
+          try { localStorage.setItem(UPDATE_DISMISS_KEY, latestUpdateInfo.latest_version); } catch (_) { }
+        }
+        $("updateBanner")?.classList.remove("show");
+      });
+
       syncControlsFromState();
       applyThemeAndLang();
       refreshPwaUiState();
-      pollStatus();
+      pollStatus().then(() => {
+        setTimeout(() => checkForEngineUpdates(false), 1800);
+      });
       fetchStudioMemory();
       fetchStudioProjects();
       setInterval(pollStatus, 3000);
