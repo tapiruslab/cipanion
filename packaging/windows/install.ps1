@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.5" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.6" }
 $BaseUrl = if ($env:CIPANION_BASE_URL) { $env:CIPANION_BASE_URL.TrimEnd('/') } else { "https://tapirusdb.com/downloads/cipanion/v$Version" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
 $Asset = "Cipanion-Studio-$Version-Windows-x64.zip"
@@ -99,7 +99,7 @@ try {
     # Optional icon download; fall back to executable icon if offline
 }
 
-$vbsPath = Join-Path $InstallDir "Cipanion-Studio-PWA.vbs"
+$vbsPath = Join-Path $InstallDir "Cipanion-Studio-App.vbs"
 $cipExePath = Join-Path $InstallDir "cipanion.exe"
 $vbsContent = @"
 Set sh = CreateObject("WScript.Shell")
@@ -117,14 +117,14 @@ if ($env:CIPANION_NO_SHORTCUT -ne "1") {
         $sc.TargetPath = (Join-Path $env:SystemRoot "System32\wscript.exe")
         $sc.Arguments = "//B `"$vbsPath`""
         $sc.WorkingDirectory = $InstallDir
-        $sc.Description = "Cipanion Studio (Local Standalone PWA App Window)"
+        $sc.Description = "Cipanion Studio (Desktop App Window)"
         if (Test-Path -LiteralPath $icoPath) {
             $sc.IconLocation = "$icoPath,0"
         } else {
             $sc.IconLocation = "$cipExePath,0"
         }
         $sc.Save()
-        Write-Host "==> Created Start Menu shortcut: Cipanion Studio (Local Standalone PWA)." -ForegroundColor Green
+        Write-Host "==> Created Start Menu shortcut: Cipanion Studio." -ForegroundColor Green
     } catch {
         Write-Host "==> Note: Skipped Start Menu shortcut creation ($($_.Exception.Message))." -ForegroundColor Yellow
     }
@@ -136,16 +136,17 @@ Cipanion v$Version installed successfully!
   Install folder : $InstallDir
   CLI engine     : $InstallDir\cipanion.exe
   Desktop Studio : $InstallDir\cipanion-studio.exe
-  PWA Launcher   : Start Menu -> "Cipanion Studio" (Standalone App Window, zero browser bars)
+  App Launcher   : Start Menu -> "Cipanion Studio" (Clean Desktop App Window)
 
 Quick start:
   cipanion hw
-  cipanion ui                        # Open Cipanion Studio in Standalone PWA App Window
+  cipanion ui                        # Open Cipanion Studio in Desktop App Window
   cipanion ui --tab                  # Open Cipanion Studio in a regular browser tab
+  cipanion update                    # Check and install newer Cipanion releases
   cipanion launch claude             # Connect Claude Code to local Cipanion
   cipanion launch codex              # Connect Codex CLI to local Cipanion
   cipanion launch opencode           # Connect OpenCode to local Cipanion
 
-Hosted PWA (connect to local or remote LAN/Cloud engine from any device):
+Studio Web App (connect to local or remote LAN/Cloud engine from any device):
   https://tapirusdb.com/cipanion/studio/
 "@ -ForegroundColor Green

@@ -232,7 +232,7 @@ fn main() {
             println!("  cipanion chat <model> [--profile eco|balanced|hpc] [options]");
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
             println!("  cipanion ui [<model>] [--app|--tab] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
-            println!("                                                    Launch Cipanion Studio in standalone PWA app window (or --tab for browser tab)");
+            println!("                                                    Launch Cipanion Studio in a standalone app window (or --tab for browser tab)");
             println!("  cipanion serve [<model>] [--tapisaurus-url URL] [--tapisaurus-token JWT] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
             println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1 + TapisaurusDB)");
             println!("  cipanion systemone [--state S --questions JSON | --file F | --route PROMPT | --bench N]");
@@ -2159,7 +2159,7 @@ fn cmd_serve(
     println!(
         "  Web UI   : {ui_url} ({})",
         if app_window {
-            "Local PWA / Standalone App Window"
+            "Standalone App Window"
         } else {
             "Browser Tab"
         }

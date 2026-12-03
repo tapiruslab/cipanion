@@ -2415,7 +2415,7 @@
       <div class="chat-list" id="chatList"></div>
       <div class="sidebar-foot">
         <button type="button" class="privacy-pill clickable" id="btnEngineConn"
-          title="Configure local or remote Cipanion engine URL &amp; PWA app settings">
+          title="Configure local or remote Cipanion engine URL &amp; Desktop App settings">
           <span class="dot" id="connDot"></span>
           <span id="connText" data-i18n="localPrivate"
             style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">100% Local • Private</span>
@@ -2488,7 +2488,7 @@
             <span id="updatePillText">Update</span>
           </button>
           <button class="btn btn-sm" id="btnInstallPwa" style="display:none"
-            title="Install Cipanion Studio as a standalone desktop app (PWA — zero browser bars, zero publisher warning)">
+            title="Install Cipanion Studio as a standalone desktop app (clean app window, no publisher warning)">
             <svg class="ico ico-sm" viewBox="0 0 24 24">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
               <polyline points="7 10 12 15 17 10" />
@@ -2530,7 +2530,7 @@
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
           <button class="btn btn-sm btn-primary" id="btnBannerConfigEngine">Connect Engine</button>
-          <a class="btn btn-sm btn-emerald" id="lnkBannerOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" title="Open same-origin Local Studio PWA directly (bypasses Edge/Chrome Local Network Access blocks)">Open Local Studio ↗</a>
+          <a class="btn btn-sm btn-emerald" id="lnkBannerOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" title="Open same-origin Local Studio directly (bypasses Edge/Chrome Local Network Access blocks)">Open Local Studio ↗</a>
           <button class="btn btn-sm" id="btnBannerCopyInstall" title="Copy Windows PowerShell 1-line installer">Copy
             Install Cmd</button>
           <button class="btn btn-sm" id="btnBannerRetryEngine">Retry</button>
@@ -2735,9 +2735,9 @@
       <div class="modal-head">
         <div>
           <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em" data-i18n="engineModalTitle">Engine
-            Connection &amp; PWA App Mode</strong>
+            Connection &amp; Desktop App</strong>
           <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)" id="engineModeSubtitle">
-            Standalone PWA • Local or Remote Cipanion Engine</div>
+            Studio App • Local or Remote Cipanion Engine</div>
         </div>
         <button class="btn btn-icon" id="btnCloseEngine">✕</button>
       </div>
@@ -2769,7 +2769,7 @@
             style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px">
             <div id="engineTestMsg" style="font-size:12px;color:var(--text-muted);flex:1;min-width:200px"></div>
             <div style="display:inline-flex;gap:8px;flex-wrap:wrap">
-              <a class="btn btn-sm btn-emerald" id="lnkModalOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" style="display:none" title="Open same-origin Local Studio PWA directly (0 browser LNA blocks)">Open Local Studio ↗</a>
+              <a class="btn btn-sm btn-emerald" id="lnkModalOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" style="display:none" title="Open same-origin Local Studio directly (0 browser LNA blocks)">Open Local Studio ↗</a>
               <button class="btn btn-sm" id="btnTestEngine" type="button">Test Connection</button>
               <button class="btn btn-sm btn-primary" id="btnSaveEngine" type="button">Save &amp; Connect</button>
             </div>
@@ -2779,7 +2779,7 @@
 
         <div class="card">
           <div class="card-title">
-            <span data-i18n="pwaCardTitle">Install as Desktop App (PWA — Zero Browser Bars)</span>
+            <span data-i18n="pwaCardTitle">Install as Desktop App</span>
             <span class="badge green" id="pwaStateBadge">Browser Tab</span>
           </div>
           <p style="font-size:12px;color:var(--text-muted);line-height:1.55;margin-bottom:10px" id="pwaStateDesc">
@@ -2821,7 +2821,7 @@
             <button class="btn btn-sm" data-copy-el="cfgEngineQuickStart" type="button">Copy</button>
           </div>
           <pre id="cfgEngineQuickStart"
-            style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"># Windows (PowerShell — installs CLI + Start Menu PWA shortcut):
+            style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"># Windows (PowerShell — installs CLI + Start Menu App shortcut):
 irm https://tapirusdb.com/cipanion/install.ps1 | iex
 cipanion ui
 
@@ -2829,7 +2829,7 @@ cipanion ui
 curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh
 cipanion ui
 
-# Headless LAN / Cloud Engine (connect from Hosted PWA without any local .exe):
+# Headless LAN / Cloud Engine (connect from Studio Web App without any local .exe):
 cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         </div>
       </div>
@@ -3512,10 +3512,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       const I18N = {
         en: {
           newChat: "New Chat", modelHubBtn: "Model Hub & Switcher", memoryBtn: "Memory (TapirusDB)", localPrivate: "100% Local • Private",
-          installAppBtn: "Install App", engineModalTitle: "Engine Connection & PWA App Mode",
+          installAppBtn: "Install App", engineModalTitle: "Engine Connection & Desktop App",
           engineEndpointTitle: "Cipanion Engine Endpoint", engineUrlLabel: "Engine Base URL",
           engineKeyLabel: "API Key (Optional — only if server uses --api-key)",
-          pwaCardTitle: "Install as Desktop App (PWA — Zero Browser Bars)",
+          pwaCardTitle: "Install as Desktop App",
           quickEngineStart: "Start Local Engine (CLI • No SmartScreen Warning)",
           exportMd: "Export MD", clearKv: "Clear KV", simple: "Simple", pro: "Pro", send: "Send", stop: "Stop",
           presetPrecise: "Precise", presetBalanced: "Balanced", presetCreative: "Creative",
@@ -3576,10 +3576,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         },
         bm: {
           newChat: "Sembang Baharu", modelHubBtn: "Hab & Tukar Model", memoryBtn: "Memori (TapirusDB)", localPrivate: "100% Tempatan • Privasi",
-          installAppBtn: "Pasang Aplikasi", engineModalTitle: "Sambungan Enjin & Mod Aplikasi PWA",
+          installAppBtn: "Pasang Aplikasi", engineModalTitle: "Sambungan Enjin & Aplikasi Desktop",
           engineEndpointTitle: "Titik Akhir Enjin Cipanion", engineUrlLabel: "URL Asas Enjin",
           engineKeyLabel: "Kunci API (Pilihan — jika pelayan guna --api-key)",
-          pwaCardTitle: "Pasang Sebagai Aplikasi Desktop (PWA — Tanpa Bar Pelayar)",
+          pwaCardTitle: "Pasang Sebagai Aplikasi Desktop",
           quickEngineStart: "Mula Enjin Tempatan (CLI • Tiada Amaran SmartScreen)",
           exportMd: "Eksport MD", clearKv: "Kosongkan KV", simple: "Mudah", pro: "Pro", send: "Hantar", stop: "Henti",
           presetPrecise: "Tepat", presetBalanced: "Seimbang", presetCreative: "Kreatif",
@@ -4117,7 +4117,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             fetchStudioMemory();
             fetchStudioProjects();
           }
-          $("versionTag").textContent = `v${d.version || "0.3.5"} • Zero-Dep`;
+          $("versionTag").textContent = `v${d.version || "0.3.6"} • Zero-Dep`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           $("strategyBadge").textContent = d.plan?.strategy || "Standby";
           const visionReady = !!(loaded && d.model?.vision_ready);
@@ -4225,7 +4225,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.5",
+          version: "0.3.6",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -7112,7 +7112,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (sub) {
           const modeLabel = nativeDesktop
             ? "Native Desktop Binary"
-            : (standalone ? "Standalone PWA Window" : (isLocalServedOrigin() ? "Local Studio (PWA Ready)" : "Hosted Studio PWA"));
+            : (standalone ? "Studio App Window" : (isLocalServedOrigin() ? "Local Studio" : "Cipanion Studio Web App"));
           sub.textContent = `${modeLabel} • Engine: ${getEngineDisplayUrl()}`;
         }
 
@@ -7126,11 +7126,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
         if (standalone) {
           if (topBtn) topBtn.style.display = "none";
-          if (badge) { badge.textContent = "Installed PWA"; badge.className = "badge green"; }
+          if (badge) { badge.textContent = "Installed App"; badge.className = "badge green"; }
           if (modalBtn) modalBtn.style.display = "none";
           if (hint) hint.textContent = state.lang === "bm"
-            ? "Sedang berjalan sebagai aplikasi desktop PWA bebas bar pelayar."
-            : "Already running as a standalone desktop PWA window.";
+            ? "Sedang berjalan sebagai aplikasi desktop Cipanion Studio."
+            : "Already running as an installed Cipanion Studio desktop app.";
           return;
         }
 
@@ -7247,7 +7247,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.5"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.6"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
           if (modalLocal) modalLocal.style.display = "none";
         } catch (e) {
@@ -7267,8 +7267,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (isHttpsToLocal && lnaTip) {
             lnaTip.style.display = "block";
             lnaTip.innerHTML = state.lang === "bm"
-              ? `<strong>Petua Edge / Chrome v142+ (Local Network Access):</strong> Jika <code>cipanion serve</code> sudah berjalan di port <code>11434</code> tetapi masih gagal, pelayar menyekat sambungan dari HTTPS awam ke <code>127.0.0.1</code>.<br>• <strong>Cara 1 (Paling mudah):</strong> Klik <strong>Open Local Studio ↗</strong> atau buka <strong>Start Menu → Cipanion Studio</strong> (Local PWA — 0 sekatan, 100% offline).<br>• <strong>Cara 2 (Kekal guna Hosted PWA):</strong> Klik menu <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, kemudian tekan <code>Ctrl+R</code>.`
-              : `<strong>Edge / Chrome v142+ Local Network Access Tip:</strong> If <code>cipanion serve</code> is already running on port <code>11434</code>, your browser is blocking public HTTPS → <code>127.0.0.1</code> requests.<br>• <strong>Fastest fix:</strong> Click <strong>Open Local Studio ↗</strong> or open <strong>Start Menu → Cipanion Studio</strong> (same-origin Local PWA — 0 blocks, 100% offline).<br>• <strong>Keep using Hosted PWA:</strong> Click <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, then press <code>Ctrl+R</code>.`;
+              ? `<strong>Petua Edge / Chrome v142+ (Local Network Access):</strong> Jika <code>cipanion serve</code> sudah berjalan di port <code>11434</code> tetapi masih gagal, pelayar menyekat sambungan dari HTTPS awam ke <code>127.0.0.1</code>.<br>• <strong>Cara 1 (Paling mudah):</strong> Klik <strong>Open Local Studio ↗</strong> atau buka <strong>Start Menu → Cipanion Studio</strong> (Local Studio — 0 sekatan, 100% offline).<br>• <strong>Cara 2 (Kekal guna Studio Web App):</strong> Klik menu <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, kemudian tekan <code>Ctrl+R</code>.`
+              : `<strong>Edge / Chrome v142+ Local Network Access Tip:</strong> If <code>cipanion serve</code> is already running on port <code>11434</code>, your browser is blocking public HTTPS → <code>127.0.0.1</code> requests.<br>• <strong>Fastest fix:</strong> Click <strong>Open Local Studio ↗</strong> or open <strong>Start Menu → Cipanion Studio</strong> (same-origin Local Studio — 0 blocks, 100% offline).<br>• <strong>Keep using Studio Web App:</strong> Click <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, then press <code>Ctrl+R</code>.`;
           }
           if (modalLocal && isHttpsToLocal) modalLocal.style.display = "inline-flex";
         }
@@ -7413,7 +7413,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           mStatus.textContent = state.lang === "bm" ? "Menyemak versi terkini..." : "Checking for updates...";
           mStatus.style.color = "var(--text-muted)";
         }
-        // 1. Prefer engine's built-in /api/system/update-check (v0.3.5+)
+        // 1. Prefer engine's built-in /api/system/update-check (v0.3.6+)
         if (engineWasOnline) {
           try {
             const url = "/api/system/update-check" + (forceRefresh ? "?refresh=1" : "");
@@ -7436,7 +7436,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
           if (feedRes.ok) {
             const feed = await feedRes.json();
-            const curVer = statusData?.version || "0.3.5";
+            const curVer = statusData?.version || "0.3.6";
             const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
             const info = {
               current_version: curVer,
