@@ -2346,6 +2346,81 @@
       }
     }
 
+    .mobile-onboard {
+      width: 100%;
+      max-width: 520px;
+      margin: 0 auto;
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 14px
+    }
+
+    .mobile-onboard-head {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px
+    }
+
+    .mobile-onboard-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 100%
+    }
+
+    .mobile-onboard-actions .btn {
+      width: 100%;
+      justify-content: center;
+      padding: 10px 14px;
+      font-size: 13.5px
+    }
+
+    .mobile-steps {
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px
+    }
+
+    .mobile-steps strong {
+      color: var(--text)
+    }
+
+    .qr-pair-row {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+      flex-wrap: wrap
+    }
+
+    .qr-box {
+      width: 164px;
+      height: 164px;
+      flex-shrink: 0;
+      border-radius: var(--radius);
+      border: 1px solid var(--border-strong);
+      background: #ffffff;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center
+    }
+
+    .qr-box svg {
+      width: 100%;
+      height: 100%;
+      display: block
+    }
+
     @media (max-width:440px) {
       #btnInstallPwa span,
       #btnUpdatePill span {
@@ -2458,6 +2533,7 @@
         <div style="display:flex;gap:6px">
           <button class="btn btn-sm" style="flex:1" id="btnExport" data-i18n="exportMd">Export MD</button>
           <button class="btn btn-sm" style="flex:1" id="btnClearKv" data-i18n="clearKv">Clear KV</button>
+          <button class="btn btn-sm" id="btnPairPhoneSide" title="Pair your iPhone or Android via QR Code" style="display:none">📱 QR</button>
         </div>
         <div
           style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text-dim);padding:2px 2px 0">
@@ -2806,7 +2882,37 @@
           <div id="engineLnaTip" style="display:none;margin-top:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber-border);font-size:11.5px;line-height:1.55;color:var(--text)"></div>
         </div>
 
-        <div class="card">
+        <div class="card" id="phonePairCard">
+          <div class="card-title">
+            <span id="phonePairTitle">Connect Phone (iPhone / Android QR)</span>
+            <span class="badge" id="phonePairBadge">LAN / Tunnel</span>
+          </div>
+          <p style="font-size:12px;color:var(--text-muted);line-height:1.55;margin-bottom:10px" id="phonePairDesc">
+            Scan this QR code with your phone camera to use Cipanion Studio remotely while your PC runs the model locally.
+          </p>
+          <div class="qr-pair-row">
+            <div class="qr-box" id="phonePairQrBox" aria-label="QR Code to pair phone"></div>
+            <div style="flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px">
+              <div class="field">
+                <label><span id="phonePairUrlLabel">Phone Pairing URL (LAN Wi-Fi or HTTPS Tunnel)</span></label>
+                <input type="url" id="inPhonePairUrl"
+                  style="width:100%;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-family:var(--font-mono);font-size:11.5px"
+                  placeholder="http://192.168.1.25:11434 or https://xxx.trycloudflare.com">
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
+                <input type="checkbox" id="chkPairIncludeKey">
+                <span id="phonePairKeyLbl">Include saved API key in QR link</span>
+              </label>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm" id="btnPairUseLan" type="button">Use PC Wi-Fi IP</button>
+                <button class="btn btn-sm btn-primary" id="btnCopyPairUrl" type="button">Copy Phone Link</button>
+              </div>
+              <div id="phonePairHint" style="font-size:11.5px;line-height:1.5;color:var(--text-muted)"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="pwaInstallCard">
           <div class="card-title">
             <span data-i18n="pwaCardTitle">Install as Desktop App</span>
             <span class="badge green" id="pwaStateBadge">Browser Tab</span>
@@ -3422,9 +3528,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return true;
         // Also treat RFC1918 LAN IPs or custom non-public hosts serving Studio directly as local/self-hosted origin
         if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
-        // Public hosted domains (e.g. tapirusdb.com, github.io, pages.dev) operate in Hosted PWA mode
+        // Public hosted domains (e.g. tapirusdb.com, github.io, pages.dev) operate in Hosted Studio mode
         return false;
       }
+
+      function isMobileDevice() {
+        const ua = navigator.userAgent || "";
+        if (/Android|iPhone|iPad|iPod|Mobile|BlackBerry|IEMobile|Opera Mini/i.test(ua)) return true;
+        if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1) return true;
+        return false;
+      }
+      const IS_MOBILE_DEVICE = isMobileDevice();
 
       function normalizeEngineBase(raw) {
         const s = String(raw || "").trim().replace(/\/+$/, "");
@@ -3433,14 +3547,40 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return s;
       }
 
-      // Allow optional ?engine=http://192.168.1.50:8080 query override for quick team sharing
+      function isLoopbackUrl(raw) {
+        try {
+          const u = new URL(normalizeEngineBase(raw) || DEFAULT_LOCAL_ENGINE);
+          const h = (u.hostname || "").toLowerCase();
+          return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+        } catch (_) {
+          return false;
+        }
+      }
+
+      // Allow optional ?engine=https://...&key=... query pairing (used by PC -> Phone QR code)
       try {
         const qp = new URLSearchParams(location.search);
         const qEng = qp.get("engine");
+        const qKey = qp.get("key") ?? qp.get("apikey");
+        let touched = false;
         if (qEng !== null) {
           const norm = normalizeEngineBase(qEng);
           if (norm) localStorage.setItem(ENGINE_URL_KEY, norm);
           else localStorage.removeItem(ENGINE_URL_KEY);
+          touched = true;
+        }
+        if (qKey !== null) {
+          const cleanKey = qKey.trim();
+          if (cleanKey) localStorage.setItem(ENGINE_KEY_KEY, cleanKey);
+          else localStorage.removeItem(ENGINE_KEY_KEY);
+          touched = true;
+        }
+        // Scrub sensitive key from browser history/address bar immediately after saving
+        if (touched && qKey !== null && window.history?.replaceState) {
+          qp.delete("key");
+          qp.delete("apikey");
+          const nextSearch = qp.toString();
+          history.replaceState({}, "", location.pathname + (nextSearch ? "?" + nextSearch : "") + location.hash);
         }
       } catch (_) { }
 
@@ -3450,14 +3590,44 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function getSavedEngineKey() {
         try { return (localStorage.getItem(ENGINE_KEY_KEY) || "").trim(); } catch (_) { return ""; }
       }
+      function isMobileUnconfiguredHosted() {
+        return IS_MOBILE_DEVICE && !isLocalServedOrigin() && !getSavedEngineBase();
+      }
       function getEngineBase() {
         const saved = getSavedEngineBase();
         if (saved) return saved;
+        if (isMobileUnconfiguredHosted()) return "";
         return isLocalServedOrigin() ? "" : DEFAULT_LOCAL_ENGINE;
       }
       function getEngineDisplayUrl() {
         const b = getEngineBase();
-        return b || location.origin;
+        if (b) return b;
+        if (isMobileUnconfiguredHosted()) return "Remote PC / Server (not set)";
+        return location.origin;
+      }
+
+      async function shareCipanionLinkToPc(triggerBtn) {
+        const shareUrl = "https://tapirusdb.com/cipanion";
+        if (navigator.share) {
+          try {
+            await navigator.share({
+              title: "Cipanion — Private Local AI Engine",
+              text: "Install Cipanion on Windows, macOS, or Linux (100% local private AI):",
+              url: shareUrl
+            });
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+          }
+        }
+        try {
+          await navigator.clipboard?.writeText(shareUrl);
+        } catch (_) { }
+        if (triggerBtn) {
+          const prev = triggerBtn.textContent;
+          triggerBtn.textContent = state.lang === "bm" ? "Pautan Disalin! Buka di PC" : "Link Copied! Open on PC";
+          setTimeout(() => { triggerBtn.textContent = prev; }, 2200);
+        }
       }
       function isStandalonePwa() {
         return (
@@ -3952,6 +4122,45 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const wrapEl = $("messagesWrap");
         if (wrapEl) wrapEl.classList.toggle("is-empty", !chat.messages.length);
         if (!chat.messages.length) {
+          if (isMobileUnconfiguredHosted() && !engineWasOnline && !statusData) {
+            const isBm = state.lang === "bm";
+            el.innerHTML = `
+        <div class="empty">
+          <div class="mobile-onboard">
+            <div class="mobile-onboard-head">
+              <div class="empty-icon">${BRAND_ICON ? `<img src="${BRAND_ICON}" alt="Cipanion">` : "C"}</div>
+              <h1>${isBm ? "Cipanion Studio — Mod Jauh Telefon" : "Cipanion Studio — Mobile Remote"}</h1>
+              <p>${isBm
+                ? "Seperti Ollama &amp; LM Studio, enjin AI Cipanion berjalan 100% lokal di komputer anda (Windows, macOS atau Linux). Di telefon, Studio ini bertindak sebagai skrin kawalan jauh ke PC atau server anda."
+                : "Like Ollama &amp; LM Studio, the Cipanion AI engine runs 100% locally on your computer (Windows, macOS, or Linux). On mobile, Studio acts as a private remote screen for your PC or server."}</p>
+            </div>
+            <div class="mobile-onboard-actions">
+              <button class="btn btn-primary" id="btnMobConnectEngine" type="button">${isBm ? "Sambung ke PC / Server Anda" : "Connect to Your PC / Server"}</button>
+              <button class="btn" id="btnMobShareToPc" type="button">${isBm ? "Hantar Link Muat Turun ke PC / Laptop" : "Send Download Link to PC / Laptop"}</button>
+              <button class="btn" id="btnMobTryPreview" type="button">${isBm ? "Lihat Pratonton UI Interaktif" : "Explore Interactive UI Preview"}</button>
+            </div>
+            <div class="mobile-steps">
+              <div><strong>${isBm ? "Cara Sambung Telefon dalam 5 Saat:" : "Pair Your Phone in 5 Seconds:"}</strong></div>
+              <div>1. ${isBm
+                ? "Pasang &amp; buka Cipanion di PC/Mac anda (<code>tapirusdb.com/cipanion</code>) dan jalankan dengan <code>cipanion ui --host 0.0.0.0</code>."
+                : "Install &amp; open Cipanion on your PC/Mac (<code>tapirusdb.com/cipanion</code>) and run <code>cipanion ui --host 0.0.0.0</code>."}</div>
+              <div>2. ${isBm
+                ? "Di Studio PC, klik <strong>📱 QR</strong> (atau <strong>Connect Phone</strong>) dan imbas kod QR dengan kamera iPhone/Android anda."
+                : "In your PC's Cipanion Studio, click <strong>📱 QR</strong> (or <strong>Connect Phone</strong>) and scan with your iPhone/Android camera."}</div>
+              <div>3. ${isBm
+                ? "Untuk guna dari luar rumah (4G/5G), sambungkan melalui Cloudflare Tunnel, Tailscale, atau server HTTPS Cipanion anda."
+                : "For access away from Wi-Fi (4G/5G), connect via Cloudflare Tunnel, Tailscale, or your HTTPS Cipanion server."}</div>
+            </div>
+          </div>
+        </div>`;
+            const bConn = $("btnMobConnectEngine");
+            if (bConn) bConn.addEventListener("click", openEngineModal);
+            const bShare = $("btnMobShareToPc");
+            if (bShare) bShare.addEventListener("click", () => shareCipanionLinkToPc(bShare));
+            const bPrev = $("btnMobTryPreview");
+            if (bPrev) bPrev.addEventListener("click", () => enableWebPreviewMode());
+            return;
+          }
           const loaded = statusData?.loaded !== false && !!statusData?.model;
           const chips = [];
           if (loaded) {
@@ -4116,6 +4325,27 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       let engineWasOnline = false;
 
       async function pollStatus() {
+        // On Android/iPhone opening Hosted Studio without a configured remote engine,
+        // never probe 127.0.0.1 (the phone itself cannot run the desktop binary).
+        if (isMobileUnconfiguredHosted()) {
+          engineWasOnline = false;
+          const wantPreview = new URLSearchParams(location.search).get("preview") === "1";
+          if (wantPreview) {
+            enableWebPreviewMode();
+            return;
+          }
+          if (!statusData) {
+            $("connDot").className = "dot busy";
+            $("modelDot").className = "dot busy";
+            $("connText").textContent = state.lang === "bm" ? "Mod Jauh • Sambung PC" : "Remote Mode • Connect PC";
+            $("modelName").textContent = state.lang === "bm" ? "Sambung ke Enjin PC" : "Connect to PC Engine";
+            $("strategyBadge").textContent = "Remote";
+            const offBanner = $("engineOfflineBanner");
+            if (offBanner) offBanner.classList.remove("show");
+            if (!activeChat().messages.length) renderMessages();
+          }
+          return;
+        }
         try {
           const res = await fetch("/api/status", { cache: "no-store" });
           if (!res.ok) throw new Error("HTTP " + res.status);
@@ -4240,11 +4470,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const offBanner = $("engineOfflineBanner");
           const targetEl = $("engineBannerTarget");
           const openLocalEl = $("lnkBannerOpenLocal");
+          const copyInstEl = $("btnBannerCopyInstall");
           const dispUrl = getEngineDisplayUrl();
           if (targetEl) targetEl.textContent = dispUrl;
           if (openLocalEl) {
             openLocalEl.href = dispUrl.replace(/\/+$/, "") + "/";
-            openLocalEl.style.display = isLocalServedOrigin() ? "none" : "inline-flex";
+            const hideOpenLocal = isLocalServedOrigin() || (IS_MOBILE_DEVICE && isLoopbackUrl(dispUrl));
+            openLocalEl.style.display = hideOpenLocal ? "none" : "inline-flex";
+          }
+          if (copyInstEl) {
+            copyInstEl.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
           }
           if (offBanner) offBanner.classList.add("show");
         }
@@ -7139,7 +7374,334 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       });
 
-      // === Engine Connection Modal & PWA Standalone App Controls ===
+      // === Pure-JS Zero-Dependency ISO/IEC 18004 QR Code SVG Generator (Versions 1..9, EC-L, up to 230 bytes) ===
+      const QR_VER_SPEC = [
+        null,
+        [21, 1, 19, 7, []],
+        [25, 1, 34, 10, [6, 18]],
+        [29, 1, 55, 15, [6, 22]],
+        [33, 1, 80, 20, [6, 26]],
+        [37, 1, 108, 26, [6, 30]],
+        [41, 2, 68, 18, [6, 34]],
+        [45, 2, 78, 20, [6, 22, 38]],
+        [49, 2, 97, 24, [6, 24, 42]],
+        [53, 2, 116, 30, [6, 26, 46]]
+      ];
+      const QR_VER_INFO = { 7: 0x07c94, 8: 0x085bc, 9: 0x09a99 };
+
+      function qrGfMul(a, b) {
+        let r = 0;
+        for (let i = 0; i < 8; i++) {
+          if (b & 1) r ^= a;
+          const hi = a & 0x80;
+          a = (a << 1) & 0xff;
+          if (hi) a ^= 0x1d;
+          b >>= 1;
+        }
+        return r;
+      }
+
+      function qrRsEncode(data, ecLen) {
+        let gen = [1], root = 1;
+        for (let i = 0; i < ecLen; i++) {
+          const next = new Array(gen.length + 1).fill(0);
+          for (let j = 0; j < gen.length; j++) {
+            next[j] ^= gen[j];
+            next[j + 1] ^= qrGfMul(gen[j], root);
+          }
+          gen = next;
+          root = qrGfMul(root, 2);
+        }
+        const rem = new Array(ecLen).fill(0);
+        for (let i = 0; i < data.length; i++) {
+          const f = data[i] ^ rem[0];
+          rem.shift();
+          rem.push(0);
+          for (let j = 0; j < ecLen; j++) rem[j] ^= qrGfMul(gen[j + 1], f);
+        }
+        return rem;
+      }
+
+      function qrFormatBitsL(mask) {
+        const d = (1 << 3) | mask;
+        let r = d << 10;
+        for (let i = 14; i >= 10; i--) if ((r >> i) & 1) r ^= 0x537 << (i - 10);
+        return ((d << 10) | r) ^ 0x5412;
+      }
+
+      function makeQrSvg(text) {
+        const bytes = new TextEncoder().encode(String(text || ""));
+        let ver = 0;
+        for (let v = 1; v < QR_VER_SPEC.length; v++) {
+          const [, blocks, dataPerBlock] = QR_VER_SPEC[v];
+          if (bytes.length + 2 <= blocks * dataPerBlock) { ver = v; break; }
+        }
+        if (!ver) return `<div style="font-size:11px;color:#dc2626;text-align:center;padding:8px">URL too long for QR (max 230 chars)</div>`;
+        const [n, blocks, dataPerBlock, ecLen, alignCoords] = QR_VER_SPEC[ver];
+        const totalData = blocks * dataPerBlock;
+
+        const bits = [];
+        const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+        pushBits(0b0100, 4);
+        pushBits(bytes.length, 8);
+        for (const b of bytes) pushBits(b, 8);
+        const capBits = totalData * 8;
+        pushBits(0, Math.min(4, capBits - bits.length));
+        while (bits.length % 8 !== 0) bits.push(0);
+        const codewords = [];
+        for (let i = 0; i < bits.length; i += 8) {
+          let b = 0;
+          for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+          codewords.push(b);
+        }
+        for (let padIdx = 0; codewords.length < totalData; padIdx++) {
+          codewords.push(padIdx % 2 === 0 ? 0xec : 0x11);
+        }
+
+        const dataBlocks = [], ecBlocks = [];
+        for (let b = 0; b < blocks; b++) {
+          const slice = codewords.slice(b * dataPerBlock, (b + 1) * dataPerBlock);
+          dataBlocks.push(slice);
+          ecBlocks.push(qrRsEncode(slice, ecLen));
+        }
+        const finalBytes = [];
+        for (let i = 0; i < dataPerBlock; i++) for (let b = 0; b < blocks; b++) finalBytes.push(dataBlocks[b][i]);
+        for (let i = 0; i < ecLen; i++) for (let b = 0; b < blocks; b++) finalBytes.push(ecBlocks[b][i]);
+
+        const mat = Array.from({ length: n }, () => new Uint8Array(n));
+        const isFn = Array.from({ length: n }, () => new Uint8Array(n));
+        const setFn = (r, c, dark) => {
+          if (r >= 0 && r < n && c >= 0 && c < n) { mat[r][c] = dark ? 1 : 0; isFn[r][c] = 1; }
+        };
+        const drawFinder = (r0, c0) => {
+          for (let dr = -1; dr <= 7; dr++) {
+            for (let dc = -1; dc <= 7; dc++) {
+              const inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+              const dark = inBox && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+              setFn(r0 + dr, c0 + dc, dark);
+            }
+          }
+        };
+        drawFinder(0, 0);
+        drawFinder(0, n - 7);
+        drawFinder(n - 7, 0);
+
+        for (const r of alignCoords) {
+          for (const c of alignCoords) {
+            if ((r === 6 && c === 6) || (r === 6 && c === n - 7) || (r === n - 7 && c === 6)) continue;
+            for (let dr = -2; dr <= 2; dr++) {
+              for (let dc = -2; dc <= 2; dc++) {
+                setFn(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+              }
+            }
+          }
+        }
+        for (let i = 8; i < n - 8; i++) {
+          if (!isFn[6][i]) setFn(6, i, i % 2 === 0);
+          if (!isFn[i][6]) setFn(i, 6, i % 2 === 0);
+        }
+        setFn(n - 8, 8, 1);
+
+        for (let i = 0; i <= 8; i++) {
+          if (i !== 6) { isFn[8][i] = 1; isFn[i][8] = 1; }
+        }
+        for (let i = n - 8; i < n; i++) { isFn[8][i] = 1; isFn[i][8] = 1; }
+
+        if (QR_VER_INFO[ver]) {
+          const vi = QR_VER_INFO[ver];
+          for (let i = 0; i < 18; i++) {
+            const bit = (vi >> i) & 1;
+            const a = Math.floor(i / 3), b = n - 11 + (i % 3);
+            setFn(a, b, bit);
+            setFn(b, a, bit);
+          }
+        }
+
+        let bitPos = 0;
+        const totalBits = finalBytes.length * 8;
+        let up = true;
+        for (let col = n - 1; col >= 1; col -= 2) {
+          if (col === 6) col--;
+          for (let step = 0; step < n; step++) {
+            const row = up ? n - 1 - step : step;
+            for (let dx = 0; dx < 2; dx++) {
+              const c = col - dx;
+              if (!isFn[row][c]) {
+                const bit = bitPos < totalBits ? ((finalBytes[bitPos >> 3] >> (7 - (bitPos & 7))) & 1) : 0;
+                mat[row][c] = bit;
+                bitPos++;
+              }
+            }
+          }
+          up = !up;
+        }
+
+        const maskFns = [
+          (r, c) => (r + c) % 2 === 0,
+          (r, c) => r % 2 === 0,
+          (r, c) => c % 3 === 0,
+          (r, c) => (r + c) % 3 === 0,
+          (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+          (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+          (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+          (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0
+        ];
+
+        const writeFormat = (grid, mask) => {
+          const fb = qrFormatBitsL(mask);
+          const bitAt = (idx) => (fb >> idx) & 1;
+          const c1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+          for (let i = 0; i < 15; i++) grid[c1[i][0]][c1[i][1]] = bitAt(14 - i);
+          for (let i = 0; i < 7; i++) grid[n - 1 - i][8] = bitAt(14 - i);
+          for (let i = 0; i < 8; i++) grid[8][n - 8 + i] = bitAt(7 - i);
+        };
+
+        let bestGrid = null, bestScore = Infinity;
+        for (let m = 0; m < 8; m++) {
+          const g = mat.map((row, r) => row.map((v, c) => isFn[r][c] ? v : (v ^ (maskFns[m](r, c) ? 1 : 0))));
+          writeFormat(g, m);
+          let dark = 0, score = 0;
+          for (let r = 0; r < n; r++) {
+            let runR = 1, runC = 1;
+            for (let c = 0; c < n; c++) {
+              dark += g[r][c];
+              if (c > 0) {
+                if (g[r][c] === g[r][c - 1]) { runR++; if (runR === 5) score += 3; else if (runR > 5) score++; }
+                else runR = 1;
+                if (g[c][r] === g[c - 1][r]) { runC++; if (runC === 5) score += 3; else if (runC > 5) score++; }
+                else runC = 1;
+              }
+              if (r > 0 && c > 0 && g[r][c] === g[r - 1][c] && g[r][c] === g[r][c - 1] && g[r][c] === g[r - 1][c - 1]) {
+                score += 3;
+              }
+            }
+          }
+          score += Math.floor(Math.abs((dark * 100) / (n * n) - 50) / 5) * 10;
+          if (score < bestScore) { bestScore = score; bestGrid = g; }
+        }
+
+        const q = 4;
+        const vb = n + q * 2;
+        let path = "";
+        for (let r = 0; r < n; r++) {
+          for (let c = 0; c < n; c++) {
+            if (bestGrid[r][c]) path += `M${c + q},${r + q}h1v1h-1z`;
+          }
+        }
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${vb} ${vb}" shape-rendering="crispEdges"><rect width="${vb}" height="${vb}" fill="#ffffff"/><path d="${path}" fill="#0a0a0a"/></svg>`;
+      }
+
+      let cachedNetInfo = null;
+      async function fetchNetworkPairInfo() {
+        if (!engineWasOnline) return null;
+        try {
+          const res = await fetch("/api/system/network", { cache: "no-store" });
+          if (res.ok) {
+            cachedNetInfo = await res.json();
+            return cachedNetInfo;
+          }
+        } catch (_) { }
+        return cachedNetInfo;
+      }
+
+      function computePhonePairingTarget(rawInput) {
+        const raw = normalizeEngineBase(rawInput);
+        if (!raw) return { qrUrl: "", mode: "empty" };
+        const includeKey = !!$("chkPairIncludeKey")?.checked;
+        const savedKey = getSavedEngineKey();
+        const isHttps = /^https:\/\//i.test(raw);
+        if (isHttps) {
+          const u = new URL("https://tapirusdb.com/cipanion/studio/");
+          u.searchParams.set("engine", raw);
+          if (includeKey && savedKey) u.searchParams.set("key", savedKey);
+          return { qrUrl: u.toString(), mode: "https" };
+        }
+        const base = raw.replace(/\/+$/, "") + "/";
+        if (includeKey && savedKey) {
+          const u = new URL(base);
+          u.searchParams.set("key", savedKey);
+          return { qrUrl: u.toString(), mode: "lan" };
+        }
+        return { qrUrl: base, mode: "lan" };
+      }
+
+      function renderPhonePairQr() {
+        const card = $("phonePairCard");
+        const box = $("phonePairQrBox");
+        const inp = $("inPhonePairUrl");
+        const hint = $("phonePairHint");
+        const badge = $("phonePairBadge");
+        if (!card || !box || !inp) return;
+        if (IS_MOBILE_DEVICE) {
+          card.style.display = "none";
+          return;
+        }
+        card.style.display = "block";
+        const isBm = state.lang === "bm";
+        const { qrUrl, mode } = computePhonePairingTarget(inp.value);
+        if (!qrUrl) {
+          box.innerHTML = `<div style="font-size:11px;color:#60646c;text-align:center;padding:8px">${isBm ? "Masukkan IP Wi-Fi PC atau URL Tunnel HTTPS" : "Enter PC Wi-Fi IP or HTTPS Tunnel URL"}</div>`;
+          if (badge) { badge.textContent = "Ready"; badge.className = "badge"; }
+          if (hint) {
+            hint.innerHTML = isBm
+              ? "Untuk Wi-Fi sama, mulakan enjin dengan <code>cipanion ui --host 0.0.0.0</code> supaya telefon dapat capai PC anda."
+              : "For same Wi-Fi access, start the engine with <code>cipanion ui --host 0.0.0.0</code> so your phone can reach your PC.";
+          }
+          return;
+        }
+        box.innerHTML = makeQrSvg(qrUrl);
+        if (mode === "https") {
+          if (badge) { badge.textContent = "HTTPS • Anywhere"; badge.className = "badge green"; }
+          if (hint) {
+            hint.innerHTML = isBm
+              ? "Berfungsi dari mana-mana (Wi-Fi / 4G / 5G). Imbas QR untuk sambung automatik ke server HTTPS anda."
+              : "Works anywhere (Wi-Fi / 4G / 5G). Scan QR on iPhone/Android to auto-connect to your HTTPS engine.";
+          }
+        } else {
+          const lanReady = cachedNetInfo?.lan_accessible === true;
+          const bindHost = cachedNetInfo?.bind_host || "127.0.0.1";
+          const port = cachedNetInfo?.port || 11434;
+          if (badge) {
+            badge.textContent = lanReady ? "Wi-Fi LAN Ready" : "Bind 0.0.0.0 Needed";
+            badge.className = lanReady ? "badge green" : "badge amber";
+          }
+          if (hint) {
+            if (lanReady) {
+              hint.innerHTML = isBm
+                ? `Enjin sedia pada Wi-Fi LAN (<code>${esc(bindHost)}:${port}</code>). Pastikan telefon pada Wi-Fi sama, kemudian imbas QR.`
+                : `Engine is reachable on Wi-Fi LAN (<code>${esc(bindHost)}:${port}</code>). Connect phone to the same Wi-Fi and scan.`;
+            } else {
+              hint.innerHTML = isBm
+                ? `<strong>Nota Wi-Fi:</strong> Enjin kini mendengar pada <code>${esc(bindHost)}</code> sahaja. Untuk telefon imbas &amp; sambung, jalankan: <code>cipanion ui --host 0.0.0.0</code> (atau tampal URL Cloudflare Tunnel HTTPS di atas).`
+                : `<strong>Wi-Fi Note:</strong> Engine is currently bound to <code>${esc(bindHost)}</code> only. For phone LAN access, restart with <code>cipanion ui --host 0.0.0.0</code> (or paste an HTTPS Cloudflare Tunnel URL above).`;
+            }
+          }
+        }
+      }
+
+      async function openPhonePairFlow() {
+        openEngineModal();
+        await refreshPhonePairInfo();
+        const card = $("phonePairCard");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+
+      async function refreshPhonePairInfo() {
+        if (IS_MOBILE_DEVICE) return;
+        const inp = $("inPhonePairUrl");
+        const net = await fetchNetworkPairInfo();
+        if (inp && !inp.value.trim()) {
+          const curBase = getSavedEngineBase();
+          if (curBase && !isLoopbackUrl(curBase)) {
+            inp.value = curBase;
+          } else if (net?.lan_url) {
+            inp.value = net.lan_url;
+          }
+        }
+        renderPhonePairQr();
+      }
+
+      // === Engine Connection Modal & Standalone App Controls ===
       function refreshPwaUiState() {
         const standalone = isStandalonePwa();
         const nativeDesktop = isNativeDesktopHost();
@@ -7148,11 +7710,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const badge = $("pwaStateBadge");
         const hint = $("pwaInstallHint");
         const sub = $("engineModeSubtitle");
+        const pairSideBtn = $("btnPairPhoneSide");
+        if (pairSideBtn) pairSideBtn.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
 
         if (sub) {
           const modeLabel = nativeDesktop
             ? "Native Desktop Binary"
-            : (standalone ? "Studio App Window" : (isLocalServedOrigin() ? "Local Studio" : "Cipanion Studio Web App"));
+            : (IS_MOBILE_DEVICE
+              ? (isLocalServedOrigin() ? "Mobile LAN Studio" : "Mobile Remote Studio")
+              : (standalone ? "Studio App Window" : (isLocalServedOrigin() ? "Local Studio" : "Cipanion Studio Web App")));
           sub.textContent = `${modeLabel} • Engine: ${getEngineDisplayUrl()}`;
         }
 
@@ -7208,8 +7774,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function openEngineModal() {
         const urlInput = $("inEngineUrl");
         const keyInput = $("inEngineApiKey");
-        if (urlInput) urlInput.value = getSavedEngineBase() || (isLocalServedOrigin() ? "" : DEFAULT_LOCAL_ENGINE);
+        if (urlInput) {
+          urlInput.value = getSavedEngineBase() || ((isLocalServedOrigin() || IS_MOBILE_DEVICE) ? "" : DEFAULT_LOCAL_ENGINE);
+          urlInput.placeholder = IS_MOBILE_DEVICE
+            ? "https://your-server.trycloudflare.com or http://192.168.1.x:11434"
+            : DEFAULT_LOCAL_ENGINE;
+        }
         if (keyInput) keyInput.value = getSavedEngineKey();
+        const presetLocal = $("btnPresetLocalEngine");
+        if (presetLocal) presetLocal.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
         const msg = $("engineTestMsg");
         if (msg) { msg.textContent = ""; msg.style.color = "var(--text-muted)"; }
         const lnaTip = $("engineLnaTip");
@@ -7218,14 +7791,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (modalLocal) {
           const targetUrl = (urlInput?.value || DEFAULT_LOCAL_ENGINE).replace(/\/+$/, "") + "/";
           modalLocal.href = targetUrl;
-          modalLocal.style.display = (!isLocalServedOrigin() && !engineWasOnline) ? "inline-flex" : "none";
+          const showModalLocal = !isLocalServedOrigin() && !engineWasOnline && !(IS_MOBILE_DEVICE && isLoopbackUrl(targetUrl));
+          modalLocal.style.display = showModalLocal ? "inline-flex" : "none";
         }
         const badge = $("engineTestBadge");
         if (badge) {
-          badge.textContent = engineWasOnline ? "Connected" : "Offline";
+          badge.textContent = engineWasOnline ? "Connected" : (isMobileUnconfiguredHosted() ? "Not Configured" : "Offline");
           badge.className = engineWasOnline ? "badge green" : "badge amber";
         }
         refreshPwaUiState();
+        refreshPhonePairInfo();
         $("engineModal").classList.add("open");
       }
 
@@ -7246,6 +7821,27 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       if ($("btnEngineConn")) $("btnEngineConn").addEventListener("click", openEngineModal);
+      if ($("btnPairPhoneSide")) $("btnPairPhoneSide").addEventListener("click", openPhonePairFlow);
+      if ($("inPhonePairUrl")) $("inPhonePairUrl").addEventListener("input", renderPhonePairQr);
+      if ($("chkPairIncludeKey")) $("chkPairIncludeKey").addEventListener("change", renderPhonePairQr);
+      if ($("btnPairUseLan")) $("btnPairUseLan").addEventListener("click", async () => {
+        const net = await fetchNetworkPairInfo();
+        if ($("inPhonePairUrl") && net?.lan_url) {
+          $("inPhonePairUrl").value = net.lan_url;
+          renderPhonePairQr();
+        }
+      });
+      if ($("btnCopyPairUrl")) $("btnCopyPairUrl").addEventListener("click", async () => {
+        const { qrUrl } = computePhonePairingTarget($("inPhonePairUrl")?.value || "");
+        if (!qrUrl) return;
+        try { await navigator.clipboard?.writeText(qrUrl); } catch (_) { }
+        const btn = $("btnCopyPairUrl");
+        if (btn) {
+          const prev = btn.textContent;
+          btn.textContent = t("copied");
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        }
+      });
       if ($("btnBannerConfigEngine")) $("btnBannerConfigEngine").addEventListener("click", openEngineModal);
       if ($("btnCloseEngine")) $("btnCloseEngine").addEventListener("click", () => $("engineModal").classList.remove("open"));
       if ($("engineModal")) $("engineModal").addEventListener("click", (e) => {
@@ -7277,11 +7873,20 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const badge = $("engineTestBadge");
         const lnaTip = $("engineLnaTip");
         const modalLocal = $("lnkModalOpenLocal");
-        badge.textContent = "Testing..."; badge.className = "badge amber";
-        msg.textContent = "Connecting..."; msg.style.color = "var(--text-muted)";
         if (lnaTip) lnaTip.style.display = "none";
         const rawUrl = $("inEngineUrl").value;
         const normUrl = normalizeEngineBase(rawUrl);
+        if (IS_MOBILE_DEVICE && !normUrl && !isLocalServedOrigin()) {
+          badge.textContent = state.lang === "bm" ? "URL Diperlukan" : "URL Needed";
+          badge.className = "badge amber";
+          msg.textContent = state.lang === "bm"
+            ? "Masukkan IP Wi-Fi PC anda (cth. http://192.168.1.25:11434) atau URL server HTTPS dahulu."
+            : "Enter your PC Wi-Fi IP (e.g. http://192.168.1.25:11434) or HTTPS server URL first.";
+          msg.style.color = "var(--amber)";
+          return;
+        }
+        badge.textContent = "Testing..."; badge.className = "badge amber";
+        msg.textContent = "Connecting..."; msg.style.color = "var(--text-muted)";
         if (modalLocal && normUrl) modalLocal.href = normUrl + "/";
         try {
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
@@ -7292,8 +7897,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (modalLocal) modalLocal.style.display = "none";
         } catch (e) {
           badge.textContent = "Unreachable"; badge.className = "badge rose";
+          const isHttpsToHttp = location.protocol === "https:" && /^http:\/\//i.test(normUrl || "");
           const isHttpsToLocal = location.protocol === "https:" && !!inferTargetAddressSpace(normUrl || DEFAULT_LOCAL_ENGINE);
-          const lnaState = isHttpsToLocal ? await detectLocalNetworkPermissionState() : "unknown";
+          const lnaState = (!IS_MOBILE_DEVICE && isHttpsToLocal) ? await detectLocalNetworkPermissionState() : "unknown";
           if (isHttpsToLocal && lnaState === "denied") {
             msg.textContent = state.lang === "bm"
               ? "Disekat oleh Edge/Chrome (Local Network Access: Denied)."
@@ -7304,13 +7910,24 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               : `Cannot reach engine (${e.message}).`;
           }
           msg.style.color = "var(--rose)";
-          if (isHttpsToLocal && lnaTip) {
+          if (IS_MOBILE_DEVICE && isHttpsToHttp && lnaTip) {
+            const isLoop = isLoopbackUrl(normUrl);
+            lnaTip.style.display = "block";
+            lnaTip.innerHTML = isLoop
+              ? (state.lang === "bm"
+                ? `<strong>Nota Telefon:</strong> <code>127.0.0.1</code> ialah telefon anda sendiri, bukan PC. Masukkan IP Wi-Fi PC (cth. <code>http://192.168.1.25:11434</code>) atau URL HTTPS (Cloudflare Tunnel / Tailscale).`
+                : `<strong>Phone Note:</strong> <code>127.0.0.1</code> points to your phone itself, not your PC. Enter your PC's Wi-Fi IP (e.g. <code>http://192.168.1.25:11434</code>) or an HTTPS Tunnel URL.`)
+              : (state.lang === "bm"
+                ? `<strong>Petua Safari / Chrome Telefon:</strong> Pelayar menyekat halaman HTTPS memanggil IP Wi-Fi HTTP secara terus. Tekan <strong>Open Local Studio ↗</strong> untuk buka terus <code>${esc(normUrl)}/</code> pada Wi-Fi yang sama, atau guna URL HTTPS (Cloudflare Tunnel / Tailscale).`
+                : `<strong>Mobile Browser Tip:</strong> Browsers block HTTPS pages from calling plain HTTP LAN IPs directly. Tap <strong>Open Local Studio ↗</strong> to open <code>${esc(normUrl)}/</code> directly on the same Wi-Fi, or use an HTTPS URL (Cloudflare Tunnel / Tailscale).`);
+            if (modalLocal && !isLoop) modalLocal.style.display = "inline-flex";
+          } else if (!IS_MOBILE_DEVICE && isHttpsToLocal && lnaTip) {
             lnaTip.style.display = "block";
             lnaTip.innerHTML = state.lang === "bm"
               ? `<strong>Petua Edge / Chrome v142+ (Local Network Access):</strong> Jika <code>cipanion serve</code> sudah berjalan di port <code>11434</code> tetapi masih gagal, pelayar menyekat sambungan dari HTTPS awam ke <code>127.0.0.1</code>.<br>• <strong>Cara 1 (Paling mudah):</strong> Klik <strong>Open Local Studio ↗</strong> atau buka <strong>Start Menu → Cipanion Studio</strong> (Local Studio — 0 sekatan, 100% offline).<br>• <strong>Cara 2 (Kekal guna Studio Web App):</strong> Klik menu <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, kemudian tekan <code>Ctrl+R</code>.`
               : `<strong>Edge / Chrome v142+ Local Network Access Tip:</strong> If <code>cipanion serve</code> is already running on port <code>11434</code>, your browser is blocking public HTTPS → <code>127.0.0.1</code> requests.<br>• <strong>Fastest fix:</strong> Click <strong>Open Local Studio ↗</strong> or open <strong>Start Menu → Cipanion Studio</strong> (same-origin Local Studio — 0 blocks, 100% offline).<br>• <strong>Keep using Studio Web App:</strong> Click <strong>⋯ → App info → Site permissions → Local network access → Allow</strong>, then press <code>Ctrl+R</code>.`;
+            if (modalLocal) modalLocal.style.display = "inline-flex";
           }
-          if (modalLocal && isHttpsToLocal) modalLocal.style.display = "inline-flex";
         }
       });
       if ($("btnSaveEngine")) $("btnSaveEngine").addEventListener("click", async () => {
@@ -7577,10 +8194,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       applyThemeAndLang();
       refreshPwaUiState();
       pollStatus().then(() => {
-        setTimeout(() => checkForEngineUpdates(false), 1800);
+        if (!isMobileUnconfiguredHosted()) {
+          setTimeout(() => checkForEngineUpdates(false), 1800);
+        }
       });
-      fetchStudioMemory();
-      fetchStudioProjects();
+      if (!isMobileUnconfiguredHosted()) {
+        fetchStudioMemory();
+        fetchStudioProjects();
+      }
       setInterval(pollStatus, 3000);
     })();
   </script>

@@ -173,6 +173,29 @@ impl Default for ServerConfig {
     }
 }
 
+/// Zero-dependency primary LAN IPv4 discovery using local OS routing table lookup (no packets sent).
+fn detect_primary_lan_ipv4() -> Option<String> {
+    for target in ["1.1.1.1:80", "8.8.8.8:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = addr.ip() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            return Some(v4.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_lan_accessible_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    !(h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]")
+}
+
 fn build_rbac_and_audit(config: &ServerConfig) -> (RbacAuthorizer, Option<AuditLogger>) {
     let rbac = if let Some(ref p) = config.rbac_file {
         match RbacAuthorizer::from_json_file(p) {
@@ -272,6 +295,11 @@ pub fn serve_on_listener(
             (hw, RuntimeProfile::Balanced, st, "cipanion_up 1\n".to_owned())
         });
 
+    let (bind_host, bind_port) = listener
+        .local_addr()
+        .map(|a| (a.ip().to_string(), a.port()))
+        .unwrap_or_else(|_| (config.host.clone(), config.port));
+    let auth_required = config.api_key.is_some() || config.rbac_file.is_some();
     let (rbac, audit) = build_rbac_and_audit(&config);
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Fixed(runtime),
@@ -280,6 +308,9 @@ pub fn serve_on_listener(
         tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
+        bind_host,
+        bind_port,
+        auth_required,
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -381,6 +412,11 @@ pub fn serve_on_listener_optional_with_backends(
             .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>)
     });
 
+    let (bind_host, bind_port) = listener
+        .local_addr()
+        .map(|a| (a.ip().to_string(), a.port()))
+        .unwrap_or_else(|_| (config.host.clone(), config.port));
+    let auth_required = config.api_key.is_some() || config.rbac_file.is_some();
     let (rbac, audit) = build_rbac_and_audit(&config);
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Optional(runtime),
@@ -389,6 +425,9 @@ pub fn serve_on_listener_optional_with_backends(
         tap_engine: TapSystemOneEngine::default(),
         rbac,
         audit,
+        bind_host,
+        bind_port,
+        auth_required,
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -557,6 +596,9 @@ struct ServerShared {
     tap_engine: TapSystemOneEngine,
     rbac: RbacAuthorizer,
     audit: Option<AuditLogger>,
+    bind_host: String,
+    bind_port: u16,
+    auth_required: bool,
     host_hw: HardwareProfile,
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
@@ -1407,6 +1449,31 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 "OK",
                 r#"{"status":"ok","engine":"cipanion"}"#,
             )?;
+        }
+        ("GET", "/api/system/network") => {
+            let lan_ip = detect_primary_lan_ipv4();
+            let lan_accessible = is_lan_accessible_host(&shared.bind_host);
+            let lan_url = lan_ip
+                .as_ref()
+                .map(|ip| format!("http://{ip}:{}", shared.bind_port));
+            let lan_ip_json = lan_ip
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            let lan_url_json = lan_url
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
+            let body = format!(
+                r#"{{"bind_host":{},"port":{},"lan_ip":{},"lan_accessible":{},"lan_url":{},"api_key_required":{}}}"#,
+                json_string(&shared.bind_host),
+                shared.bind_port,
+                lan_ip_json,
+                lan_accessible,
+                lan_url_json,
+                shared.auth_required
+            );
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("GET", "/api/system/update-check") => {
             let force_refresh = req.path.contains("refresh=1") || req.path.contains("refresh=true");
@@ -9066,7 +9133,12 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v8"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v9"), "sw={sw}");
+
+        let net_info = String::from_utf8(send_bytes("GET", "/api/system/network")).unwrap();
+        assert!(net_info.starts_with("HTTP/1.1 200 OK"), "net_info={net_info}");
+        assert!(net_info.contains("\"bind_host\":\"127.0.0.1\""), "net_info={net_info}");
+        assert!(net_info.contains("\"lan_accessible\":false"), "net_info={net_info}");
 
         let icon192 = send_bytes("GET", "/icons/icon-192.png");
         let split192 = icon192
