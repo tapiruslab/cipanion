@@ -2104,6 +2104,32 @@
       }
     }
 
+    /* Defensive spacing if Edge/Chrome Window Controls Overlay is active on an installed app */
+    @media (display-mode: window-controls-overlay) {
+      body {
+        padding-top: env(titlebar-area-height, 36px);
+        background: var(--bg-elev)
+      }
+
+      body::before {
+        content: "";
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: env(titlebar-area-height, 36px);
+        background: var(--bg-elev);
+        border-bottom: 1px solid var(--border);
+        -webkit-app-region: drag;
+        app-region: drag;
+        z-index: 45
+      }
+
+      .app {
+        height: calc(100% - env(titlebar-area-height, 36px))
+      }
+    }
+
     @media (max-width:1080px) {
       .app {
         grid-template-columns: 0 minmax(0, 1fr) 0

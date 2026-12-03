@@ -12,7 +12,6 @@ pub const MANIFEST_JSON: &str = r##"{
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "display_override": ["window-controls-overlay", "standalone"],
   "background_color": "#0a0a0a",
   "theme_color": "#1c1d31",
   "orientation": "any",
@@ -47,7 +46,7 @@ pub const MANIFEST_JSON: &str = r##"{
 
 /// Minimal offline-capable Service Worker served at `GET /sw.js`.
 /// Caches only the Studio shell assets and never intercepts live AI/API/SSE endpoints.
-pub const SERVICE_WORKER_JS: &str = r#"const CACHE_NAME = "cipanion-studio-shell-v6";
+pub const SERVICE_WORKER_JS: &str = r#"const CACHE_NAME = "cipanion-studio-shell-v7";
 const SHELL_ASSETS = ["./", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
