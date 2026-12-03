@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#1c1d31">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -2077,9 +2077,40 @@
       transition: width .25s ease
     }
 
+    .mobile-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 35;
+      background: rgba(0, 0, 0, .42);
+      backdrop-filter: blur(2px);
+      -webkit-backdrop-filter: blur(2px)
+    }
+
+    .mobile-only-btn {
+      display: none
+    }
+
+    .two-col-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px
+    }
+
+    @supports (height: 100dvh) {
+      html,
+      body {
+        height: 100dvh
+      }
+    }
+
     @media (max-width:1080px) {
       .app {
-        grid-template-columns: 0 1fr 0
+        grid-template-columns: 0 minmax(0, 1fr) 0
+      }
+
+      .mobile-only-btn {
+        display: inline-flex
       }
 
       .sidebar,
@@ -2088,9 +2119,11 @@
         top: 0;
         bottom: 0;
         z-index: 40;
-        width: 280px;
+        width: min(300px, 86vw);
         box-shadow: var(--shadow-modal);
-        transition: transform .2s ease
+        transition: transform .2s ease;
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom)
       }
 
       .sidebar {
@@ -2111,9 +2144,192 @@
         transform: translateX(0)
       }
 
+      .app:not(.hide-left) .mobile-backdrop,
+      .app:not(.hide-right) .mobile-backdrop {
+        display: block
+      }
+
       .quick-grid,
       .hub-grid {
         grid-template-columns: 1fr
+      }
+    }
+
+    @media (max-width:680px) {
+      .topbar {
+        padding: max(8px, env(safe-area-inset-top)) 10px 8px;
+        gap: 6px;
+        min-height: 50px
+      }
+
+      .top-left,
+      .top-right {
+        gap: 6px;
+        min-width: 0
+      }
+
+      #profileSeg,
+      .top-right .seg {
+        display: none !important
+      }
+
+      .model-pill {
+        max-width: min(46vw, 195px);
+        padding: 5px 8px;
+        gap: 6px;
+        font-size: 12.5px
+      }
+
+      #strategyBadge {
+        display: none
+      }
+
+      .btn-icon {
+        width: 34px;
+        height: 34px
+      }
+
+      .engine-banner,
+      .update-banner,
+      .proj-banner {
+        padding: 8px 12px;
+        gap: 8px;
+        font-size: 11.5px
+      }
+
+      .messages {
+        padding: 14px 10px 16px
+      }
+
+      .msg-container {
+        gap: 14px
+      }
+
+      .msg {
+        gap: 8px
+      }
+
+      .avatar {
+        width: 26px;
+        height: 26px;
+        font-size: 11px
+      }
+
+      .bubble-wrap {
+        max-width: 90%
+      }
+
+      .bubble {
+        padding: 10px 12px;
+        font-size: 14px
+      }
+
+      .empty {
+        padding: 20px 10px
+      }
+
+      .empty h1 {
+        font-size: 20px
+      }
+
+      .empty p {
+        font-size: 13px
+      }
+
+      .composer-area {
+        padding: 8px 10px max(12px, env(safe-area-inset-bottom))
+      }
+
+      .preset-bar {
+        gap: 6px
+      }
+
+      .presets {
+        display: flex;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        gap: 6px;
+        padding-bottom: 2px;
+        max-width: 100%
+      }
+
+      .presets::-webkit-scrollbar {
+        display: none
+      }
+
+      .pill {
+        flex-shrink: 0;
+        padding: 5px 10px
+      }
+
+      .composer-box {
+        padding: 6px 8px;
+        gap: 6px
+      }
+
+      /* Prevent iOS Safari auto-zoom on focus (requires >= 16px font-size) */
+      input[type="text"],
+      input[type="url"],
+      input[type="password"],
+      input[type="search"],
+      input[type="number"],
+      textarea,
+      select,
+      #promptInput {
+        font-size: 16px !important
+      }
+
+      .composer-hint {
+        font-size: 10.5px
+      }
+
+      #hintLeft {
+        display: none
+      }
+
+      .modal-backdrop {
+        padding: 0;
+        align-items: flex-end
+      }
+
+      .modal {
+        width: 100% !important;
+        max-width: 100% !important;
+        max-height: 92dvh;
+        border-radius: 16px 16px 0 0;
+        border-left: none;
+        border-right: none;
+        border-bottom: none
+      }
+
+      .modal-head {
+        padding: 12px 14px
+      }
+
+      .modal-body {
+        padding: 12px 14px max(18px, env(safe-area-inset-bottom))
+      }
+
+      .two-col-grid {
+        grid-template-columns: 1fr
+      }
+    }
+
+    @media (max-width:440px) {
+      #btnInstallPwa span,
+      #btnUpdatePill span {
+        display: none
+      }
+
+      #btnInstallPwa,
+      #btnUpdatePill {
+        padding: 6px 8px
+      }
+
+      .model-pill {
+        max-width: 42vw
       }
     }
   </style>
@@ -2141,6 +2357,7 @@
     </div>
   </div>
   <div id="app" class="app">
+    <div class="mobile-backdrop" id="mobileBackdrop" aria-hidden="true"></div>
     <!-- Left Sidebar: Conversations -->
     <aside class="sidebar">
       <div class="panel-head">
@@ -2415,12 +2632,15 @@
       <div class="panel-head">
         <strong style="font-size:13.5px;font-weight:600;letter-spacing:-.01em" data-i18n="telemetryTitle">Engine &amp;
           Telemetry</strong>
-        <button class="btn btn-icon" id="btnRefresh" title="Refresh status"><svg class="ico" viewBox="0 0 24 24">
-            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-            <path d="M3 3v5h5" />
-            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-            <path d="M16 16h5v5" />
-          </svg></button>
+        <div style="display:inline-flex;gap:6px;align-items:center">
+          <button class="btn btn-icon" id="btnRefresh" title="Refresh status"><svg class="ico" viewBox="0 0 24 24">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg></button>
+          <button class="btn btn-icon mobile-only-btn" id="btnCloseRight" title="Close panel">✕</button>
+        </div>
       </div>
       <div class="insp-body">
         <div class="card">
@@ -2707,7 +2927,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             </label>
           </div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="two-col-grid">
           <div class="card" style="display:flex;flex-direction:column;gap:6px">
             <div class="card-title"><span>State (Text or JSON Payload)</span></div>
             <textarea id="tapStateInput" rows="7"
@@ -2846,7 +3066,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span data-i18n="projDetailsTitle">Project Workspace &amp; Instructions</span>
             <span class="badge" id="projPathBadge">studio_projects.tapir</span>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="two-col-grid">
             <div class="field">
               <label><span data-i18n="projNameLabel">Project Name</span></label>
               <input type="text" id="inProjName" placeholder="e.g. Polisi Syarikat, TapirusDB Docs, Kajian Malaysia">
@@ -3592,7 +3812,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         $("langEn").style.fontWeight = state.lang === "en" ? "700" : "500";
         $("modeSimple").classList.toggle("active", state.mode === "simple");
         $("modePro").classList.toggle("active", state.mode === "pro");
-        $("app").classList.toggle("hide-right", state.mode === "simple");
+        if (window.innerWidth > 1080) {
+          $("app").classList.toggle("hide-right", state.mode === "simple");
+        } else {
+          $("app").classList.add("hide-left", "hide-right");
+        }
         document.querySelectorAll("#profileSeg button").forEach(b => {
           b.classList.toggle("active", b.dataset.prof === state.profile);
         });
@@ -5446,15 +5670,37 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       $("langEn").addEventListener("click", () => { state.lang = "en"; saveState(); applyThemeAndLang(); });
       $("modeSimple").addEventListener("click", () => { state.mode = "simple"; saveState(); applyThemeAndLang(); });
       $("modePro").addEventListener("click", () => { state.mode = "pro"; saveState(); applyThemeAndLang(); });
-      $("btnToggleLeft").addEventListener("click", () => $("app").classList.toggle("hide-left"));
+      $("btnToggleLeft").addEventListener("click", () => {
+        const app = $("app");
+        const willOpen = app.classList.contains("hide-left");
+        app.classList.toggle("hide-left");
+        if (willOpen && window.innerWidth <= 1080) app.classList.add("hide-right");
+      });
       $("btnCloseLeft").addEventListener("click", () => $("app").classList.add("hide-left"));
+      if ($("btnCloseRight")) $("btnCloseRight").addEventListener("click", () => $("app").classList.add("hide-right"));
+      if ($("mobileBackdrop")) $("mobileBackdrop").addEventListener("click", () => {
+        $("app").classList.add("hide-left", "hide-right");
+      });
       $("btnToggleRight").addEventListener("click", () => {
         const app = $("app");
+        const willOpen = app.classList.contains("hide-right");
         app.classList.toggle("hide-right");
-        state.mode = app.classList.contains("hide-right") ? "simple" : "pro";
-        $("modeSimple").classList.toggle("active", state.mode === "simple");
-        $("modePro").classList.toggle("active", state.mode === "pro");
-        saveState();
+        if (willOpen && window.innerWidth <= 1080) app.classList.add("hide-left");
+        if (window.innerWidth > 1080) {
+          state.mode = app.classList.contains("hide-right") ? "simple" : "pro";
+          $("modeSimple").classList.toggle("active", state.mode === "simple");
+          $("modePro").classList.toggle("active", state.mode === "pro");
+          saveState();
+        }
+      });
+      // Auto-close left drawer on mobile when picking a chat, project, or action button
+      document.querySelector(".sidebar")?.addEventListener("click", (e) => {
+        if (window.innerWidth > 1080) return;
+        if (e.target.closest(".chat-item, .proj-item, #btnNewChat, #btnOpenHubSide, #btnOpenMemory, #btnOpenTap, #btnOpenConnect, #btnEngineConn")) {
+          if (!e.target.closest(".chat-del, .proj-cfg")) {
+            $("app").classList.add("hide-left");
+          }
+        }
       });
       $("btnRefresh").addEventListener("click", pollStatus);
 
