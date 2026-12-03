@@ -4138,27 +4138,20 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const isBm = state.lang === "bm";
           el.innerHTML = `
         <div class="empty">
-          <div class="mobile-onboard">
+          <div class="mobile-onboard" style="max-width:400px">
             <div class="mobile-onboard-head">
               <div class="empty-icon">${BRAND_ICON ? `<img src="${BRAND_ICON}" alt="Cipanion">` : "C"}</div>
-              <h1>${isBm ? "Cipanion Berjalan di PC, Mac &amp; Linux" : "Cipanion Runs on PC, Mac &amp; Linux"}</h1>
+              <h1>${isBm ? "Buka Cipanion di komputer anda" : "Open Cipanion on your computer"}</h1>
               <p>${isBm
-                ? "Seperti Ollama &amp; LM Studio, enjin AI Cipanion tidak berjalan secara langsung di dalam pelayar telefon. Pasang Cipanion di komputer anda untuk AI 100% lokal, atau sambungkan telefon ini ke PC/server anda."
-                : "Like Ollama &amp; LM Studio, the Cipanion AI engine cannot run directly inside a phone browser. Install Cipanion on your computer for 100% private local AI, or connect this phone remotely to your PC/server."}</p>
+                ? "Cipanion berjalan secara peribadi di Windows, macOS, dan Linux."
+                : "Cipanion runs privately on Windows, macOS, and Linux."}</p>
             </div>
             <div class="mobile-onboard-actions">
-              <button class="btn btn-primary" id="btnMobShareToPc" type="button">${isBm ? "Hantar Link Muat Turun ke PC / Laptop" : "Send Download Link to PC / Laptop"}</button>
-              <button class="btn" id="btnMobConnectEngine" type="button">${isBm ? "Sudah Ada di PC/Server? Sambung Enjin Jauh" : "Already Running on PC/Server? Connect Remote"}</button>
-              <a class="btn" href="https://tapirusdb.com/cipanion">${isBm ? "Kembali ke Laman Utama Cipanion" : "Back to Cipanion Website"}</a>
+              <button class="btn btn-primary" id="btnMobShareToPc" type="button">${isBm ? "Hantar Pautan ke Komputer" : "Send Link to My Computer"}</button>
+              <a class="btn" href="https://tapirusdb.com/cipanion">${isBm ? "Ke Laman Utama Cipanion" : "Visit tapirusdb.com/cipanion"}</a>
             </div>
-            <div class="mobile-steps">
-              <div><strong>${isBm ? "Cara Guna Dari Telefon (Remote Companion):" : "How to Chat From Your Phone (Remote Companion):"}</strong></div>
-              <div>1. ${isBm
-                ? "Pasang &amp; buka Cipanion di PC/Mac anda (<code>tapirusdb.com/cipanion</code>) dengan <code>cipanion ui --host 0.0.0.0</code>."
-                : "Install &amp; start Cipanion on your PC/Mac (<code>tapirusdb.com/cipanion</code>) with <code>cipanion ui --host 0.0.0.0</code>."}</div>
-              <div>2. ${isBm
-                ? "Di Studio PC, klik <strong>📱 QR</strong> dan imbas kod QR dengan kamera iPhone/Android anda untuk sambung automatik."
-                : "In your PC's Cipanion Studio, click <strong>📱 QR</strong> and scan the QR code with your iPhone/Android camera to auto-connect."}</div>
+            <div style="text-align:center;margin-top:4px">
+              <button type="button" id="btnMobConnectEngine" style="font-size:12px;color:var(--text-dim);text-decoration:underline;cursor:pointer">${isBm ? "Menyambung ke server jauh?" : "Connecting to a remote server?"}</button>
             </div>
           </div>
         </div>`;
