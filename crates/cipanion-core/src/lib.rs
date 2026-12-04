@@ -385,7 +385,7 @@ mod tests {
         );
         assert_eq!(
             classify_architecture_support("inkling2_loop").tier,
-            ArchSupportTier::RequiresEngineUpdate
+            ArchSupportTier::Supported
         );
         assert_eq!(
             classify_architecture_support("qwen4exp").tier,

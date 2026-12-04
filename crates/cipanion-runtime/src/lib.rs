@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod memory_bank;
 pub mod model_hub;
 pub mod modelfile;
+pub(crate) mod mtp;
 pub mod pdf;
 pub mod pool;
 pub mod rag;
@@ -3010,6 +3011,7 @@ mod tests {
                 recurrent: None,
                 ple_input: Some(&ple_batch),
                 lora: None,
+                ..ForwardLayerContext::default()
             };
             forward_layer_batch_ex(
                 &engine,
@@ -3031,6 +3033,7 @@ mod tests {
                     recurrent: None,
                     ple_input: Some(&ple_batch[t * ple_dim..(t + 1) * ple_dim]),
                     lora: None,
+                    ..ForwardLayerContext::default()
                 };
                 forward_layer_ex(
                     &engine,
@@ -4442,6 +4445,182 @@ mod tests {
         assert!(ppl.perplexity.is_finite() && ppl.perplexity >= 1.0);
         assert!(ppl.mean_nll.is_finite() && ppl.mean_nll >= 0.0);
         assert_eq!(ppl.evaluated_tokens, ppl_tokens.len() - 1);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn native_mtp_multi_token_prediction_is_bit_exact_and_drafts_losslessly() {
+        let base_path = temp_gguf_path("native_mtp_base");
+        let mtp_path = temp_gguf_path("native_mtp_head");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let build_backbone = || {
+            let mut tensors = vec![(
+                "token_embd.weight".to_owned(),
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                f32_matrix(vocab, hidden, 0.15),
+            )];
+            for l in 0..2usize {
+                let s = (l + 1) as f32 * 0.25;
+                tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s)));
+                tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.1)));
+                tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.2)));
+                tensors.push((format!("blk.{l}.attn_output.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.3)));
+                tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+                tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.4)));
+                tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.5)));
+                tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.6)));
+            }
+            tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors
+        };
+
+        let base_tensors = build_backbone();
+        let mut mtp_tensors = build_backbone();
+        // Append a Native MTP / NextN draft block (`blk.2.nextn.{enorm,hnorm,eh_proj}`).
+        mtp_tensors.push(("blk.2.nextn.enorm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        mtp_tensors.push(("blk.2.nextn.hnorm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+        mtp_tensors.push(("blk.2.nextn.eh_proj.weight".to_owned(), vec![(2 * hidden) as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, 2 * hidden, 0.33)));
+
+        let write_meta = |buf: &mut Vec<u8>, nextn: u32| {
+            write_kv_u32(buf, "llama.block_count", 2);
+            write_kv_u32(buf, "llama.context_length", 64);
+            write_kv_u32(buf, "llama.embedding_length", hidden as u32);
+            write_kv_u32(buf, "llama.attention.head_count", n_heads as u32);
+            write_kv_u32(buf, "llama.attention.head_count_kv", n_kv as u32);
+            write_kv_u32(buf, "llama.feed_forward_length", ffn as u32);
+            write_kv_f32(buf, "llama.attention.layer_norm_rms_epsilon", 1e-5);
+            if nextn > 0 {
+                write_kv_u32(buf, "llama.nextn_predict_layers", nextn);
+            }
+        };
+
+        build_custom_gguf(&base_path, "llama", 7, |b| write_meta(b, 0), &base_tensors);
+        build_custom_gguf(&mtp_path, "llama", 8, |b| write_meta(b, 1), &mtp_tensors);
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.use_gpu = false;
+        cfg.ngram_speculative = false;
+        cfg.context_len = Some(64);
+        let mut base_rt = CipanionRuntime::open(&base_path, cfg.clone()).unwrap();
+        let mut mtp_rt = CipanionRuntime::open(&mtp_path, cfg).unwrap();
+
+        assert!(!base_rt.has_native_mtp());
+        assert!(mtp_rt.has_native_mtp());
+        assert_eq!(mtp_rt.mtp_block_count(), 1);
+
+        let gen_params = GenerationParams {
+            max_tokens: 10,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+        let mut base_ids = Vec::new();
+        let base_stats = base_rt
+            .generate_from_tokens(&[1, 2, 3], &gen_params, |ev| {
+                base_ids.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut mtp_ids = Vec::new();
+        let mtp_stats = mtp_rt
+            .generate_from_tokens(&[1, 2, 3], &gen_params, |ev| {
+                mtp_ids.push(ev.id);
+                true
+            })
+            .unwrap();
+
+        assert_eq!(base_stats.speculative_rounds, 0);
+        assert!(
+            mtp_stats.speculative_rounds > 0,
+            "expected Native MTP speculative rounds > 0"
+        );
+        assert!(mtp_stats.speculative_drafted > 0);
+        // Lossless speculative verification MUST be 100% bit-exact with standard greedy decoding!
+        assert_eq!(mtp_ids, base_ids);
+        assert_eq!(mtp_stats.generated_tokens, base_stats.generated_tokens);
+
+        let _ = fs::remove_file(&base_path);
+        let _ = fs::remove_file(&mtp_path);
+    }
+
+    #[test]
+    fn inkling2_loop_expands_logical_layers_and_runs_end_to_end() {
+        let path = temp_gguf_path("inkling2_loop_e2e");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.12),
+        )];
+        // 4 physical layers: Prelude [0], Looped Core [1, 2] x 3, Coda [3] => 8 logical steps!
+        for l in 0..4usize {
+            let s = (l + 1) as f32 * 0.2;
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s)));
+            tensors.push((format!("blk.{l}.attn_k.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.1)));
+            tensors.push((format!("blk.{l}.attn_v.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.2)));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![hidden as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, hidden, s + 0.3)));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![hidden as u64], GgmlType::F32, ones_h.clone()));
+            tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.4)));
+            tensors.push((format!("blk.{l}.ffn_up.weight"), vec![hidden as u64, ffn as u64], GgmlType::F32, f32_matrix(ffn, hidden, s + 0.5)));
+            tensors.push((format!("blk.{l}.ffn_down.weight"), vec![ffn as u64, hidden as u64], GgmlType::F32, f32_matrix(hidden, ffn, s + 0.6)));
+            if l == 1 || l == 2 {
+                tensors.push((format!("blk.{l}.loop_attn_gain.weight"), vec![hidden as u64], GgmlType::F32, f32_bytes(&vec![0.5f32; hidden])));
+                tensors.push((format!("blk.{l}.loop_mlp_gain.weight"), vec![hidden as u64], GgmlType::F32, f32_bytes(&vec![0.5f32; hidden])));
+            }
+        }
+        tensors.push(("output_norm.weight".to_owned(), vec![hidden as u64], GgmlType::F32, ones_h));
+
+        build_custom_gguf(
+            &path,
+            "inkling2_loop",
+            10,
+            |buf| {
+                write_kv_u32(buf, "inkling2_loop.block_count", 4);
+                write_kv_u32(buf, "inkling2_loop.context_length", 64);
+                write_kv_u32(buf, "inkling2_loop.embedding_length", hidden as u32);
+                write_kv_u32(buf, "inkling2_loop.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "inkling2_loop.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "inkling2_loop.feed_forward_length", ffn as u32);
+                write_kv_f32(buf, "inkling2_loop.attention.layer_norm_rms_epsilon", 1e-5);
+                write_kv_u32(buf, "inkling2_loop.loop.count", 3);
+                write_kv_u32(buf, "inkling2_loop.loop.start", 1);
+                write_kv_u32(buf, "inkling2_loop.loop.end", 3);
+            },
+            &tensors,
+        );
+
+        let mut cfg = RuntimeConfig::default();
+        cfg.use_gpu = false;
+        cfg.context_len = Some(64);
+        let mut rt = CipanionRuntime::open(&path, cfg).unwrap();
+        assert!(rt.is_looped_arch());
+        // 1 prelude + (2 core * 3 loops) + 1 coda = 8 logical layers!
+        assert_eq!(rt.logical_layer_count(), 8);
+
+        let gen_params = GenerationParams {
+            max_tokens: 6,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+        let stats = rt.generate_from_tokens(&[1, 2, 3], &gen_params, |_| true).unwrap();
+        assert!(stats.generated_tokens >= 1 && stats.generated_tokens <= 6);
+        assert!(rt.last_logits().iter().all(|v| v.is_finite()));
 
         let _ = fs::remove_file(&path);
     }

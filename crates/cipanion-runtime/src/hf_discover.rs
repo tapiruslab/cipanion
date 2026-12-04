@@ -1189,6 +1189,15 @@ mod tests {
                 "gguf": {"total": 26070390272, "architecture": "inkling2_loop", "context_length": 1048576}
             },
             {
+                "id": "unsloth/Qwen3.8-Flash-Next-GGUF",
+                "author": "unsloth",
+                "downloads": 6100000,
+                "likes": 1800,
+                "lastModified": "2026-11-30T10:00:00.000Z",
+                "tags": ["gguf", "unsloth"],
+                "gguf": {"total": 177000000000, "architecture": "qwen4exp", "context_length": 262144}
+            },
+            {
                 "id": "randomuser/Unverified-Model-GGUF",
                 "author": "randomuser",
                 "downloads": 50,
@@ -1199,19 +1208,23 @@ mod tests {
         ]"#;
 
         let trusted = parse_hf_discovery_list_json(raw, true, false).unwrap();
-        assert_eq!(trusted.len(), 2);
+        assert_eq!(trusted.len(), 3);
         assert_eq!(trusted[0].repo_id, "unsloth/Qwen3.8-27B-GGUF");
         assert_eq!(trusted[0].support_status, "supported");
         assert_eq!(trusted[0].params_label, "27.3B");
 
         assert_eq!(trusted[1].repo_id, "unsloth/Inkling-2-Mini-GGUF");
-        assert_eq!(trusted[1].support_status, "unsupported");
+        assert_eq!(trusted[1].support_status, "supported");
         assert!(trusted[1].has_vision);
         assert!(trusted[1].is_moe);
 
+        assert_eq!(trusted[2].repo_id, "unsloth/Qwen3.8-Flash-Next-GGUF");
+        assert_eq!(trusted[2].support_status, "unsupported");
+
         let only_sup = parse_hf_discovery_list_json(raw, true, true).unwrap();
-        assert_eq!(only_sup.len(), 1);
+        assert_eq!(only_sup.len(), 2);
         assert_eq!(only_sup[0].repo_id, "unsloth/Qwen3.8-27B-GGUF");
+        assert_eq!(only_sup[1].repo_id, "unsloth/Inkling-2-Mini-GGUF");
     }
 
     #[test]

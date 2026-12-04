@@ -17,8 +17,8 @@ use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
 };
 use cipanion_io_streamer::{
-    AccessPattern, GgufFileReader, LayerPrefetcher, LayerReadFilter, MoeExpertStore,
-    PrefetchConfig, StreamTelemetry,
+    AccessPattern, GgufFileReader, HotExpertProfile, LayerPrefetcher, LayerReadFilter,
+    MoeExpertStore, MoeStoreIoStats, PrefetchConfig, StreamTelemetry,
 };
 use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -38,6 +38,7 @@ pub enum RagRewriteOutcome {
 use crate::grammar::{JsonSchemaConstraint, StructuredOutputConstraint};
 use crate::json::JsonValue;
 use crate::model_hub::find_companion_mmproj;
+use crate::mtp::NativeMtpEngine;
 use crate::sampler::{JsonConstraint, Sampler, SamplingParams};
 use crate::tokenizer::{
     ChatMessage, ChatRole, IMAGE_PLACEHOLDER_SENTINEL, MultimodalMessage, Tokenizer,
@@ -406,10 +407,17 @@ pub struct CipanionRuntime {
     tokenizer: Tokenizer,
     globals: GlobalWeights,
     layer_ids: Vec<u32>,
+    /// Expanded logical execution steps `(physical_layer_id, loop_pass_idx)`.
+    /// Equal to `layer_ids` 1:1 on standard models; expands Prelude -> Core × K -> Coda on `inkling2_loop`.
+    logical_steps: Vec<(u32, usize)>,
+    is_looped_arch: bool,
     keep_layers_warm: bool,
     pinned_resident_layers: usize,
     prefetcher: LayerPrefetcher,
     moe_store: Option<MoeExpertStore>,
+    hot_profile_path: Option<PathBuf>,
+    total_tokens_processed: u64,
+    mtp: Option<NativeMtpEngine>,
     vision: Option<VisionProjector>,
     lora_adapters: LoraAdapterStack,
     draft_runtime: Option<Box<CipanionRuntime>>,
@@ -554,6 +562,8 @@ impl CipanionRuntime {
             .map(|l| l.layer_index)
             .filter(|&id| id < active_blocks)
             .collect();
+        let logical_steps = arch.logical_layer_schedule(&layer_ids);
+        let is_looped_arch = arch.is_looped() && logical_steps.len() > layer_ids.len();
         let has_moe_layers = layout
             .layers
             .iter()
@@ -604,6 +614,7 @@ impl CipanionRuntime {
         };
         let prefetcher = LayerPrefetcher::open(&model_path, &index, &layout, prefetch_cfg)?;
 
+        let mut hot_profile_path: Option<PathBuf> = None;
         let moe_store = if has_moe_layers {
             let default_budget = if plan.moe_cache_budget_bytes > 0 {
                 plan.moe_cache_budget_bytes
@@ -611,12 +622,21 @@ impl CipanionRuntime {
                 256 * 1024 * 1024
             };
             let budget = config.moe_cache_bytes.unwrap_or(default_budget);
-            Some(MoeExpertStore::open(
+            let mut store = MoeExpertStore::open(
                 &model_path,
                 Arc::clone(&index),
                 Arc::clone(&layout),
                 budget,
-            )?)
+            )?;
+            // Auto-warm & pin top learned hot experts from persistent `CIPHOT01` profile (if present).
+            if let Some(prof_path) = HotExpertProfile::default_path_for_layout(&layout) {
+                let fp = HotExpertProfile::model_fingerprint(&layout);
+                if let Some(prof) = HotExpertProfile::load(&prof_path, fp) {
+                    let _ = store.warm_and_pin_from_profile(&prof, 0.55);
+                }
+                hot_profile_path = Some(prof_path);
+            }
+            Some(store)
         } else {
             None
         };
@@ -648,6 +668,7 @@ impl CipanionRuntime {
 
         let all_layers_gpu_eligible = engine.has_cuda_gpu()
             && !is_nextgen_arch
+            && !is_looped_arch
             && moe_store.is_none()
             && !arch.uses_geglu()
             && arch.attn_logit_softcapping.is_none()
@@ -759,13 +780,23 @@ impl CipanionRuntime {
             (false, "kv-vram-alloc-failed")
         };
 
+        let kv_layer_count = logical_steps.len().max(1);
         let kv_cache = KvCache::new(KvCacheConfig {
-            n_layers: layer_ids.len(),
+            n_layers: kv_layer_count,
             n_kv_heads,
             head_dim,
             max_seq_len: if gpu_resident_active { 1 } else { max_seq_len },
             precision: kv_precision,
         })?;
+
+        let mtp = NativeMtpEngine::try_load(
+            &reader,
+            &index,
+            &layout,
+            hidden_dim,
+            max_seq_len,
+            kv_precision,
+        );
 
         let vocab_size = globals.vocab_size;
         let scratch = TransformerScratch::for_arch(arch, max_seq_len);
@@ -815,10 +846,15 @@ impl CipanionRuntime {
             tokenizer,
             globals,
             layer_ids,
+            logical_steps,
+            is_looped_arch,
             keep_layers_warm,
             pinned_resident_layers,
             prefetcher,
             moe_store,
+            hot_profile_path,
+            total_tokens_processed: 0,
+            mtp,
             vision,
             lora_adapters: LoraAdapterStack::new(),
             draft_runtime,
@@ -849,6 +885,45 @@ impl CipanionRuntime {
 
     pub fn has_draft_model(&self) -> bool {
         self.draft_runtime.is_some()
+    }
+
+    /// Returns `true` if this GGUF model carries an active Native Multi-Token Prediction (MTP/NextN) draft head.
+    pub fn has_native_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Number of active Native MTP / NextN draft blocks loaded from this GGUF model.
+    pub fn mtp_block_count(&self) -> usize {
+        self.mtp.as_ref().map_or(0, NativeMtpEngine::block_count)
+    }
+
+    /// Returns `true` when executing a Looped Transformer (`inkling2_loop`) logical layer schedule.
+    pub fn is_looped_arch(&self) -> bool {
+        self.is_looped_arch
+    }
+
+    /// Total logical transformer layer visits per token (equals physical layers for standard models;
+    /// expanded Prelude + Core × K + Coda count for looped transformers).
+    pub fn logical_layer_count(&self) -> usize {
+        self.logical_steps.len()
+    }
+
+    /// Returns live I/O, async lookahead prefetch, and profile-pinning telemetry for MoE models.
+    pub fn moe_io_stats(&self) -> Option<MoeStoreIoStats> {
+        self.moe_store.as_ref().map(MoeExpertStore::io_stats)
+    }
+
+    /// Atomically persists the learned MoE hot-expert usage profile (`CIPHOT01`) to disk.
+    pub fn save_hot_expert_profile(&self) -> bool {
+        let (Some(store), Some(path)) = (self.moe_store.as_ref(), self.hot_profile_path.as_ref())
+        else {
+            return false;
+        };
+        let prof = store.export_hot_profile(self.total_tokens_processed);
+        if prof.entries.is_empty() {
+            return false;
+        }
+        prof.save_atomic(path).is_ok()
     }
 
     /// Returns telemetry for the SGLang-style Radix Prefix KV-Cache Tree.
@@ -1117,6 +1192,9 @@ impl CipanionRuntime {
         self.kv_cache.clear();
         self.recurrent.clear();
         self.cached_tokens.clear();
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.clear_kv();
+        }
         if let Some(ref mut draft) = self.draft_runtime {
             draft.clear_kv_cache();
         }
@@ -1468,9 +1546,11 @@ impl CipanionRuntime {
             self.engine
                 .gpu_finish_forward(1, hidden_dim, &mut self.hidden, lm_head)?;
         } else {
-            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+            for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
-                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
+                    && next_id != layer_id
+                {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
 
@@ -1481,6 +1561,8 @@ impl CipanionRuntime {
                         .and_then(|p| p.get(layer_id as usize))
                         .map(Vec::as_slice),
                     lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                    kv_layer_override: self.is_looped_arch.then_some(step),
+                    loop_pass,
                 };
                 let res = forward_layer_ex(
                     &self.engine,
@@ -1494,8 +1576,9 @@ impl CipanionRuntime {
                     &mut ctx,
                     &mut self.scratch,
                 );
-                let keep_this_warm =
-                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let keep_this_warm = self.keep_layers_warm
+                    || self.is_looped_arch
+                    || (layer_id as usize) < self.pinned_resident_layers;
                 let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
                 res?;
                 release_res?;
@@ -1729,9 +1812,11 @@ impl CipanionRuntime {
                 self.hidden.copy_from_slice(last_hidden);
             }
         } else {
-            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+            for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
-                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
+                    && next_id != layer_id
+                {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
 
@@ -1742,6 +1827,8 @@ impl CipanionRuntime {
                         .and_then(|p| p.get(layer_id as usize))
                         .map(Vec::as_slice),
                     lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                    kv_layer_override: self.is_looped_arch.then_some(step),
+                    loop_pass,
                 };
                 let res = forward_layer_batch_ex(
                     &self.engine,
@@ -1756,8 +1843,9 @@ impl CipanionRuntime {
                     &mut ctx,
                     &mut self.scratch,
                 );
-                let keep_this_warm =
-                    self.keep_layers_warm || step < self.pinned_resident_layers;
+                let keep_this_warm = self.keep_layers_warm
+                    || self.is_looped_arch
+                    || (layer_id as usize) < self.pinned_resident_layers;
                 let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
                 res?;
                 release_res?;
@@ -1838,8 +1926,17 @@ impl CipanionRuntime {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<Vec<f32>>> {
+        let (logits, _) = self.forward_tokens_batch_all_logits_and_hiddens(tokens, start_pos)?;
+        Ok(logits)
+    }
+
+    fn forward_tokens_batch_all_logits_and_hiddens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
         if tokens.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let batch_size = tokens.len();
         let hidden_dim = self.globals.hidden_dim;
@@ -1879,7 +1976,7 @@ impl CipanionRuntime {
             self.logits.copy_from_slice(last);
         }
 
-        Ok(all_logits)
+        Ok((all_logits, hidden_batch))
     }
 
     /// Synchronizes this runtime's KV-cache with `prefix_tokens` (reusing any matching cached prefix)
@@ -2640,9 +2737,11 @@ impl CipanionRuntime {
                 if let Some(&first_l) = self.layer_ids.first() {
                     let _ = self.prefetcher.prefetch_layer(first_l)?;
                 }
-                for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                     let loaded = self.prefetcher.take_layer(layer_id)?;
-                    if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
+                        && next_id != layer_id
+                    {
                         let _ = self.prefetcher.prefetch_layer(next_id)?;
                     }
                     let mut ctx = ForwardLayerContext {
@@ -2652,6 +2751,8 @@ impl CipanionRuntime {
                             .and_then(|p| p.get(layer_id as usize))
                             .map(Vec::as_slice),
                         lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                        kv_layer_override: self.is_looped_arch.then_some(step),
+                        loop_pass,
                     };
                     let res = forward_layer_ex(
                         &self.engine,
@@ -2665,7 +2766,9 @@ impl CipanionRuntime {
                         &mut ctx,
                         &mut self.scratch,
                     );
-                    let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                    let keep_warm = self.keep_layers_warm
+                        || self.is_looped_arch
+                        || (layer_id as usize) < self.pinned_resident_layers;
                     let rel = self.prefetcher.release_layer(loaded, keep_warm);
                     res?;
                     rel?;
@@ -2862,9 +2965,11 @@ impl CipanionRuntime {
             if let Some(&first_l) = self.layer_ids.first() {
                 let _ = self.prefetcher.prefetch_layer(first_l)?;
             }
-            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+            for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
-                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
+                    && next_id != layer_id
+                {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
                 let mut step_err: Option<RuntimeError> = None;
@@ -2877,6 +2982,8 @@ impl CipanionRuntime {
                             .and_then(|p| p.get(layer_id as usize))
                             .map(Vec::as_slice),
                         lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
+                        kv_layer_override: self.is_looped_arch.then_some(step),
+                        loop_pass,
                     };
                     if let Err(e) = forward_layer_ex(
                         &self.engine,
@@ -2894,7 +3001,9 @@ impl CipanionRuntime {
                         break;
                     }
                 }
-                let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                let keep_warm = self.keep_layers_warm
+                    || self.is_looped_arch
+                    || (layer_id as usize) < self.pinned_resident_layers;
                 let rel = self.prefetcher.release_layer(loaded, keep_warm);
                 if let Some(e) = step_err {
                     return Err(e);
@@ -2930,6 +3039,11 @@ impl CipanionRuntime {
         }
 
         let decode_duration = decode_start.elapsed();
+        let batch_toks: u64 = slots
+            .iter()
+            .map(|s| (s.prompt_tokens + s.generated_tokens) as u64)
+            .sum();
+        self.total_tokens_processed = self.total_tokens_processed.saturating_add(batch_toks);
         let total_duration = total_start.elapsed();
         let io_delta = self
             .prefetcher
@@ -3307,6 +3421,9 @@ impl CipanionRuntime {
         }
 
         let decode_duration = decode_start.elapsed();
+        self.total_tokens_processed = self
+            .total_tokens_processed
+            .saturating_add((prompt_tokens + generated_tokens) as u64);
         let total_duration = total_start.elapsed();
         let io_after = self.total_nvme_bytes();
         let (moe_hits_after, moe_misses_after) = self.moe_cache_counters();
@@ -3523,31 +3640,60 @@ impl CipanionRuntime {
                 }
             }
 
-            // Try Zero-RAM N-Gram / Prompt-Lookup Speculative Verification when a matching
-            // phrase exists in the prompt or generated history (amortizes weight memory bandwidth).
+            // Try Native Multi-Token Prediction (MTP / NextN) first when embedded in the GGUF,
+            // falling back to Zero-RAM N-Gram / Prompt-Lookup Speculative Verification when absent.
             let rem_tokens = params.max_tokens.saturating_sub(generated_tokens);
             let rem_ctx = self.max_seq_len.saturating_sub(pos + 1);
             let max_draft = adaptive.current_k().min(rem_tokens).min(rem_ctx);
-            let ngram_draft = if allow_ngram_spec && max_draft >= 1 && adaptive.can_probe() {
+            let allow_native_mtp =
+                self.mtp.is_some() && json_constraint.is_none() && !has_recurrent;
+            let draft_candidates = if allow_native_mtp && max_draft >= 1 && adaptive.can_probe() {
+                let scales_embd = self.layout.arch.scales_embeddings();
+                if let Some(ref mut mtp) = self.mtp {
+                    mtp.draft_candidates(
+                        &self.engine,
+                        &self.index,
+                        &self.layout.arch,
+                        &mut self.prefetcher,
+                        self.moe_store.as_mut(),
+                        &self.globals.token_embd_bytes,
+                        self.globals.token_embd_type,
+                        &self.globals.output_norm_bytes,
+                        self.globals.output_norm_type,
+                        self.globals.lm_head_bytes(),
+                        self.globals.output_type,
+                        self.globals.vocab_size,
+                        scales_embd,
+                        &self.tokenizer,
+                        next_tok,
+                        &self.hidden,
+                        pos,
+                        max_draft,
+                    )?
+                } else {
+                    Vec::new()
+                }
+            } else if allow_ngram_spec && max_draft >= 1 && adaptive.can_probe() {
                 draft_ngram_candidates(&all_tokens, max_draft, 3, 5, &self.tokenizer)
             } else {
                 Vec::new()
             };
 
-            if !ngram_draft.is_empty() {
-                let actual_k = ngram_draft.len();
+            if !draft_candidates.is_empty() {
+                let actual_k = draft_candidates.len();
                 speculative_rounds += 1;
                 speculative_drafted += actual_k;
 
                 let mut verify_batch = Vec::with_capacity(actual_k + 1);
                 verify_batch.push(next_tok);
-                verify_batch.extend_from_slice(&ngram_draft);
-                let target_logits = self.forward_tokens_batch_all_logits(&verify_batch, pos)?;
+                verify_batch.extend_from_slice(&draft_candidates);
+                let (target_logits, batch_hiddens) =
+                    self.forward_tokens_batch_all_logits_and_hiddens(&verify_batch, pos)?;
 
                 let mut accepted = 0usize;
                 let mut stopped = false;
 
-                for (j, &cand) in ngram_draft.iter().enumerate() {
+                for (j, &cand) in draft_candidates.iter().enumerate() {
                     let accept = if is_greedy {
                         let target_tok = sampler.sample(&target_logits[j], &all_tokens);
                         if target_tok == cand {
@@ -3607,6 +3753,15 @@ impl CipanionRuntime {
                 let valid_kv_len = pos + 1 + accepted;
                 self.kv_cache.truncate(valid_kv_len);
                 self.cached_tokens.truncate(valid_kv_len);
+                if let Some(ref mut mtp) = self.mtp {
+                    mtp.truncate_kv(valid_kv_len);
+                }
+                // Preserve exact final hidden state of the last accepted token for seamless MTP chaining.
+                let hdim = self.globals.hidden_dim;
+                let h_off = accepted.saturating_mul(hdim);
+                if h_off + hdim <= batch_hiddens.len() {
+                    self.hidden.copy_from_slice(&batch_hiddens[h_off..h_off + hdim]);
+                }
                 pos = valid_kv_len;
 
                 if !stopped && accepted == actual_k {
@@ -3635,6 +3790,9 @@ impl CipanionRuntime {
         }
 
         let decode_duration = decode_start.elapsed();
+        self.total_tokens_processed = self
+            .total_tokens_processed
+            .saturating_add((prompt_tokens + generated_tokens) as u64);
         let total_duration = total_start.elapsed();
         let io_after = self.total_nvme_bytes();
         let (moe_hits_after, moe_misses_after) = self.moe_cache_counters();
@@ -3675,6 +3833,14 @@ impl CipanionRuntime {
     }
 }
 
+impl Drop for CipanionRuntime {
+    fn drop(&mut self) {
+        if self.total_tokens_processed > 0 {
+            let _ = self.save_hot_expert_profile();
+        }
+    }
+}
+
 /// Performs fast header-only GGUF compatibility validation (without allocating weights or VRAM)
 /// so unsupported architectures, missing block tensors, or unimplemented quantizations fail clearly.
 pub fn preflight_validate_gguf<P: AsRef<Path>>(path: P) -> Result<()> {
@@ -3693,12 +3859,6 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         return Err(RuntimeError::UnsupportedModel(
             "file appears to be a multimodal vision projector (mmproj), not a standalone text LLM; attach it alongside a Vision model".to_owned(),
         ));
-    }
-
-    if arch_lower.contains("inkling") || arch_lower.contains("loop") {
-        return Err(RuntimeError::UnsupportedModel(format!(
-            "architecture `{arch_raw}` uses looped transformer layers which require a newer Cipanion engine release"
-        )));
     }
 
     if matches!(

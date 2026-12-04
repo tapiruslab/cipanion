@@ -3,6 +3,7 @@
 
 pub mod aligned_buf;
 pub mod error;
+pub mod moe_profile;
 pub mod moe_slice;
 pub mod moe_store;
 pub mod prefetcher;
@@ -11,6 +12,9 @@ pub mod reader;
 pub use aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN, PoolStats, PooledBuffer, StagingBufferPool};
 pub use cipanion_core::{LayerOffsetMap, TensorInfo};
 pub use error::{Result, StreamError};
+pub use moe_profile::{
+    HOT_PROFILE_MAGIC, HotExpertProfile, HotExpertRecord, LookaheadExpertPredictor,
+};
 pub use moe_slice::{
     ExpertLayoutKind, ExpertReadPlan, ExpertTensorSlice, resolve_expert_slices,
 };
@@ -591,5 +595,75 @@ mod tests {
         assert_eq!(l0.read_syscalls, 0);
         assert!(!l0.raw_bytes().is_empty());
         prefetcher.release_layer(l0, true).unwrap();
+    }
+
+    #[test]
+    fn moe_hot_profile_persistence_and_async_lookahead_prefetch() {
+        let tmp = build_synthetic_moe_stacked_gguf(2, 4);
+        let index = Arc::new(GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        // 1. Exercise LookaheadExpertPredictor (cross-layer Markov + temporal locality).
+        let mut pred = LookaheadExpertPredictor::new();
+        let _ = pred.observe_and_predict(0, &[1, 3], Some(1), 2);
+        let _ = pred.observe_and_predict(1, &[2, 0], None, 2);
+        let next = pred.observe_and_predict(0, &[1, 3], Some(1), 2);
+        assert_eq!(next.len(), 2);
+        assert!(next.contains(&ExpertKey::new(1, 2)));
+        assert!(next.contains(&ExpertKey::new(1, 0)));
+
+        // 2. Run async 2-stage lookahead prefetch in MoeExpertStore.
+        let one_exp_bytes =
+            GgmlType::Q4_0.tensor_byte_size("e", &[32, 16]).unwrap() * 2;
+        let budget = one_exp_bytes * 6;
+        let mut store =
+            MoeExpertStore::open(&tmp.path, Arc::clone(&index), Arc::clone(&layout), budget)
+                .unwrap();
+
+        // Hint layer 0 routed [0, 2]; worker prefetches expert (0, 2) asynchronously!
+        store.hint_layer_routed(0, &[0, 2], Some(1));
+        let e0 = store.load_expert(0, 0).unwrap();
+        assert!(e0.payload.slice_bytes(0).unwrap().iter().all(|&b| b == 1));
+        thread::sleep(Duration::from_millis(30));
+
+        let e2 = store.load_expert(0, 2).unwrap();
+        assert!(e2.payload.slice_bytes(0).unwrap().iter().all(|&b| b == 3));
+        assert!(
+            store.io_stats().prefetch_issued >= 1,
+            "expected async prefetch to be issued"
+        );
+        assert!(
+            store.io_stats().prefetch_hits >= 1,
+            "expected expert (0, 2) to be served from async prefetch"
+        );
+
+        // Simulate hot usage on (0, 0) and (1, 3), export profile, save atomically, and reload.
+        for _ in 0..5 {
+            let _ = store.load_expert(0, 0).unwrap();
+            let _ = store.load_expert(1, 3).unwrap();
+        }
+        let prof = store.export_hot_profile(42);
+        assert_eq!(prof.total_tokens, 42);
+        assert!(prof.entries.len() >= 3);
+
+        let prof_path = tmp.path.with_extension("cipanion_hot");
+        prof.save_atomic(&prof_path).unwrap();
+        let fp = HotExpertProfile::model_fingerprint(&layout);
+        let reloaded = HotExpertProfile::load(&prof_path, fp).expect("profile reload");
+        assert_eq!(reloaded, prof);
+        // Wrong fingerprint must be rejected safely.
+        assert!(HotExpertProfile::load(&prof_path, fp ^ 0xdead_beef).is_none());
+
+        // 3. Re-open a cold store and warm+pin from profile — top experts must be pinned in RAM!
+        let mut cold_store =
+            MoeExpertStore::open(&tmp.path, Arc::clone(&index), Arc::clone(&layout), budget)
+                .unwrap();
+        let pinned = cold_store.warm_and_pin_from_profile(&reloaded, 0.55);
+        assert!(pinned >= 2, "expected at least 2 hot experts pinned from profile, got {pinned}");
+        assert!(cold_store.contains(ExpertKey::new(0, 0)));
+        assert!(cold_store.contains(ExpertKey::new(1, 3)));
+        assert_eq!(cold_store.io_stats().pinned_from_profile, pinned);
+
+        let _ = std::fs::remove_file(&prof_path);
     }
 }

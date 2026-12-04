@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cipanion_core::{GgufIndex, LayerTensorRole, ModelLayout};
@@ -8,8 +9,14 @@ use cipanion_scheduler::{ExpertKey, MoeCacheStats, MoeExpertCache};
 
 use crate::aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN};
 use crate::error::{Result, StreamError};
+use crate::moe_profile::{HotExpertProfile, LookaheadExpertPredictor};
 use crate::moe_slice::{ExpertLayoutKind, resolve_expert_slices};
 use crate::reader::{AccessPattern, GgufFileReader, IoHint};
+
+/// Maximum completed prefetched payloads buffered before workers pause to avoid RAM bloat.
+const MAX_PREFETCH_COMPLETED: usize = 32;
+/// Maximum pending prefetch requests queued ahead of workers.
+const MAX_PREFETCH_QUEUE: usize = 32;
 
 /// Slice metadata for one tensor inside a cached [`ExpertPayload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +82,7 @@ pub struct ExpertLoadResult<'a> {
     pub evicted: Vec<ExpertKey>,
 }
 
-/// I/O and cache-savings telemetry for [`MoeExpertStore`].
+/// I/O, async lookahead prefetch, and profile-pinning telemetry for [`MoeExpertStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MoeStoreIoStats {
     pub disk_reads: u64,
@@ -83,19 +90,299 @@ pub struct MoeStoreIoStats {
     pub bytes_read_from_disk: u64,
     pub bytes_served_from_cache: u64,
     pub total_io_duration: Duration,
+    /// Number of async lookahead expert prefetch jobs enqueued on background NVMe workers.
+    pub prefetch_issued: u64,
+    /// Number of `load_expert` requests served directly from a completed async prefetch.
+    pub prefetch_hits: u64,
+    /// Bytes whose NVMe read stall was overlapped behind GPU/CPU compute via async prefetch.
+    pub prefetch_bytes_saved: u64,
+    /// Number of hot experts pre-warmed and pinned from a persistent `CIPHOT01` usage profile.
+    pub pinned_from_profile: usize,
 }
 
-/// Byte-budgeted Smart MoE Expert Store backed by [`MoeExpertCache`] and targeted NVMe slice reads.
+/// Shared state coordinating background async MoE expert prefetch worker threads.
+struct PrefetchShared {
+    queue: VecDeque<ExpertKey>,
+    in_flight: HashSet<ExpertKey>,
+    completed: HashMap<ExpertKey, (ExpertPayload, Duration)>,
+    evict_os_page_cache: bool,
+    shutdown: bool,
+}
+
+struct MoePrefetchPool {
+    shared: Arc<(Mutex<PrefetchShared>, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl MoePrefetchPool {
+    fn spawn(
+        path: &Path,
+        index: Arc<GgufIndex>,
+        layout: Arc<ModelLayout>,
+        num_workers: usize,
+        evict_os_page_cache: bool,
+    ) -> Option<Self> {
+        if num_workers == 0 {
+            return None;
+        }
+        let shared = Arc::new((
+            Mutex::new(PrefetchShared {
+                queue: VecDeque::with_capacity(MAX_PREFETCH_QUEUE),
+                in_flight: HashSet::new(),
+                completed: HashMap::new(),
+                evict_os_page_cache,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let mut workers = Vec::with_capacity(num_workers);
+        for w_idx in 0..num_workers {
+            let Ok(reader) = GgufFileReader::open(path, AccessPattern::Random) else {
+                continue;
+            };
+            let shared_c = Arc::clone(&shared);
+            let index_c = Arc::clone(&index);
+            let layout_c = Arc::clone(&layout);
+            let builder = thread::Builder::new().name(format!("cipanion-moe-io-{w_idx}"));
+            let handle = builder.spawn(move || {
+                Self::worker_loop(reader, index_c, layout_c, shared_c);
+            });
+            if let Ok(h) = handle {
+                workers.push(h);
+            }
+        }
+
+        if workers.is_empty() {
+            return None;
+        }
+        Some(Self { shared, workers })
+    }
+
+    fn worker_loop(
+        reader: GgufFileReader,
+        index: Arc<GgufIndex>,
+        layout: Arc<ModelLayout>,
+        shared: Arc<(Mutex<PrefetchShared>, Condvar)>,
+    ) {
+        let (lock, cv) = &*shared;
+        loop {
+            let (key, evict_page_cache) = {
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                loop {
+                    if guard.shutdown {
+                        return;
+                    }
+                    if guard.completed.len() < MAX_PREFETCH_COMPLETED
+                        && let Some(k) = guard.queue.pop_front()
+                    {
+                        guard.in_flight.insert(k);
+                        break (k, guard.evict_os_page_cache);
+                    }
+                    guard = match cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+
+            let read_res = read_expert_payload(
+                &reader,
+                &index,
+                &layout,
+                key.layer_index,
+                key.expert_id,
+                evict_page_cache,
+            );
+
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            guard.in_flight.remove(&key);
+            if let Ok((payload, io_dur)) = read_res
+                && !guard.shutdown
+            {
+                guard.completed.insert(key, (payload, io_dur));
+            }
+            cv.notify_all();
+        }
+    }
+
+    fn set_evict_os_page_cache(&self, enabled: bool) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.evict_os_page_cache = enabled;
+        }
+    }
+
+    /// Enqueues `key` if not already queued, in-flight, or completed. Returns `true` if queued.
+    fn enqueue(&self, key: ExpertKey) -> bool {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
+        if guard.shutdown
+            || guard.queue.len() >= MAX_PREFETCH_QUEUE
+            || guard.in_flight.contains(&key)
+            || guard.completed.contains_key(&key)
+            || guard.queue.contains(&key)
+        {
+            return false;
+        }
+        guard.queue.push_back(key);
+        cv.notify_one();
+        true
+    }
+
+    /// Drains all completed async prefetched payloads without blocking.
+    fn drain_completed(&self) -> Vec<(ExpertKey, ExpertPayload, Duration)> {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut guard) = lock.lock() else {
+            return Vec::new();
+        };
+        if guard.completed.is_empty() {
+            return Vec::new();
+        }
+        let drained: Vec<_> = guard
+            .completed
+            .drain()
+            .map(|(k, (p, d))| (k, p, d))
+            .collect();
+        cv.notify_all();
+        drained
+    }
+
+    /// If `key` is already completed or currently in-flight on a worker thread, waits for its
+    /// completion and returns `(payload, io_duration)`. Returns `None` if not tracked.
+    fn take_or_wait_in_flight(&self, key: ExpertKey) -> Option<(ExpertPayload, Duration)> {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().ok()?;
+        loop {
+            if let Some(done) = guard.completed.remove(&key) {
+                cv.notify_all();
+                return Some(done);
+            }
+            if !guard.in_flight.contains(&key) {
+                // If still sitting unstarted in the queue, remove it so the caller reads it directly
+                // without duplicating disk I/O later.
+                if let Some(pos) = guard.queue.iter().position(|&k| k == key) {
+                    guard.queue.remove(pos);
+                }
+                return None;
+            }
+            guard = cv.wait(guard).ok()?;
+        }
+    }
+}
+
+impl Drop for MoePrefetchPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.queue.clear();
+            guard.completed.clear();
+            cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Reads all tensor slices belonging to `(layer_index, expert_id)` from `reader` into an aligned
+/// [`ExpertPayload`].
+fn read_expert_payload(
+    reader: &GgufFileReader,
+    index: &GgufIndex,
+    layout: &ModelLayout,
+    layer_index: u32,
+    expert_id: u32,
+    evict_os_page_cache: bool,
+) -> Result<(ExpertPayload, Duration)> {
+    let layer = layout
+        .layers
+        .iter()
+        .find(|l| l.layer_index == layer_index)
+        .ok_or(StreamError::LayerOutOfRange {
+            layer_index,
+            layer_count: layout.layers.len(),
+        })?;
+
+    let plan = resolve_expert_slices(index, layer, expert_id, layout.arch.expert_count)?;
+
+    let mut total_aligned = 0usize;
+    let mut views = Vec::with_capacity(plan.slices.len());
+    for s in &plan.slices {
+        total_aligned = total_aligned.next_multiple_of(CACHE_LINE_ALIGN);
+        let len = usize::try_from(s.byte_len)
+            .map_err(|_| StreamError::InvalidConfig("expert slice exceeds usize"))?;
+        views.push(ExpertTensorView {
+            tensor_index: s.tensor_index,
+            role: s.role,
+            kind: s.kind,
+            buf_offset: total_aligned,
+            byte_len: len,
+        });
+        total_aligned = total_aligned.saturating_add(len);
+    }
+
+    let mut buffer = AlignedBuffer::with_capacity(total_aligned);
+    buffer.resize_len(total_aligned);
+
+    let start = Instant::now();
+    {
+        let raw = buffer.as_mut_slice();
+        for (s, view) in plan.slices.iter().zip(views.iter()) {
+            reader.read_exact_at_shard(
+                s.shard_index,
+                s.file_offset,
+                &mut raw[view.buf_offset..view.buf_offset + view.byte_len],
+            )?;
+            if evict_os_page_cache {
+                reader.advise_shard(s.shard_index, s.file_offset, s.byte_len, IoHint::DontNeed);
+            }
+        }
+    }
+    let io_duration = start.elapsed();
+
+    let payload = ExpertPayload {
+        key: ExpertKey::new(layer_index, expert_id),
+        exact_bytes: plan.total_bytes,
+        buffer,
+        slices: views,
+    };
+    Ok((payload, io_duration))
+}
+
+/// Byte-budgeted Smart MoE Expert Store backed by [`MoeExpertCache`], targeted NVMe slice reads,
+/// persistent `CIPHOT01` hot-expert profiles, and an async 2-stage lookahead prefetch worker pool.
 ///
-/// On a cache hit, returns the active expert weights directly from RAM with zero disk I/O.
-/// On a cache miss, streams ONLY the selected expert's slices from NVMe, admits the payload into
-/// the LRU cache, and frees evicted cold experts so RAM usage stays strictly bounded.
+/// - **Cache hit:** returns active expert weights directly from RAM with zero disk I/O.
+/// - **Async Lookahead Prefetch:** overlaps NVMe reads for remaining same-layer experts (`e1..ek`)
+///   and predicted next-layer experts behind GPU/CPU matmul compute.
+/// - **Hot-Expert Auto-Pinning:** pre-warms and pins frequently-used experts across sessions via
+///   [`HotExpertProfile`].
 pub struct MoeExpertStore {
+    model_path: PathBuf,
     reader: GgufFileReader,
     index: Arc<GgufIndex>,
     layout: Arc<ModelLayout>,
     cache: MoeExpertCache,
     payloads: HashMap<ExpertKey, ExpertPayload>,
+    /// Tracks keys admitted from background async prefetch so first real consumption records a
+    /// `prefetch_hit` in telemetry.
+    prefetched_unconsumed: HashSet<ExpertKey>,
+    /// Cumulative activation count per `(layer_index, expert_id)` across the full session
+    /// (seeded from any loaded [`HotExpertProfile`] and preserved across LRU evictions).
+    usage_counts: HashMap<ExpertKey, u64>,
+    /// Online cross-layer Markov + temporal router predictor for next-layer expert lookahead.
+    predictor: LookaheadExpertPredictor,
+    /// Optional background NVMe prefetch worker pool.
+    prefetch_pool: Option<MoePrefetchPool>,
     /// Transient slot for an expert that exceeded the unpinned cache capacity.
     bypass_slot: Option<ExpertPayload>,
     evict_os_page_cache: bool,
@@ -103,20 +390,34 @@ pub struct MoeExpertStore {
 }
 
 impl MoeExpertStore {
-    /// Creates a new MoE expert store bounded to `cache_capacity_bytes` of resident RAM.
+    /// Creates a new MoE expert store bounded to `cache_capacity_bytes` of resident RAM,
+    /// with 2 background async lookahead NVMe prefetch workers enabled by default.
     pub fn open<P: AsRef<Path>>(
         path: P,
         index: Arc<GgufIndex>,
         layout: Arc<ModelLayout>,
         cache_capacity_bytes: u64,
     ) -> Result<Self> {
-        let reader = GgufFileReader::open(path, AccessPattern::Random)?;
+        let model_path = path.as_ref().to_path_buf();
+        let reader = GgufFileReader::open(&model_path, AccessPattern::Random)?;
+        let prefetch_pool = MoePrefetchPool::spawn(
+            &model_path,
+            Arc::clone(&index),
+            Arc::clone(&layout),
+            2,
+            true,
+        );
         Ok(Self {
+            model_path,
             reader,
             index,
             layout,
             cache: MoeExpertCache::new(cache_capacity_bytes),
             payloads: HashMap::new(),
+            prefetched_unconsumed: HashSet::new(),
+            usage_counts: HashMap::new(),
+            predictor: LookaheadExpertPredictor::new(),
+            prefetch_pool,
             bypass_slot: None,
             evict_os_page_cache: true,
             io_stats: MoeStoreIoStats::default(),
@@ -125,25 +426,199 @@ impl MoeExpertStore {
 
     pub fn with_evict_os_page_cache(mut self, enabled: bool) -> Self {
         self.evict_os_page_cache = enabled;
+        if let Some(ref pool) = self.prefetch_pool {
+            pool.set_evict_os_page_cache(enabled);
+        }
         self
     }
 
-    /// Loads `(layer_index, expert_id)`, serving from RAM on LRU hit or reading only that expert
-    /// from NVMe on miss.
+    /// Reconfigures the number of background async MoE prefetch worker threads (`0` disables async prefetch).
+    pub fn with_prefetch_workers(mut self, num_workers: usize) -> Self {
+        self.prefetch_pool = MoePrefetchPool::spawn(
+            &self.model_path,
+            Arc::clone(&self.index),
+            Arc::clone(&self.layout),
+            num_workers,
+            self.evict_os_page_cache,
+        );
+        self
+    }
+
+    /// Advises the async lookahead pool immediately after a MoE layer routes `selected_ids`.
+    ///
+    /// Performs **2-stage lookahead prefetching**:
+    /// 1. **Same-layer exact lookahead (100% accuracy):** immediately enqueues `selected_ids[1..]`
+    ///    so experts 1..K stream from NVMe in parallel while expert 0 executes on GPU/CPU.
+    /// 2. **Cross-layer predictive lookahead:** uses [`LookaheadExpertPredictor`] to enqueue the
+    ///    most likely missing experts for the next MoE layer `next_layer_index`.
+    pub fn hint_layer_routed(
+        &mut self,
+        layer_index: u32,
+        selected_ids: &[u32],
+        next_layer_index: Option<u32>,
+    ) {
+        if selected_ids.is_empty() {
+            return;
+        }
+        self.drain_completed_prefetches();
+
+        let predicted_next = self.predictor.observe_and_predict(
+            layer_index,
+            selected_ids,
+            next_layer_index,
+            selected_ids.len().clamp(1, 8),
+        );
+
+        let Some(ref pool) = self.prefetch_pool else {
+            return;
+        };
+
+        // Stage 1: Exact remaining experts in the current layer (`selected_ids[1..]`).
+        for &eid in selected_ids.iter().skip(1) {
+            let key = ExpertKey::new(layer_index, eid);
+            if !self.payloads.contains_key(&key) && pool.enqueue(key) {
+                self.io_stats.prefetch_issued = self.io_stats.prefetch_issued.saturating_add(1);
+            }
+        }
+
+        // Stage 2: Predicted top-K experts for the upcoming MoE layer.
+        for key in predicted_next {
+            if !self.payloads.contains_key(&key) && pool.enqueue(key) {
+                self.io_stats.prefetch_issued = self.io_stats.prefetch_issued.saturating_add(1);
+            }
+        }
+    }
+
+    /// Admits any completed background async prefetches into the bounded LRU cache.
+    fn drain_completed_prefetches(&mut self) {
+        let Some(ref pool) = self.prefetch_pool else {
+            return;
+        };
+        let completed = pool.drain_completed();
+        for (key, payload, io_dur) in completed {
+            if self.payloads.contains_key(&key) {
+                continue;
+            }
+            let exact = payload.exact_bytes();
+            let outcome = self.cache.admit(key, exact);
+            for evicted_key in &outcome.evicted {
+                self.payloads.remove(evicted_key);
+                self.prefetched_unconsumed.remove(evicted_key);
+            }
+            if outcome.admitted {
+                self.payloads.insert(key, payload);
+                self.prefetched_unconsumed.insert(key);
+                self.io_stats.disk_reads = self.io_stats.disk_reads.saturating_add(1);
+                self.io_stats.bytes_read_from_disk =
+                    self.io_stats.bytes_read_from_disk.saturating_add(exact);
+                self.io_stats.total_io_duration += io_dur;
+            }
+        }
+    }
+
+    /// Pre-warms and pins the hottest experts from a saved [`HotExpertProfile`], using at most
+    /// `max_pin_fraction` (clamped `0.0..=0.80`) of the RAM cache capacity so dynamic LRU
+    /// headroom is always preserved. Returns the number of experts pinned.
+    pub fn warm_and_pin_from_profile(
+        &mut self,
+        profile: &HotExpertProfile,
+        max_pin_fraction: f64,
+    ) -> usize {
+        // Seed cumulative usage counts even for experts that do not fit into the pin budget.
+        for rec in &profile.entries {
+            let entry = self.usage_counts.entry(rec.key).or_insert(0);
+            *entry = (*entry).max(rec.hit_count);
+        }
+
+        let frac = max_pin_fraction.clamp(0.0, 0.80);
+        let max_pin_bytes = ((self.cache.capacity_bytes() as f64) * frac) as u64;
+        if max_pin_bytes == 0 {
+            return 0;
+        }
+
+        let mut pinned_count = 0usize;
+        for rec in &profile.entries {
+            if self.cache.stats().pinned_bytes >= max_pin_bytes {
+                break;
+            }
+            // Validate slice size before reading so we never exceed `max_pin_bytes`.
+            let Some(layer) = self
+                .layout
+                .layers
+                .iter()
+                .find(|l| l.layer_index == rec.key.layer_index && l.has_moe_experts())
+            else {
+                continue;
+            };
+            let Ok(plan) = resolve_expert_slices(
+                &self.index,
+                layer,
+                rec.key.expert_id,
+                self.layout.arch.expert_count,
+            ) else {
+                continue;
+            };
+            if self.cache.stats().pinned_bytes.saturating_add(plan.total_bytes) > max_pin_bytes {
+                continue;
+            }
+            if self.load_expert_internal(rec.key.layer_index, rec.key.expert_id, false).is_ok()
+                && self.cache.pin(rec.key)
+            {
+                pinned_count += 1;
+            }
+        }
+        self.io_stats.pinned_from_profile = pinned_count;
+        pinned_count
+    }
+
+    /// Exports the current learned hot-expert profile (`CIPHOT01`) for persistence across sessions.
+    pub fn export_hot_profile(&self, total_tokens: u64) -> HotExpertProfile {
+        let fp = HotExpertProfile::model_fingerprint(&self.layout);
+        HotExpertProfile::from_counts(fp, total_tokens, &self.usage_counts)
+    }
+
+    /// Returns the cumulative session activation count observed for `key`.
+    #[inline]
+    pub fn usage_count(&self, key: ExpertKey) -> u64 {
+        self.usage_counts.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Loads `(layer_index, expert_id)`, serving from RAM on LRU/prefetch hit or reading only
+    /// that expert from NVMe on miss.
     pub fn load_expert(
         &mut self,
         layer_index: u32,
         expert_id: u32,
     ) -> Result<ExpertLoadResult<'_>> {
+        self.load_expert_internal(layer_index, expert_id, true)
+    }
+
+    fn load_expert_internal(
+        &mut self,
+        layer_index: u32,
+        expert_id: u32,
+        record_usage: bool,
+    ) -> Result<ExpertLoadResult<'_>> {
         let key = ExpertKey::new(layer_index, expert_id);
+        if record_usage {
+            let count = self.usage_counts.entry(key).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+
+        // First drain any background async prefetches that have finished.
+        self.drain_completed_prefetches();
 
         if self.cache.get(key).is_some() && self.payloads.contains_key(&key) {
             let payload = &self.payloads[&key];
+            let exact = payload.exact_bytes();
+            if self.prefetched_unconsumed.remove(&key) {
+                self.io_stats.prefetch_hits = self.io_stats.prefetch_hits.saturating_add(1);
+                self.io_stats.prefetch_bytes_saved =
+                    self.io_stats.prefetch_bytes_saved.saturating_add(exact);
+            }
             self.io_stats.cache_hits = self.io_stats.cache_hits.saturating_add(1);
-            self.io_stats.bytes_served_from_cache = self
-                .io_stats
-                .bytes_served_from_cache
-                .saturating_add(payload.exact_bytes());
+            self.io_stats.bytes_served_from_cache =
+                self.io_stats.bytes_served_from_cache.saturating_add(exact);
             return Ok(ExpertLoadResult {
                 payload,
                 cache_hit: true,
@@ -152,76 +627,39 @@ impl MoeExpertStore {
             });
         }
 
-        let layer = self
-            .layout
-            .layers
-            .iter()
-            .find(|l| l.layer_index == layer_index)
-            .ok_or(StreamError::LayerOutOfRange {
-                layer_index,
-                layer_count: self.layout.layers.len(),
-            })?;
-
-        let plan = resolve_expert_slices(
-            &self.index,
-            layer,
-            expert_id,
-            self.layout.arch.expert_count,
-        )?;
-
-        let mut total_aligned = 0usize;
-        let mut views = Vec::with_capacity(plan.slices.len());
-        for s in &plan.slices {
-            total_aligned = total_aligned.next_multiple_of(CACHE_LINE_ALIGN);
-            let len = usize::try_from(s.byte_len)
-                .map_err(|_| StreamError::InvalidConfig("expert slice exceeds usize"))?;
-            views.push(ExpertTensorView {
-                tensor_index: s.tensor_index,
-                role: s.role,
-                kind: s.kind,
-                buf_offset: total_aligned,
-                byte_len: len,
-            });
-            total_aligned = total_aligned.saturating_add(len);
-        }
-
-        let mut buffer = AlignedBuffer::with_capacity(total_aligned);
-        buffer.resize_len(total_aligned);
-
-        let start = Instant::now();
+        // If a background worker is already reading this exact expert from NVMe, wait for it
+        // instead of issuing a duplicate disk read.
+        let (payload, io_duration, from_prefetch) = if let Some(ref pool) = self.prefetch_pool
+            && let Some((p, dur)) = pool.take_or_wait_in_flight(key)
         {
-            let raw = buffer.as_mut_slice();
-            for (s, view) in plan.slices.iter().zip(views.iter()) {
-                self.reader.read_exact_at_shard(
-                    s.shard_index,
-                    s.file_offset,
-                    &mut raw[view.buf_offset..view.buf_offset + view.byte_len],
-                )?;
-                if self.evict_os_page_cache {
-                    self.reader
-                        .advise_shard(s.shard_index, s.file_offset, s.byte_len, IoHint::DontNeed);
-                }
-            }
-        }
-        let io_duration = start.elapsed();
-
-        self.io_stats.disk_reads = self.io_stats.disk_reads.saturating_add(1);
-        self.io_stats.bytes_read_from_disk = self
-            .io_stats
-            .bytes_read_from_disk
-            .saturating_add(plan.total_bytes);
-        self.io_stats.total_io_duration += io_duration;
-
-        let payload = ExpertPayload {
-            key,
-            exact_bytes: plan.total_bytes,
-            buffer,
-            slices: views,
+            (p, dur, true)
+        } else {
+            let (p, dur) = read_expert_payload(
+                &self.reader,
+                &self.index,
+                &self.layout,
+                layer_index,
+                expert_id,
+                self.evict_os_page_cache,
+            )?;
+            (p, dur, false)
         };
 
-        let outcome = self.cache.admit(key, plan.total_bytes);
+        let exact = payload.exact_bytes();
+        self.io_stats.disk_reads = self.io_stats.disk_reads.saturating_add(1);
+        self.io_stats.bytes_read_from_disk =
+            self.io_stats.bytes_read_from_disk.saturating_add(exact);
+        self.io_stats.total_io_duration += io_duration;
+        if from_prefetch {
+            self.io_stats.prefetch_hits = self.io_stats.prefetch_hits.saturating_add(1);
+            self.io_stats.prefetch_bytes_saved =
+                self.io_stats.prefetch_bytes_saved.saturating_add(exact);
+        }
+
+        let outcome = self.cache.admit(key, exact);
         for evicted_key in &outcome.evicted {
             self.payloads.remove(evicted_key);
+            self.prefetched_unconsumed.remove(evicted_key);
         }
 
         if outcome.admitted {
@@ -233,8 +671,12 @@ impl MoeExpertStore {
                 .expect("just-inserted expert payload missing");
             Ok(ExpertLoadResult {
                 payload: stored,
-                cache_hit: false,
-                io_duration,
+                cache_hit: from_prefetch,
+                io_duration: if from_prefetch {
+                    Duration::ZERO
+                } else {
+                    io_duration
+                },
                 evicted: outcome.evicted,
             })
         } else {
@@ -246,8 +688,12 @@ impl MoeExpertStore {
                 .expect("just-stored bypass expert missing");
             Ok(ExpertLoadResult {
                 payload: stored,
-                cache_hit: false,
-                io_duration,
+                cache_hit: from_prefetch,
+                io_duration: if from_prefetch {
+                    Duration::ZERO
+                } else {
+                    io_duration
+                },
                 evicted: outcome.evicted,
             })
         }

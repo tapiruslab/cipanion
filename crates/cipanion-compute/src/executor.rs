@@ -39,6 +39,12 @@ pub struct ForwardLayerContext<'a> {
     pub ple_input: Option<&'a [f32]>,
     /// Optional hot-swappable runtime GGUF LoRA adapter stack applied to every linear projection.
     pub lora: Option<&'a LoraAdapterStack>,
+    /// Optional logical KV-cache layer slot override used by Looped Transformers (`inkling2_loop`,
+    /// where 24 physical layers expand to 48 logical KV slots) and Native MTP (`nextn`) draft blocks.
+    pub kv_layer_override: Option<usize>,
+    /// Zero-based recurrence pass index for Looped Transformer core layers (`0` for standard layers
+    /// and first pass; `1..loop_count` for subsequent loop iterations).
+    pub loop_pass: usize,
 }
 
 #[inline]
@@ -293,8 +299,11 @@ fn forward_layer_ex_inner(
         let rope_style = RopeStyle::for_architecture(&arch.architecture);
         let use_rope = arch.layer_uses_rope(layer_idx);
         let use_v_norm = matches!(arch_name, "gemma4" | "gemma4-assistant" | "gemma-embedding2");
-        let kv_src_layer = arch.kv_source_layer(layer_idx) as usize;
-        let has_own_kv = arch.layer_has_own_kv(layer_idx)
+        let kv_write_layer = ctx.kv_layer_override.unwrap_or(layer_idx as usize);
+        let kv_src_layer = ctx
+            .kv_layer_override
+            .unwrap_or_else(|| arch.kv_source_layer(layer_idx) as usize);
+        let has_own_kv = (ctx.kv_layer_override.is_some() || arch.layer_has_own_kv(layer_idx))
             && (find_2d_tensor(index, layer, LayerTensorRole::AttnK).is_some()
                 || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some());
 
@@ -585,9 +594,45 @@ fn forward_layer_ex_inner(
             }
         }
 
+        // Optional `inkling2_loop` per-pass recurrent Q/K/V control modulation.
+        if ctx.loop_pass > 0 {
+            if let Some(qc) = find_2d_tensor(index, layer, LayerTensorRole::LoopQCtrl)
+                && qc.n_cols == hidden_dim
+                && qc.n_rows == scratch.q.len()
+            {
+                scratch.aux_e.resize(qc.n_rows, 0.0);
+                engine.matvec(qc.bytes, qc.ggml_type, qc.n_rows, qc.n_cols, &scratch.normed, &mut scratch.aux_e)?;
+                for (q, &g) in scratch.q.iter_mut().zip(scratch.aux_e.iter()) {
+                    *q *= sigmoid(g);
+                }
+            }
+            if has_own_kv {
+                if let Some(kc) = find_2d_tensor(index, layer, LayerTensorRole::LoopKCtrl)
+                    && kc.n_cols == hidden_dim
+                    && kc.n_rows == scratch.k.len()
+                {
+                    scratch.aux_e.resize(kc.n_rows, 0.0);
+                    engine.matvec(kc.bytes, kc.ggml_type, kc.n_rows, kc.n_cols, &scratch.normed, &mut scratch.aux_e)?;
+                    for (k, &g) in scratch.k.iter_mut().zip(scratch.aux_e.iter()) {
+                        *k *= sigmoid(g);
+                    }
+                }
+                if let Some(vc) = find_2d_tensor(index, layer, LayerTensorRole::LoopVCtrl)
+                    && vc.n_cols == hidden_dim
+                    && vc.n_rows == scratch.v.len()
+                {
+                    scratch.aux_e.resize(vc.n_rows, 0.0);
+                    engine.matvec(vc.bytes, vc.ggml_type, vc.n_rows, vc.n_cols, &scratch.normed, &mut scratch.aux_e)?;
+                    for (v, &g) in scratch.v.iter_mut().zip(scratch.aux_e.iter()) {
+                        *v *= sigmoid(g);
+                    }
+                }
+            }
+        }
+
         if has_own_kv {
             kv_cache.append_variable(
-                layer_idx as usize,
+                kv_write_layer,
                 pos,
                 &scratch.k,
                 &scratch.v,
@@ -670,8 +715,37 @@ fn forward_layer_ex_inner(
         rms_norm(&mut scratch.proj_out, &scratch.normed, &scratch.tmp_1d, eps)?;
     }
 
-    // Attention residual connection.
-    add_assign(hidden, &scratch.proj_out)?;
+    // Attention residual connection (with optional `inkling2_loop` recurrent forget/gain gating).
+    if ctx.loop_pass > 0 {
+        if let Some(fg) = find_2d_tensor(index, layer, LayerTensorRole::LoopAttnForget)
+            && fg.n_cols == hidden_dim
+            && fg.n_rows == hidden_dim
+        {
+            scratch.aux_e.resize(hidden_dim, 0.0);
+            engine.matvec(fg.bytes, fg.ggml_type, fg.n_rows, fg.n_cols, hidden, &mut scratch.aux_e)?;
+            for (h, (&p, &f_raw)) in hidden
+                .iter_mut()
+                .zip(scratch.proj_out.iter().zip(scratch.aux_e.iter()))
+            {
+                let f = sigmoid(f_raw);
+                *h = f * *h + (1.0 - f) * p;
+            }
+        } else if let Some(gn) = find_1d_tensor(index, layer, LayerTensorRole::LoopAttnGain, false)
+            && gn.len == hidden_dim
+        {
+            dequantize_1d_into(gn, &mut scratch.tmp_1d)?;
+            for (h, (&p, &g)) in hidden
+                .iter_mut()
+                .zip(scratch.proj_out.iter().zip(scratch.tmp_1d.iter()))
+            {
+                *h += p * sigmoid(g);
+            }
+        } else {
+            add_assign(hidden, &scratch.proj_out)?;
+        }
+    } else {
+        add_assign(hidden, &scratch.proj_out)?;
+    }
     let attn_duration = attn_start.elapsed();
 
     // -----------------------------------------------------------------------
@@ -796,7 +870,34 @@ fn forward_layer_ex_inner(
                 rms_norm(&mut scratch.ffn_out, &scratch.normed, &scratch.tmp_1d, eps)?;
             }
 
-            add_assign(hidden, &scratch.ffn_out)?;
+            if ctx.loop_pass > 0
+                && let Some(fg) = find_2d_tensor(index, layer, LayerTensorRole::LoopMlpForget)
+                && fg.n_cols == hidden_dim
+                && fg.n_rows == hidden_dim
+            {
+                scratch.aux_e.resize(hidden_dim, 0.0);
+                engine.matvec(fg.bytes, fg.ggml_type, fg.n_rows, fg.n_cols, hidden, &mut scratch.aux_e)?;
+                for (h, (&p, &f_raw)) in hidden
+                    .iter_mut()
+                    .zip(scratch.ffn_out.iter().zip(scratch.aux_e.iter()))
+                {
+                    let f = sigmoid(f_raw);
+                    *h = f * *h + (1.0 - f) * p;
+                }
+            } else if ctx.loop_pass > 0
+                && let Some(gn) = find_1d_tensor(index, layer, LayerTensorRole::LoopMlpGain, false)
+                && gn.len == hidden_dim
+            {
+                dequantize_1d_into(gn, &mut scratch.tmp_1d)?;
+                for (h, (&p, &g)) in hidden
+                    .iter_mut()
+                    .zip(scratch.ffn_out.iter().zip(scratch.tmp_1d.iter()))
+                {
+                    *h += p * sigmoid(g);
+                }
+            } else {
+                add_assign(hidden, &scratch.ffn_out)?;
+            }
         }
     }
 
@@ -985,7 +1086,8 @@ fn forward_layer_batch_ex_inner(
 
     // For MoE, fused QKV, MLA, or recurrent SSM / DeltaNet layers, run token-by-token on the
     // ALREADY-STREAMED `layer` in RAM (still just 1 single NVMe read across all `batch_size` tokens!).
-    if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
+    if ctx.loop_pass > 0
+        || find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
         || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some()
         || uses_nextgen_layer_path(index, arch, layer)
     {
@@ -1009,6 +1111,8 @@ fn forward_layer_batch_ex_inner(
                 recurrent: ctx.recurrent.as_deref_mut(),
                 ple_input: ple_slice,
                 lora: ctx.lora,
+                kv_layer_override: ctx.kv_layer_override,
+                loop_pass: ctx.loop_pass,
             };
             let rep = forward_layer_ex(
                 engine,
@@ -1195,10 +1299,11 @@ fn forward_layer_batch_ex_inner(
             rope_scaling,
             rope_style,
         )?;
-        kv_cache.append(layer_idx as usize, pos, k_b, v_b)?;
+        let kv_slot = ctx.kv_layer_override.unwrap_or(layer_idx as usize);
+        kv_cache.append(kv_slot, pos, k_b, v_b)?;
         engine.flash_attention_gqa_with_scale(
             kv_cache,
-            layer_idx as usize,
+            kv_slot,
             pos,
             q_b,
             n_heads,

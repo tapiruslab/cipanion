@@ -8197,13 +8197,18 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         .unwrap_or_default();
     let shard_count = rt.shard_count();
     let draft_active = rt.has_draft_model();
+    let native_mtp = rt.has_native_mtp();
+    let mtp_blocks = rt.mtp_block_count();
+    let looped_arch = rt.is_looped_arch();
+    let logical_layers = rt.logical_layer_count();
+    let moe_io = rt.moe_io_stats().unwrap_or_default();
     let draft_id = rt.draft_model_id().unwrap_or("");
     let draft_tokens = rt.draft_tokens();
     let ngram_spec = rt.ngram_speculative();
     let kv_shift_sinks = rt.kv_shift_sinks();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -8244,6 +8249,8 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         st.total_bytes_read,
         st.layers_loaded,
         st.warm_hits,
+        moe_io.prefetch_hits,
+        moe_io.pinned_from_profile,
     )
 }
 

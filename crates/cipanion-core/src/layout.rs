@@ -108,6 +108,12 @@ pub struct ModelArchMeta {
     pub recurrent_layers: Vec<bool>,
     /// Number of trailing NextN / Multi-Token Prediction draft blocks (`{arch}.nextn_predict_layers`).
     pub nextn_predict_layers: Option<u32>,
+    /// Looped Transformer recurrence count (`{arch}.loop.count` or `{arch}.num_loops`, e.g. 3 for Inkling 2 Mini).
+    pub loop_count: Option<u32>,
+    /// Inclusive starting physical layer index of the looped core (`{arch}.loop.start` / `{arch}.num_prelude_layers`).
+    pub loop_start: Option<u32>,
+    /// Exclusive ending physical layer index of the looped core (`{arch}.loop.end`).
+    pub loop_end: Option<u32>,
 }
 
 impl ModelArchMeta {
@@ -247,6 +253,17 @@ impl ModelArchMeta {
                 .get_bool_array(&key("attention.recurrent_layers"))
                 .unwrap_or_default(),
             nextn_predict_layers: gguf.get_u32(&key("nextn_predict_layers")),
+            loop_count: gguf
+                .get_u32(&key("loop.count"))
+                .or_else(|| gguf.get_u32(&key("num_loops")))
+                .or_else(|| gguf.get_u32("loop.count")),
+            loop_start: gguf
+                .get_u32(&key("loop.start"))
+                .or_else(|| gguf.get_u32(&key("num_prelude_layers")))
+                .or_else(|| gguf.get_u32("loop.start")),
+            loop_end: gguf
+                .get_u32(&key("loop.end"))
+                .or_else(|| gguf.get_u32("loop.end")),
             architecture: arch,
             model_name,
         }
@@ -255,6 +272,50 @@ impl ModelArchMeta {
     #[inline]
     pub fn is_moe(&self) -> bool {
         self.expert_count.is_some_and(|n| n > 1)
+    }
+
+    /// Returns `true` if this model uses recurrent looped transformer layers (`inkling2_loop` or `loop_count >= 2`).
+    #[inline]
+    pub fn is_looped(&self) -> bool {
+        self.loop_count.is_some_and(|c| c > 1) || self.architecture == "inkling2_loop"
+    }
+
+    /// Expands `physical_layers` into logical execution steps `(physical_layer_id, loop_pass_idx)`.
+    ///
+    /// - Standard non-looped architectures map 1:1 `(layer_id, 0)`.
+    /// - Looped architectures (`inkling2_loop` or `loop_count >= 2`) expand as:
+    ///   `prelude [0..start] -> (core [start..end] × loop_count) -> coda [end..N]`,
+    ///   where each logical step receives its own independent KV-cache slot.
+    pub fn logical_layer_schedule(&self, physical_layers: &[u32]) -> Vec<(u32, usize)> {
+        if !self.is_looped() || physical_layers.is_empty() {
+            return physical_layers.iter().map(|&id| (id, 0)).collect();
+        }
+        let n = physical_layers.len();
+        let loops = self.loop_count.unwrap_or(3).max(1) as usize;
+        if loops <= 1 {
+            return physical_layers.iter().map(|&id| (id, 0)).collect();
+        }
+        let default_start = if n >= 24 { n / 4 } else { 0 };
+        let default_end = if n >= 24 { n - n / 4 } else { n };
+        let start = (self.loop_start.map(|v| v as usize).unwrap_or(default_start)).min(n);
+        let end = (self.loop_end.map(|v| v as usize).unwrap_or(default_end)).clamp(start, n);
+        if start >= end {
+            return physical_layers.iter().map(|&id| (id, 0)).collect();
+        }
+
+        let mut schedule = Vec::with_capacity(start + (end - start) * loops + (n - end));
+        for &id in &physical_layers[..start] {
+            schedule.push((id, 0));
+        }
+        for pass in 0..loops {
+            for &id in &physical_layers[start..end] {
+                schedule.push((id, pass));
+            }
+        }
+        for &id in &physical_layers[end..] {
+            schedule.push((id, 0));
+        }
+        schedule
     }
 
     /// Returns explicit `{arch}.attention.scale` when valid, `1.0` for Gemma 4 / EmbeddingGemma 2
@@ -632,6 +693,29 @@ pub enum LayerTensorRole {
     SsmNorm,
     /// Mamba-2 / Qwen 3.5 output projection (`ssm_out`).
     SsmOut,
+    /// Native Multi-Token Prediction (NextN / MTP) embedding+hidden projection (`nextn.eh_proj`).
+    NextnEhProj,
+    /// Native Multi-Token Prediction token embedding RMSNorm (`nextn.enorm`).
+    NextnEnorm,
+    /// Native Multi-Token Prediction previous-hidden RMSNorm (`nextn.hnorm`).
+    NextnHnorm,
+    /// Native Multi-Token Prediction shared head RMSNorm (`nextn.shared_head_norm`).
+    NextnSharedHeadNorm,
+    /// Native Multi-Token Prediction optional dedicated embedding table (`nextn.embed_tokens`).
+    NextnEmbedTokens,
+    /// Native Multi-Token Prediction optional dedicated output head (`nextn.shared_head_output`).
+    NextnSharedHeadOutput,
+    /// Looped Transformer (`inkling2_loop`) recurrent attention/MLP control & gating projections.
+    LoopAttnDown,
+    LoopAttnForget,
+    LoopAttnGain,
+    LoopMlpDown,
+    LoopMlpForget,
+    LoopMlpGain,
+    LoopQCtrl,
+    LoopKCtrl,
+    LoopVCtrl,
+    LoopFfnCtrl,
     Other,
 }
 
@@ -691,6 +775,22 @@ impl LayerTensorRole {
             "ssm_alpha" => Self::SsmAlpha,
             "ssm_norm" => Self::SsmNorm,
             "ssm_out" => Self::SsmOut,
+            "nextn.eh_proj" => Self::NextnEhProj,
+            "nextn.enorm" => Self::NextnEnorm,
+            "nextn.hnorm" => Self::NextnHnorm,
+            "nextn.shared_head_norm" => Self::NextnSharedHeadNorm,
+            "nextn.embed_tokens" => Self::NextnEmbedTokens,
+            "nextn.shared_head_output" => Self::NextnSharedHeadOutput,
+            "loop_attn_down" => Self::LoopAttnDown,
+            "loop_attn_forget" => Self::LoopAttnForget,
+            "loop_attn_gain" => Self::LoopAttnGain,
+            "loop_mlp_down" => Self::LoopMlpDown,
+            "loop_mlp_forget" => Self::LoopMlpForget,
+            "loop_mlp_gain" => Self::LoopMlpGain,
+            s if s.starts_with("loop_q_ctrl") => Self::LoopQCtrl,
+            s if s.starts_with("loop_k_ctrl") => Self::LoopKCtrl,
+            s if s.starts_with("loop_v_ctrl") => Self::LoopVCtrl,
+            s if s.starts_with("loop_ffn_ctrl") => Self::LoopFfnCtrl,
             s if s.contains("_shexp") => Self::FfnSharedExpert,
             s if s.contains("_exps") || is_indexed_expert_stem(s) => Self::FfnExpert,
             _ => Self::Other,
@@ -930,6 +1030,8 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
             | "yi"
             | "solar"
             | "seed_oss"
+            | "inkling2"
+            | "inkling2_loop"
     ) {
         return ArchSupportInfo {
             tier: ArchSupportTier::Supported,

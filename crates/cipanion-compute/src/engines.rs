@@ -2826,6 +2826,13 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         }
         let moe_dim = scratch.aux_a.len();
 
+        let selected_ids: Vec<u32> = selected_experts.iter().map(|s| s.expert_id).collect();
+        let next_layer = arch
+            .block_count
+            .filter(|&bc| layer_idx + 1 < bc)
+            .map(|_| layer_idx + 1);
+        store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+
         scratch.aux_b.resize(moe_dim, 0.0);
         scratch.aux_b.fill(0.0);
         scratch.expert_out.resize(moe_dim, 0.0);
@@ -3153,6 +3160,13 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
         1.0,
     );
 
+    let selected_ids: Vec<u32> = selected.iter().map(|s| s.expert_id).collect();
+    let next_layer = arch
+        .block_count
+        .filter(|&bc| layer_idx + 1 < bc)
+        .map(|_| layer_idx + 1);
+    moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+
     scratch.aux_c.resize(hidden_dim, 0.0);
     scratch.aux_c.fill(0.0);
     scratch.expert_out.resize(hidden_dim, 0.0);
@@ -3173,22 +3187,21 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
         })?;
         scratch.gate.resize(gate_w.n_rows, 0.0);
         scratch.up.resize(exp_w.up.n_rows, 0.0);
-        engine.matvec(
-            gate_w.bytes,
-            gate_w.ggml_type,
-            gate_w.n_rows,
-            gate_w.n_cols,
-            &scratch.normed,
-            &mut scratch.gate,
-        )?;
-        engine.matvec(
-            exp_w.up.bytes,
-            exp_w.up.ggml_type,
-            exp_w.up.n_rows,
-            exp_w.up.n_cols,
-            &scratch.normed,
-            &mut scratch.up,
-        )?;
+        let mut gu_tasks = [
+            CudaMatmulTask {
+                weight_bytes: gate_w.bytes,
+                weight_type: gate_w.ggml_type,
+                n_rows: gate_w.n_rows,
+                out_batch: &mut scratch.gate,
+            },
+            CudaMatmulTask {
+                weight_bytes: exp_w.up.bytes,
+                weight_type: exp_w.up.ggml_type,
+                n_rows: exp_w.up.n_rows,
+                out_batch: &mut scratch.up,
+            },
+        ];
+        engine.matmul_group(gate_w.n_cols, &scratch.normed, 1, &mut gu_tasks)?;
         geglu_inplace(&mut scratch.gate, &scratch.up)?;
         engine.matvec(
             exp_w.down.bytes,
@@ -3317,6 +3330,13 @@ pub(crate) fn forward_general_moe_ffn(
         weight_scale,
     );
 
+    let selected_ids: Vec<u32> = selected_experts.iter().map(|s| s.expert_id).collect();
+    let next_layer = arch
+        .block_count
+        .filter(|&bc| layer_idx + 1 < bc)
+        .map(|_| layer_idx + 1);
+    moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+
     scratch.ffn_out.resize(hidden_dim, 0.0);
     scratch.ffn_out.fill(0.0);
     scratch.expert_out.resize(hidden_dim, 0.0);
@@ -3345,27 +3365,26 @@ pub(crate) fn forward_general_moe_ffn(
             let ffn_dim = gate_w.n_rows;
             scratch.gate.resize(ffn_dim, 0.0);
             scratch.up.resize(exp_w.up.n_rows, 0.0);
-            engine.matvec(
-                gate_w.bytes,
-                gate_w.ggml_type,
-                gate_w.n_rows,
-                gate_w.n_cols,
-                inp,
-                &mut scratch.gate,
-            )?;
+            let mut gu_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: gate_w.bytes,
+                    weight_type: gate_w.ggml_type,
+                    n_rows: gate_w.n_rows,
+                    out_batch: &mut scratch.gate,
+                },
+                CudaMatmulTask {
+                    weight_bytes: exp_w.up.bytes,
+                    weight_type: exp_w.up.ggml_type,
+                    n_rows: exp_w.up.n_rows,
+                    out_batch: &mut scratch.up,
+                },
+            ];
+            engine.matmul_group(gate_w.n_cols, inp, 1, &mut gu_tasks)?;
             if let Some(gb) = exp_w.gate_bias {
                 scratch.tmp_1d.resize(gb.len, 0.0);
                 dequantize_row(gb.bytes, gb.ggml_type, &mut scratch.tmp_1d)?;
                 add_assign(&mut scratch.gate, &scratch.tmp_1d)?;
             }
-            engine.matvec(
-                exp_w.up.bytes,
-                exp_w.up.ggml_type,
-                exp_w.up.n_rows,
-                exp_w.up.n_cols,
-                inp,
-                &mut scratch.up,
-            )?;
             if let Some(ub) = exp_w.up_bias {
                 scratch.tmp_1d.resize(ub.len, 0.0);
                 dequantize_row(ub.bytes, ub.ggml_type, &mut scratch.tmp_1d)?;

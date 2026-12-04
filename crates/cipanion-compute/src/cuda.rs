@@ -4282,16 +4282,30 @@ struct GpuResidentState {
     graph_launches: u64,
 }
 
+#[derive(Clone, Copy)]
+struct VramCacheEntry {
+    ptr: CUdeviceptr,
+    bytes: usize,
+    access_count: u64,
+    last_tick: u64,
+    pinned: bool,
+}
+
 #[derive(Default)]
 struct DeviceWorkspace {
     stream: CUstream,
-    /// Pointer-independent content-addressed VRAM weight cache: `(byte_len, fingerprint_128)`.
-    /// Survives ring-buffer slot rotations without duplicating VRAM or triggering PCIe re-uploads.
-    vram_cache: HashMap<(usize, u128), CUdeviceptr>,
+    /// Pointer-independent content-addressed Tier-1 VRAM weight cache: `(byte_len, fingerprint_128)`.
+    /// Tracks access frequency + LRU recency so hot MoE experts and resident layers stay pinned in VRAM
+    /// while cold one-off weights are gracefully evicted when VRAM budget is full.
+    vram_cache: HashMap<(usize, u128), VramCacheEntry>,
     vram_cache_bytes: usize,
     vram_cache_budget: usize,
+    vram_cache_tick: u64,
     vram_cache_hits: u64,
     vram_cache_misses: u64,
+    /// Bounded miss-frequency tracker enabling frequency-gated hot-expert promotion into VRAM.
+    vram_miss_heat: HashMap<(usize, u128), u32>,
+    vram_hot_promotions: u64,
     d_w_scratch: CUdeviceptr,
     w_scratch_cap: usize,
     d_x: CUdeviceptr,
@@ -5418,31 +5432,14 @@ impl CudaAccelerator {
                 let y_one_bytes = (t.n_rows * std::mem::size_of::<f32>()) as u64;
                 let cache_key = (w_bytes, weight_fingerprint_128(t.weight_bytes));
 
-                let d_w = if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
-                    ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
+                let d_w = if let Some(cached_ptr) = Self::try_cache_or_promote_weight(
+                    &self.fns,
+                    &mut ws,
+                    cache_key,
+                    t.weight_bytes,
+                    false,
+                )? {
                     cached_ptr
-                } else if ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget {
-                    let mut dev_ptr: CUdeviceptr = 0;
-                    if (self.fns.cu_mem_alloc)(&mut dev_ptr, w_bytes) == CUDA_SUCCESS {
-                        if (self.fns.cu_memcpy_htod_async)(
-                            dev_ptr,
-                            t.weight_bytes.as_ptr() as *const c_void,
-                            w_bytes,
-                            ws.stream,
-                        ) != CUDA_SUCCESS
-                        {
-                            let _ = (self.fns.cu_mem_free)(dev_ptr);
-                            return Err(ComputeError::InvalidConfig(
-                                "CUDA cuMemcpyHtoDAsync d_w failed",
-                            ));
-                        }
-                        ws.vram_cache.insert(cache_key, dev_ptr);
-                        ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
-                        ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
-                        dev_ptr
-                    } else {
-                        Self::upload_scratch_w(&self.fns, &mut ws, t.weight_bytes)?
-                    }
                 } else {
                     Self::upload_scratch_w(&self.fns, &mut ws, t.weight_bytes)?
                 };
@@ -7204,24 +7201,36 @@ impl CudaAccelerator {
         Ok(())
     }
 
-    unsafe fn try_resolve_cached_weight_ptr(
+    /// Looks up `cache_key` in the Tier-1 VRAM cache, inserts it if budget permits, or performs
+    /// frequency-gated hot-weight promotion (evicting colder unpinned weights once a repeatedly
+    /// accessed MoE expert or streaming weight reaches `heat >= 3`).
+    unsafe fn try_cache_or_promote_weight(
         fns: &CudaDriverFns,
         ws: &mut DeviceWorkspace,
-        w: GpuMatrixRef<'_>,
+        cache_key: (usize, u128),
+        bytes: &[u8],
+        pinned: bool,
     ) -> Result<Option<CUdeviceptr>> {
-        let w_bytes = w.bytes.len();
-        let cache_key = (w_bytes, weight_fingerprint_128(w.bytes));
-        if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
+        let w_bytes = bytes.len();
+        ws.vram_cache_tick = ws.vram_cache_tick.saturating_add(1);
+        let tick = ws.vram_cache_tick;
+
+        if let Some(entry) = ws.vram_cache.get_mut(&cache_key) {
+            entry.access_count = entry.access_count.saturating_add(1);
+            entry.last_tick = tick;
             ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
-            return Ok(Some(cached_ptr));
+            return Ok(Some(entry.ptr));
         }
+
         unsafe {
-            if ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget {
+            // Fast path: fits directly inside remaining VRAM cache budget.
+            if pinned || ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget {
+                let alloc_bytes = w_bytes.max(16);
                 let mut dev_ptr: CUdeviceptr = 0;
-                if (fns.cu_mem_alloc)(&mut dev_ptr, w_bytes) == CUDA_SUCCESS {
+                if (fns.cu_mem_alloc)(&mut dev_ptr, alloc_bytes) == CUDA_SUCCESS {
                     if (fns.cu_memcpy_htod_async)(
                         dev_ptr,
-                        w.bytes.as_ptr() as *const c_void,
+                        bytes.as_ptr() as *const c_void,
                         w_bytes,
                         ws.stream,
                     ) != CUDA_SUCCESS
@@ -7231,14 +7240,120 @@ impl CudaAccelerator {
                             "CUDA cuMemcpyHtoDAsync resident weight failed",
                         ));
                     }
-                    ws.vram_cache.insert(cache_key, dev_ptr);
+                    ws.vram_cache.insert(
+                        cache_key,
+                        VramCacheEntry {
+                            ptr: dev_ptr,
+                            bytes: w_bytes,
+                            access_count: 1,
+                            last_tick: tick,
+                            pinned,
+                        },
+                    );
                     ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
                     ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
                     return Ok(Some(dev_ptr));
                 }
             }
+
+            // Tier-1 Hot-Weight Promotion: never evict half the GPU cache for a single giant tensor
+            // (e.g. 500 MiB `lm_head`), but DO promote hot MoE experts / streaming weights whose
+            // miss heat exceeds colder unpinned resident entries!
+            if !pinned && w_bytes > 0 && w_bytes <= ws.vram_cache_budget / 2 {
+                if ws.vram_miss_heat.len() >= 4096 && !ws.vram_miss_heat.contains_key(&cache_key) {
+                    ws.vram_miss_heat.retain(|_, count| {
+                        *count /= 2;
+                        *count > 0
+                    });
+                }
+                let heat = {
+                    let h = ws.vram_miss_heat.entry(cache_key).or_insert(0);
+                    *h = h.saturating_add(1);
+                    *h
+                };
+                if heat >= 3 {
+                    let needed = ws
+                        .vram_cache_bytes
+                        .saturating_add(w_bytes)
+                        .saturating_sub(ws.vram_cache_budget);
+                    let mut candidates: Vec<((usize, u128), u64, u64, usize)> = ws
+                        .vram_cache
+                        .iter()
+                        .filter(|(_, e)| !e.pinned && e.access_count < heat as u64)
+                        .map(|(&k, e)| (k, e.access_count, e.last_tick, e.bytes))
+                        .collect();
+                    candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                    let reclaimable: usize = candidates.iter().map(|c| c.3).sum();
+                    if reclaimable >= needed {
+                        let _ = (fns.cu_stream_synchronize)(ws.stream);
+                        if let Some(destroy_exec) = fns.cu_graph_exec_destroy {
+                            for (_, exec) in ws.resident.ffn_graphs.drain() {
+                                if !exec.is_null() {
+                                    let _ = destroy_exec(exec);
+                                }
+                            }
+                        } else {
+                            ws.resident.ffn_graphs.clear();
+                        }
+                        let mut freed = 0usize;
+                        for (vkey, _, _, _) in candidates {
+                            if let Some(evicted) = ws.vram_cache.remove(&vkey) {
+                                if evicted.ptr != 0 {
+                                    let _ = (fns.cu_mem_free)(evicted.ptr);
+                                }
+                                ws.vram_cache_bytes =
+                                    ws.vram_cache_bytes.saturating_sub(evicted.bytes);
+                                freed = freed.saturating_add(evicted.bytes);
+                                if freed >= needed {
+                                    break;
+                                }
+                            }
+                        }
+                        let mut dev_ptr: CUdeviceptr = 0;
+                        if (fns.cu_mem_alloc)(&mut dev_ptr, w_bytes) == CUDA_SUCCESS {
+                            if (fns.cu_memcpy_htod_async)(
+                                dev_ptr,
+                                bytes.as_ptr() as *const c_void,
+                                w_bytes,
+                                ws.stream,
+                            ) != CUDA_SUCCESS
+                            {
+                                let _ = (fns.cu_mem_free)(dev_ptr);
+                                return Err(ComputeError::InvalidConfig(
+                                    "CUDA cuMemcpyHtoDAsync hot weight promotion failed",
+                                ));
+                            }
+                            ws.vram_miss_heat.remove(&cache_key);
+                            ws.vram_cache.insert(
+                                cache_key,
+                                VramCacheEntry {
+                                    ptr: dev_ptr,
+                                    bytes: w_bytes,
+                                    access_count: heat as u64,
+                                    last_tick: tick,
+                                    pinned: false,
+                                },
+                            );
+                            ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
+                            ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
+                            ws.vram_hot_promotions = ws.vram_hot_promotions.saturating_add(1);
+                            return Ok(Some(dev_ptr));
+                        }
+                    }
+                }
+            }
         }
         Ok(None)
+    }
+
+    unsafe fn try_resolve_cached_weight_ptr(
+        fns: &CudaDriverFns,
+        ws: &mut DeviceWorkspace,
+        w: GpuMatrixRef<'_>,
+    ) -> Result<Option<CUdeviceptr>> {
+        let w_bytes = w.bytes.len();
+        let cache_key = (w_bytes, weight_fingerprint_128(w.bytes));
+        unsafe { Self::try_cache_or_promote_weight(fns, ws, cache_key, w.bytes, false) }
     }
 
     unsafe fn resolve_device_weight_ptr(
@@ -7265,9 +7380,12 @@ impl CudaAccelerator {
             0xF321_D1D1_0000_0002
         };
         let cache_key = (v.bytes.len(), weight_fingerprint_128(v.bytes) ^ tag);
-        if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
+        if let Some(entry) = ws.vram_cache.get_mut(&cache_key) {
+            ws.vram_cache_tick = ws.vram_cache_tick.saturating_add(1);
+            entry.access_count = entry.access_count.saturating_add(1);
+            entry.last_tick = ws.vram_cache_tick;
             ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
-            return Ok(cached_ptr);
+            return Ok(entry.ptr);
         }
         let mut owned_f32: Vec<f32> = Vec::new();
         let raw_bytes: &[u8] = if v.ggml_type == GgmlType::F32 {
@@ -7282,27 +7400,11 @@ impl CudaAccelerator {
                 )
             }
         };
-        let n_bytes = raw_bytes.len();
         unsafe {
-            // 1D norm/bias tensors are tiny (a few KiB); always attempt to pin them in VRAM.
-            let mut dev_ptr: CUdeviceptr = 0;
-            if (fns.cu_mem_alloc)(&mut dev_ptr, n_bytes.max(16)) == CUDA_SUCCESS {
-                if (fns.cu_memcpy_htod_async)(
-                    dev_ptr,
-                    raw_bytes.as_ptr() as *const c_void,
-                    n_bytes,
-                    ws.stream,
-                ) != CUDA_SUCCESS
-                {
-                    let _ = (fns.cu_mem_free)(dev_ptr);
-                    return Err(ComputeError::InvalidConfig(
-                        "CUDA cuMemcpyHtoDAsync 1D tensor failed",
-                    ));
-                }
-                ws.vram_cache.insert(cache_key, dev_ptr);
-                ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(n_bytes);
-                ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
-                return Ok(dev_ptr);
+            if let Some(ptr) =
+                Self::try_cache_or_promote_weight(fns, ws, cache_key, raw_bytes, true)?
+            {
+                return Ok(ptr);
             }
             Self::upload_scratch_w(fns, ws, raw_bytes)
         }
@@ -7704,16 +7806,26 @@ impl CudaAccelerator {
             } else {
                 ws.resident.ffn_graphs.clear();
             }
-            let mut keys: Vec<(usize, u128)> = ws.vram_cache.keys().copied().collect();
-            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut keys: Vec<((usize, u128), bool, u64, u64, usize)> = ws
+                .vram_cache
+                .iter()
+                .map(|(&k, e)| (k, e.pinned, e.access_count, e.last_tick, e.bytes))
+                .collect();
+            // Evict unpinned coldest/largest entries first before ever touching pinned tiny norms.
+            keys.sort_unstable_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| b.4.cmp(&a.4))
+            });
             let mut freed = 0usize;
-            for key in keys {
-                if let Some(ptr) = ws.vram_cache.remove(&key) {
-                    if ptr != 0 {
-                        let _ = (fns.cu_mem_free)(ptr);
+            for (key, _, _, _, _) in keys {
+                if let Some(entry) = ws.vram_cache.remove(&key) {
+                    if entry.ptr != 0 {
+                        let _ = (fns.cu_mem_free)(entry.ptr);
                     }
-                    ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_sub(key.0);
-                    freed = freed.saturating_add(key.0);
+                    ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_sub(entry.bytes);
+                    freed = freed.saturating_add(entry.bytes);
                     if freed >= needed_bytes {
                         break;
                     }
@@ -7812,11 +7924,12 @@ impl Drop for CudaAccelerator {
                         }
                     }
                 }
-                for (_, ptr) in ws.vram_cache.drain() {
-                    if ptr != 0 {
-                        let _ = (self.fns.cu_mem_free)(ptr);
+                for (_, entry) in ws.vram_cache.drain() {
+                    if entry.ptr != 0 {
+                        let _ = (self.fns.cu_mem_free)(entry.ptr);
                     }
                 }
+                ws.vram_miss_heat.clear();
                 ws.vram_cache_bytes = 0;
                 if ws.d_w_scratch != 0 {
                     let _ = (self.fns.cu_mem_free)(ws.d_w_scratch);
