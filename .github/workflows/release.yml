@@ -141,7 +141,7 @@ jobs:
           # 2. Portable 5-file Cipanion Studio Desktop bundle (.zip)
           $studioStage = Join-Path $env:RUNNER_TEMP "Cipanion-Studio-$ver-Windows-x64"
           New-Item -ItemType Directory -Force -Path $studioStage | Out-Null
-          Copy-Item target\release\cipanion.exe, crates\cipanion-desktop\target\release\cipanion-studio.exe, packaging\windows\README.txt, packaging\windows\Start-Cipanion-Studio.cmd, packaging\windows\Start-Cipanion-Eco-LowRAM.cmd $studioStage\ -Force
+          Copy-Item target\release\cipanion.exe, crates\cipanion-desktop\target\release\cipanion-studio.exe, packaging\windows\README.txt, packaging\windows\Start-Cipanion-Studio.cmd, packaging\windows\Start-Cipanion-Eco-LowRAM.cmd, packaging\windows\Start-Cipanion-Background.vbs $studioStage\ -Force
           Compress-Archive -Path $studioStage\* -DestinationPath "Cipanion-Studio-$ver-Windows-x64.zip" -Force
 
           # 3. Inno Setup 6 Windows Installer (bundling both Studio Desktop + CLI + PATH integration)

@@ -2668,18 +2668,16 @@
       <div class="engine-banner" id="engineOfflineBanner">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
           <span class="dot off"></span>
-          <strong id="engineBannerTitle">Engine not connected</strong>
-          <span style="color:var(--text-muted)">Target: <code
-              id="engineBannerTarget">http://127.0.0.1:11434</code></span>
-          <span style="color:var(--text-muted)">Run <code>cipanion serve</code> locally or connect a remote
-            server.</span>
+          <strong id="engineBannerTitle">Local engine isn't running</strong>
+          <span id="engineBannerHint" style="color:var(--text-muted)">Start Cipanion on this computer — Studio will connect automatically.</span>
+          <code id="engineBannerTarget" style="font-size:11px;opacity:.8">http://127.0.0.1:11434</code>
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
-          <button class="btn btn-sm btn-primary" id="btnBannerConfigEngine">Connect Engine</button>
-          <a class="btn btn-sm btn-emerald" id="lnkBannerOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" title="Open same-origin Local Studio directly (bypasses Edge/Chrome Local Network Access blocks)">Open Local Studio ↗</a>
-          <button class="btn btn-sm" id="btnBannerCopyInstall" title="Copy Windows PowerShell 1-line installer">Copy
-            Install Cmd</button>
-          <button class="btn btn-sm" id="btnBannerRetryEngine">Retry</button>
+          <button class="btn btn-sm btn-primary" id="btnBannerLaunchLocal" type="button">Launch Engine</button>
+          <button class="btn btn-sm" id="btnBannerConfigEngine" type="button">Connect / Help</button>
+          <a class="btn btn-sm btn-emerald" id="lnkBannerOpenLocal" href="http://127.0.0.1:11434/" target="_blank" rel="noopener" style="display:none">Open Local Studio ↗</a>
+          <a class="btn btn-sm" id="lnkBannerDownload" href="https://tapirusdb.com/cipanion#download" target="_blank" rel="noopener">Download ↗</a>
+          <button class="btn btn-sm" id="btnBannerRetryEngine" type="button">Retry</button>
         </div>
       </div>
 
@@ -2920,6 +2918,16 @@
               <button class="btn btn-sm btn-primary" id="btnSaveEngine" type="button">Save &amp; Connect</button>
             </div>
           </div>
+          <div id="engineOfflineGuide" style="display:none;margin-top:10px;padding:11px 12px;border-radius:var(--radius);background:var(--bg-subtle);border:1px solid var(--border-strong);font-size:12px;line-height:1.55;color:var(--text)">
+            <div style="font-weight:600;margin-bottom:4px" id="engineOfflineGuideTitle">Cipanion engine is not running on this computer</div>
+            <div style="color:var(--text-muted);font-size:11.5px;margin-bottom:9px" id="engineOfflineGuideDesc">This usually happens after restarting your PC or installing an update. Start Cipanion below — Studio will reconnect automatically.</div>
+            <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center">
+              <button class="btn btn-sm btn-primary" id="btnModalLaunchLocal" type="button">Launch Local Engine</button>
+              <button class="btn btn-sm" id="btnModalCopyStartCmd" type="button">Copy "cipanion ui"</button>
+              <a class="btn btn-sm" id="lnkModalDownloadApp" href="https://tapirusdb.com/cipanion#download" target="_blank" rel="noopener">Download Cipanion ↗</a>
+            </div>
+            <div id="engineAutoReconnectNote" style="margin-top:8px;font-size:11px;color:var(--text-dim)"></div>
+          </div>
           <div id="engineLnaTip" style="display:none;margin-top:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber-border);font-size:11.5px;line-height:1.55;color:var(--text)"></div>
         </div>
 
@@ -2987,6 +2995,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn btn-sm" id="btnCheckUpdatesNow" type="button">Check for Updates</button>
             <button class="btn btn-sm btn-emerald" id="btnModalUpdateNow" type="button" style="display:none">Update Engine Now</button>
+            <a class="btn btn-sm btn-primary" id="lnkModalDownloadLatest" href="https://tapirusdb.com/cipanion#download" target="_blank" rel="noopener" style="display:none">Download Latest ↗</a>
             <a class="btn btn-sm" id="lnkModalRelease" href="https://tapirusdb.com/cipanion/releases/" target="_blank" rel="noopener" style="display:none">Release Notes ↗</a>
           </div>
           <div id="updModalStatus" style="font-size:11.5px;color:var(--text-muted);margin-top:8px"></div>
@@ -4420,6 +4429,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (justReconnected) {
             fetchStudioMemory();
             fetchStudioProjects();
+            if (typeof syncEngineModalOnlineState === "function") syncEngineModalOnlineState(d);
+            if (typeof checkForEngineUpdates === "function") checkForEngineUpdates(false);
           }
           $("versionTag").textContent = `v${d.version || "0.3.9"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
@@ -4514,17 +4525,39 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           const offBanner = $("engineOfflineBanner");
           const targetEl = $("engineBannerTarget");
+          const bannerTitle = $("engineBannerTitle");
+          const bannerHint = $("engineBannerHint");
+          const launchBannerBtn = $("btnBannerLaunchLocal");
           const openLocalEl = $("lnkBannerOpenLocal");
-          const copyInstEl = $("btnBannerCopyInstall");
+          const dlBannerEl = $("lnkBannerDownload");
           const dispUrl = getEngineDisplayUrl();
+          const isLocalTarget = isLoopbackUrl(dispUrl);
           if (targetEl) targetEl.textContent = dispUrl;
+          if (bannerTitle) {
+            bannerTitle.textContent = isLocalTarget
+              ? (state.lang === "bm" ? "Enjin lokal belum berjalan" : "Local engine isn't running")
+              : (state.lang === "bm" ? "Server tidak dapat dicapai" : "Engine unreachable");
+          }
+          if (bannerHint) {
+            bannerHint.textContent = isLocalTarget
+              ? (state.lang === "bm"
+                  ? "Mulakan Cipanion di komputer ini — Studio akan bersambung secara automatik."
+                  : "Start Cipanion on this computer — Studio will connect automatically.")
+              : (state.lang === "bm"
+                  ? "Pastikan Cipanion sedang berjalan pada peranti sasaran dan rangkaian yang sama."
+                  : "Make sure Cipanion is running on the target device and reachable on your network.");
+          }
+          if (launchBannerBtn) {
+            launchBannerBtn.style.display = (!IS_MOBILE_DEVICE && isLocalTarget) ? "inline-flex" : "none";
+            launchBannerBtn.textContent = state.lang === "bm" ? "Hidupkan Enjin" : "Launch Engine";
+          }
           if (openLocalEl) {
             openLocalEl.href = dispUrl.replace(/\/+$/, "") + "/";
-            const hideOpenLocal = isLocalServedOrigin() || (IS_MOBILE_DEVICE && isLoopbackUrl(dispUrl));
+            const hideOpenLocal = isLocalServedOrigin() || (IS_MOBILE_DEVICE && isLocalTarget);
             openLocalEl.style.display = hideOpenLocal ? "none" : "inline-flex";
           }
-          if (copyInstEl) {
-            copyInstEl.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
+          if (dlBannerEl) {
+            dlBannerEl.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
           }
           if (offBanner) offBanner.classList.add("show");
         }
@@ -8013,6 +8046,125 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
+      let engineAutoReconnectTimer = null;
+      let engineLaunchFastTimer = null;
+
+      function renderEngineOfflineGuide(show, launching = false) {
+        const box = $("engineOfflineGuide");
+        if (!box) return;
+        const isBm = state.lang === "bm";
+        if (!show || IS_MOBILE_DEVICE) {
+          box.style.display = "none";
+          return;
+        }
+        box.style.display = "block";
+        const title = $("engineOfflineGuideTitle");
+        const desc = $("engineOfflineGuideDesc");
+        const launchBtn = $("btnModalLaunchLocal");
+        const copyBtn = $("btnModalCopyStartCmd");
+        const dlBtn = $("lnkModalDownloadApp");
+        const note = $("engineAutoReconnectNote");
+        if (title) title.textContent = isBm
+          ? "Enjin Cipanion belum berjalan di komputer ini"
+          : "Cipanion engine is not running on this computer";
+        if (desc) desc.textContent = isBm
+          ? "Ini biasa berlaku selepas restart PC atau kemas kini. Klik butang di bawah atau buka Cipanion Studio dari Start Menu — Studio akan bersambung semula secara automatik."
+          : "This usually happens after restarting your PC or installing an update. Start Cipanion below or open Cipanion Studio from your Start Menu — Studio will reconnect automatically.";
+        if (launchBtn) {
+          launchBtn.textContent = launching
+            ? (isBm ? "Memulakan enjin..." : "Starting engine...")
+            : (isBm ? "Hidupkan Enjin Lokal" : "Launch Local Engine");
+        }
+        if (copyBtn) copyBtn.textContent = isBm ? "Salin \"cipanion ui\"" : "Copy \"cipanion ui\"";
+        if (dlBtn) dlBtn.textContent = isBm ? "Muat Turun Cipanion ↗" : "Download Cipanion ↗";
+        if (note) {
+          note.textContent = launching
+            ? (isBm
+                ? "Menunggu enjin Cipanion bersambung... (Jika tiada apa berlaku, buka Cipanion Studio dari Start Menu atau pasang versi terkini.)"
+                : "Waiting for Cipanion engine to respond... (If nothing opens, launch Cipanion Studio from Start Menu or install the latest build.)")
+            : (isBm
+                ? "Menyemak sambungan secara automatik setiap beberapa saat..."
+                : "Checking automatically every few seconds — Studio connects the moment Cipanion starts.");
+        }
+      }
+
+      function stopEngineModalAutoReconnect() {
+        if (engineAutoReconnectTimer) {
+          clearInterval(engineAutoReconnectTimer);
+          engineAutoReconnectTimer = null;
+        }
+      }
+
+      function startEngineModalAutoReconnect() {
+        stopEngineModalAutoReconnect();
+        if (engineWasOnline) return;
+        engineAutoReconnectTimer = setInterval(() => {
+          const modal = $("engineModal");
+          if (!modal || !modal.classList.contains("open") || engineWasOnline) {
+            stopEngineModalAutoReconnect();
+            return;
+          }
+          pollStatus();
+        }, 2500);
+      }
+
+      function triggerLocalEngineProtocolLaunch(fromModal = false) {
+        try {
+          const a = document.createElement("a");
+          a.href = "cipanion://start";
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => a.remove(), 200);
+        } catch (_) {
+          try { window.location.href = "cipanion://start"; } catch (__) { }
+        }
+        if (fromModal) renderEngineOfflineGuide(true, true);
+        const bannerBtn = $("btnBannerLaunchLocal");
+        if (bannerBtn && !fromModal) {
+          bannerBtn.textContent = state.lang === "bm" ? "Memulakan..." : "Starting...";
+          setTimeout(() => {
+            if (!engineWasOnline && bannerBtn) {
+              bannerBtn.textContent = state.lang === "bm" ? "Hidupkan Enjin" : "Launch Engine";
+            }
+          }, 5000);
+        }
+        if (engineLaunchFastTimer) clearInterval(engineLaunchFastTimer);
+        let tries = 0;
+        engineLaunchFastTimer = setInterval(async () => {
+          tries++;
+          await pollStatus();
+          if (engineWasOnline || tries >= 12) {
+            clearInterval(engineLaunchFastTimer);
+            engineLaunchFastTimer = null;
+          }
+        }, 1500);
+      }
+
+      function syncEngineModalOnlineState(data) {
+        stopEngineModalAutoReconnect();
+        if (engineLaunchFastTimer) {
+          clearInterval(engineLaunchFastTimer);
+          engineLaunchFastTimer = null;
+        }
+        const modal = $("engineModal");
+        if (!modal || !modal.classList.contains("open")) return;
+        const badge = $("engineTestBadge");
+        const msg = $("engineTestMsg");
+        const lnaTip = $("engineLnaTip");
+        const modalLocal = $("lnkModalOpenLocal");
+        renderEngineOfflineGuide(false);
+        if (lnaTip) lnaTip.style.display = "none";
+        if (modalLocal) modalLocal.style.display = "none";
+        if (badge) { badge.textContent = "Connected"; badge.className = "badge green"; }
+        if (msg) {
+          const modelLabel = data?.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
+          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.9"} at ${getEngineDisplayUrl()}${modelLabel}`;
+          msg.style.color = "var(--emerald)";
+        }
+        refreshPhonePairInfo();
+      }
+
       function openEngineModal() {
         const urlInput = $("inEngineUrl");
         const keyInput = $("inEngineApiKey");
@@ -8032,20 +8184,23 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const pwaGuide = $("pwaInstallGuide");
         if (pwaGuide) pwaGuide.style.display = "none";
         const modalLocal = $("lnkModalOpenLocal");
+        const targetDisp = urlInput?.value || DEFAULT_LOCAL_ENGINE;
         if (modalLocal) {
-          const targetUrl = (urlInput?.value || DEFAULT_LOCAL_ENGINE).replace(/\/+$/, "") + "/";
+          const targetUrl = targetDisp.replace(/\/+$/, "") + "/";
           modalLocal.href = targetUrl;
           const showModalLocal = !isLocalServedOrigin() && !engineWasOnline && !(IS_MOBILE_DEVICE && isLoopbackUrl(targetUrl));
           modalLocal.style.display = showModalLocal ? "inline-flex" : "none";
         }
         const badge = $("engineTestBadge");
         if (badge) {
-          badge.textContent = engineWasOnline ? "Connected" : (isMobileUnconfiguredHosted() ? "Not Configured" : "Offline");
+          badge.textContent = engineWasOnline ? "Connected" : (isMobileUnconfiguredHosted() ? "Not Configured" : "Not Running");
           badge.className = engineWasOnline ? "badge green" : "badge amber";
         }
+        renderEngineOfflineGuide(!engineWasOnline && isLoopbackUrl(targetDisp), false);
         refreshPwaUiState();
         refreshPhonePairInfo();
         $("engineModal").classList.add("open");
+        if (!engineWasOnline) startEngineModalAutoReconnect();
       }
 
       async function testEngineEndpoint(rawUrl, rawKey) {
@@ -8214,23 +8369,28 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       });
       if ($("btnBannerConfigEngine")) $("btnBannerConfigEngine").addEventListener("click", openEngineModal);
-      if ($("btnCloseEngine")) $("btnCloseEngine").addEventListener("click", () => $("engineModal").classList.remove("open"));
+      if ($("btnCloseEngine")) $("btnCloseEngine").addEventListener("click", () => {
+        stopEngineModalAutoReconnect();
+        $("engineModal").classList.remove("open");
+      });
       if ($("engineModal")) $("engineModal").addEventListener("click", (e) => {
-        if (e.target === $("engineModal")) $("engineModal").classList.remove("open");
+        if (e.target === $("engineModal")) {
+          stopEngineModalAutoReconnect();
+          $("engineModal").classList.remove("open");
+        }
       });
       if ($("btnInstallPwa")) $("btnInstallPwa").addEventListener("click", () => triggerPwaInstall(false));
       if ($("btnInstallPwaModal")) $("btnInstallPwaModal").addEventListener("click", () => triggerPwaInstall(true));
       if ($("btnBannerRetryEngine")) $("btnBannerRetryEngine").addEventListener("click", () => pollStatus());
-      if ($("btnBannerCopyInstall")) $("btnBannerCopyInstall").addEventListener("click", () => {
-        const cmd = /Mac|Linux/i.test(navigator.platform || "")
-          ? "curl -fsSL https://tapirusdb.com/cipanion/install.sh | sh && cipanion ui"
-          : "irm https://tapirusdb.com/cipanion/install.ps1 | iex";
-        navigator.clipboard?.writeText(cmd);
-        const btn = $("btnBannerCopyInstall");
+      if ($("btnBannerLaunchLocal")) $("btnBannerLaunchLocal").addEventListener("click", () => triggerLocalEngineProtocolLaunch(false));
+      if ($("btnModalLaunchLocal")) $("btnModalLaunchLocal").addEventListener("click", () => triggerLocalEngineProtocolLaunch(true));
+      if ($("btnModalCopyStartCmd")) $("btnModalCopyStartCmd").addEventListener("click", async () => {
+        const btn = $("btnModalCopyStartCmd");
+        const copied = await copyTextReliable("cipanion ui");
         if (btn) {
           const prev = btn.textContent;
-          btn.textContent = t("copied");
-          setTimeout(() => { btn.textContent = prev; }, 1400);
+          btn.textContent = copied ? (state.lang === "bm" ? "Disalin ✓" : "Copied ✓") : "cipanion ui";
+          setTimeout(() => { btn.textContent = prev; }, 1600);
         }
       });
       if ($("btnPresetLocalEngine")) $("btnPresetLocalEngine").addEventListener("click", () => {
@@ -8268,22 +8428,41 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
           msg.textContent = `Connected to Cipanion v${data.version || "0.3.9"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
+          renderEngineOfflineGuide(false);
           if (modalLocal) modalLocal.style.display = "none";
         } catch (e) {
-          badge.textContent = "Unreachable"; badge.className = "badge rose";
+          const targetForCheck = normUrl || DEFAULT_LOCAL_ENGINE;
+          const isLocalTarget = isLoopbackUrl(targetForCheck);
+          const isNetworkErr = /failed to fetch|networkerror|load failed/i.test(String(e?.message || ""));
+          badge.textContent = isLocalTarget ? (state.lang === "bm" ? "Belum Berjalan" : "Not Running") : "Unreachable";
+          badge.className = isLocalTarget ? "badge amber" : "badge rose";
           const isHttpsToHttp = location.protocol === "https:" && /^http:\/\//i.test(normUrl || "");
-          const isHttpsToLocal = location.protocol === "https:" && !!inferTargetAddressSpace(normUrl || DEFAULT_LOCAL_ENGINE);
+          const isHttpsToLocal = location.protocol === "https:" && !!inferTargetAddressSpace(targetForCheck);
           const lnaState = (!IS_MOBILE_DEVICE && isHttpsToLocal) ? await detectLocalNetworkPermissionState() : "unknown";
           if (isHttpsToLocal && lnaState === "denied") {
             msg.textContent = state.lang === "bm"
               ? "Disekat oleh Edge/Chrome (Local Network Access: Denied)."
               : "Blocked by Edge/Chrome (Local Network Access: Denied).";
+            msg.style.color = "var(--rose)";
+          } else if (isLocalTarget && isNetworkErr && !IS_MOBILE_DEVICE) {
+            msg.textContent = state.lang === "bm"
+              ? "Enjin Cipanion belum berjalan di komputer ini."
+              : "Cipanion engine is not running on this computer.";
+            msg.style.color = "var(--amber)";
+            renderEngineOfflineGuide(true, false);
+            startEngineModalAutoReconnect();
+          } else if (!isLocalTarget && isNetworkErr) {
+            msg.textContent = state.lang === "bm"
+              ? "Tidak dapat menghubungi server sasaran. Pastikan Cipanion sedang berjalan dan berada pada rangkaian yang sama."
+              : "Could not reach this server. Check that Cipanion is running on that device and reachable on your network.";
+            msg.style.color = "var(--rose)";
+            renderEngineOfflineGuide(false);
           } else {
             msg.textContent = state.lang === "bm"
               ? `Enjin tidak dapat dicapai (${e.message}).`
               : `Cannot reach engine (${e.message}).`;
+            msg.style.color = "var(--rose)";
           }
-          msg.style.color = "var(--rose)";
           if (IS_MOBILE_DEVICE && isHttpsToHttp && lnaTip) {
             const isLoop = isLoopbackUrl(normUrl);
             lnaTip.style.display = "block";
@@ -8395,12 +8574,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const mBadge = $("updModalBadge");
         const mSum = $("updModalSummary");
         const mBtn = $("btnModalUpdateNow");
+        const mDl = $("lnkModalDownloadLatest");
         const mRel = $("lnkModalRelease");
         if (!info) return;
 
         const isBm = state.lang === "bm";
         const notes = (isBm ? (info.notes_bm || info.notes_en) : (info.notes_en || info.notes_bm)) || "";
         const canSelfUpdate = !!info.self_update_supported && engineWasOnline;
+        const localUnknown = !engineWasOnline && info.source === "tapirusdb-direct";
         const dismissedVer = (() => { try { return localStorage.getItem(UPDATE_DISMISS_KEY) || ""; } catch (_) { return ""; } })();
 
         if (mBadge) {
@@ -8410,6 +8591,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           } else if (info.source === "offline") {
             mBadge.textContent = isBm ? "Luar Talian" : "Offline";
             mBadge.className = "badge amber";
+          } else if (localUnknown) {
+            mBadge.textContent = isBm ? `Terkini: v${info.latest_version}` : `Latest: v${info.latest_version}`;
+            mBadge.className = "badge green";
           } else if (info.update_available) {
             mBadge.textContent = `v${info.latest_version} Available`;
             mBadge.className = "badge green";
@@ -8419,7 +8603,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
         }
         if (mSum) {
-          if (info.update_available) {
+          if (localUnknown) {
+            mSum.textContent = isBm
+              ? `Versi awam terkini ialah v${info.latest_version}. Mulakan enjin Cipanion di komputer anda untuk menyemak versi yang dipasang, atau muat turun terus.`
+              : `Latest release is v${info.latest_version}. Start your local Cipanion engine to compare your installed version, or download the latest release directly.`;
+          } else if (info.update_available) {
             mSum.textContent = isBm
               ? `Versi enjin baharu v${info.latest_version} tersedia (semasa: v${info.current_version}). ${notes}`
               : `New engine release v${info.latest_version} available (current: v${info.current_version}). ${notes}`;
@@ -8436,6 +8624,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (mBtn) {
           mBtn.style.display = (info.update_available && canSelfUpdate) ? "inline-flex" : "none";
           mBtn.textContent = isBm ? `Kemas Kini ke v${info.latest_version}` : `Update to v${info.latest_version}`;
+        }
+        if (mDl) {
+          const showDl = (localUnknown || (info.update_available && !canSelfUpdate)) && !!info.latest_version;
+          mDl.style.display = showDl ? "inline-flex" : "none";
+          mDl.textContent = isBm ? `Muat Turun v${info.latest_version} ↗` : `Download v${info.latest_version} ↗`;
         }
         const publicRelUrl = (!info.release_url || /github\.com\/tapiruslab\/cipanion/i.test(info.release_url))
           ? `https://tapirusdb.com/cipanion/releases/${info.latest_version ? "#v" + info.latest_version : ""}`
@@ -8511,19 +8704,30 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             };
             renderUpdateUi(info);
             if (forceRefresh && mStatus) {
-              mStatus.textContent = info.update_available
-                ? (state.lang === "bm"
-                    ? `Enjin tempatan v${curVer} lama — salin arahan kemas kini ke v${latestVer}.`
-                    : `Local engine v${curVer} is outdated — copy the update command to upgrade to v${latestVer}.`)
-                : (state.lang === "bm" ? "Versi terkini disahkan." : "Latest version verified.");
-              mStatus.style.color = info.update_available ? "var(--amber)" : "var(--emerald)";
+              if (!engineWasOnline) {
+                mStatus.textContent = state.lang === "bm"
+                  ? `Versi terkini di tapirusdb.com: v${latestVer}. Mulakan enjin lokal untuk banding versi anda.`
+                  : `Latest on tapirusdb.com: v${latestVer}. Start local engine to check your installed version.`;
+                mStatus.style.color = "var(--emerald)";
+              } else {
+                mStatus.textContent = info.update_available
+                  ? (state.lang === "bm"
+                      ? `Enjin tempatan v${curVer} lama — salin arahan kemas kini ke v${latestVer}.`
+                      : `Local engine v${curVer} is outdated — copy the update command to upgrade to v${latestVer}.`)
+                  : (state.lang === "bm" ? "Versi terkini disahkan." : "Latest version verified.");
+                mStatus.style.color = info.update_available ? "var(--amber)" : "var(--emerald)";
+              }
             }
             return info;
           }
         } catch (_) { }
         if (forceRefresh && mStatus) {
-          mStatus.textContent = state.lang === "bm" ? "Gagal menyemak kemas kini (luar talian)." : "Could not check updates (offline).";
+          mStatus.textContent = state.lang === "bm"
+            ? "Tidak dapat menghubungi tapirusdb.com buat masa ini. Semak sambungan internet anda atau buka Release Notes."
+            : "Unable to reach tapirusdb.com right now. Check your internet connection or open Release Notes.";
           mStatus.style.color = "var(--amber)";
+          const mRel = $("lnkModalRelease");
+          if (mRel) mRel.style.display = "inline-flex";
         }
         return null;
       }

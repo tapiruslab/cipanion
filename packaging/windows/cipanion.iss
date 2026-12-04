@@ -46,6 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addpath"; Description: "Add Cipanion to PATH (recommended for CLI and Studio)"; GroupDescription: "System Integration:"
+Name: "autostart"; Description: "Start Cipanion background engine automatically when you sign in to Windows"; GroupDescription: "System Integration:"
 Name: "desktopicon"; Description: "Create a desktop shortcut for Cipanion Studio"; GroupDescription: "Additional icons:"
 Name: "assocgguf"; Description: "Open .gguf model files with Cipanion Studio on double-click"; GroupDescription: "System Integration:"; Flags: unchecked
 
@@ -54,6 +55,7 @@ Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorev
 Source: "..\..\crates\cipanion-desktop\target\release\{#MyStudioExeName}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "Start-Cipanion-Studio.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Start-Cipanion-Eco-LowRAM.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Start-Cipanion-Background.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -69,10 +71,18 @@ Name: "{autodesktop}\Cipanion Studio"; Filename: "{app}\{#MyStudioExeName}"; Wor
 
 [Registry]
 Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath(ExpandConstant('{app}'))
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CipanionEngine"; ValueData: """{sys}\wscript.exe"" //B ""{app}\Start-Cipanion-Background.vbs"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\cipanion"; ValueType: string; ValueName: ""; ValueData: "URL:Cipanion Local Engine Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\cipanion"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\cipanion\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\cipanion\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{sys}\wscript.exe"" //B ""{app}\Start-Cipanion-Background.vbs"""
 Root: HKA; Subkey: "Software\Classes\.gguf"; ValueType: string; ValueName: ""; ValueData: "Cipanion.GGUFModel"; Flags: uninsdeletevalue; Tasks: assocgguf
 Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel"; ValueType: string; ValueName: ""; ValueData: "GGUF AI Model (Cipanion Studio)"; Flags: uninsdeletekey; Tasks: assocgguf
 Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyStudioExeName},0"; Tasks: assocgguf
 Root: HKA; Subkey: "Software\Classes\Cipanion.GGUFModel\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyStudioExeName}"" ""%1"""; Tasks: assocgguf
+
+[Run]
+Filename: "{app}\{#MyStudioExeName}"; Description: "Launch Cipanion Studio"; Flags: nowait postinstall skipifsilent skipifdoesntexist
 
 [Code]
 function NeedsAddPath(Param: string): boolean;

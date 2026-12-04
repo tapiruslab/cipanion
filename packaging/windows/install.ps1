@@ -61,10 +61,12 @@ try {
     Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked -Force
 
     # Stop any running Cipanion processes inside $InstallDir so Windows releases file locks cleanly during updates
+    $wasRunning = $false
     $normInstall = $InstallDir.TrimEnd('\')
     Get-Process -Name "cipanion","cipanion-studio" -ErrorAction SilentlyContinue | ForEach-Object {
         try {
             if ($_.Path -and $_.Path.StartsWith($normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $wasRunning = $true
                 Write-Host "==> Stopping running $($_.ProcessName) (PID $($_.Id)) before updating..." -ForegroundColor Yellow
                 Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
             }
@@ -106,6 +108,37 @@ Set sh = CreateObject("WScript.Shell")
 sh.Run Chr(34) & "$cipExePath" & Chr(34) & " ui --app", 0, False
 "@
 Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII
+
+$bgVbsPath = Join-Path $InstallDir "Start-Cipanion-Background.vbs"
+$bgVbsContent = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run Chr(34) & "$cipExePath" & Chr(34) & " serve --port 11434", 0, False
+"@
+Set-Content -LiteralPath $bgVbsPath -Value $bgVbsContent -Encoding ASCII
+
+# Register per-user cipanion:// URI handler (zero admin required) so 1-click "Launch Engine" in Studio works
+try {
+    $protoBase = "HKCU:\Software\Classes\cipanion"
+    New-Item -Path "$protoBase\DefaultIcon" -Force | Out-Null
+    New-Item -Path "$protoBase\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path $protoBase -Name "(default)" -Value "URL:Cipanion Local Engine Protocol"
+    Set-ItemProperty -Path $protoBase -Name "URL Protocol" -Value ""
+    Set-ItemProperty -Path "$protoBase\DefaultIcon" -Name "(default)" -Value "`"$cipExePath`",0"
+    $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+    Set-ItemProperty -Path "$protoBase\shell\open\command" -Name "(default)" -Value "`"$wscriptExe`" //B `"$bgVbsPath`""
+} catch {
+    Write-Host "==> Note: Skipped cipanion:// protocol registration ($($_.Exception.Message))." -ForegroundColor Yellow
+}
+
+# If Cipanion was already running before this update, restart the local engine automatically so open Studio windows reconnect cleanly
+if ($wasRunning -and $env:CIPANION_NO_RESTART -ne "1") {
+    try {
+        Start-Process -FilePath $cipExePath -ArgumentList @("serve", "--port", "11434") -WindowStyle Hidden
+        Write-Host "==> Restarted Cipanion local engine (v$Version) on http://127.0.0.1:11434." -ForegroundColor Green
+    } catch {
+        Write-Host "==> Note: Could not auto-restart engine ($($_.Exception.Message)). Run `cipanion ui` to start." -ForegroundColor Yellow
+    }
+}
 
 if ($env:CIPANION_NO_SHORTCUT -ne "1") {
     try {

@@ -2137,10 +2137,10 @@ fn cmd_serve(
     };
     let ui_url = format!("http://{browse_host}:{}/", srv_cfg.port);
 
-    // Single-instance convenience for `cipanion ui`: if an engine is already listening on this
-    // port and no explicit model file was requested, enable LAN access on it if `--host 0.0.0.0`
-    // was requested, then open the Studio window.
-    if open_ui && path.is_none() && is_local_engine_reachable(browse_host, srv_cfg.port) {
+    // Single-instance guard: if an engine is already listening on this port and no explicit model
+    // file was requested, enable LAN access on it if `--host 0.0.0.0` was requested, optionally
+    // open the Studio window, and exit cleanly (keeps `cipanion://start` and Startup idempotent).
+    if path.is_none() && is_local_engine_reachable(browse_host, srv_cfg.port) {
         let wants_lan = !matches!(
             srv_cfg.host.trim().to_ascii_lowercase().as_str(),
             "" | "127.0.0.1" | "localhost" | "::1" | "[::1]"
@@ -2156,10 +2156,15 @@ fn cmd_serve(
                     "Note: Cipanion is already running on {ui_url} and could not toggle Wi-Fi LAN live ({err}).\n      Stop the running instance first, then re-run `cipanion ui --host 0.0.0.0`."
                 ),
             }
-        } else {
-            println!("Cipanion Studio engine already running at {ui_url} — opening window...");
         }
-        open_ui_window(&ui_url, app_window);
+        if open_ui {
+            if !wants_lan {
+                println!("Cipanion Studio engine already running at {ui_url} — opening window...");
+            }
+            open_ui_window(&ui_url, app_window);
+        } else if !wants_lan {
+            println!("Cipanion engine already running at {ui_url}");
+        }
         return Ok(());
     }
 
