@@ -6167,7 +6167,7 @@ impl CudaAccelerator {
                 && get_info(&mut free_after, &mut live_total) == CUDA_SUCCESS
                 && free_after > 0
             {
-                let post_reserve = (96 * 1024 * 1024usize).min(free_after / 8);
+                let post_reserve = (192 * 1024 * 1024usize).min(free_after / 4);
                 let add_budget = free_after.saturating_sub(post_reserve);
                 ws.vram_cache_budget = ws.vram_cache_bytes.saturating_add(add_budget);
             } else {
@@ -6726,20 +6726,189 @@ impl CudaAccelerator {
             }
 
             // 8–12. Post-Attention Output Projection + Residual + Full SwiGLU FFN Block
-            // Pre-resolve all weight/norm pointers BEFORE optional CUDA Graph Capture so zero
-            // allocations or HtoD copies happen during stream capture.
-            let d_wo = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wo)?;
+            // Only pre-resolve + CUDA-Graph-capture when ALL 4 weight matrices live in `vram_cache`.
+            // Streaming layers that spill onto `d_w_scratch` MUST resolve each weight right before
+            // its own matmul so `d_w_scratch` is never overwritten while an earlier kernel is queued.
             let d_bo = if let Some(bo) = p.bo {
                 Some(Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bo)?)
             } else {
                 None
             };
             let d_ffn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ffn_norm)?;
-            let d_wgate = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_gate)?;
-            let d_wup = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_up)?;
-            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_down)?;
+            let cached_wo = Self::try_resolve_cached_weight_ptr(&self.fns, &mut ws, p.wo)?;
+            let cached_wgate = Self::try_resolve_cached_weight_ptr(&self.fns, &mut ws, p.w_gate)?;
+            let cached_wup = Self::try_resolve_cached_weight_ptr(&self.fns, &mut ws, p.w_up)?;
+            let cached_wdown = Self::try_resolve_cached_weight_ptr(&self.fns, &mut ws, p.w_down)?;
 
-            let emit_post_attn_ffn = || -> Result<()> {
+            if let (Some(d_wo), Some(d_wgate), Some(d_wup), Some(d_wdown)) =
+                (cached_wo, cached_wgate, cached_wup, cached_wdown)
+            {
+                let emit_post_attn_ffn = || -> Result<()> {
+                    self.launch_device_matmul(
+                        stream,
+                        d_wo,
+                        p.wo.ggml_type,
+                        d_attn_out,
+                        d_proj_out,
+                        h,
+                        q_dim,
+                        b,
+                    )?;
+                    if let Some(bo_ptr) = d_bo {
+                        self.launch_add_bias(stream, d_proj_out, bo_ptr, b * h, h)?;
+                    }
+                    self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+                    self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
+                    self.launch_device_matmul(
+                        stream,
+                        d_wgate,
+                        p.w_gate.ggml_type,
+                        d_normed,
+                        d_gate,
+                        ffn_dim,
+                        h,
+                        b,
+                    )?;
+                    self.launch_device_matmul(
+                        stream,
+                        d_wup,
+                        p.w_up.ggml_type,
+                        d_normed,
+                        d_up,
+                        ffn_dim,
+                        h,
+                        b,
+                    )?;
+                    {
+                        let mut a_g = d_gate;
+                        let mut a_u = d_up;
+                        let mut a_n = (b * ffn_dim) as u32;
+                        let mut params: [*mut c_void; 3] = [
+                            (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+                            (&mut a_u as *mut CUdeviceptr) as *mut c_void,
+                            (&mut a_n as *mut u32) as *mut c_void,
+                        ];
+                        let grid_x = ((b * ffn_dim) as u32).div_ceil(256).max(1);
+                        if (self.fns.cu_launch_kernel)(
+                            self.fn_swiglu_inplace_f32,
+                            grid_x,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ) != CUDA_SUCCESS
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuLaunchKernel swiglu_inplace_f32 failed",
+                            ));
+                        }
+                    }
+                    self.launch_device_matmul(
+                        stream,
+                        d_wdown,
+                        p.w_down.ggml_type,
+                        d_gate,
+                        d_proj_out,
+                        h,
+                        ffn_dim,
+                        b,
+                    )?;
+                    self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+                    Ok(())
+                };
+
+                // On single-token decode (`b == 1`) with a non-null stream and CUDA Graph driver APIs,
+                // capture & replay Steps 8–12 (7–8 kernels) as a single `cuGraphLaunch` submission.
+                let mut ran_via_graph = false;
+                if b == 1
+                    && !stream.is_null()
+                    && let (
+                        Some(begin_cap),
+                        Some(end_cap),
+                        Some(instantiate),
+                        Some(graph_launch),
+                        Some(graph_destroy),
+                    ) = (
+                        self.fns.cu_stream_begin_capture,
+                        self.fns.cu_stream_end_capture,
+                        self.fns.cu_graph_instantiate_with_flags,
+                        self.fns.cu_graph_launch,
+                        self.fns.cu_graph_destroy,
+                    )
+                {
+                    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+                    for v in [
+                        d_hidden,
+                        d_attn_out,
+                        d_proj_out,
+                        d_normed,
+                        d_gate,
+                        d_up,
+                        d_wo,
+                        d_bo.unwrap_or(0),
+                        d_ffn_norm,
+                        d_wgate,
+                        d_wup,
+                        d_wdown,
+                        h as u64,
+                        q_dim as u64,
+                        ffn_dim as u64,
+                    ] {
+                        sig ^= v;
+                        sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    let gkey = (p.layer_idx, sig);
+                    if let Some(&exec) = ws.resident.ffn_graphs.get(&gkey) {
+                        if graph_launch(exec, stream) == CUDA_SUCCESS {
+                            ws.resident.graph_launches = ws.resident.graph_launches.saturating_add(1);
+                            ran_via_graph = true;
+                        }
+                    } else if begin_cap(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS {
+                        let emit_res = emit_post_attn_ffn();
+                        let mut raw_graph: CUgraph = std::ptr::null_mut();
+                        let end_rc = end_cap(stream, &mut raw_graph);
+                        if emit_res.is_ok() && end_rc == CUDA_SUCCESS && !raw_graph.is_null() {
+                            let mut exec: CUgraphExec = std::ptr::null_mut();
+                            let inst_rc = instantiate(&mut exec, raw_graph, 0);
+                            let _ = graph_destroy(raw_graph);
+                            if inst_rc == CUDA_SUCCESS && !exec.is_null() {
+                                if ws.resident.ffn_graphs.len() >= 128
+                                    && let Some(destroy_exec) = self.fns.cu_graph_exec_destroy
+                                {
+                                    for (_, old) in ws.resident.ffn_graphs.drain() {
+                                        let _ = destroy_exec(old);
+                                    }
+                                }
+                                ws.resident.ffn_graphs.insert(gkey, exec);
+                                ws.resident.graph_captures =
+                                    ws.resident.graph_captures.saturating_add(1);
+                                if graph_launch(exec, stream) == CUDA_SUCCESS {
+                                    ws.resident.graph_launches =
+                                        ws.resident.graph_launches.saturating_add(1);
+                                    ran_via_graph = true;
+                                }
+                            }
+                        } else if !raw_graph.is_null() {
+                            let _ = graph_destroy(raw_graph);
+                        }
+                    }
+                }
+
+                if !ran_via_graph {
+                    emit_post_attn_ffn()?;
+                }
+            } else {
+                // Streaming layer path: resolve each non-cached weight immediately before its
+                // matmul so sequential stream ordering protects `d_w_scratch` from overwrites.
+                let d_wo = match cached_wo {
+                    Some(ptr) => ptr,
+                    None => Self::upload_scratch_w(&self.fns, &mut ws, p.wo.bytes)?,
+                };
                 self.launch_device_matmul(
                     stream,
                     d_wo,
@@ -6755,6 +6924,11 @@ impl CudaAccelerator {
                 }
                 self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
+
+                let d_wgate = match cached_wgate {
+                    Some(ptr) => ptr,
+                    None => Self::upload_scratch_w(&self.fns, &mut ws, p.w_gate.bytes)?,
+                };
                 self.launch_device_matmul(
                     stream,
                     d_wgate,
@@ -6765,6 +6939,11 @@ impl CudaAccelerator {
                     h,
                     b,
                 )?;
+
+                let d_wup = match cached_wup {
+                    Some(ptr) => ptr,
+                    None => Self::upload_scratch_w(&self.fns, &mut ws, p.w_up.bytes)?,
+                };
                 self.launch_device_matmul(
                     stream,
                     d_wup,
@@ -6804,6 +6983,11 @@ impl CudaAccelerator {
                         ));
                     }
                 }
+
+                let d_wdown = match cached_wdown {
+                    Some(ptr) => ptr,
+                    None => Self::upload_scratch_w(&self.fns, &mut ws, p.w_down.bytes)?,
+                };
                 self.launch_device_matmul(
                     stream,
                     d_wdown,
@@ -6815,88 +6999,6 @@ impl CudaAccelerator {
                     b,
                 )?;
                 self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
-                Ok(())
-            };
-
-            // On single-token decode (`b == 1`) with a non-null stream and CUDA Graph driver APIs,
-            // capture & replay Steps 8–12 (7–8 kernels) as a single `cuGraphLaunch` submission.
-            let mut ran_via_graph = false;
-            if b == 1
-                && !stream.is_null()
-                && let (
-                    Some(begin_cap),
-                    Some(end_cap),
-                    Some(instantiate),
-                    Some(graph_launch),
-                    Some(graph_destroy),
-                ) = (
-                    self.fns.cu_stream_begin_capture,
-                    self.fns.cu_stream_end_capture,
-                    self.fns.cu_graph_instantiate_with_flags,
-                    self.fns.cu_graph_launch,
-                    self.fns.cu_graph_destroy,
-                )
-            {
-                let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
-                for v in [
-                    d_hidden,
-                    d_attn_out,
-                    d_proj_out,
-                    d_normed,
-                    d_gate,
-                    d_up,
-                    d_wo,
-                    d_bo.unwrap_or(0),
-                    d_ffn_norm,
-                    d_wgate,
-                    d_wup,
-                    d_wdown,
-                    h as u64,
-                    q_dim as u64,
-                    ffn_dim as u64,
-                ] {
-                    sig ^= v;
-                    sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                let gkey = (p.layer_idx, sig);
-                if let Some(&exec) = ws.resident.ffn_graphs.get(&gkey) {
-                    if graph_launch(exec, stream) == CUDA_SUCCESS {
-                        ws.resident.graph_launches = ws.resident.graph_launches.saturating_add(1);
-                        ran_via_graph = true;
-                    }
-                } else if begin_cap(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS {
-                    let emit_res = emit_post_attn_ffn();
-                    let mut raw_graph: CUgraph = std::ptr::null_mut();
-                    let end_rc = end_cap(stream, &mut raw_graph);
-                    if emit_res.is_ok() && end_rc == CUDA_SUCCESS && !raw_graph.is_null() {
-                        let mut exec: CUgraphExec = std::ptr::null_mut();
-                        let inst_rc = instantiate(&mut exec, raw_graph, 0);
-                        let _ = graph_destroy(raw_graph);
-                        if inst_rc == CUDA_SUCCESS && !exec.is_null() {
-                            if ws.resident.ffn_graphs.len() >= 128
-                                && let Some(destroy_exec) = self.fns.cu_graph_exec_destroy
-                            {
-                                for (_, old) in ws.resident.ffn_graphs.drain() {
-                                    let _ = destroy_exec(old);
-                                }
-                            }
-                            ws.resident.ffn_graphs.insert(gkey, exec);
-                            ws.resident.graph_captures =
-                                ws.resident.graph_captures.saturating_add(1);
-                            if graph_launch(exec, stream) == CUDA_SUCCESS {
-                                ws.resident.graph_launches =
-                                    ws.resident.graph_launches.saturating_add(1);
-                                ran_via_graph = true;
-                            }
-                        }
-                    } else if !raw_graph.is_null() {
-                        let _ = graph_destroy(raw_graph);
-                    }
-                }
-            }
-
-            if !ran_via_graph {
-                emit_post_attn_ffn()?;
             }
         }
 
@@ -7001,17 +7103,53 @@ impl CudaAccelerator {
                     Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, lm.output_norm)?;
                 self.launch_rmsnorm(stream, d_normed, last_row_ptr, d_out_norm, 1, hidden_dim, lm.eps)?;
 
-                let d_lm_w = Self::resolve_device_weight_ptr(&self.fns, &mut ws, lm.lm_head)?;
-                self.launch_device_matmul(
-                    stream,
-                    d_lm_w,
-                    lm.lm_head.ggml_type,
-                    d_normed,
-                    d_logits,
-                    vocab_size,
-                    hidden_dim,
-                    1,
-                )?;
+                if let Some(d_lm_w) =
+                    Self::try_resolve_cached_weight_ptr(&self.fns, &mut ws, lm.lm_head)?
+                {
+                    self.launch_device_matmul(
+                        stream,
+                        d_lm_w,
+                        lm.lm_head.ggml_type,
+                        d_normed,
+                        d_logits,
+                        vocab_size,
+                        hidden_dim,
+                        1,
+                    )?;
+                } else {
+                    // Stream huge non-cached `lm_head` matrices (e.g., 487 MiB on Qwen3 152K vocab)
+                    // in <= 64 MiB row-aligned slices so `d_w_scratch` stays compact and never
+                    // triggers VRAM OOM or evicts hundreds of MiB of resident Transformer layers.
+                    let row_bytes = row_byte_size(lm.lm_head.ggml_type, hidden_dim)?;
+                    let max_chunk_bytes = 64 * 1024 * 1024usize;
+                    let chunk_rows = (max_chunk_bytes / row_bytes.max(1)).max(1).min(vocab_size);
+                    let mut row_start = 0usize;
+                    while row_start < vocab_size {
+                        let rows = (vocab_size - row_start).min(chunk_rows);
+                        let byte_start = row_start * row_bytes;
+                        let byte_end = byte_start + rows * row_bytes;
+                        let slice = lm.lm_head.bytes.get(byte_start..byte_end).ok_or(
+                            ComputeError::InvalidBufferSize {
+                                context: "CudaAccelerator::gpu_finish_forward lm_head slice",
+                                expected: byte_end,
+                                actual: lm.lm_head.bytes.len(),
+                            },
+                        )?;
+                        let d_chunk = Self::upload_scratch_w(&self.fns, &mut ws, slice)?;
+                        let d_logits_off = d_logits + (row_start * std::mem::size_of::<f32>()) as u64;
+                        self.launch_device_matmul(
+                            stream,
+                            d_chunk,
+                            lm.lm_head.ggml_type,
+                            d_normed,
+                            d_logits_off,
+                            rows,
+                            hidden_dim,
+                            1,
+                        )?;
+                        row_start += rows;
+                    }
+                }
 
                 if (self.fns.cu_memcpy_dtoh_async)(
                     lm.logits_out.as_mut_ptr() as *mut c_void,
@@ -7066,16 +7204,16 @@ impl CudaAccelerator {
         Ok(())
     }
 
-    unsafe fn resolve_device_weight_ptr(
+    unsafe fn try_resolve_cached_weight_ptr(
         fns: &CudaDriverFns,
         ws: &mut DeviceWorkspace,
         w: GpuMatrixRef<'_>,
-    ) -> Result<CUdeviceptr> {
+    ) -> Result<Option<CUdeviceptr>> {
         let w_bytes = w.bytes.len();
         let cache_key = (w_bytes, weight_fingerprint_128(w.bytes));
         if let Some(&cached_ptr) = ws.vram_cache.get(&cache_key) {
             ws.vram_cache_hits = ws.vram_cache_hits.saturating_add(1);
-            return Ok(cached_ptr);
+            return Ok(Some(cached_ptr));
         }
         unsafe {
             if ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget {
@@ -7096,8 +7234,21 @@ impl CudaAccelerator {
                     ws.vram_cache.insert(cache_key, dev_ptr);
                     ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
                     ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
-                    return Ok(dev_ptr);
+                    return Ok(Some(dev_ptr));
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    unsafe fn resolve_device_weight_ptr(
+        fns: &CudaDriverFns,
+        ws: &mut DeviceWorkspace,
+        w: GpuMatrixRef<'_>,
+    ) -> Result<CUdeviceptr> {
+        unsafe {
+            if let Some(ptr) = Self::try_resolve_cached_weight_ptr(fns, ws, w)? {
+                return Ok(ptr);
             }
             Self::upload_scratch_w(fns, ws, w.bytes)
         }
@@ -7532,6 +7683,47 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    /// Evicts largest cached weights from `ws.vram_cache` to reclaim at least `needed_bytes`
+    /// of physical VRAM (safely syncing the stream and clearing captured CUDA graphs first).
+    unsafe fn evict_vram_cache_for_bytes(
+        fns: &CudaDriverFns,
+        ws: &mut DeviceWorkspace,
+        needed_bytes: usize,
+    ) -> bool {
+        if ws.vram_cache.is_empty() {
+            return false;
+        }
+        unsafe {
+            let _ = (fns.cu_stream_synchronize)(ws.stream);
+            if let Some(destroy_exec) = fns.cu_graph_exec_destroy {
+                for (_, exec) in ws.resident.ffn_graphs.drain() {
+                    if !exec.is_null() {
+                        let _ = destroy_exec(exec);
+                    }
+                }
+            } else {
+                ws.resident.ffn_graphs.clear();
+            }
+            let mut keys: Vec<(usize, u128)> = ws.vram_cache.keys().copied().collect();
+            keys.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut freed = 0usize;
+            for key in keys {
+                if let Some(ptr) = ws.vram_cache.remove(&key) {
+                    if ptr != 0 {
+                        let _ = (fns.cu_mem_free)(ptr);
+                    }
+                    ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_sub(key.0);
+                    freed = freed.saturating_add(key.0);
+                    if freed >= needed_bytes {
+                        break;
+                    }
+                }
+            }
+            ws.vram_cache_budget = ws.vram_cache_bytes;
+            freed > 0
+        }
+    }
+
     unsafe fn upload_scratch_w(
         fns: &CudaDriverFns,
         ws: &mut DeviceWorkspace,
@@ -7547,7 +7739,11 @@ impl CudaAccelerator {
                     ws.w_scratch_cap = 0;
                 }
                 let alloc_len = w_bytes.next_multiple_of(65_536);
-                if (fns.cu_mem_alloc)(&mut ws.d_w_scratch, alloc_len) != CUDA_SUCCESS {
+                let mut allocated = (fns.cu_mem_alloc)(&mut ws.d_w_scratch, alloc_len) == CUDA_SUCCESS;
+                while !allocated && Self::evict_vram_cache_for_bytes(fns, ws, alloc_len) {
+                    allocated = (fns.cu_mem_alloc)(&mut ws.d_w_scratch, alloc_len) == CUDA_SUCCESS;
+                }
+                if !allocated {
                     return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_w_scratch failed"));
                 }
                 ws.w_scratch_cap = alloc_len;

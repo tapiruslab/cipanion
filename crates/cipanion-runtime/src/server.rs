@@ -2520,13 +2520,27 @@ fn handle_completions(
             let model_json = json_string(&model_id);
             let id_json = json_string(&req_id);
 
-            let stats = guard.generate(&effective_prompt, &gen_params, |tok| {
+            let stats = match guard.generate(&effective_prompt, &gen_params, |tok| {
                 let chunk = format!(
                     "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":null}}]}}\n\n",
                     json_string(&tok.text)
                 );
                 stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-            })?;
+            }) {
+                Ok(s) => s,
+                Err(err) => {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
+                        json_string(&err.to_string())
+                    );
+                    let _ = stream.write_all(err_chunk.as_bytes());
+                    let _ = stream.flush();
+                    return Ok((
+                        format_status_inner(guard),
+                        format_prometheus_metrics(guard, false),
+                    ));
+                }
+            };
             record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
 
             let done_chunk = format!(
@@ -2888,7 +2902,7 @@ fn handle_chat_completions(
                 stream.flush().is_ok()
             };
 
-            let stats = guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
+            let stats = match guard.generate_multimodal_chat(&messages, &gen_params, |tok| {
                 let rc = reason_splitter.push(&tok.text);
                 let events = tool_parser.push(&rc.content);
                 if (!rc.reasoning.is_empty() || !events.is_empty())
@@ -2898,7 +2912,21 @@ fn handle_chat_completions(
                     return false;
                 }
                 true
-            })?;
+            }) {
+                Ok(s) => s,
+                Err(err) => {
+                    let err_chunk = format!(
+                        "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
+                        json_string(&err.to_string())
+                    );
+                    let _ = stream.write_all(err_chunk.as_bytes());
+                    let _ = stream.flush();
+                    return Ok((
+                        format_status_inner(guard),
+                        format_prometheus_metrics(guard, false),
+                    ));
+                }
+            };
 
             if !write_failed {
                 let tail_rc = reason_splitter.finish();
@@ -5009,14 +5037,21 @@ fn handle_model_load(
         return Ok(());
     }
 
-    // Only evict the previous primary model eagerly when single-model mode is requested
-    // (`max_loaded_models <= 1` or `"keep_existing": false`); otherwise `install_runtime`
-    // moves the outgoing model into `MultiModelPool` for true multi-model co-residency.
+    // Eagerly unload the outgoing primary model when single-model mode is requested
+    // (`max_loaded_models <= 1` or `"keep_existing": false`) OR when reloading the exact same
+    // GGUF file (e.g., switching Eco / Balanced / HPC profiles), so VRAM and RAM are released
+    // before `CipanionRuntime::open` runs hardware detection and KV-cache allocation.
     let keep_existing = json
         .get("keep_existing")
         .and_then(JsonValue::as_bool)
         .unwrap_or(shared.pool.max_loaded_models() > 1);
-    if matches!(shared.slot, RuntimeSlot::Optional(_)) && !keep_existing {
+    let same_primary_path = match &shared.slot {
+        RuntimeSlot::Optional(m) => ServerShared::lock_optional_recover(m)
+            .as_ref()
+            .is_some_and(|rt| rt.model_path() == Path::new(path_str)),
+        RuntimeSlot::Fixed(_) => false,
+    };
+    if matches!(shared.slot, RuntimeSlot::Optional(_)) && (!keep_existing || same_primary_path) {
         let _ = shared.unload_runtime();
     }
 
@@ -9274,7 +9309,7 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v15"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v16"), "sw={sw}");
 
         let net_info = String::from_utf8(send_bytes("GET", "/api/system/network")).unwrap();
         assert!(net_info.starts_with("HTTP/1.1 200 OK"), "net_info={net_info}");

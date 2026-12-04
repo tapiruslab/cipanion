@@ -4421,7 +4421,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             fetchStudioMemory();
             fetchStudioProjects();
           }
-          $("versionTag").textContent = `v${d.version || "0.3.8"} • Pure Rust`;
+          $("versionTag").textContent = `v${d.version || "0.3.9"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           $("strategyBadge").textContent = d.plan?.strategy || "Standby";
           const visionReady = !!(loaded && d.model?.vision_ready);
@@ -4534,7 +4534,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.8",
+          version: "0.3.9",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -5787,6 +5787,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const reader = res.body.getReader();
           const dec = new TextDecoder();
           let buf = "";
+          let reasoningBuf = "";
+          let sseErrorMsg = "";
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -5799,28 +5801,46 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 if (!line.startsWith("data:")) continue;
                 const dataStr = line.slice(5).trim();
                 if (dataStr === "[DONE]") continue;
-                try {
-                  const obj = JSON.parse(dataStr);
-                  const delta = obj.choices?.[0]?.delta?.content;
-                  if (delta) {
-                    assistantMsg.content += delta;
-                    tokCount++;
-                    const dt = Math.max(0.05, (performance.now() - t0) / 1000);
-                    $("liveSpeed").textContent = `${(tokCount / dt).toFixed(1)} tok/s`;
-                    updateStreamingBubble(assistantMsg);
-                  }
-                  if (obj.choices?.[0]?.finish_reason) {
-                    assistantMsg.finishReason = obj.choices[0].finish_reason;
-                  }
-                  if (obj.usage) {
-                    assistantMsg.usage = obj.usage;
-                  }
-                  if (obj.cipanion) {
-                    assistantMsg.stats = obj.cipanion;
-                  }
-                } catch (_) { }
+                let obj = null;
+                try { obj = JSON.parse(dataStr); } catch (_) { continue; }
+                if (obj?.error?.message) {
+                  sseErrorMsg = obj.error.message;
+                  continue;
+                }
+                const reasoningDelta = obj.choices?.[0]?.delta?.reasoning_content;
+                if (reasoningDelta) {
+                  reasoningBuf += reasoningDelta;
+                }
+                const delta = obj.choices?.[0]?.delta?.content;
+                if (delta) {
+                  assistantMsg.content += delta;
+                  tokCount++;
+                  const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+                  $("liveSpeed").textContent = `${(tokCount / dt).toFixed(1)} tok/s`;
+                  updateStreamingBubble(assistantMsg);
+                }
+                if (obj.choices?.[0]?.finish_reason) {
+                  assistantMsg.finishReason = obj.choices[0].finish_reason;
+                }
+                if (obj.usage) {
+                  assistantMsg.usage = obj.usage;
+                }
+                if (obj.cipanion) {
+                  assistantMsg.stats = obj.cipanion;
+                }
               }
             }
+          }
+          if (sseErrorMsg) {
+            throw new Error(sseErrorMsg);
+          }
+          if (!assistantMsg.content.trim() && reasoningBuf.trim()) {
+            assistantMsg.content = `<think>\n${reasoningBuf.trim()}\n</think>`;
+            updateStreamingBubble(assistantMsg);
+          } else if (!assistantMsg.content.trim() && !assistantMsg.isError) {
+            throw new Error(state.lang === "bm"
+              ? "Enjin memulangkan respons kosong. Cuba tukar profil (Balanced/Eco) atau kosongkan KV cache."
+              : "Engine returned an empty response. Try switching profile (Balanced/Eco) or clearing KV cache.");
           }
         } catch (err) {
           if (err.name !== "AbortError") {
@@ -5930,16 +5950,52 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
       document.querySelectorAll("#profileSeg button").forEach(btn => {
         btn.addEventListener("click", async () => {
-          state.profile = btn.dataset.prof;
+          const nextProf = btn.dataset.prof;
+          if (!nextProf || nextProf === state.profile) return;
+          if (isBusy) {
+            $("hintLeft").textContent = state.lang === "bm"
+              ? "Sila hentikan atau tunggu jawapan selesai sebelum menukar profil."
+              : "Stop or wait for the active reply to finish before switching profile.";
+            setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 3500);
+            return;
+          }
+          const prevProf = state.profile;
+          state.profile = nextProf;
           saveState();
           applyThemeAndLang();
+          const profBtns = Array.from(document.querySelectorAll("#profileSeg button"));
+          profBtns.forEach(b => { b.disabled = true; });
           const activePath = statusData?.model?.path;
-          await fetch("/api/models/load", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(activePath ? { path: activePath, profile: state.profile } : { profile: state.profile })
-          });
-          pollStatus();
+          try {
+            const res = await fetch("/api/models/load", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(activePath
+                ? { path: activePath, profile: state.profile, keep_existing: false }
+                : { profile: state.profile })
+            });
+            if (!res.ok) {
+              let msg = `HTTP ${res.status}`;
+              try {
+                const errObj = await res.json();
+                if (errObj?.error?.message) msg = errObj.error.message;
+              } catch (_) { }
+              state.profile = statusData?.profile || prevProf;
+              saveState();
+              applyThemeAndLang();
+              $("hintLeft").textContent = msg;
+              setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
+            }
+          } catch (err) {
+            state.profile = statusData?.profile || prevProf;
+            saveState();
+            applyThemeAndLang();
+            $("hintLeft").textContent = String(err?.message || err);
+            setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
+          } finally {
+            profBtns.forEach(b => { b.disabled = false; });
+            await pollStatus();
+          }
         });
       });
 
@@ -8210,7 +8266,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.8"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.9"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
           if (modalLocal) modalLocal.style.display = "none";
         } catch (e) {
@@ -8438,7 +8494,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
           if (feedRes.ok) {
             const feed = await feedRes.json();
-            const curVer = statusData?.version || "0.3.8";
+            const curVer = statusData?.version || "0.3.9";
             const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
             const info = {
               current_version: curVer,

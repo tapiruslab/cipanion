@@ -573,7 +573,7 @@ impl CipanionRuntime {
                 };
                 (slots, pinned)
             }
-            None if nvme_layers == 0 || plan.vram_ring_slots == 0 => {
+            None if nvme_layers == 0 => {
                 (layer_ids.len().max(1), layer_ids.len())
             }
             None => {
