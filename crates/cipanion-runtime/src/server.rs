@@ -196,6 +196,38 @@ fn is_lan_accessible_host(host: &str) -> bool {
     !(h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]")
 }
 
+fn format_network_info_json(shared: &ServerShared, message: Option<&str>) -> String {
+    let dynamic_ip = shared.dynamic_lan_ip();
+    let lan_dynamic = dynamic_ip.is_some();
+    let lan_ip = dynamic_ip.or_else(detect_primary_lan_ipv4);
+    let lan_accessible = is_lan_accessible_host(&shared.bind_host) || lan_dynamic;
+    let lan_url = lan_ip
+        .as_ref()
+        .map(|ip| format!("http://{ip}:{}", shared.bind_port));
+    let lan_ip_json = lan_ip
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    let lan_url_json = lan_url
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    let msg_field = match message {
+        Some(m) => format!(r#","message":{}"#, json_string(m)),
+        None => String::new(),
+    };
+    format!(
+        r#"{{"bind_host":{},"port":{},"lan_ip":{},"lan_accessible":{},"lan_dynamic":{},"lan_toggle_supported":true,"lan_url":{},"api_key_required":{}{msg_field}}}"#,
+        json_string(&shared.bind_host),
+        shared.bind_port,
+        lan_ip_json,
+        lan_accessible,
+        lan_dynamic,
+        lan_url_json,
+        shared.auth_required
+    )
+}
+
 fn build_rbac_and_audit(config: &ServerConfig) -> (RbacAuthorizer, Option<AuditLogger>) {
     let rbac = if let Some(ref p) = config.rbac_file {
         match RbacAuthorizer::from_json_file(p) {
@@ -311,6 +343,7 @@ pub fn serve_on_listener(
         bind_host,
         bind_port,
         auth_required,
+        lan_listener: Mutex::new(None),
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -428,6 +461,7 @@ pub fn serve_on_listener_optional_with_backends(
         bind_host,
         bind_port,
         auth_required,
+        lan_listener: Mutex::new(None),
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -448,6 +482,33 @@ pub fn serve_on_listener_optional_with_backends(
     run_accept_loop(listener, shared, config, shutdown)
 }
 
+fn spawn_http_client(
+    mut stream: TcpStream,
+    shared: &Arc<ServerShared>,
+    read_timeout: Option<Duration>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(read_timeout);
+    let shared_clone = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Err(err) = handle_connection(&mut stream, &shared_clone) {
+                eprintln!("[cipanion server] connection error: {err}");
+            }
+        }));
+        if res.is_err() {
+            shared_clone.generating.store(false, Ordering::Relaxed);
+            let _ = write_json_response(
+                &mut stream,
+                500,
+                "Internal Server Error",
+                r#"{"error":{"message":"internal request handler recovered from an unexpected panic; runtime cache reset cleanly","type":"server_error"}}"#,
+            );
+        }
+    });
+}
+
 fn run_accept_loop(
     listener: TcpListener,
     shared: Arc<ServerShared>,
@@ -462,34 +523,34 @@ fn run_accept_loop(
             shared.reap_expired_models();
             last_reap = std::time::Instant::now();
         }
+        let mut accepted = false;
         match listener.accept() {
-            Ok((mut stream, _peer)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(config.read_timeout);
-                let shared_clone = Arc::clone(&shared);
-                std::thread::spawn(move || {
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if let Err(err) = handle_connection(&mut stream, &shared_clone) {
-                            eprintln!("[cipanion server] connection error: {err}");
-                        }
-                    }));
-                    if res.is_err() {
-                        shared_clone.generating.store(false, Ordering::Relaxed);
-                        let _ = write_json_response(
-                            &mut stream,
-                            500,
-                            "Internal Server Error",
-                            r#"{"error":{"message":"internal request handler recovered from an unexpected panic; runtime cache reset cleanly","type":"server_error"}}"#,
-                        );
-                    }
-                });
+            Ok((stream, _peer)) => {
+                accepted = true;
+                spawn_http_client(stream, &shared, config.read_timeout);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(RuntimeError::Io(e)),
+        }
+        let lan_stream = if let Ok(guard) = shared.lan_listener.lock() {
+            if let Some((_, ref lan_l)) = *guard {
+                match lan_l.accept() {
+                    Ok((stream, _peer)) => Some(stream),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(stream) = lan_stream {
+            accepted = true;
+            spawn_http_client(stream, &shared, config.read_timeout);
+        }
+        if !accepted {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -599,6 +660,7 @@ struct ServerShared {
     bind_host: String,
     bind_port: u16,
     auth_required: bool,
+    lan_listener: Mutex<Option<(String, TcpListener)>>,
     host_hw: HardwareProfile,
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
@@ -614,6 +676,68 @@ struct ServerShared {
     mcp_registry: McpClientRegistry,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
+}
+
+impl ServerShared {
+    fn dynamic_lan_ip(&self) -> Option<String> {
+        self.lan_listener
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(ip, _)| ip.clone()))
+    }
+
+    fn set_lan_access(&self, enable: bool) -> std::result::Result<Option<String>, String> {
+        if enable {
+            if is_lan_accessible_host(&self.bind_host) {
+                return Ok(Some(format!(
+                    "Wi-Fi LAN access is already enabled on {}:{}.",
+                    self.bind_host, self.bind_port
+                )));
+            }
+            let mut guard = self
+                .lan_listener
+                .lock()
+                .map_err(|_| "Internal network lock poisoned.".to_owned())?;
+            if let Some((ref ip, _)) = *guard {
+                return Ok(Some(format!(
+                    "Wi-Fi LAN access is already enabled on http://{ip}:{}.",
+                    self.bind_port
+                )));
+            }
+            let lan_ip = detect_primary_lan_ipv4().ok_or_else(|| {
+                "No active Wi-Fi or Ethernet IPv4 address was detected on this computer.".to_owned()
+            })?;
+            let bind_addr = format!("{lan_ip}:{}", self.bind_port);
+            let lan_l = TcpListener::bind(&bind_addr).map_err(|e| {
+                format!("Could not open Wi-Fi listener on {bind_addr}: {e}")
+            })?;
+            lan_l.set_nonblocking(true).map_err(|e| {
+                format!("Could not configure Wi-Fi listener on {bind_addr}: {e}")
+            })?;
+            *guard = Some((lan_ip.clone(), lan_l));
+            Ok(Some(format!(
+                "Wi-Fi access enabled on http://{lan_ip}:{}.",
+                self.bind_port
+            )))
+        } else {
+            let mut guard = self
+                .lan_listener
+                .lock()
+                .map_err(|_| "Internal network lock poisoned.".to_owned())?;
+            if guard.take().is_some() {
+                return Ok(Some(
+                    "Wi-Fi access disabled. Engine is now local-only (127.0.0.1).".to_owned(),
+                ));
+            }
+            if is_lan_accessible_host(&self.bind_host) {
+                return Err(
+                    "Engine was started with --host 0.0.0.0. Restart without --host to restrict to 127.0.0.1."
+                        .to_owned(),
+                );
+            }
+            Ok(Some("Wi-Fi access is already off.".to_owned()))
+        }
+    }
 }
 
 fn unix_timestamp_ms() -> u64 {
@@ -1451,29 +1575,46 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             )?;
         }
         ("GET", "/api/system/network") => {
-            let lan_ip = detect_primary_lan_ipv4();
-            let lan_accessible = is_lan_accessible_host(&shared.bind_host);
-            let lan_url = lan_ip
-                .as_ref()
-                .map(|ip| format!("http://{ip}:{}", shared.bind_port));
-            let lan_ip_json = lan_ip
-                .as_deref()
-                .map(json_string)
-                .unwrap_or_else(|| "null".to_owned());
-            let lan_url_json = lan_url
-                .as_deref()
-                .map(json_string)
-                .unwrap_or_else(|| "null".to_owned());
-            let body = format!(
-                r#"{{"bind_host":{},"port":{},"lan_ip":{},"lan_accessible":{},"lan_url":{},"api_key_required":{}}}"#,
-                json_string(&shared.bind_host),
-                shared.bind_port,
-                lan_ip_json,
-                lan_accessible,
-                lan_url_json,
-                shared.auth_required
-            );
+            let body = format_network_info_json(shared, None);
             write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("POST", "/api/system/network/lan") => {
+            let is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            if !is_loopback {
+                write_json_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    r#"{"error":{"message":"Wi-Fi LAN access can only be toggled from the local computer.","type":"forbidden"}}"#,
+                )?;
+            } else {
+                let parsed = if req.body.trim().is_empty() {
+                    None
+                } else {
+                    parse_json(&req.body).ok()
+                };
+                let enable = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                match shared.set_lan_access(enable) {
+                    Ok(msg) => {
+                        let body = format_network_info_json(shared, msg.as_deref());
+                        write_json_response(stream, 200, "OK", &body)?;
+                    }
+                    Err(msg) => {
+                        let body = format!(
+                            r#"{{"error":{{"message":{},"type":"lan_access_error"}}}}"#,
+                            json_string(&msg)
+                        );
+                        write_json_response(stream, 400, "Bad Request", &body)?;
+                    }
+                }
+            }
         }
         ("GET", "/api/system/update-check") => {
             let force_refresh = req.path.contains("refresh=1") || req.path.contains("refresh=true");
@@ -9133,12 +9274,55 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v14"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v15"), "sw={sw}");
 
         let net_info = String::from_utf8(send_bytes("GET", "/api/system/network")).unwrap();
         assert!(net_info.starts_with("HTTP/1.1 200 OK"), "net_info={net_info}");
         assert!(net_info.contains("\"bind_host\":\"127.0.0.1\""), "net_info={net_info}");
         assert!(net_info.contains("\"lan_accessible\":false"), "net_info={net_info}");
+        assert!(net_info.contains("\"lan_dynamic\":false"), "net_info={net_info}");
+        assert!(net_info.contains("\"lan_toggle_supported\":true"), "net_info={net_info}");
+
+        // Verify live dynamic LAN toggle via POST /api/system/network/lan (when a LAN IP exists)
+        if let Some(lan_ip) = detect_primary_lan_ipv4() {
+            let mut s_on = TcpStream::connect(addr).expect("connect");
+            let on_body = r#"{"enabled":true}"#;
+            let on_req = format!(
+                "POST /api/system/network/lan HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{on_body}",
+                on_body.len()
+            );
+            s_on.write_all(on_req.as_bytes()).unwrap();
+            let mut on_resp = String::new();
+            s_on.read_to_string(&mut on_resp).unwrap();
+            assert!(on_resp.starts_with("HTTP/1.1 200 OK"), "on_resp={on_resp}");
+            assert!(on_resp.contains("\"lan_accessible\":true"), "on_resp={on_resp}");
+            assert!(on_resp.contains("\"lan_dynamic\":true"), "on_resp={on_resp}");
+
+            // Confirm the newly opened LAN IP actually serves /health!
+            if let Ok(mut lan_sock) = TcpStream::connect(format!("{lan_ip}:{}", addr.port())) {
+                let _ = lan_sock.set_read_timeout(Some(Duration::from_secs(2)));
+                lan_sock
+                    .write_all(b"GET /health HTTP/1.1\r\nHost: lan\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let mut lan_resp = String::new();
+                lan_sock.read_to_string(&mut lan_resp).unwrap();
+                assert!(lan_resp.starts_with("HTTP/1.1 200 OK"), "lan_resp={lan_resp}");
+            }
+
+            // Toggle back OFF and verify lan_accessible returns false
+            let mut s_off = TcpStream::connect(addr).expect("connect");
+            let off_body = r#"{"enabled":false}"#;
+            let off_req = format!(
+                "POST /api/system/network/lan HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{off_body}",
+                off_body.len()
+            );
+            s_off.write_all(off_req.as_bytes()).unwrap();
+            let mut off_resp = String::new();
+            s_off.read_to_string(&mut off_resp).unwrap();
+            assert!(off_resp.starts_with("HTTP/1.1 200 OK"), "off_resp={off_resp}");
+            assert!(off_resp.contains("\"lan_accessible\":false"), "off_resp={off_resp}");
+            assert!(off_resp.contains("\"lan_dynamic\":false"), "off_resp={off_resp}");
+        }
 
         let icon192 = send_bytes("GET", "/icons/icon-192.png");
         let split192 = icon192

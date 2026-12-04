@@ -2403,6 +2403,8 @@
     }
 
     .qr-box {
+      position: relative;
+      overflow: hidden;
       width: 164px;
       height: 164px;
       flex-shrink: 0;
@@ -2418,7 +2420,46 @@
     .qr-box svg {
       width: 100%;
       height: 100%;
-      display: block
+      display: block;
+      transition: filter .18s ease, opacity .18s ease
+    }
+
+    .qr-box.locked svg {
+      filter: blur(5px);
+      opacity: .22;
+      pointer-events: none;
+      user-select: none
+    }
+
+    .qr-lock-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px;
+      text-align: center;
+      background: rgba(255, 255, 255, .62);
+      backdrop-filter: blur(1.5px)
+    }
+
+    .qr-lock-pill {
+      font-size: 11px;
+      font-weight: 600;
+      color: #92400e;
+      background: #fef3c7;
+      border: 1px solid #f59e0b;
+      border-radius: 999px;
+      padding: 3px 9px
+    }
+
+    .qr-lock-sub {
+      font-size: 10.5px;
+      line-height: 1.35;
+      color: #374151;
+      max-width: 138px
     }
 
     @media (max-width:440px) {
@@ -2904,6 +2945,7 @@
                 <span id="phonePairKeyLbl">Include saved API key in QR link</span>
               </label>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm btn-emerald" id="btnToggleLanAccess" type="button" style="display:none">Enable Wi-Fi Access</button>
                 <button class="btn btn-sm" id="btnPairUseLan" type="button">Use PC Wi-Fi IP</button>
                 <button class="btn btn-sm btn-primary" id="btnCopyPairUrl" type="button">Copy Phone Link</button>
               </div>
@@ -7683,27 +7725,31 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const inp = $("inPhonePairUrl");
         const hint = $("phonePairHint");
         const badge = $("phonePairBadge");
+        const toggleBtn = $("btnToggleLanAccess");
         if (!card || !box || !inp) return;
         if (IS_MOBILE_DEVICE) {
           card.style.display = "none";
           return;
         }
         card.style.display = "block";
+        box.classList.remove("locked");
         if (hint) hint.style.color = "var(--text-muted)";
         const isBm = state.lang === "bm";
         const { qrUrl, mode } = computePhonePairingTarget(inp.value);
         if (!qrUrl) {
+          if (toggleBtn) toggleBtn.style.display = "none";
           box.innerHTML = `<div style="font-size:11px;color:#60646c;text-align:center;padding:8px">${isBm ? "Masukkan IP Wi-Fi PC atau URL Tunnel HTTPS" : "Enter PC Wi-Fi IP or HTTPS Tunnel URL"}</div>`;
           if (badge) { badge.textContent = "Ready"; badge.className = "badge"; }
           if (hint) {
             hint.innerHTML = isBm
-              ? "Untuk Wi-Fi sama, mulakan enjin dengan <code>cipanion ui --host 0.0.0.0</code> supaya telefon dapat capai PC anda."
-              : "For same Wi-Fi access, start the engine with <code>cipanion ui --host 0.0.0.0</code> so your phone can reach your PC.";
+              ? "Klik <strong>Use PC Wi-Fi IP</strong> untuk Wi-Fi sama, atau tampal URL HTTPS (Cloudflare Tunnel / Tailscale) untuk akses dari mana-mana."
+              : "Click <strong>Use PC Wi-Fi IP</strong> for same Wi-Fi, or paste an HTTPS Tunnel URL (Cloudflare Tunnel / Tailscale) for anywhere access.";
           }
           return;
         }
-        box.innerHTML = makeQrSvg(qrUrl);
         if (mode === "https") {
+          if (toggleBtn) toggleBtn.style.display = "none";
+          box.innerHTML = makeQrSvg(qrUrl);
           if (badge) { badge.textContent = "HTTPS • Anywhere"; badge.className = "badge green"; }
           if (hint) {
             hint.innerHTML = isBm
@@ -7712,21 +7758,48 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
         } else {
           const lanReady = cachedNetInfo?.lan_accessible === true;
-          const bindHost = cachedNetInfo?.bind_host || "127.0.0.1";
+          const lanDynamic = cachedNetInfo?.lan_dynamic === true;
+          const lanIpDisplay = cachedNetInfo?.lan_ip || cachedNetInfo?.bind_host || "127.0.0.1";
           const port = cachedNetInfo?.port || 11434;
-          if (badge) {
-            badge.textContent = lanReady ? "Wi-Fi LAN Ready" : "Bind 0.0.0.0 Needed";
-            badge.className = lanReady ? "badge green" : "badge amber";
-          }
-          if (hint) {
-            if (lanReady) {
+          if (lanReady) {
+            box.innerHTML = makeQrSvg(qrUrl);
+            if (badge) {
+              badge.textContent = isBm ? "Wi-Fi Sedia" : "Wi-Fi Ready";
+              badge.className = "badge green";
+            }
+            if (toggleBtn) {
+              if (lanDynamic) {
+                toggleBtn.style.display = "inline-flex";
+                toggleBtn.className = "btn btn-sm";
+                toggleBtn.textContent = isBm ? "Matikan Wi-Fi" : "Turn Off Wi-Fi";
+                toggleBtn.dataset.action = "disable";
+              } else {
+                toggleBtn.style.display = "none";
+              }
+            }
+            if (hint) {
               hint.innerHTML = isBm
-                ? `Enjin sedia pada Wi-Fi LAN (<code>${esc(bindHost)}:${port}</code>). Pastikan telefon pada Wi-Fi sama, kemudian imbas QR.`
-                : `Engine is reachable on Wi-Fi LAN (<code>${esc(bindHost)}:${port}</code>). Connect phone to the same Wi-Fi and scan.`;
-            } else {
+                ? `Sedia pada Wi-Fi lokal (<code>${esc(lanIpDisplay)}:${port}</code>). Pastikan telefon pada Wi-Fi sama, kemudian imbas QR. Jika Windows Firewall muncul, klik <strong>Allow</strong>.`
+                : `Ready on local Wi-Fi (<code>${esc(lanIpDisplay)}:${port}</code>). Connect your phone to the same Wi-Fi and scan. If Windows Firewall prompts, click <strong>Allow</strong>.`;
+            }
+          } else {
+            box.classList.add("locked");
+            box.innerHTML = makeQrSvg(qrUrl) +
+              `<div class="qr-lock-overlay"><span class="qr-lock-pill">${isBm ? "Akses Wi-Fi Dimatikan" : "Wi-Fi Access Off"}</span><span class="qr-lock-sub">${isBm ? "Klik Aktifkan Akses Wi-Fi untuk buka QR" : "Click Enable Wi-Fi Access to unlock QR"}</span></div>`;
+            if (badge) {
+              badge.textContent = isBm ? "Akses Wi-Fi Dimatikan" : "Wi-Fi Access Off";
+              badge.className = "badge amber";
+            }
+            if (toggleBtn) {
+              toggleBtn.style.display = "inline-flex";
+              toggleBtn.className = "btn btn-sm btn-emerald";
+              toggleBtn.textContent = isBm ? "Aktifkan Akses Wi-Fi" : "Enable Wi-Fi Access";
+              toggleBtn.dataset.action = "enable";
+            }
+            if (hint) {
               hint.innerHTML = isBm
-                ? `<strong>Nota Wi-Fi:</strong> Enjin kini mendengar pada <code>${esc(bindHost)}</code> sahaja. Untuk telefon imbas &amp; sambung, jalankan: <code>cipanion ui --host 0.0.0.0</code> (atau tampal URL Cloudflare Tunnel HTTPS di atas).`
-                : `<strong>Wi-Fi Note:</strong> Engine is currently bound to <code>${esc(bindHost)}</code> only. For phone LAN access, restart with <code>cipanion ui --host 0.0.0.0</code> (or paste an HTTPS Cloudflare Tunnel URL above).`;
+                ? `Enjin kini terhad kepada PC ini sahaja (<code>127.0.0.1</code>). Klik <strong>Aktifkan Akses Wi-Fi</strong> untuk buka sambungan telefon pada Wi-Fi sama, atau tampal URL Cloudflare Tunnel HTTPS di atas untuk akses 4G/5G.`
+                : `Engine is currently local-only (<code>127.0.0.1</code>). Click <strong>Enable Wi-Fi Access</strong> to allow phone connections on the same Wi-Fi, or paste an HTTPS Cloudflare Tunnel URL above for 4G/5G access.`;
             }
           }
         }
@@ -7991,12 +8064,67 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (btn) btn.disabled = false;
         }
       });
+      if ($("btnToggleLanAccess")) $("btnToggleLanAccess").addEventListener("click", async () => {
+        const btn = $("btnToggleLanAccess");
+        const hint = $("phonePairHint");
+        const inp = $("inPhonePairUrl");
+        const isBm = state.lang === "bm";
+        const enable = btn?.dataset?.action !== "disable";
+        const prevText = btn ? btn.textContent : "";
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = enable
+            ? (isBm ? "Mengaktifkan..." : "Enabling...")
+            : (isBm ? "Mematikan..." : "Turning Off...");
+        }
+        try {
+          const res = await fetch("/api/system/network/lan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: enable })
+          });
+          if (res.status === 404 || res.status === 405) {
+            if (hint) {
+              hint.style.color = "var(--amber)";
+              hint.innerHTML = isBm
+                ? "Butang 1-klik memerlukan enjin Cipanion terkini. Klik <strong>Check for Updates</strong> di bawah, atau hentikan enjin lama dan jalankan <code>cipanion ui --host 0.0.0.0</code>."
+                : "1-click Wi-Fi toggle requires the latest Cipanion engine. Click <strong>Check for Updates</strong> below, or stop the current engine and run <code>cipanion ui --host 0.0.0.0</code>.";
+            }
+            if (btn) btn.textContent = prevText;
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (hint) {
+              hint.style.color = "var(--rose)";
+              hint.textContent = data?.error?.message || `HTTP ${res.status}`;
+            }
+            if (btn) btn.textContent = prevText;
+            return;
+          }
+          cachedNetInfo = data;
+          if (inp && data?.lan_url && (!inp.value.trim() || !/^https:\/\//i.test(inp.value.trim()))) {
+            inp.value = data.lan_url;
+          }
+          renderPhonePairQr();
+        } catch (e) {
+          if (hint) {
+            hint.style.color = "var(--rose)";
+            hint.textContent = isBm
+              ? `Gagal menukar akses Wi-Fi (${e.message}).`
+              : `Could not toggle Wi-Fi access (${e.message}).`;
+          }
+          if (btn) btn.textContent = prevText;
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
       if ($("btnCopyPairUrl")) $("btnCopyPairUrl").addEventListener("click", async () => {
         const inp = $("inPhonePairUrl");
         const hint = $("phonePairHint");
         const btn = $("btnCopyPairUrl");
         const isBm = state.lang === "bm";
-        const { qrUrl } = computePhonePairingTarget(inp?.value || "");
+        const { qrUrl, mode } = computePhonePairingTarget(inp?.value || "");
         if (!qrUrl) {
           if (hint) {
             hint.style.color = "var(--amber)";
@@ -8010,6 +8138,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             btn.textContent = isBm ? "Isi URL Dahulu" : "Enter URL First";
             setTimeout(() => { btn.textContent = prev; }, 1600);
           }
+          return;
+        }
+        if (mode === "lan" && cachedNetInfo?.lan_accessible !== true) {
+          if (hint) {
+            hint.style.color = "var(--amber)";
+            hint.innerHTML = isBm
+              ? "Aktifkan <strong>Aktifkan Akses Wi-Fi</strong> dahulu supaya telefon anda dapat membuka pautan ini."
+              : "Click <strong>Enable Wi-Fi Access</strong> first so your phone can reach this link.";
+          }
+          highlightInputWarning($("btnToggleLanAccess"));
           return;
         }
         const ok = await copyTextReliable(qrUrl);

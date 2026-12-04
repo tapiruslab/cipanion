@@ -2138,9 +2138,27 @@ fn cmd_serve(
     let ui_url = format!("http://{browse_host}:{}/", srv_cfg.port);
 
     // Single-instance convenience for `cipanion ui`: if an engine is already listening on this
-    // port and no explicit model file was requested, simply open the Studio window to it.
+    // port and no explicit model file was requested, enable LAN access on it if `--host 0.0.0.0`
+    // was requested, then open the Studio window.
     if open_ui && path.is_none() && is_local_engine_reachable(browse_host, srv_cfg.port) {
-        println!("Cipanion Studio engine already running at {ui_url} — opening window...");
+        let wants_lan = !matches!(
+            srv_cfg.host.trim().to_ascii_lowercase().as_str(),
+            "" | "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        );
+        if wants_lan {
+            match enable_lan_on_running_engine(
+                browse_host,
+                srv_cfg.port,
+                srv_cfg.api_key.as_deref(),
+            ) {
+                Ok(msg) => println!("Cipanion Studio already running — {msg}"),
+                Err(err) => eprintln!(
+                    "Note: Cipanion is already running on {ui_url} and could not toggle Wi-Fi LAN live ({err}).\n      Stop the running instance first, then re-run `cipanion ui --host 0.0.0.0`."
+                ),
+            }
+        } else {
+            println!("Cipanion Studio engine already running at {ui_url} — opening window...");
+        }
         open_ui_window(&ui_url, app_window);
         return Ok(());
     }
@@ -2317,6 +2335,48 @@ fn is_local_engine_reachable(host: &str, port: u16) -> bool {
             text.contains("\"engine\":\"cipanion\"") || text.starts_with("HTTP/1.1 200")
         }
         _ => false,
+    }
+}
+
+fn enable_lan_on_running_engine(
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+) -> std::result::Result<String, String> {
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}:{port}: {e}"))?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| format!("no address for {host}:{port}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let body = r#"{"enabled":true}"#;
+    let auth_hdr = match api_key {
+        Some(k) if !k.trim().is_empty() => format!("Authorization: Bearer {}\r\n", k.trim()),
+        _ => String::new(),
+    };
+    let req = format!(
+        "POST /api/system/network/lan HTTP/1.1\r\nHost: {host}:{port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    if resp.starts_with("HTTP/1.1 200") {
+        Ok("Wi-Fi LAN access enabled on live engine.".to_owned())
+    } else if resp.starts_with("HTTP/1.1 404") {
+        Err("running engine is an older version without live LAN toggle".to_owned())
+    } else {
+        Err(resp
+            .lines()
+            .next()
+            .unwrap_or("unexpected response")
+            .to_owned())
     }
 }
 
