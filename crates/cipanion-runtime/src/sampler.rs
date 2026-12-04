@@ -11,10 +11,18 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// Relative probability floor (`prob >= min_p * max_prob`; `<= 0.0` disables min-p).
     pub min_p: f32,
-    /// Multiplicative repetition penalty (`1.0` disables penalty).
+    /// Multiplicative repetition penalty (`1.0` disables penalty; applied once per unique token in window).
     pub repeat_penalty: f32,
-    /// Number of most recent tokens considered for repetition penalty.
+    /// Number of most recent tokens considered for repetition & DRY penalties.
     pub repeat_last_n: usize,
+    /// DRY (Don't Repeat Yourself) sequence repetition penalty multiplier (`0.0` disables DRY; default `0.8`).
+    /// Exponentially penalizes tokens that extend an exact repeated span of length > `dry_allowed_length`,
+    /// preventing infinite phrase/list loops on small models without harming normal prose on large models.
+    pub dry_multiplier: f32,
+    /// Exponential base for DRY sequence penalty (default `1.75`).
+    pub dry_base: f32,
+    /// Maximum repeated prefix length allowed before DRY activates (default `2`, triggering at 3+ tokens).
+    pub dry_allowed_length: usize,
     /// PRNG seed for reproducible generation.
     pub seed: u64,
 }
@@ -27,7 +35,10 @@ impl Default for SamplingParams {
             top_p: 0.9,
             min_p: 0.05,
             repeat_penalty: 1.1,
-            repeat_last_n: 64,
+            repeat_last_n: 256,
+            dry_multiplier: 0.8,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
             seed: 42,
         }
     }
@@ -43,6 +54,9 @@ impl SamplingParams {
             min_p: 0.0,
             repeat_penalty: 1.0,
             repeat_last_n: 0,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
             seed: 0,
         }
     }
@@ -96,6 +110,8 @@ pub struct Sampler {
     rng: Rng,
     work_logits: Vec<f32>,
     candidates: Vec<(u32, f32)>,
+    seen_tokens: Vec<u32>,
+    dry_hits: Vec<(u32, usize)>,
 }
 
 impl Sampler {
@@ -105,6 +121,84 @@ impl Sampler {
             params,
             work_logits: Vec::new(),
             candidates: Vec::new(),
+            seen_tokens: Vec::new(),
+            dry_hits: Vec::new(),
+        }
+    }
+
+    /// Applies deduplicated repetition penalty and DRY sequence repetition penalty onto `self.work_logits`.
+    fn apply_repetition_penalties(&mut self, recent_tokens: &[u32]) {
+        // 1. Deduplicated multiplicative repeat_penalty (applied ONCE per unique token in window
+        //    so frequent spaces/punctuation/common words never compound and collapse small models).
+        if (self.params.repeat_penalty - 1.0).abs() > 1e-6 && self.params.repeat_last_n > 0 {
+            let start = recent_tokens.len().saturating_sub(self.params.repeat_last_n);
+            let penalty = self.params.repeat_penalty;
+            self.seen_tokens.clear();
+            self.seen_tokens.extend_from_slice(&recent_tokens[start..]);
+            self.seen_tokens.sort_unstable();
+            self.seen_tokens.dedup();
+            for &tok in &self.seen_tokens {
+                if let Some(logit) = self.work_logits.get_mut(tok as usize)
+                    && logit.is_finite()
+                {
+                    if *logit > 0.0 {
+                        *logit /= penalty;
+                    } else {
+                        *logit *= penalty;
+                    }
+                }
+            }
+        }
+
+        // 2. DRY (Don't Repeat Yourself) sequence repetition penalty:
+        //    Finds earlier occurrences of the current suffix inside the lookback window and applies
+        //    an exponential penalty `dry_multiplier * dry_base^(match_len - allowed)` to tokens
+        //    that would extend an exact repeating sequence.
+        let allowed = self.params.dry_allowed_length.max(1);
+        if self.params.dry_multiplier > 0.0
+            && self.params.dry_base >= 1.0
+            && recent_tokens.len() > allowed
+        {
+            let dry_window = self.params.repeat_last_n.max(256);
+            let start = recent_tokens.len().saturating_sub(dry_window);
+            let win = &recent_tokens[start..];
+            let n = win.len();
+            if n > allowed {
+                let last_tok = win[n - 1];
+                self.dry_hits.clear();
+                for i in 0..(n - 1) {
+                    if win[i] != last_tok {
+                        continue;
+                    }
+                    let mut mlen = 1usize;
+                    let max_back = (i + 1).min(n - 1 - i).min(32);
+                    while mlen < max_back && win[i - mlen] == win[n - 1 - mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= allowed {
+                        let next_tok = win[i + 1];
+                        if let Some(existing) =
+                            self.dry_hits.iter_mut().find(|(id, _)| *id == next_tok)
+                        {
+                            if mlen > existing.1 {
+                                existing.1 = mlen;
+                            }
+                        } else {
+                            self.dry_hits.push((next_tok, mlen));
+                        }
+                    }
+                }
+                for &(tok, mlen) in &self.dry_hits {
+                    if let Some(logit) = self.work_logits.get_mut(tok as usize)
+                        && logit.is_finite()
+                    {
+                        let exp = (mlen.saturating_sub(allowed)).min(16) as i32;
+                        let pen = (self.params.dry_multiplier * self.params.dry_base.powi(exp))
+                            .min(30.0);
+                        *logit -= pen;
+                    }
+                }
+            }
         }
     }
 
@@ -137,21 +231,7 @@ impl Sampler {
             }
         }
 
-        if (self.params.repeat_penalty - 1.0).abs() > 1e-6 && self.params.repeat_last_n > 0 {
-            let start = recent_tokens.len().saturating_sub(self.params.repeat_last_n);
-            let penalty = self.params.repeat_penalty;
-            for &tok in &recent_tokens[start..] {
-                if let Some(logit) = self.work_logits.get_mut(tok as usize)
-                    && logit.is_finite()
-                {
-                    if *logit > 0.0 {
-                        *logit /= penalty;
-                    } else {
-                        *logit *= penalty;
-                    }
-                }
-            }
-        }
+        self.apply_repetition_penalties(recent_tokens);
 
         if self.params.temperature <= 0.0 || self.params.top_k == 1 {
             let mut best_id = 0usize;
@@ -275,22 +355,8 @@ impl Sampler {
             }
         }
 
-        // Apply repetition penalty over the last `repeat_last_n` tokens.
-        if (self.params.repeat_penalty - 1.0).abs() > 1e-6 && self.params.repeat_last_n > 0 {
-            let start = recent_tokens.len().saturating_sub(self.params.repeat_last_n);
-            let penalty = self.params.repeat_penalty;
-            for &tok in &recent_tokens[start..] {
-                if let Some(logit) = self.work_logits.get_mut(tok as usize)
-                    && logit.is_finite()
-                {
-                    if *logit > 0.0 {
-                        *logit /= penalty;
-                    } else {
-                        *logit *= penalty;
-                    }
-                }
-            }
-        }
+        // Apply deduplicated repeat_penalty + DRY sequence repetition penalty.
+        self.apply_repetition_penalties(recent_tokens);
 
         // Fast greedy argmax path.
         if self.params.temperature <= 0.0 || self.params.top_k == 1 {

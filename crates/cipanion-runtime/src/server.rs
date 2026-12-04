@@ -7971,6 +7971,9 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
     if let Some(rp) = json.get("repeat_penalty").and_then(JsonValue::as_f64) {
         sampling.repeat_penalty = rp as f32;
     }
+    if let Some(dm) = json.get("dry_multiplier").and_then(JsonValue::as_f64) {
+        sampling.dry_multiplier = (dm as f32).clamp(0.0, 5.0);
+    }
     if let Some(seed) = json.get("seed").and_then(JsonValue::as_u64) {
         sampling.seed = seed;
     }

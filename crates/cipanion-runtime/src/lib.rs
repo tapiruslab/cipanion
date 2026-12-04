@@ -688,6 +688,7 @@ mod tests {
             repeat_penalty: 1.0,
             repeat_last_n: 0,
             seed: 12345,
+            ..SamplingParams::default()
         };
         let mut s1 = Sampler::new(params);
         let mut s2 = Sampler::new(params);
@@ -1518,6 +1519,7 @@ mod tests {
                 repeat_penalty: 1.05,
                 repeat_last_n: 16,
                 seed: 777,
+                ..SamplingParams::default()
             },
             stop_sequences: Vec::new(),
             add_bos: Some(true),
@@ -4623,6 +4625,76 @@ mod tests {
         assert!(rt.last_logits().iter().all(|v| v.is_finite()));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn smolvlm_template_and_dry_dedup_sampler_prevent_small_model_loops() {
+        // 1. Verify SmolVLM2 `<end_of_utterance>` chat template detection & stop token handling.
+        let vocab = vec![
+            "<|endoftext|>".to_owned(),
+            "<|im_start|>".to_owned(),
+            "<|im_end|>".to_owned(),
+            "hello".to_owned(),
+            "world".to_owned(),
+            "<end_of_utterance>".to_owned(),
+        ];
+        let types = vec![3, 3, 3, 1, 1, 3];
+        let tok = Tokenizer::from_parts(
+            TokenizerKind::Bpe,
+            vocab,
+            vec![0.0; 6],
+            types,
+            Vec::new(),
+            Some(1),
+            Some(5),
+            None,
+            Some(0),
+            false,
+            false,
+            Some("<|im_start|>{% for message in messages %}{{message['role'] | capitalize}}: {{message['content']}}<end_of_utterance>\n{% endfor %}Assistant:".to_owned()),
+        )
+        .unwrap();
+        assert!(tok.is_stop_token(5));
+        let formatted = tok.format_chat_prompt(
+            "llama",
+            &[ChatMessage {
+                role: ChatRole::User,
+                content: "hello".to_owned(),
+            }],
+        );
+        assert_eq!(formatted, "<|im_start|>User: hello<end_of_utterance>\nAssistant:");
+
+        // 2. Verify repeat_penalty is deduplicated (does NOT compound across multiple occurrences).
+        let mut s_rep = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_k: 1,
+            repeat_penalty: 1.2,
+            repeat_last_n: 64,
+            dry_multiplier: 0.0,
+            ..SamplingParams::default()
+        });
+        // Token 3 appears 15 times in history; with deduplicated penalty (10.0 / 1.2 = 8.33),
+        // it must STILL beat token 4 (logit 7.5), whereas compounded 1.2^15 would crush it!
+        let history = vec![3u32; 15];
+        let logits = vec![0.0, 0.0, 0.0, 10.0, 7.5, 0.0];
+        assert_eq!(s_rep.sample(&logits, &history), 3);
+
+        // 3. Verify DRY sequence penalty breaks an exact repeating multi-token cycle `[1, 2, 3, 4]`.
+        let mut s_dry = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_k: 1,
+            repeat_penalty: 1.0,
+            repeat_last_n: 128,
+            dry_multiplier: 1.0,
+            dry_base: 2.0,
+            dry_allowed_length: 2,
+            ..SamplingParams::default()
+        });
+        // History ends with `[1, 2, 3]`, which previously was followed by `4`.
+        // Even though `4` has higher raw logit (9.0 vs 7.5), DRY penalizes `4` by `-2.0` -> `7.0 < 7.5`!
+        let cycle_hist = vec![1, 2, 3, 4, 5, 1, 2, 3];
+        let cycle_logits = vec![0.0, 0.0, 0.0, 0.0, 9.0, 7.5];
+        assert_eq!(s_dry.sample(&cycle_logits, &cycle_hist), 5);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

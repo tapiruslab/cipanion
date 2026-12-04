@@ -3465,8 +3465,19 @@ impl CipanionRuntime {
         F: FnMut(&GeneratedToken) -> bool,
     {
         let decode_start = Instant::now();
-        let mut sampler = Sampler::new(params.sampling);
-        let is_greedy = params.sampling.temperature <= 0.0 || params.sampling.top_k == 1;
+        let mut eff_sampling = params.sampling;
+        let is_greedy = eff_sampling.temperature <= 0.0 || eff_sampling.top_k == 1;
+        // Adaptive small-model guard: sub-1.2 GiB models (e.g. 135M–1B) are far more prone to
+        // phrase-level degeneration loops, so enforce a slightly stronger DRY floor automatically
+        // while keeping gentle defaults for 3B–700B+ models and untouched bit-exact greedy mode.
+        if !is_greedy
+            && eff_sampling.dry_multiplier > 0.0
+            && self.layout.total_weight_bytes < 1_200 * 1024 * 1024
+        {
+            eff_sampling.dry_multiplier = eff_sampling.dry_multiplier.max(1.0);
+        }
+        let enable_loop_guard = !is_greedy && eff_sampling.dry_multiplier > 0.0;
+        let mut sampler = Sampler::new(eff_sampling);
         let mut json_constraint: Option<StructuredOutputConstraint> =
             if let Some(ref schema) = params.json_schema {
                 Some(StructuredOutputConstraint::JsonSchema(Box::new(
@@ -3561,6 +3572,12 @@ impl CipanionRuntime {
             }
             if *generated_tokens >= params.max_tokens {
                 return EmitOutcome::Stop(StopReason::MaxTokens);
+            }
+            if enable_loop_guard && json_constraint.is_none() {
+                let gen_start = all_tokens.len().saturating_sub(*generated_tokens);
+                if has_degenerate_repeat_cycle(&all_tokens[gen_start..]) {
+                    return EmitOutcome::Stop(StopReason::EndOfSequence);
+                }
             }
             EmitOutcome::Continue
         };
@@ -3839,6 +3856,41 @@ impl Drop for CipanionRuntime {
             let _ = self.save_hot_expert_profile();
         }
     }
+}
+
+/// Detects severe degenerate token loops (e.g., an identical 8..=80 token span repeating
+/// 3 consecutive times, or a 1..=2 token oscillation repeating 12+ times) so tiny models
+/// stop cleanly instead of filling `max_tokens` with infinite spam.
+fn has_degenerate_repeat_cycle(tokens: &[u32]) -> bool {
+    let n = tokens.len();
+    if n >= 24 {
+        // 1-token stuck spam (24 identical tokens) or 2-token oscillation (12 cycles).
+        for period in 1..=2usize {
+            let tail = &tokens[n - period..];
+            let mut reps = 1usize;
+            let mut off = n - period;
+            while off >= period && &tokens[off - period..off] == tail {
+                reps += 1;
+                off -= period;
+                if reps * period >= 24 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Phrase/block loop: exact same 8..=80 token block repeating 3 consecutive times.
+    if n >= 24 {
+        let max_p = (n / 3).min(80);
+        for p in 8..=max_p {
+            let a = &tokens[n - p..n];
+            let b = &tokens[n - 2 * p..n - p];
+            let c = &tokens[n - 3 * p..n - 2 * p];
+            if a == b && b == c {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Performs fast header-only GGUF compatibility validation (without allocating weights or VRAM)

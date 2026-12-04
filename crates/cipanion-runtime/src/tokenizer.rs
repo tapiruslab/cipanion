@@ -61,6 +61,7 @@ enum ChatTemplateFormat {
     Phi4,
     Phi3,
     DeepSeek,
+    SmolVlm,
     ChatMl,
     Gemma,
     Gemma4,
@@ -214,6 +215,7 @@ impl Tokenizer {
                     | "<turn|>"
                     | "<|return|>"
                     | "<|end|>"
+                    | "<end_of_utterance>"
                     | "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
             ) {
                 stop_token_ids.insert(id);
@@ -467,6 +469,11 @@ impl Tokenizer {
         {
             return ChatTemplateFormat::DeepSeek;
         }
+        if hint.contains("<end_of_utterance>")
+            || self.token_to_id.contains_key("<end_of_utterance>")
+        {
+            return ChatTemplateFormat::SmolVlm;
+        }
         if has_chatml_tokens
             || arch.starts_with("qwen")
             || arch.starts_with("yi")
@@ -602,6 +609,29 @@ impl Tokenizer {
                 }
                 prompt.push_str("<\u{ff5c}Assistant\u{ff5c}>");
             }
+            ChatTemplateFormat::SmolVlm => {
+                // Exact SmolVLM / SmolVLM2 / Idefics3 chat format:
+                // `<|im_start|>User: {msg}<end_of_utterance>\nAssistant:`
+                prompt.push_str("<|im_start|>");
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "System",
+                        ChatRole::User => "User",
+                        ChatRole::Assistant => "Assistant",
+                    };
+                    prompt.push_str(role);
+                    if msg.content.starts_with(IMAGE_PLACEHOLDER_SENTINEL)
+                        || msg.content.starts_with("<image>")
+                    {
+                        prompt.push(':');
+                    } else {
+                        prompt.push_str(": ");
+                    }
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<end_of_utterance>\n");
+                }
+                prompt.push_str("Assistant:");
+            }
             ChatTemplateFormat::ChatMl => {
                 if !messages.iter().any(|m| m.role == ChatRole::System) {
                     prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
@@ -736,6 +766,9 @@ impl Tokenizer {
             }
             ChatTemplateFormat::DeepSeek => format!(
                 "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>{user_msg}<\u{ff5c}Assistant\u{ff5c}>"
+            ),
+            ChatTemplateFormat::SmolVlm => format!(
+                "<end_of_utterance>\nUser: {user_msg}<end_of_utterance>\nAssistant:"
             ),
             ChatTemplateFormat::ChatMl => {
                 let mut s = format!(
