@@ -1996,10 +1996,12 @@ impl CipanionRuntime {
         self.kv_cache.truncate(reuse);
 
         let uncached = &prefix_tokens[reuse..];
-        const CHUNK: usize = 64;
+        // Larger prefill chunks amortize PCIe/NVMe streaming passes across 4x more tokens
+        // (dramatically slashing TTFT on long chats for hybrid VRAM+RAM models).
+        let chunk = if self.gpu_resident_active { 256 } else { 128 };
         let mut offset = 0usize;
         while offset < uncached.len() {
-            let end = (offset + CHUNK).min(uncached.len());
+            let end = (offset + chunk).min(uncached.len());
             let is_last = end == uncached.len();
             self.forward_tokens_batch(&uncached[offset..end], reuse + offset, is_last)?;
             offset = end;

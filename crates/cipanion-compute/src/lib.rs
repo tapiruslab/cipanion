@@ -1473,7 +1473,7 @@ mod tests {
             Err(e) if e.contains("load_cuda_library") || e.contains("cuInit") => return,
             Err(e) => panic!("CUDA driver present but PTX JIT init failed: {e}"),
         };
-        let n_rows = 16usize;
+        let n_rows = 80usize;
         let n_cols = 512usize;
         let batch_size = 25usize; // 1x b16 + 1x b8 + 1x single-vector tail
         let x_batch: Vec<f32> = (0..batch_size * n_cols)
@@ -1524,6 +1524,47 @@ mod tests {
                     assert!(
                         (cpu_val - gpu_val).abs() < 2e-3,
                         "CUDA batched b8 mismatch for {ty} at b={b}, r={r}: cpu={cpu_val}, gpu={gpu_val}"
+                    );
+                }
+            }
+
+            // Also verify hardware Tensor Core WMMA 64x64 4-warp prefill path (85x80 exercises full 64x64 + partial boundary tiles + 5-row tail).
+            let tc_batch = 85usize;
+            let tc_x_batch: Vec<f32> = (0..tc_batch * n_cols)
+                .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+                .collect();
+            let mut tc_out = vec![0.0f32; tc_batch * n_rows];
+            cuda.test_tc_quantized_matmul(
+                &weights,
+                ty,
+                n_rows,
+                n_cols,
+                &tc_x_batch,
+                tc_batch,
+                &mut tc_out,
+            )
+            .unwrap();
+            let mut w_deq = vec![0.0f32; n_cols];
+            for b in 0..tc_batch {
+                let x = &tc_x_batch[b * n_cols..(b + 1) * n_cols];
+                for r in 0..n_rows {
+                    let w_row = &weights[r * stride..(r + 1) * stride];
+                    dequantize_row(w_row, ty, &mut w_deq).unwrap();
+                    let cpu_ref: f32 = if b < (tc_batch & !15) {
+                        w_deq
+                            .iter()
+                            .zip(x.iter())
+                            .map(|(&w, &xv)| f16_to_f32(f32_to_f16(w)) * f16_to_f32(f32_to_f16(xv)))
+                            .sum()
+                    } else {
+                        vec_dot_row(w_row, ty, x).unwrap()
+                    };
+                    let gpu_val = tc_out[b * n_rows + r];
+                    let rel = (cpu_ref - gpu_val).abs()
+                        / cpu_ref.abs().max(gpu_val.abs()).max(1.0);
+                    assert!(
+                        rel < 1e-3,
+                        "CUDA TC WMMA vs exact FP16 reference mismatch for {ty} at b={b}, r={r}: cpu_ref={cpu_ref}, gpu={gpu_val}, rel={rel}"
                     );
                 }
             }
@@ -1681,7 +1722,7 @@ mod tests {
             n_kv_heads,
             head_dim,
             max_seq_len: max_seq,
-            precision: KvCachePrecision::F16,
+            precision: KvCachePrecision::Q8_0,
         })
         .unwrap();
         let mut cpu_scratch = TransformerScratch::for_arch(&layout.arch, max_seq);

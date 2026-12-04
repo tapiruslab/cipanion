@@ -1327,6 +1327,11 @@ impl ComputeEngine {
     }
 
     /// Completes a GPU-resident forward pass with optional on-GPU LM head and a single stream sync.
+    ///
+    /// When a giant `lm_head` (`>= 64 MiB`, e.g., Qwen3 152K vocab `487 MiB`) cannot fit in VRAM
+    /// cache and the host has >= 4 physical CPU decode cores (AVX-512/AVX2/NEON), executes final
+    /// RMSNorm + LM Head directly out of System RAM (~40 GB/s) instead of streaming 487 MiB over
+    /// PCIe (~10 GB/s) on every single token!
     pub fn gpu_finish_forward(
         &self,
         batch_size: usize,
@@ -1341,7 +1346,54 @@ impl ComputeEngine {
             .as_ref()
             .map(|lm| (lm.lm_head.n_rows * lm.lm_head.n_cols) as u64);
         let start = Instant::now();
-        cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, lm_head)?;
+
+        let offload_lm_to_cpu = lm_head.as_ref().is_some_and(|lm| {
+            lm.lm_head.bytes.len() >= 64 * 1024 * 1024
+                && self.decode_threads >= 4
+                && !cuda.can_keep_weight_in_vram(lm.lm_head.bytes)
+        });
+
+        if offload_lm_to_cpu {
+            let lm = lm_head.unwrap();
+            cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, None)?;
+            let last_hidden = if hidden_out.len() == batch_size.saturating_mul(hidden_dim) {
+                &hidden_out[(batch_size - 1) * hidden_dim..batch_size * hidden_dim]
+            } else {
+                &*hidden_out
+            };
+            let mut norm_w = vec![0.0f32; hidden_dim];
+            crate::quant::dequantize_row(
+                lm.output_norm.bytes,
+                lm.output_norm.ggml_type,
+                &mut norm_w,
+            )?;
+            let mut normed = vec![0.0f32; hidden_dim];
+            crate::ops::rms_norm(&mut normed, last_hidden, &norm_w, lm.eps)?;
+            let row_stride = row_byte_size(lm.lm_head.ggml_type, hidden_dim)?;
+            let n_rows = lm.lm_head.n_rows;
+            if let Some(pool) = &self.pool {
+                let workers = self.num_threads.max(self.decode_threads).max(1);
+                pool.execute_matvec(
+                    lm.lm_head.bytes,
+                    lm.lm_head.ggml_type,
+                    n_rows,
+                    hidden_dim,
+                    row_stride,
+                    &normed,
+                    lm.logits_out,
+                    1,
+                    workers,
+                );
+            } else {
+                for (r, slot) in lm.logits_out.iter_mut().enumerate() {
+                    let row = &lm.lm_head.bytes[r * row_stride..(r + 1) * row_stride];
+                    *slot = vec_dot_row_unchecked(row, lm.lm_head.ggml_type, &normed);
+                }
+            }
+        } else {
+            cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, lm_head)?;
+        }
+
         if let Some(ops) = lm_ops {
             self.matvec_calls.fetch_add(1, Ordering::Relaxed);
             self.total_flops

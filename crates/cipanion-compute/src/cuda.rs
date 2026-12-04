@@ -3405,6 +3405,361 @@ L_rope_apply:
     ret;
 }
 
+.visible .entry cipanion_kv_append_q8(
+    .param .u64 param_k_q,
+    .param .u64 param_k_s,
+    .param .u64 param_v_q,
+    .param .u64 param_v_s,
+    .param .u64 param_k_in,
+    .param .u64 param_v_in,
+    .param .u32 param_kv_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size
+)
+{
+    // 1 warp (32 threads) per 32-element Q8_0 block (coalesced 32B int8 + 2B f16 scale).
+    .reg .pred %p_oob, %p_nz, %p_l0;
+    .reg .u32 %blk_idx, %lane, %kv_dim, %start_pos, %batch_size, %n_blks_pos, %total_blks;
+    .reg .u32 %b, %blk_in_pos, %dst_pos, %in_elem, %dst_blk, %dst_elem;
+    .reg .s32 %qki, %qvi;
+    .reg .b16 %sh;
+    .reg .b32 %ab_b, %shfl_b;
+    .reg .u64 %kq, %ks, %vq, %vs, %ki, %vi, %off64, %ptr;
+    .reg .f32 %kf, %vf, %ak, %av, %shfl_v, %sk, %sv, %inv_sk, %inv_sv, %qf;
+
+    ld.param.u64 %kq, [param_k_q];
+    ld.param.u64 %ks, [param_k_s];
+    ld.param.u64 %vq, [param_v_q];
+    ld.param.u64 %vs, [param_v_s];
+    ld.param.u64 %ki, [param_k_in];
+    ld.param.u64 %vi, [param_v_in];
+    ld.param.u32 %kv_dim, [param_kv_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+
+    shr.u32 %n_blks_pos, %kv_dim, 5;
+    mul.lo.u32 %total_blks, %batch_size, %n_blks_pos;
+    mov.u32 %blk_idx, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %blk_idx, %total_blks;
+    @%p_oob ret;
+
+    div.u32 %b, %blk_idx, %n_blks_pos;
+    rem.u32 %blk_in_pos, %blk_idx, %n_blks_pos;
+    add.u32 %dst_pos, %start_pos, %b;
+
+    shl.b32 %in_elem, %blk_idx, 5;
+    add.u32 %in_elem, %in_elem, %lane;
+    cvt.u64.u32 %off64, %in_elem;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %ki, %off64; ld.global.f32 %kf, [%ptr];
+    add.u64 %ptr, %vi, %off64; ld.global.f32 %vf, [%ptr];
+
+    abs.f32 %ak, %kf;
+    abs.f32 %av, %vf;
+
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+
+    div.approx.f32 %sk, %ak, 0f42fe0000;
+    setp.gt.f32 %p_nz, %ak, 0f00000000;
+    mov.f32 %inv_sk, 0f00000000;
+    @%p_nz div.approx.f32 %inv_sk, 0f42fe0000, %ak;
+
+    div.approx.f32 %sv, %av, 0f42fe0000;
+    setp.gt.f32 %p_nz, %av, 0f00000000;
+    mov.f32 %inv_sv, 0f00000000;
+    @%p_nz div.approx.f32 %inv_sv, 0f42fe0000, %av;
+
+    mul.f32 %qf, %kf, %inv_sk;
+    cvt.rni.s32.f32 %qki, %qf;
+    min.s32 %qki, %qki, 127;
+    max.s32 %qki, %qki, -127;
+
+    mul.f32 %qf, %vf, %inv_sv;
+    cvt.rni.s32.f32 %qvi, %qf;
+    min.s32 %qvi, %qvi, 127;
+    max.s32 %qvi, %qvi, -127;
+
+    mad.lo.u32 %dst_blk, %dst_pos, %n_blks_pos, %blk_in_pos;
+    shl.b32 %dst_elem, %dst_blk, 5;
+    add.u32 %dst_elem, %dst_elem, %lane;
+    cvt.u64.u32 %off64, %dst_elem;
+    add.u64 %ptr, %kq, %off64; st.global.s8 [%ptr], %qki;
+    add.u64 %ptr, %vq, %off64; st.global.s8 [%ptr], %qvi;
+
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 ret;
+    cvt.u64.u32 %off64, %dst_blk;
+    shl.b64 %off64, %off64, 1;
+    cvt.rn.f16.f32 %sh, %sk;
+    add.u64 %ptr, %ks, %off64; st.global.b16 [%ptr], %sh;
+    cvt.rn.f16.f32 %sh, %sv;
+    add.u64 %ptr, %vs, %off64; st.global.b16 [%ptr], %sh;
+    ret;
+}
+
+.visible .entry cipanion_flash_attn_q8_batch(
+    .param .u64 param_q,
+    .param .u64 param_k_q,
+    .param .u64 param_k_s,
+    .param .u64 param_v_q,
+    .param .u64 param_v_s,
+    .param .u64 param_out,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_head_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size,
+    .param .f32 param_scale
+)
+{
+    // 8-warp (256-thread) Split-T Online-Softmax FlashAttention directly over GPU-resident Q8_0 KV-Cache.
+    // Cuts KV-cache VRAM footprint by ~47% and halves KV memory bandwidth on long contexts.
+    .shared .align 4 .f32 smem_m[8];
+    .shared .align 4 .f32 smem_l[8];
+    .shared .align 4 .f32 smem_o[2048];
+
+    .reg .pred %p_oob, %p_t, %p_hi, %p_l0, %p_lpos, %p_wloop, %p_wpos;
+    .reg .pred %p_d0, %p_d1, %p_d2, %p_d3, %p_d4, %p_d5, %p_d6, %p_d7;
+    .reg .u32 %h, %b, %r_tid, %warp, %lane, %n_heads, %n_kv_heads, %hd, %start_pos, %batch_size, %attend_len;
+    .reg .u32 %kv_group, %kv_h, %t, %pos_stride, %kv_base_h, %kv_off, %kv_blk_off, %qh_idx, %d, %w, %wo_idx;
+    .reg .s32 %qi;
+    .reg .b16 %sh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %kq_base, %ks_base, %vq_base, %vs_base, %out_base, %sm_base, %sl_base, %so_base;
+    .reg .u64 %tmp64, %h_off, %kv_q_off, %kv_s_off, %kq_ptr, %ks_ptr, %vq_ptr, %vs_ptr, %ptr, %lane_b, %lane_fbytes;
+    .reg .f32 %scale, %sc, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %q0, %q1, %q2, %q3, %q4, %q5, %q6, %q7;
+    .reg .f32 %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7;
+    .reg .f32 %kv, %vv, %m_max, %l_tot, %o_tot, %mw, %lw, %sw, %ow, %inv_l;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %kq_base, [param_k_q];
+    ld.param.u64 %ks_base, [param_k_s];
+    ld.param.u64 %vq_base, [param_v_q];
+    ld.param.u64 %vs_base, [param_v_s];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %hd, [param_head_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+    ld.param.f32 %scale, [param_scale];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %b, %ctaid.y;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+    setp.ge.u32 %p_oob, %b, %batch_size;
+    @%p_oob ret;
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    and.b32 %lane, %r_tid, 31;
+
+    add.u32 %attend_len, %start_pos, %b;
+    add.u32 %attend_len, %attend_len, 1;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+    mul.lo.u32 %pos_stride, %n_kv_heads, %hd;
+    mul.lo.u32 %kv_base_h, %kv_h, %hd;
+
+    mov.u64 %sm_base, smem_m;
+    mov.u64 %sl_base, smem_l;
+    mov.u64 %so_base, smem_o;
+
+    mad.lo.u32 %qh_idx, %b, %n_heads, %h;
+    cvt.u64.u32 %tmp64, %qh_idx;
+    cvt.u64.u32 %h_off, %hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+    add.u64 %out_base, %out_base, %h_off;
+
+    cvt.u64.u32 %lane_b, %lane;
+    shl.b64 %lane_fbytes, %lane_b, 2;
+    add.u64 %ptr, %q_base, %lane_fbytes;
+
+    setp.gt.u32 %p_hi, %hd, 128;
+    setp.lt.u32 %p_d0, %lane, %hd;
+    add.u32 %d, %lane, 32;  setp.lt.u32 %p_d1, %d, %hd;
+    add.u32 %d, %lane, 64;  setp.lt.u32 %p_d2, %d, %hd;
+    add.u32 %d, %lane, 96;  setp.lt.u32 %p_d3, %d, %hd;
+    add.u32 %d, %lane, 128; setp.lt.u32 %p_d4, %d, %hd;
+    add.u32 %d, %lane, 160; setp.lt.u32 %p_d5, %d, %hd;
+    add.u32 %d, %lane, 192; setp.lt.u32 %p_d6, %d, %hd;
+    add.u32 %d, %lane, 224; setp.lt.u32 %p_d7, %d, %hd;
+
+    mov.f32 %q0, 0f00000000; mov.f32 %q1, 0f00000000; mov.f32 %q2, 0f00000000; mov.f32 %q3, 0f00000000;
+    mov.f32 %q4, 0f00000000; mov.f32 %q5, 0f00000000; mov.f32 %q6, 0f00000000; mov.f32 %q7, 0f00000000;
+    @%p_d0 ld.global.f32 %q0, [%ptr];
+    @%p_d1 ld.global.f32 %q1, [%ptr + 128];
+    @%p_d2 ld.global.f32 %q2, [%ptr + 256];
+    @%p_d3 ld.global.f32 %q3, [%ptr + 384];
+    @%p_d4 ld.global.f32 %q4, [%ptr + 512];
+    @%p_d5 ld.global.f32 %q5, [%ptr + 640];
+    @%p_d6 ld.global.f32 %q6, [%ptr + 768];
+    @%p_d7 ld.global.f32 %q7, [%ptr + 896];
+
+    mov.f32 %o0, 0f00000000; mov.f32 %o1, 0f00000000; mov.f32 %o2, 0f00000000; mov.f32 %o3, 0f00000000;
+    mov.f32 %o4, 0f00000000; mov.f32 %o5, 0f00000000; mov.f32 %o6, 0f00000000; mov.f32 %o7, 0f00000000;
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    mov.u32 %t, %warp;
+
+L_faq8_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_faq8_merge_store;
+
+    mad.lo.u32 %kv_off, %t, %pos_stride, %kv_base_h;
+    cvt.u64.u32 %kv_q_off, %kv_off;
+    shr.u32 %kv_blk_off, %kv_off, 5;
+    cvt.u64.u32 %kv_s_off, %kv_blk_off;
+    shl.b64 %kv_s_off, %kv_s_off, 1;
+
+    add.u64 %kq_ptr, %kq_base, %kv_q_off;
+    add.u64 %kq_ptr, %kq_ptr, %lane_b;
+    add.u64 %ks_ptr, %ks_base, %kv_s_off;
+
+    mov.f32 %dot, 0f00000000;
+    @%p_d0 ld.global.b16 %sh, [%ks_ptr];      @%p_d0 cvt.f32.f16 %sc, %sh; @%p_d0 ld.global.s8 %qi, [%kq_ptr];       @%p_d0 cvt.rn.f32.s32 %kv, %qi; @%p_d0 mul.f32 %kv, %kv, %sc; @%p_d0 fma.rn.f32 %dot, %q0, %kv, %dot;
+    @%p_d1 ld.global.b16 %sh, [%ks_ptr + 2];  @%p_d1 cvt.f32.f16 %sc, %sh; @%p_d1 ld.global.s8 %qi, [%kq_ptr + 32];  @%p_d1 cvt.rn.f32.s32 %kv, %qi; @%p_d1 mul.f32 %kv, %kv, %sc; @%p_d1 fma.rn.f32 %dot, %q1, %kv, %dot;
+    @%p_d2 ld.global.b16 %sh, [%ks_ptr + 4];  @%p_d2 cvt.f32.f16 %sc, %sh; @%p_d2 ld.global.s8 %qi, [%kq_ptr + 64];  @%p_d2 cvt.rn.f32.s32 %kv, %qi; @%p_d2 mul.f32 %kv, %kv, %sc; @%p_d2 fma.rn.f32 %dot, %q2, %kv, %dot;
+    @%p_d3 ld.global.b16 %sh, [%ks_ptr + 6];  @%p_d3 cvt.f32.f16 %sc, %sh; @%p_d3 ld.global.s8 %qi, [%kq_ptr + 96];  @%p_d3 cvt.rn.f32.s32 %kv, %qi; @%p_d3 mul.f32 %kv, %kv, %sc; @%p_d3 fma.rn.f32 %dot, %q3, %kv, %dot;
+    @!%p_hi bra L_faq8_dot_reduce;
+    @%p_d4 ld.global.b16 %sh, [%ks_ptr + 8];  @%p_d4 cvt.f32.f16 %sc, %sh; @%p_d4 ld.global.s8 %qi, [%kq_ptr + 128]; @%p_d4 cvt.rn.f32.s32 %kv, %qi; @%p_d4 mul.f32 %kv, %kv, %sc; @%p_d4 fma.rn.f32 %dot, %q4, %kv, %dot;
+    @%p_d5 ld.global.b16 %sh, [%ks_ptr + 10]; @%p_d5 cvt.f32.f16 %sc, %sh; @%p_d5 ld.global.s8 %qi, [%kq_ptr + 160]; @%p_d5 cvt.rn.f32.s32 %kv, %qi; @%p_d5 mul.f32 %kv, %kv, %sc; @%p_d5 fma.rn.f32 %dot, %q5, %kv, %dot;
+    @%p_d6 ld.global.b16 %sh, [%ks_ptr + 12]; @%p_d6 cvt.f32.f16 %sc, %sh; @%p_d6 ld.global.s8 %qi, [%kq_ptr + 192]; @%p_d6 cvt.rn.f32.s32 %kv, %qi; @%p_d6 mul.f32 %kv, %kv, %sc; @%p_d6 fma.rn.f32 %dot, %q6, %kv, %dot;
+    @%p_d7 ld.global.b16 %sh, [%ks_ptr + 14]; @%p_d7 cvt.f32.f16 %sc, %sh; @%p_d7 ld.global.s8 %qi, [%kq_ptr + 224]; @%p_d7 cvt.rn.f32.s32 %kv, %qi; @%p_d7 mul.f32 %kv, %kv, %sc; @%p_d7 fma.rn.f32 %dot, %q7, %kv, %dot;
+
+L_faq8_dot_reduce:
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    add.u64 %vq_ptr, %vq_base, %kv_q_off;
+    add.u64 %vq_ptr, %vq_ptr, %lane_b;
+    add.u64 %vs_ptr, %vs_base, %kv_s_off;
+
+    @%p_d0 mul.f32 %o0, %o0, %alpha; @%p_d0 ld.global.b16 %sh, [%vs_ptr];      @%p_d0 cvt.f32.f16 %sc, %sh; @%p_d0 ld.global.s8 %qi, [%vq_ptr];       @%p_d0 cvt.rn.f32.s32 %vv, %qi; @%p_d0 mul.f32 %vv, %vv, %sc; @%p_d0 fma.rn.f32 %o0, %p_val, %vv, %o0;
+    @%p_d1 mul.f32 %o1, %o1, %alpha; @%p_d1 ld.global.b16 %sh, [%vs_ptr + 2];  @%p_d1 cvt.f32.f16 %sc, %sh; @%p_d1 ld.global.s8 %qi, [%vq_ptr + 32];  @%p_d1 cvt.rn.f32.s32 %vv, %qi; @%p_d1 mul.f32 %vv, %vv, %sc; @%p_d1 fma.rn.f32 %o1, %p_val, %vv, %o1;
+    @%p_d2 mul.f32 %o2, %o2, %alpha; @%p_d2 ld.global.b16 %sh, [%vs_ptr + 4];  @%p_d2 cvt.f32.f16 %sc, %sh; @%p_d2 ld.global.s8 %qi, [%vq_ptr + 64];  @%p_d2 cvt.rn.f32.s32 %vv, %qi; @%p_d2 mul.f32 %vv, %vv, %sc; @%p_d2 fma.rn.f32 %o2, %p_val, %vv, %o2;
+    @%p_d3 mul.f32 %o3, %o3, %alpha; @%p_d3 ld.global.b16 %sh, [%vs_ptr + 6];  @%p_d3 cvt.f32.f16 %sc, %sh; @%p_d3 ld.global.s8 %qi, [%vq_ptr + 96];  @%p_d3 cvt.rn.f32.s32 %vv, %qi; @%p_d3 mul.f32 %vv, %vv, %sc; @%p_d3 fma.rn.f32 %o3, %p_val, %vv, %o3;
+    @!%p_hi bra L_faq8_next_t;
+    @%p_d4 mul.f32 %o4, %o4, %alpha; @%p_d4 ld.global.b16 %sh, [%vs_ptr + 8];  @%p_d4 cvt.f32.f16 %sc, %sh; @%p_d4 ld.global.s8 %qi, [%vq_ptr + 128]; @%p_d4 cvt.rn.f32.s32 %vv, %qi; @%p_d4 mul.f32 %vv, %vv, %sc; @%p_d4 fma.rn.f32 %o4, %p_val, %vv, %o4;
+    @%p_d5 mul.f32 %o5, %o5, %alpha; @%p_d5 ld.global.b16 %sh, [%vs_ptr + 10]; @%p_d5 cvt.f32.f16 %sc, %sh; @%p_d5 ld.global.s8 %qi, [%vq_ptr + 160]; @%p_d5 cvt.rn.f32.s32 %vv, %qi; @%p_d5 mul.f32 %vv, %vv, %sc; @%p_d5 fma.rn.f32 %o5, %p_val, %vv, %o5;
+    @%p_d6 mul.f32 %o6, %o6, %alpha; @%p_d6 ld.global.b16 %sh, [%vs_ptr + 12]; @%p_d6 cvt.f32.f16 %sc, %sh; @%p_d6 ld.global.s8 %qi, [%vq_ptr + 192]; @%p_d6 cvt.rn.f32.s32 %vv, %qi; @%p_d6 mul.f32 %vv, %vv, %sc; @%p_d6 fma.rn.f32 %o6, %p_val, %vv, %o6;
+    @%p_d7 mul.f32 %o7, %o7, %alpha; @%p_d7 ld.global.b16 %sh, [%vs_ptr + 14]; @%p_d7 cvt.f32.f16 %sc, %sh; @%p_d7 ld.global.s8 %qi, [%vq_ptr + 224]; @%p_d7 cvt.rn.f32.s32 %vv, %qi; @%p_d7 mul.f32 %vv, %vv, %sc; @%p_d7 fma.rn.f32 %o7, %p_val, %vv, %o7;
+
+L_faq8_next_t:
+    add.u32 %t, %t, 8;
+    bra L_faq8_t_loop;
+
+L_faq8_merge_store:
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 bra L_faq8_store_o;
+    cvt.u64.u32 %tmp64, %warp;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sm_base, %tmp64; st.shared.f32 [%ptr], %m_i;
+    add.u64 %ptr, %sl_base, %tmp64; st.shared.f32 [%ptr], %l_i;
+
+L_faq8_store_o:
+    shl.b32 %wo_idx, %warp, 8;
+    add.u32 %wo_idx, %wo_idx, %lane;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64;
+    @%p_d0 st.shared.f32 [%ptr], %o0;
+    @%p_d1 st.shared.f32 [%ptr + 128], %o1;
+    @%p_d2 st.shared.f32 [%ptr + 256], %o2;
+    @%p_d3 st.shared.f32 [%ptr + 384], %o3;
+    @%p_d4 st.shared.f32 [%ptr + 512], %o4;
+    @%p_d5 st.shared.f32 [%ptr + 640], %o5;
+    @%p_d6 st.shared.f32 [%ptr + 768], %o6;
+    @%p_d7 st.shared.f32 [%ptr + 896], %o7;
+
+    bar.sync 0;
+
+    setp.ge.u32 %p_oob, %r_tid, %hd;
+    @%p_oob ret;
+
+    mov.f32 %m_max, 0ff1800000;
+    mov.u32 %w, 0;
+L_faq8_mmax:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_faq8_combine;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    @%p_wpos max.f32 %m_max, %m_max, %mw;
+    add.u32 %w, %w, 1;
+    bra L_faq8_mmax;
+
+L_faq8_combine:
+    mov.f32 %l_tot, 0f00000000;
+    mov.f32 %o_tot, 0f00000000;
+    mov.u32 %w, 0;
+L_faq8_cloop:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_faq8_finalize;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    @!%p_wpos bra L_faq8_cnext;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    sub.f32 %diff, %mw, %m_max;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %sw, %diff;
+    fma.rn.f32 %l_tot, %lw, %sw, %l_tot;
+    shl.b32 %wo_idx, %w, 8;
+    add.u32 %wo_idx, %wo_idx, %r_tid;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64; ld.shared.f32 %ow, [%ptr];
+    fma.rn.f32 %o_tot, %ow, %sw, %o_tot;
+L_faq8_cnext:
+    add.u32 %w, %w, 1;
+    bra L_faq8_cloop;
+
+L_faq8_finalize:
+    setp.gt.f32 %p_lpos, %l_tot, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.approx.f32 %inv_l, 0f3f800000, %l_tot;
+    mul.f32 %o_tot, %o_tot, %inv_l;
+    cvt.u64.u32 %tmp64, %r_tid;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %out_base, %tmp64;
+    st.global.f32 [%ptr], %o_tot;
+    ret;
+}
+
 .visible .entry cipanion_flash_attn_f16_batch(
     .param .u64 param_q,
     .param .u64 param_k,
@@ -4133,23 +4488,30 @@ L_iq4xs_reduce:
     ret;
 }
 
-// Hardware Tensor Core WMMA m16n16k16 GEMM: Y[M, N] = X_f16[M, K] * W_f16^T[N, K]
-// Requires M, N, K multiples of 16; launched with 1 warp (32 threads) per 16x16 output tile.
+// Hardware Tensor Core WMMA 64x64 4-warp (2x2 register-tiled) GEMM: Y[M, N] = X_f16[M, K] * W_f16^T[N, K]
+// Each warp computes a 32x32 output tile (4x WMMA m16n16k16 fragments) with hoisted pointer increments,
+// cutting global memory bandwidth by 4x and saturating Ampere/Ada/Blackwell Tensor Cores.
 .visible .entry cipanion_tc_gemm_f16(
     .param .u64 param_x_f16,
     .param .u64 param_w_f16,
     .param .u64 param_y_f32,
     .param .u32 param_m,
     .param .u32 param_n,
-    .param .u32 param_k
+    .param .u32 param_k,
+    .param .u32 param_ld_y
 )
 {
-    .reg .pred %p_loop;
-    .reg .u32 %tile_n, %tile_m, %m, %n, %k_dim, %k;
-    .reg .u64 %x_base, %w_base, %y_base, %tm64, %tn64, %k64, %n64, %kdim64, %a_ptr, %b_ptr, %d_ptr, %off;
+    .reg .pred %p_oob, %p_loop, %p_m1, %p_n1, %p_mn1;
+    .reg .u32 %r_tid, %warp, %wm, %wn, %tile_n, %tile_m, %m, %n, %k_dim, %ld_y, %k, %t2;
+    .reg .u64 %x_base, %w_base, %y_base, %tm64, %tn64, %ldy64, %kdim64, %row_bytes, %y_row_bytes;
+    .reg .u64 %a_ptr0, %a_ptr1, %b_ptr0, %b_ptr1, %d_ptr, %off;
     .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7;
-    .reg .b32 %b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7;
-    .reg .f32 %c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7;
+    .reg .b32 %b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7;
+    .reg .b32 %b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7;
+    .reg .f32 %c00_0, %c00_1, %c00_2, %c00_3, %c00_4, %c00_5, %c00_6, %c00_7;
+    .reg .f32 %c01_0, %c01_1, %c01_2, %c01_3, %c01_4, %c01_5, %c01_6, %c01_7;
+    .reg .f32 %c10_0, %c10_1, %c10_2, %c10_3, %c10_4, %c10_5, %c10_6, %c10_7;
+    .reg .f32 %c11_0, %c11_1, %c11_2, %c11_3, %c11_4, %c11_5, %c11_6, %c11_7;
 
     ld.param.u64 %x_base, [param_x_f16];
     ld.param.u64 %w_base, [param_w_f16];
@@ -4157,55 +4519,315 @@ L_iq4xs_reduce:
     ld.param.u32 %m, [param_m];
     ld.param.u32 %n, [param_n];
     ld.param.u32 %k_dim, [param_k];
+    ld.param.u32 %ld_y, [param_ld_y];
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    shr.u32 %wm, %warp, 1;
+    and.b32 %wn, %warp, 1;
 
     mov.u32 %tile_n, %ctaid.x;
     mov.u32 %tile_m, %ctaid.y;
-    shl.b32 %tile_n, %tile_n, 4;
-    shl.b32 %tile_m, %tile_m, 4;
+    shl.b32 %tile_n, %tile_n, 6;
+    shl.b32 %tile_m, %tile_m, 6;
+    shl.b32 %t2, %wn, 5; add.u32 %tile_n, %tile_n, %t2;
+    shl.b32 %t2, %wm, 5; add.u32 %tile_m, %tile_m, %t2;
 
-    mov.f32 %c0, 0f00000000;
-    mov.f32 %c1, 0f00000000;
-    mov.f32 %c2, 0f00000000;
-    mov.f32 %c3, 0f00000000;
-    mov.f32 %c4, 0f00000000;
-    mov.f32 %c5, 0f00000000;
-    mov.f32 %c6, 0f00000000;
-    mov.f32 %c7, 0f00000000;
+    setp.ge.u32 %p_oob, %tile_m, %m;
+    @%p_oob ret;
+    setp.ge.u32 %p_oob, %tile_n, %n;
+    @%p_oob ret;
+
+    add.u32 %t2, %tile_m, 16; setp.lt.u32 %p_m1, %t2, %m;
+    add.u32 %t2, %tile_n, 16; setp.lt.u32 %p_n1, %t2, %n;
+    and.pred %p_mn1, %p_m1, %p_n1;
+
+    mov.f32 %c00_0, 0f00000000; mov.f32 %c00_1, 0f00000000; mov.f32 %c00_2, 0f00000000; mov.f32 %c00_3, 0f00000000;
+    mov.f32 %c00_4, 0f00000000; mov.f32 %c00_5, 0f00000000; mov.f32 %c00_6, 0f00000000; mov.f32 %c00_7, 0f00000000;
+    mov.f32 %c01_0, 0f00000000; mov.f32 %c01_1, 0f00000000; mov.f32 %c01_2, 0f00000000; mov.f32 %c01_3, 0f00000000;
+    mov.f32 %c01_4, 0f00000000; mov.f32 %c01_5, 0f00000000; mov.f32 %c01_6, 0f00000000; mov.f32 %c01_7, 0f00000000;
+    mov.f32 %c10_0, 0f00000000; mov.f32 %c10_1, 0f00000000; mov.f32 %c10_2, 0f00000000; mov.f32 %c10_3, 0f00000000;
+    mov.f32 %c10_4, 0f00000000; mov.f32 %c10_5, 0f00000000; mov.f32 %c10_6, 0f00000000; mov.f32 %c10_7, 0f00000000;
+    mov.f32 %c11_0, 0f00000000; mov.f32 %c11_1, 0f00000000; mov.f32 %c11_2, 0f00000000; mov.f32 %c11_3, 0f00000000;
+    mov.f32 %c11_4, 0f00000000; mov.f32 %c11_5, 0f00000000; mov.f32 %c11_6, 0f00000000; mov.f32 %c11_7, 0f00000000;
 
     cvt.u64.u32 %tm64, %tile_m;
     cvt.u64.u32 %tn64, %tile_n;
-    cvt.u64.u32 %n64, %n;
+    cvt.u64.u32 %ldy64, %ld_y;
     cvt.u64.u32 %kdim64, %k_dim;
+    shl.b64 %row_bytes, %kdim64, 5; // 16 rows * K * 2 bytes
+
+    mul.lo.u64 %off, %tm64, %kdim64; shl.b64 %off, %off, 1;
+    add.u64 %a_ptr0, %x_base, %off;
+    add.u64 %a_ptr1, %a_ptr0, %row_bytes;
+
+    mul.lo.u64 %off, %tn64, %kdim64; shl.b64 %off, %off, 1;
+    add.u64 %b_ptr0, %w_base, %off;
+    add.u64 %b_ptr1, %b_ptr0, %row_bytes;
 
     mov.u32 %k, 0;
 L_tc_k:
     setp.ge.u32 %p_loop, %k, %k_dim;
     @%p_loop bra L_tc_store;
 
-    cvt.u64.u32 %k64, %k;
-    mul.lo.u64 %off, %tm64, %kdim64;
-    add.u64 %off, %off, %k64;
-    shl.b64 %off, %off, 1;
-    add.u64 %a_ptr, %x_base, %off;
+    wmma.load.b.sync.aligned.col.m16n16k16.global.f16 {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, [%b_ptr0], %k_dim;
+    @%p_n1 wmma.load.b.sync.aligned.col.m16n16k16.global.f16 {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, [%b_ptr1], %k_dim;
 
-    mul.lo.u64 %off, %tn64, %kdim64;
-    add.u64 %off, %off, %k64;
-    shl.b64 %off, %off, 1;
-    add.u64 %b_ptr, %w_base, %off;
+    wmma.load.a.sync.aligned.row.m16n16k16.global.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%a_ptr0], %k_dim;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {%c00_0, %c00_1, %c00_2, %c00_3, %c00_4, %c00_5, %c00_6, %c00_7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c00_0, %c00_1, %c00_2, %c00_3, %c00_4, %c00_5, %c00_6, %c00_7};
+    @%p_n1 wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {%c01_0, %c01_1, %c01_2, %c01_3, %c01_4, %c01_5, %c01_6, %c01_7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c01_0, %c01_1, %c01_2, %c01_3, %c01_4, %c01_5, %c01_6, %c01_7};
 
-    wmma.load.a.sync.aligned.row.m16n16k16.global.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%a_ptr], %k_dim;
-    wmma.load.b.sync.aligned.col.m16n16k16.global.f16 {%b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7}, [%b_ptr], %k_dim;
-    wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};
+    @%p_m1 wmma.load.a.sync.aligned.row.m16n16k16.global.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%a_ptr1], %k_dim;
+    @%p_m1 wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {%c10_0, %c10_1, %c10_2, %c10_3, %c10_4, %c10_5, %c10_6, %c10_7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c10_0, %c10_1, %c10_2, %c10_3, %c10_4, %c10_5, %c10_6, %c10_7};
+    @%p_mn1 wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32 {%c11_0, %c11_1, %c11_2, %c11_3, %c11_4, %c11_5, %c11_6, %c11_7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c11_0, %c11_1, %c11_2, %c11_3, %c11_4, %c11_5, %c11_6, %c11_7};
 
+    add.u64 %a_ptr0, %a_ptr0, 32;
+    add.u64 %a_ptr1, %a_ptr1, 32;
+    add.u64 %b_ptr0, %b_ptr0, 32;
+    add.u64 %b_ptr1, %b_ptr1, 32;
     add.u32 %k, %k, 16;
     bra L_tc_k;
 
 L_tc_store:
-    mul.lo.u64 %off, %tm64, %n64;
+    mul.lo.u64 %off, %tm64, %ldy64;
     add.u64 %off, %off, %tn64;
     shl.b64 %off, %off, 2;
     add.u64 %d_ptr, %y_base, %off;
-    wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%d_ptr], {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7}, %n;
+    shl.b64 %y_row_bytes, %ldy64, 6; // 16 rows * ld_y * 4 bytes
+
+    wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%d_ptr], {%c00_0, %c00_1, %c00_2, %c00_3, %c00_4, %c00_5, %c00_6, %c00_7}, %ld_y;
+    @%p_n1 wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%d_ptr + 64], {%c01_0, %c01_1, %c01_2, %c01_3, %c01_4, %c01_5, %c01_6, %c01_7}, %ld_y;
+    add.u64 %d_ptr, %d_ptr, %y_row_bytes;
+    @%p_m1 wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%d_ptr], {%c10_0, %c10_1, %c10_2, %c10_3, %c10_4, %c10_5, %c10_6, %c10_7}, %ld_y;
+    @%p_mn1 wmma.store.d.sync.aligned.row.m16n16k16.global.f32 [%d_ptr + 64], {%c11_0, %c11_1, %c11_2, %c11_3, %c11_4, %c11_5, %c11_6, %c11_7}, %ld_y;
+    ret;
+}
+
+// Fast coalesced Q4_K -> FP16 dequantizer (1 warp per 256-elem Q4_K block) for Tensor Core WMMA prefill.
+.visible .entry cipanion_dequant_q4_k_to_f16(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u32 param_total_blocks
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %blk, %lane, %total_blocks, %u0, %u1, %u2, %sc1, %m1, %sc2, %m2, %tmp, %qbyte, %q_lo, %q_hi;
+    .reg .b16 %d_h, %dm_h, %h1, %h2;
+    .reg .u64 %src, %dst, %blk_ptr, %qs_ptr, %dst_ptr, %tmp64, %lane64;
+    .reg .f32 %d, %dmin, %d1, %min1, %d2, %min2, %q1f, %q2f, %w1, %w2;
+
+    ld.param.u64 %src, [param_src];
+    ld.param.u64 %dst, [param_dst];
+    ld.param.u32 %total_blocks, [param_total_blocks];
+
+    mov.u32 %blk, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %blk, %total_blocks;
+    @%p_oob ret;
+
+    cvt.u64.u32 %tmp64, %blk;
+    mul.lo.u64 %blk_ptr, %tmp64, 144;
+    add.u64 %blk_ptr, %src, %blk_ptr;
+
+    cvt.u64.u32 %lane64, %lane;
+    shl.b64 %dst_ptr, %tmp64, 9;
+    shl.b64 %tmp64, %lane64, 1;
+    add.u64 %dst_ptr, %dst_ptr, %tmp64;
+    add.u64 %dst_ptr, %dst, %dst_ptr;
+
+    ld.global.b16 %d_h, [%blk_ptr];
+    cvt.f32.f16 %d, %d_h;
+    ld.global.b16 %dm_h, [%blk_ptr + 2];
+    cvt.f32.f16 %dmin, %dm_h;
+    ld.global.u32 %u0, [%blk_ptr + 4];
+    ld.global.u32 %u1, [%blk_ptr + 8];
+    ld.global.u32 %u2, [%blk_ptr + 12];
+    add.u64 %qs_ptr, %blk_ptr, 16;
+    add.u64 %qs_ptr, %qs_ptr, %lane64;
+
+    // Chunk 0 (is=0,1)
+    and.b32 %sc1, %u0, 63; and.b32 %m1, %u1, 63;
+    shr.b32 %sc2, %u0, 8; and.b32 %sc2, %sc2, 63;
+    shr.b32 %m2, %u1, 8; and.b32 %m2, %m2, 63;
+    cvt.rn.f32.u32 %d1, %sc1; mul.f32 %d1, %d, %d1; cvt.rn.f32.u32 %min1, %m1; mul.f32 %min1, %dmin, %min1;
+    cvt.rn.f32.u32 %d2, %sc2; mul.f32 %d2, %d, %d2; cvt.rn.f32.u32 %min2, %m2; mul.f32 %min2, %dmin, %min2;
+    ld.global.u8 %qbyte, [%qs_ptr];
+    and.b32 %q_lo, %qbyte, 15; shr.b32 %q_hi, %qbyte, 4;
+    cvt.rn.f32.u32 %q1f, %q_lo; cvt.rn.f32.u32 %q2f, %q_hi;
+    mul.f32 %w1, %d1, %q1f; sub.f32 %w1, %w1, %min1; cvt.rn.f16.f32 %h1, %w1; st.global.b16 [%dst_ptr], %h1;
+    mul.f32 %w2, %d2, %q2f; sub.f32 %w2, %w2, %min2; cvt.rn.f16.f32 %h2, %w2; st.global.b16 [%dst_ptr + 64], %h2;
+
+    // Chunk 1 (is=2,3)
+    shr.b32 %sc1, %u0, 16; and.b32 %sc1, %sc1, 63;
+    shr.b32 %m1, %u1, 16; and.b32 %m1, %m1, 63;
+    shr.b32 %sc2, %u0, 24; and.b32 %sc2, %sc2, 63;
+    shr.b32 %m2, %u1, 24; and.b32 %m2, %m2, 63;
+    cvt.rn.f32.u32 %d1, %sc1; mul.f32 %d1, %d, %d1; cvt.rn.f32.u32 %min1, %m1; mul.f32 %min1, %dmin, %min1;
+    cvt.rn.f32.u32 %d2, %sc2; mul.f32 %d2, %d, %d2; cvt.rn.f32.u32 %min2, %m2; mul.f32 %min2, %dmin, %min2;
+    ld.global.u8 %qbyte, [%qs_ptr + 32];
+    and.b32 %q_lo, %qbyte, 15; shr.b32 %q_hi, %qbyte, 4;
+    cvt.rn.f32.u32 %q1f, %q_lo; cvt.rn.f32.u32 %q2f, %q_hi;
+    mul.f32 %w1, %d1, %q1f; sub.f32 %w1, %w1, %min1; cvt.rn.f16.f32 %h1, %w1; st.global.b16 [%dst_ptr + 128], %h1;
+    mul.f32 %w2, %d2, %q2f; sub.f32 %w2, %w2, %min2; cvt.rn.f16.f32 %h2, %w2; st.global.b16 [%dst_ptr + 192], %h2;
+
+    // Chunk 2 (is=4,5)
+    and.b32 %sc1, %u2, 15;
+    shr.b32 %tmp, %u0, 6; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %sc1, %sc1, %tmp;
+    shr.b32 %m1, %u2, 4; and.b32 %m1, %m1, 15;
+    shr.b32 %tmp, %u1, 6; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %m1, %m1, %tmp;
+    shr.b32 %sc2, %u2, 8; and.b32 %sc2, %sc2, 15;
+    shr.b32 %tmp, %u0, 14; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %sc2, %sc2, %tmp;
+    shr.b32 %m2, %u2, 12; and.b32 %m2, %m2, 15;
+    shr.b32 %tmp, %u1, 14; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %m2, %m2, %tmp;
+    cvt.rn.f32.u32 %d1, %sc1; mul.f32 %d1, %d, %d1; cvt.rn.f32.u32 %min1, %m1; mul.f32 %min1, %dmin, %min1;
+    cvt.rn.f32.u32 %d2, %sc2; mul.f32 %d2, %d, %d2; cvt.rn.f32.u32 %min2, %m2; mul.f32 %min2, %dmin, %min2;
+    ld.global.u8 %qbyte, [%qs_ptr + 64];
+    and.b32 %q_lo, %qbyte, 15; shr.b32 %q_hi, %qbyte, 4;
+    cvt.rn.f32.u32 %q1f, %q_lo; cvt.rn.f32.u32 %q2f, %q_hi;
+    mul.f32 %w1, %d1, %q1f; sub.f32 %w1, %w1, %min1; cvt.rn.f16.f32 %h1, %w1; st.global.b16 [%dst_ptr + 256], %h1;
+    mul.f32 %w2, %d2, %q2f; sub.f32 %w2, %w2, %min2; cvt.rn.f16.f32 %h2, %w2; st.global.b16 [%dst_ptr + 320], %h2;
+
+    // Chunk 3 (is=6,7)
+    shr.b32 %sc1, %u2, 16; and.b32 %sc1, %sc1, 15;
+    shr.b32 %tmp, %u0, 22; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %sc1, %sc1, %tmp;
+    shr.b32 %m1, %u2, 20; and.b32 %m1, %m1, 15;
+    shr.b32 %tmp, %u1, 22; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %m1, %m1, %tmp;
+    shr.b32 %sc2, %u2, 24; and.b32 %sc2, %sc2, 15;
+    shr.b32 %tmp, %u0, 30; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %sc2, %sc2, %tmp;
+    shr.b32 %m2, %u2, 28; and.b32 %m2, %m2, 15;
+    shr.b32 %tmp, %u1, 30; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %m2, %m2, %tmp;
+    cvt.rn.f32.u32 %d1, %sc1; mul.f32 %d1, %d, %d1; cvt.rn.f32.u32 %min1, %m1; mul.f32 %min1, %dmin, %min1;
+    cvt.rn.f32.u32 %d2, %sc2; mul.f32 %d2, %d, %d2; cvt.rn.f32.u32 %min2, %m2; mul.f32 %min2, %dmin, %min2;
+    ld.global.u8 %qbyte, [%qs_ptr + 96];
+    and.b32 %q_lo, %qbyte, 15; shr.b32 %q_hi, %qbyte, 4;
+    cvt.rn.f32.u32 %q1f, %q_lo; cvt.rn.f32.u32 %q2f, %q_hi;
+    mul.f32 %w1, %d1, %q1f; sub.f32 %w1, %w1, %min1; cvt.rn.f16.f32 %h1, %w1; st.global.b16 [%dst_ptr + 384], %h1;
+    mul.f32 %w2, %d2, %q2f; sub.f32 %w2, %w2, %min2; cvt.rn.f16.f32 %h2, %w2; st.global.b16 [%dst_ptr + 448], %h2;
+    ret;
+}
+
+// Fast coalesced Q6_K -> FP16 dequantizer (1 warp per 256-elem Q6_K block) for Tensor Core WMMA prefill.
+.visible .entry cipanion_dequant_q6_k_to_f16(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u32 param_total_blocks
+)
+{
+    .reg .pred %p_oob, %p_h;
+    .reg .u32 %blk, %lane, %total_blocks, %is, %half, %tmp, %ql0, %ql1, %qh_b, %q1_u, %q2_u, %q3_u, %q4_u;
+    .reg .s32 %s1_i, %s2_i, %s3_i, %s4_i, %q1_s, %q2_s, %q3_s, %q4_s;
+    .reg .b16 %d_h, %h_out;
+    .reg .u64 %src, %dst, %blk_ptr, %ql_ptr, %qh_ptr, %sc_ptr, %dst_base, %dst_ptr, %tmp64, %lane64;
+    .reg .f32 %d, %f_sc, %f_q, %w;
+
+    ld.param.u64 %src, [param_src];
+    ld.param.u64 %dst, [param_dst];
+    ld.param.u32 %total_blocks, [param_total_blocks];
+
+    mov.u32 %blk, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %blk, %total_blocks;
+    @%p_oob ret;
+
+    shr.u32 %is, %lane, 4;
+    cvt.u64.u32 %tmp64, %blk;
+    mul.lo.u64 %blk_ptr, %tmp64, 210;
+    add.u64 %blk_ptr, %src, %blk_ptr;
+
+    cvt.u64.u32 %lane64, %lane;
+    shl.b64 %dst_base, %tmp64, 9;
+    shl.b64 %tmp64, %lane64, 1;
+    add.u64 %dst_base, %dst_base, %tmp64;
+    add.u64 %dst_base, %dst, %dst_base;
+
+    ld.global.b16 %d_h, [%blk_ptr + 208];
+    cvt.f32.f16 %d, %d_h;
+
+    mov.u32 %half, 0;
+L_dq6k_half:
+    setp.lt.u32 %p_h, %half, 2;
+    @!%p_h bra L_dq6k_done;
+
+    shl.b32 %tmp, %half, 6; cvt.u64.u32 %tmp64, %tmp;
+    add.u64 %ql_ptr, %blk_ptr, %tmp64; add.u64 %ql_ptr, %ql_ptr, %lane64;
+    ld.global.u8 %ql0, [%ql_ptr];
+    ld.global.u8 %ql1, [%ql_ptr + 32];
+
+    shl.b32 %tmp, %half, 5; add.u32 %tmp, %tmp, 128; cvt.u64.u32 %tmp64, %tmp;
+    add.u64 %qh_ptr, %blk_ptr, %tmp64; add.u64 %qh_ptr, %qh_ptr, %lane64;
+    ld.global.u8 %qh_b, [%qh_ptr];
+
+    shl.b32 %tmp, %half, 3; add.u32 %tmp, %tmp, 192; add.u32 %tmp, %tmp, %is; cvt.u64.u32 %tmp64, %tmp;
+    add.u64 %sc_ptr, %blk_ptr, %tmp64;
+    ld.global.s8 %s1_i, [%sc_ptr];
+    ld.global.s8 %s2_i, [%sc_ptr + 2];
+    ld.global.s8 %s3_i, [%sc_ptr + 4];
+    ld.global.s8 %s4_i, [%sc_ptr + 6];
+
+    shl.b32 %tmp, %half, 8; cvt.u64.u32 %tmp64, %tmp;
+    add.u64 %dst_ptr, %dst_base, %tmp64;
+
+    and.b32 %q1_u, %ql0, 15; and.b32 %tmp, %qh_b, 3; shl.b32 %tmp, %tmp, 4; or.b32 %q1_u, %q1_u, %tmp; mov.b32 %q1_s, %q1_u; sub.s32 %q1_s, %q1_s, 32;
+    cvt.rn.f32.s32 %f_sc, %s1_i; cvt.rn.f32.s32 %f_q, %q1_s; mul.f32 %w, %f_sc, %f_q; mul.f32 %w, %w, %d; cvt.rn.f16.f32 %h_out, %w; st.global.b16 [%dst_ptr], %h_out;
+
+    and.b32 %q2_u, %ql1, 15; shr.b32 %tmp, %qh_b, 2; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %q2_u, %q2_u, %tmp; mov.b32 %q2_s, %q2_u; sub.s32 %q2_s, %q2_s, 32;
+    cvt.rn.f32.s32 %f_sc, %s2_i; cvt.rn.f32.s32 %f_q, %q2_s; mul.f32 %w, %f_sc, %f_q; mul.f32 %w, %w, %d; cvt.rn.f16.f32 %h_out, %w; st.global.b16 [%dst_ptr + 64], %h_out;
+
+    shr.b32 %q3_u, %ql0, 4; shr.b32 %tmp, %qh_b, 4; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %q3_u, %q3_u, %tmp; mov.b32 %q3_s, %q3_u; sub.s32 %q3_s, %q3_s, 32;
+    cvt.rn.f32.s32 %f_sc, %s3_i; cvt.rn.f32.s32 %f_q, %q3_s; mul.f32 %w, %f_sc, %f_q; mul.f32 %w, %w, %d; cvt.rn.f16.f32 %h_out, %w; st.global.b16 [%dst_ptr + 128], %h_out;
+
+    shr.b32 %q4_u, %ql1, 4; shr.b32 %tmp, %qh_b, 6; and.b32 %tmp, %tmp, 3; shl.b32 %tmp, %tmp, 4; or.b32 %q4_u, %q4_u, %tmp; mov.b32 %q4_s, %q4_u; sub.s32 %q4_s, %q4_s, 32;
+    cvt.rn.f32.s32 %f_sc, %s4_i; cvt.rn.f32.s32 %f_q, %q4_s; mul.f32 %w, %f_sc, %f_q; mul.f32 %w, %w, %d; cvt.rn.f16.f32 %h_out, %w; st.global.b16 [%dst_ptr + 192], %h_out;
+
+    add.u32 %half, %half, 1;
+    bra L_dq6k_half;
+L_dq6k_done:
+    ret;
+}
+
+// Fast coalesced Q8_0 -> FP16 dequantizer (1 warp per 32-elem Q8_0 block) for Tensor Core WMMA prefill.
+.visible .entry cipanion_dequant_q8_0_to_f16(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u32 param_total_blocks
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %blk, %lane, %total_blocks;
+    .reg .s32 %qi;
+    .reg .b16 %d_h, %h_out;
+    .reg .u64 %src, %dst, %blk_ptr, %q_ptr, %dst_ptr, %tmp64, %lane64;
+    .reg .f32 %d, %qf, %w;
+
+    ld.param.u64 %src, [param_src];
+    ld.param.u64 %dst, [param_dst];
+    ld.param.u32 %total_blocks, [param_total_blocks];
+
+    mov.u32 %blk, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %blk, %total_blocks;
+    @%p_oob ret;
+
+    cvt.u64.u32 %tmp64, %blk;
+    mul.lo.u64 %blk_ptr, %tmp64, 34;
+    add.u64 %blk_ptr, %src, %blk_ptr;
+
+    ld.global.b16 %d_h, [%blk_ptr];
+    cvt.f32.f16 %d, %d_h;
+
+    cvt.u64.u32 %lane64, %lane;
+    add.u64 %q_ptr, %blk_ptr, 2;
+    add.u64 %q_ptr, %q_ptr, %lane64;
+    ld.global.s8 %qi, [%q_ptr];
+    cvt.rn.f32.s32 %qf, %qi;
+    mul.f32 %w, %d, %qf;
+    cvt.rn.f16.f32 %h_out, %w;
+
+    shl.b64 %dst_ptr, %tmp64, 6;
+    shl.b64 %tmp64, %lane64, 1;
+    add.u64 %dst_ptr, %dst_ptr, %tmp64;
+    add.u64 %dst_ptr, %dst, %dst_ptr;
+    st.global.b16 [%dst_ptr], %h_out;
     ret;
 }
 "#,
@@ -4219,6 +4841,12 @@ struct CudaDriverFns {
     cu_primary_ctx_release: Option<unsafe extern "C" fn(CUdevice) -> CUresult>,
     cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    cu_mem_alloc_host: Option<unsafe extern "C" fn(*mut *mut c_void, usize) -> CUresult>,
+    cu_mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    cu_event_create: Option<unsafe extern "C" fn(*mut *mut c_void, u32) -> CUresult>,
+    cu_event_record: Option<unsafe extern "C" fn(*mut c_void, CUstream) -> CUresult>,
+    cu_event_synchronize: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    cu_event_destroy: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
     cu_memcpy_htod_async:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     cu_memcpy_dtoh_async:
@@ -4252,6 +4880,10 @@ struct CudaDriverFns {
 struct GpuResidentState {
     kv_k_layers: Vec<CUdeviceptr>,
     kv_v_layers: Vec<CUdeviceptr>,
+    /// Per-block FP16 scale buffers for GPU-resident Q8_0 KV-cache (empty when FP16 KV mode).
+    kv_k_scales: Vec<CUdeviceptr>,
+    kv_v_scales: Vec<CUdeviceptr>,
+    kv_is_q8: bool,
     kv_n_layers: usize,
     kv_n_kv_heads: usize,
     kv_head_dim: usize,
@@ -4276,6 +4908,11 @@ struct GpuResidentState {
     up_cap: usize,
     d_logits: CUdeviceptr,
     logits_cap: usize,
+    /// Compact Tensor Core WMMA prefill scratch buffers (FP16 activations + tiled FP16 weight strip).
+    d_tc_x_f16: CUdeviceptr,
+    tc_x_f16_cap: usize,
+    d_tc_w_f16: CUdeviceptr,
+    tc_w_f16_cap: usize,
     /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
     ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
     graph_captures: u64,
@@ -4291,7 +4928,6 @@ struct VramCacheEntry {
     pinned: bool,
 }
 
-#[derive(Default)]
 struct DeviceWorkspace {
     stream: CUstream,
     /// Pointer-independent content-addressed Tier-1 VRAM weight cache: `(byte_len, fingerprint_128)`.
@@ -4306,8 +4942,15 @@ struct DeviceWorkspace {
     /// Bounded miss-frequency tracker enabling frequency-gated hot-expert promotion into VRAM.
     vram_miss_heat: HashMap<(usize, u128), u32>,
     vram_hot_promotions: u64,
-    d_w_scratch: CUdeviceptr,
-    w_scratch_cap: usize,
+    /// Double-buffered scratchpad in VRAM so streaming weight uploads overlap behind prior kernels.
+    d_w_scratch: [CUdeviceptr; 2],
+    w_scratch_cap: [usize; 2],
+    w_scratch_idx: usize,
+    /// Double-buffered page-locked (pinned) host staging buffers via `cuMemAllocHost_v2` for PCIe DMA.
+    h_w_pinned: [*mut u8; 2],
+    h_w_pinned_cap: [usize; 2],
+    w_pinned_in_flight: [bool; 2],
+    w_scratch_events: [*mut c_void; 2],
     d_x: CUdeviceptr,
     x_cap: usize,
     d_y: CUdeviceptr,
@@ -4317,6 +4960,38 @@ struct DeviceWorkspace {
     d_kv_v: CUdeviceptr,
     kv_v_cap: usize,
     resident: GpuResidentState,
+}
+
+impl Default for DeviceWorkspace {
+    fn default() -> Self {
+        Self {
+            stream: std::ptr::null_mut(),
+            vram_cache: HashMap::new(),
+            vram_cache_bytes: 0,
+            vram_cache_budget: 0,
+            vram_cache_tick: 0,
+            vram_cache_hits: 0,
+            vram_cache_misses: 0,
+            vram_miss_heat: HashMap::new(),
+            vram_hot_promotions: 0,
+            d_w_scratch: [0; 2],
+            w_scratch_cap: [0; 2],
+            w_scratch_idx: 0,
+            h_w_pinned: [std::ptr::null_mut(); 2],
+            h_w_pinned_cap: [0; 2],
+            w_pinned_in_flight: [false; 2],
+            w_scratch_events: [std::ptr::null_mut(); 2],
+            d_x: 0,
+            x_cap: 0,
+            d_y: 0,
+            y_cap: 0,
+            d_kv_k: 0,
+            kv_k_cap: 0,
+            d_kv_v: 0,
+            kv_v_cap: 0,
+            resident: GpuResidentState::default(),
+        }
+    }
 }
 
 /// Borrowed quantized 2D weight matrix descriptor for zero-sync GPU-resident layer execution.
@@ -4436,6 +5111,9 @@ pub struct CudaAccelerator {
     fn_matvec_iq4_xs: CUfunction,
     fn_f32_to_f16: CUfunction,
     fn_tc_gemm_f16: CUfunction,
+    fn_dequant_q4_k_to_f16: CUfunction,
+    fn_dequant_q6_k_to_f16: CUfunction,
+    fn_dequant_q8_0_to_f16: CUfunction,
     fn_matmul_q4_k_b8: CUfunction,
     fn_matmul_q4_k_b16: CUfunction,
     fn_matmul_q6_k_b8: CUfunction,
@@ -4448,6 +5126,8 @@ pub struct CudaAccelerator {
     fn_rope_f32: CUfunction,
     fn_kv_append_f16: CUfunction,
     fn_flash_attn_f16_batch: CUfunction,
+    fn_kv_append_q8: CUfunction,
+    fn_flash_attn_q8_batch: CUfunction,
     fn_add_inplace_f32: CUfunction,
     fn_add_bias_f32: CUfunction,
     fn_swiglu_inplace_f32: CUfunction,
@@ -4574,6 +5254,23 @@ impl CudaAccelerator {
                     .or_else(|| get_symbol(lib, b"cuMemFree\0"))
                     .ok_or("missing cuMemFree")?,
             );
+            let cu_mem_alloc_host: Option<
+                unsafe extern "C" fn(*mut *mut c_void, usize) -> CUresult,
+            > = get_symbol(lib, b"cuMemAllocHost_v2\0")
+                .or_else(|| get_symbol(lib, b"cuMemAllocHost\0"))
+                .map(|p| std::mem::transmute(p));
+            let cu_mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CUresult> =
+                get_symbol(lib, b"cuMemFreeHost\0").map(|p| std::mem::transmute(p));
+            let cu_event_create: Option<unsafe extern "C" fn(*mut *mut c_void, u32) -> CUresult> =
+                get_symbol(lib, b"cuEventCreate\0").map(|p| std::mem::transmute(p));
+            let cu_event_record: Option<unsafe extern "C" fn(*mut c_void, CUstream) -> CUresult> =
+                get_symbol(lib, b"cuEventRecord\0").map(|p| std::mem::transmute(p));
+            let cu_event_synchronize: Option<unsafe extern "C" fn(*mut c_void) -> CUresult> =
+                get_symbol(lib, b"cuEventSynchronize\0").map(|p| std::mem::transmute(p));
+            let cu_event_destroy: Option<unsafe extern "C" fn(*mut c_void) -> CUresult> =
+                get_symbol(lib, b"cuEventDestroy_v2\0")
+                    .or_else(|| get_symbol(lib, b"cuEventDestroy\0"))
+                    .map(|p| std::mem::transmute(p));
             let cu_memcpy_htod_async: unsafe extern "C" fn(
                 CUdeviceptr,
                 *const c_void,
@@ -4688,6 +5385,9 @@ impl CudaAccelerator {
             let mut fn_matvec_iq4_xs: CUfunction = std::ptr::null_mut();
             let mut fn_f32_to_f16: CUfunction = std::ptr::null_mut();
             let mut fn_tc_gemm_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q4_k_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q6_k_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q8_0_to_f16: CUfunction = std::ptr::null_mut();
             let mut fn_matmul_q4_k_b8: CUfunction = std::ptr::null_mut();
             let mut fn_matmul_q4_k_b16: CUfunction = std::ptr::null_mut();
             let mut fn_matmul_q6_k_b8: CUfunction = std::ptr::null_mut();
@@ -4700,6 +5400,8 @@ impl CudaAccelerator {
             let mut fn_rope_f32: CUfunction = std::ptr::null_mut();
             let mut fn_kv_append_f16: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_f16_batch: CUfunction = std::ptr::null_mut();
+            let mut fn_kv_append_q8: CUfunction = std::ptr::null_mut();
+            let mut fn_flash_attn_q8_batch: CUfunction = std::ptr::null_mut();
             let mut fn_add_inplace_f32: CUfunction = std::ptr::null_mut();
             let mut fn_add_bias_f32: CUfunction = std::ptr::null_mut();
             let mut fn_swiglu_inplace_f32: CUfunction = std::ptr::null_mut();
@@ -4759,6 +5461,36 @@ impl CudaAccelerator {
             );
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuModuleGetFunction tc_gemm_f16 failed: {rc}"));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_dequant_q4_k_to_f16,
+                module,
+                b"cipanion_dequant_q4_k_to_f16\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction dequant_q4_k_to_f16 failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_dequant_q6_k_to_f16,
+                module,
+                b"cipanion_dequant_q6_k_to_f16\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction dequant_q6_k_to_f16 failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_dequant_q8_0_to_f16,
+                module,
+                b"cipanion_dequant_q8_0_to_f16\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction dequant_q8_0_to_f16 failed: {rc}"
+                ));
             }
             let rc = cu_module_get_function(
                 &mut fn_matvec_q8_0,
@@ -4917,6 +5649,24 @@ impl CudaAccelerator {
                 ));
             }
             let rc = cu_module_get_function(
+                &mut fn_kv_append_q8,
+                module,
+                b"cipanion_kv_append_q8\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuModuleGetFunction kv_append_q8 failed: {rc}"));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_flash_attn_q8_batch,
+                module,
+                b"cipanion_flash_attn_q8_batch\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction flash_attn_q8_batch failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
                 &mut fn_add_inplace_f32,
                 module,
                 b"cipanion_add_inplace_f32\0".as_ptr(),
@@ -4989,6 +5739,9 @@ impl CudaAccelerator {
                 fn_matvec_iq4_xs,
                 fn_f32_to_f16,
                 fn_tc_gemm_f16,
+                fn_dequant_q4_k_to_f16,
+                fn_dequant_q6_k_to_f16,
+                fn_dequant_q8_0_to_f16,
                 fn_matmul_q4_k_b8,
                 fn_matmul_q4_k_b16,
                 fn_matmul_q6_k_b8,
@@ -5001,6 +5754,8 @@ impl CudaAccelerator {
                 fn_rope_f32,
                 fn_kv_append_f16,
                 fn_flash_attn_f16_batch,
+                fn_kv_append_q8,
+                fn_flash_attn_q8_batch,
                 fn_add_inplace_f32,
                 fn_add_bias_f32,
                 fn_swiglu_inplace_f32,
@@ -5011,6 +5766,12 @@ impl CudaAccelerator {
                     cu_primary_ctx_release,
                     cu_mem_alloc,
                     cu_mem_free,
+                    cu_mem_alloc_host,
+                    cu_mem_free_host,
+                    cu_event_create,
+                    cu_event_record,
+                    cu_event_synchronize,
+                    cu_event_destroy,
                     cu_memcpy_htod_async,
                     cu_memcpy_dtoh_async,
                     cu_stream_synchronize,
@@ -5177,21 +5938,23 @@ impl CudaAccelerator {
             let mut arg_m = batch_size as u32;
             let mut arg_n = n_rows as u32;
             let mut arg_k = n_cols as u32;
-            let mut gemm_params: [*mut c_void; 6] = [
+            let mut arg_ld_y = n_rows as u32;
+            let mut gemm_params: [*mut c_void; 7] = [
                 (&mut arg_x as *mut CUdeviceptr) as *mut c_void,
                 (&mut arg_w as *mut CUdeviceptr) as *mut c_void,
                 (&mut arg_y as *mut CUdeviceptr) as *mut c_void,
                 (&mut arg_m as *mut u32) as *mut c_void,
                 (&mut arg_n as *mut u32) as *mut c_void,
                 (&mut arg_k as *mut u32) as *mut c_void,
+                (&mut arg_ld_y as *mut u32) as *mut c_void,
             ];
             let rc_gemm = if rc_cvt == CUDA_SUCCESS {
                 (self.fns.cu_launch_kernel)(
                     self.fn_tc_gemm_f16,
-                    (n_rows / 16) as u32,
-                    (batch_size / 16) as u32,
+                    (n_rows as u32).div_ceil(64).max(1),
+                    (batch_size as u32).div_ceil(64).max(1),
                     1,
-                    32,
+                    128,
                     1,
                     1,
                     0,
@@ -6061,15 +6824,32 @@ impl CudaAccelerator {
         if n_layers == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim > 256 || max_seq_len == 0 {
             return false;
         }
+        // Automatically use compact GPU-resident Q8_0 KV-cache when `head_dim` is a multiple of 32
+        // (64/128/256), cutting KV VRAM by ~47% (e.g. 1152 MiB -> 612 MiB on Qwen3-8B 8K ctx) so
+        // 5-7 more full layers stay resident in GPU VRAM.
+        let use_q8 = head_dim.is_multiple_of(32);
         let Some(layer_kv_bytes) = max_seq_len
             .checked_mul(n_kv_heads)
             .and_then(|v| v.checked_mul(head_dim))
-            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(if use_q8 { 1 } else { 2 }))
         else {
             return false;
         };
+        let layer_scale_bytes = if use_q8 {
+            let Some(sb) = max_seq_len
+                .checked_mul(n_kv_heads)
+                .and_then(|v| v.checked_mul(head_dim / 32))
+                .and_then(|v| v.checked_mul(2))
+            else {
+                return false;
+            };
+            sb
+        } else {
+            0
+        };
         let Some(total_kv_bytes) = layer_kv_bytes
-            .checked_mul(2)
+            .checked_add(layer_scale_bytes)
+            .and_then(|v| v.checked_mul(2))
             .and_then(|v| v.checked_mul(n_layers))
         else {
             return false;
@@ -6086,16 +6866,21 @@ impl CudaAccelerator {
             }
             let _ = (self.fns.cu_stream_synchronize)(ws.stream);
 
-            for ptr in ws.resident.kv_k_layers.drain(..) {
-                if ptr != 0 {
-                    let _ = (self.fns.cu_mem_free)(ptr);
+            {
+                let res = &mut ws.resident;
+                for ptr in res
+                    .kv_k_layers
+                    .drain(..)
+                    .chain(res.kv_v_layers.drain(..))
+                    .chain(res.kv_k_scales.drain(..))
+                    .chain(res.kv_v_scales.drain(..))
+                {
+                    if ptr != 0 {
+                        let _ = (self.fns.cu_mem_free)(ptr);
+                    }
                 }
             }
-            for ptr in ws.resident.kv_v_layers.drain(..) {
-                if ptr != 0 {
-                    let _ = (self.fns.cu_mem_free)(ptr);
-                }
-            }
+            ws.resident.kv_is_q8 = false;
             ws.resident.kv_n_layers = 0;
             ws.resident.kv_n_kv_heads = 0;
             ws.resident.kv_head_dim = 0;
@@ -6119,28 +6904,43 @@ impl CudaAccelerator {
 
             let mut k_layers = Vec::with_capacity(n_layers);
             let mut v_layers = Vec::with_capacity(n_layers);
+            let mut k_scales = Vec::with_capacity(if use_q8 { n_layers } else { 0 });
+            let mut v_scales = Vec::with_capacity(if use_q8 { n_layers } else { 0 });
             let mut alloc_ok = true;
             for _ in 0..n_layers {
                 let mut dk: CUdeviceptr = 0;
                 let mut dv: CUdeviceptr = 0;
-                if (self.fns.cu_mem_alloc)(&mut dk, layer_kv_bytes) != CUDA_SUCCESS
-                    || (self.fns.cu_mem_alloc)(&mut dv, layer_kv_bytes) != CUDA_SUCCESS
-                {
-                    if dk != 0 {
-                        let _ = (self.fns.cu_mem_free)(dk);
-                    }
-                    if dv != 0 {
-                        let _ = (self.fns.cu_mem_free)(dv);
+                let mut dks: CUdeviceptr = 0;
+                let mut dvs: CUdeviceptr = 0;
+                let ok_data = (self.fns.cu_mem_alloc)(&mut dk, layer_kv_bytes) == CUDA_SUCCESS
+                    && (self.fns.cu_mem_alloc)(&mut dv, layer_kv_bytes) == CUDA_SUCCESS;
+                let ok_scales = !use_q8
+                    || ((self.fns.cu_mem_alloc)(&mut dks, layer_scale_bytes) == CUDA_SUCCESS
+                        && (self.fns.cu_mem_alloc)(&mut dvs, layer_scale_bytes) == CUDA_SUCCESS);
+                if !ok_data || !ok_scales {
+                    for p in [dk, dv, dks, dvs] {
+                        if p != 0 {
+                            let _ = (self.fns.cu_mem_free)(p);
+                        }
                     }
                     alloc_ok = false;
                     break;
                 }
                 k_layers.push(dk);
                 v_layers.push(dv);
+                if use_q8 {
+                    k_scales.push(dks);
+                    v_scales.push(dvs);
+                }
             }
 
             if !alloc_ok {
-                for ptr in k_layers.into_iter().chain(v_layers) {
+                for ptr in k_layers
+                    .into_iter()
+                    .chain(v_layers)
+                    .chain(k_scales)
+                    .chain(v_scales)
+                {
                     if ptr != 0 {
                         let _ = (self.fns.cu_mem_free)(ptr);
                     }
@@ -6150,6 +6950,9 @@ impl CudaAccelerator {
 
             ws.resident.kv_k_layers = k_layers;
             ws.resident.kv_v_layers = v_layers;
+            ws.resident.kv_k_scales = k_scales;
+            ws.resident.kv_v_scales = v_scales;
+            ws.resident.kv_is_q8 = use_q8;
             ws.resident.kv_n_layers = n_layers;
             ws.resident.kv_n_kv_heads = n_kv_heads;
             ws.resident.kv_head_dim = head_dim;
@@ -6186,19 +6989,36 @@ impl CudaAccelerator {
             && ws.resident.kv_v_layers.len() == ws.resident.kv_n_layers
     }
 
-    /// Total bytes allocated in VRAM for the GPU-resident FP16 KV-cache.
+    /// Total bytes allocated in VRAM for the GPU-resident KV-cache (Q8_0 or FP16).
     pub fn gpu_resident_kv_bytes(&self) -> usize {
         let ws = self
             .workspace
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        ws.resident
+        let elems = ws
+            .resident
             .kv_n_layers
             .saturating_mul(2)
             .saturating_mul(ws.resident.kv_max_seq_len)
             .saturating_mul(ws.resident.kv_n_kv_heads)
-            .saturating_mul(ws.resident.kv_head_dim)
-            .saturating_mul(2)
+            .saturating_mul(ws.resident.kv_head_dim);
+        if ws.resident.kv_is_q8 {
+            elems.saturating_add((elems / 32).saturating_mul(2))
+        } else {
+            elems.saturating_mul(2)
+        }
+    }
+
+    /// Returns `true` if `weight_bytes` is already cached in VRAM or fits within remaining VRAM cache budget.
+    pub fn can_keep_weight_in_vram(&self, weight_bytes: &[u8]) -> bool {
+        let w_bytes = weight_bytes.len();
+        let cache_key = (w_bytes, weight_fingerprint_128(weight_bytes));
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ws.vram_cache.contains_key(&cache_key)
+            || ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget
     }
 
     /// Returns `(graph_captures, graph_launches)` telemetry for CUDA Graph accelerated decode.
@@ -6233,9 +7053,13 @@ impl CudaAccelerator {
             ));
         }
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let layer_f16_bytes = seq_len * kv_dim * 2;
-        let mut raw_k = vec![0u8; layer_f16_bytes];
-        let mut raw_v = vec![0u8; layer_f16_bytes];
+        let is_q8 = res.kv_is_q8;
+        let layer_data_bytes = seq_len * kv_dim * if is_q8 { 1 } else { 2 };
+        let layer_scale_bytes = if is_q8 { seq_len * (kv_dim / 32) * 2 } else { 0 };
+        let mut raw_k = vec![0u8; layer_data_bytes];
+        let mut raw_v = vec![0u8; layer_data_bytes];
+        let mut raw_ks = vec![0u8; layer_scale_bytes];
+        let mut raw_vs = vec![0u8; layer_scale_bytes];
         let mut kf = vec![0.0f32; kv_dim];
         let mut vf = vec![0.0f32; kv_dim];
         kv_cache.clear();
@@ -6246,31 +7070,66 @@ impl CudaAccelerator {
                 ));
             }
             for l in 0..cfg.n_layers {
-                if (self.fns.cu_memcpy_dtoh_async)(
+                let mut ok = (self.fns.cu_memcpy_dtoh_async)(
                     raw_k.as_mut_ptr() as *mut c_void,
                     res.kv_k_layers[l],
-                    layer_f16_bytes,
+                    layer_data_bytes,
                     ws.stream,
-                ) != CUDA_SUCCESS
-                    || (self.fns.cu_memcpy_dtoh_async)(
+                ) == CUDA_SUCCESS
+                    && (self.fns.cu_memcpy_dtoh_async)(
                         raw_v.as_mut_ptr() as *mut c_void,
                         res.kv_v_layers[l],
-                        layer_f16_bytes,
+                        layer_data_bytes,
                         ws.stream,
-                    ) != CUDA_SUCCESS
-                    || (self.fns.cu_stream_synchronize)(ws.stream) != CUDA_SUCCESS
-                {
+                    ) == CUDA_SUCCESS;
+                if ok && is_q8 {
+                    ok = (self.fns.cu_memcpy_dtoh_async)(
+                        raw_ks.as_mut_ptr() as *mut c_void,
+                        res.kv_k_scales[l],
+                        layer_scale_bytes,
+                        ws.stream,
+                    ) == CUDA_SUCCESS
+                        && (self.fns.cu_memcpy_dtoh_async)(
+                            raw_vs.as_mut_ptr() as *mut c_void,
+                            res.kv_v_scales[l],
+                            layer_scale_bytes,
+                            ws.stream,
+                        ) == CUDA_SUCCESS;
+                }
+                if !ok || (self.fns.cu_stream_synchronize)(ws.stream) != CUDA_SUCCESS {
                     return Err(ComputeError::InvalidConfig(
                         "CUDA DtoH KV sync failed in gpu_sync_kv_to_host",
                     ));
                 }
                 for pos in 0..seq_len {
-                    let base = pos * kv_dim * 2;
-                    for i in 0..kv_dim {
-                        let kb = u16::from_le_bytes([raw_k[base + i * 2], raw_k[base + i * 2 + 1]]);
-                        let vb = u16::from_le_bytes([raw_v[base + i * 2], raw_v[base + i * 2 + 1]]);
-                        kf[i] = crate::float16::f16_to_f32(kb);
-                        vf[i] = crate::float16::f16_to_f32(vb);
+                    if is_q8 {
+                        let base_q = pos * kv_dim;
+                        let base_s = pos * (kv_dim / 32) * 2;
+                        for b in 0..(kv_dim / 32) {
+                            let sk = crate::float16::f16_to_f32(u16::from_le_bytes([
+                                raw_ks[base_s + b * 2],
+                                raw_ks[base_s + b * 2 + 1],
+                            ]));
+                            let sv = crate::float16::f16_to_f32(u16::from_le_bytes([
+                                raw_vs[base_s + b * 2],
+                                raw_vs[base_s + b * 2 + 1],
+                            ]));
+                            for j in 0..32 {
+                                let i = b * 32 + j;
+                                kf[i] = (raw_k[base_q + i] as i8) as f32 * sk;
+                                vf[i] = (raw_v[base_q + i] as i8) as f32 * sv;
+                            }
+                        }
+                    } else {
+                        let base = pos * kv_dim * 2;
+                        for i in 0..kv_dim {
+                            let kb =
+                                u16::from_le_bytes([raw_k[base + i * 2], raw_k[base + i * 2 + 1]]);
+                            let vb =
+                                u16::from_le_bytes([raw_v[base + i * 2], raw_v[base + i * 2 + 1]]);
+                            kf[i] = crate::float16::f16_to_f32(kb);
+                            vf[i] = crate::float16::f16_to_f32(vb);
+                        }
                     }
                     kv_cache.append(l, pos, &kf, &vf)?;
                 }
@@ -6279,8 +7138,8 @@ impl CudaAccelerator {
         Ok(())
     }
 
-    /// Uploads a restored host [`crate::KvCache`] (`0..seq_len`) back into GPU-resident FP16 VRAM
-    /// after loading a `.ckv` snapshot from NVMe SSD.
+    /// Uploads a restored host [`crate::KvCache`] (`0..seq_len`) back into GPU-resident VRAM
+    /// (Q8_0 or FP16) after loading a `.ckv` snapshot from NVMe SSD.
     pub fn gpu_sync_kv_from_host(&self, kv_cache: &crate::KvCache) -> Result<()> {
         let seq_len = kv_cache.seq_len();
         if seq_len == 0 {
@@ -6302,9 +7161,13 @@ impl CudaAccelerator {
             ));
         }
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let layer_f16_bytes = seq_len * kv_dim * 2;
-        let mut raw_k = vec![0u8; layer_f16_bytes];
-        let mut raw_v = vec![0u8; layer_f16_bytes];
+        let is_q8 = res.kv_is_q8;
+        let layer_data_bytes = seq_len * kv_dim * if is_q8 { 1 } else { 2 };
+        let layer_scale_bytes = if is_q8 { seq_len * (kv_dim / 32) * 2 } else { 0 };
+        let mut raw_k = vec![0u8; layer_data_bytes];
+        let mut raw_v = vec![0u8; layer_data_bytes];
+        let mut raw_ks = vec![0u8; layer_scale_bytes];
+        let mut raw_vs = vec![0u8; layer_scale_bytes];
         let mut kf = vec![0.0f32; kv_dim];
         let mut vf = vec![0.0f32; kv_dim];
         let ty = cfg.precision.ggml_type();
@@ -6327,29 +7190,73 @@ impl CudaAccelerator {
                     let row_v = &v_slab[pos * pos_stride..(pos + 1) * pos_stride];
                     dequantize_row(row_k, ty, &mut kf)?;
                     dequantize_row(row_v, ty, &mut vf)?;
-                    let dst_base = pos * kv_dim * 2;
-                    for i in 0..kv_dim {
-                        let kb = crate::float16::f32_to_f16(kf[i]).to_le_bytes();
-                        let vb = crate::float16::f32_to_f16(vf[i]).to_le_bytes();
-                        raw_k[dst_base + i * 2] = kb[0];
-                        raw_k[dst_base + i * 2 + 1] = kb[1];
-                        raw_v[dst_base + i * 2] = vb[0];
-                        raw_v[dst_base + i * 2 + 1] = vb[1];
+                    if is_q8 {
+                        let dst_q = pos * kv_dim;
+                        let dst_s = pos * (kv_dim / 32) * 2;
+                        for b in 0..(kv_dim / 32) {
+                            let mut amax_k = 0.0f32;
+                            let mut amax_v = 0.0f32;
+                            for j in 0..32 {
+                                amax_k = amax_k.max(kf[b * 32 + j].abs());
+                                amax_v = amax_v.max(vf[b * 32 + j].abs());
+                            }
+                            let sk = amax_k / 127.0;
+                            let sv = amax_v / 127.0;
+                            let inv_sk = if amax_k > 0.0 { 127.0 / amax_k } else { 0.0 };
+                            let inv_sv = if amax_v > 0.0 { 127.0 / amax_v } else { 0.0 };
+                            let sk_b = crate::float16::f32_to_f16(sk).to_le_bytes();
+                            let sv_b = crate::float16::f32_to_f16(sv).to_le_bytes();
+                            raw_ks[dst_s + b * 2] = sk_b[0];
+                            raw_ks[dst_s + b * 2 + 1] = sk_b[1];
+                            raw_vs[dst_s + b * 2] = sv_b[0];
+                            raw_vs[dst_s + b * 2 + 1] = sv_b[1];
+                            for j in 0..32 {
+                                let i = b * 32 + j;
+                                raw_k[dst_q + i] =
+                                    (kf[i] * inv_sk).round().clamp(-127.0, 127.0) as i8 as u8;
+                                raw_v[dst_q + i] =
+                                    (vf[i] * inv_sv).round().clamp(-127.0, 127.0) as i8 as u8;
+                            }
+                        }
+                    } else {
+                        let dst_base = pos * kv_dim * 2;
+                        for i in 0..kv_dim {
+                            let kb = crate::float16::f32_to_f16(kf[i]).to_le_bytes();
+                            let vb = crate::float16::f32_to_f16(vf[i]).to_le_bytes();
+                            raw_k[dst_base + i * 2] = kb[0];
+                            raw_k[dst_base + i * 2 + 1] = kb[1];
+                            raw_v[dst_base + i * 2] = vb[0];
+                            raw_v[dst_base + i * 2 + 1] = vb[1];
+                        }
                     }
                 }
-                if (self.fns.cu_memcpy_htod_async)(
+                let mut ok = (self.fns.cu_memcpy_htod_async)(
                     res.kv_k_layers[l],
                     raw_k.as_ptr() as *const c_void,
-                    layer_f16_bytes,
+                    layer_data_bytes,
                     ws.stream,
-                ) != CUDA_SUCCESS
-                    || (self.fns.cu_memcpy_htod_async)(
+                ) == CUDA_SUCCESS
+                    && (self.fns.cu_memcpy_htod_async)(
                         res.kv_v_layers[l],
                         raw_v.as_ptr() as *const c_void,
-                        layer_f16_bytes,
+                        layer_data_bytes,
                         ws.stream,
-                    ) != CUDA_SUCCESS
-                {
+                    ) == CUDA_SUCCESS;
+                if ok && is_q8 {
+                    ok = (self.fns.cu_memcpy_htod_async)(
+                        res.kv_k_scales[l],
+                        raw_ks.as_ptr() as *const c_void,
+                        layer_scale_bytes,
+                        ws.stream,
+                    ) == CUDA_SUCCESS
+                        && (self.fns.cu_memcpy_htod_async)(
+                            res.kv_v_scales[l],
+                            raw_vs.as_ptr() as *const c_void,
+                            layer_scale_bytes,
+                            ws.stream,
+                        ) == CUDA_SUCCESS;
+                }
+                if !ok {
                     return Err(ComputeError::InvalidConfig(
                         "CUDA HtoD KV sync failed in gpu_sync_kv_from_host",
                     ));
@@ -6487,7 +7394,23 @@ impl CudaAccelerator {
             let kv_bytes = b * kv_dim * 4;
             let ffn_bytes = b * ffn_dim * 4;
 
-            let (d_hidden, d_normed, d_q, d_k, d_v, d_attn_out, d_proj_out, d_gate, d_up, kv_k, kv_v) = {
+            let (
+                d_hidden,
+                d_normed,
+                d_q,
+                d_k,
+                d_v,
+                d_attn_out,
+                d_proj_out,
+                d_gate,
+                d_up,
+                kv_k,
+                kv_v,
+                kv_ks,
+                kv_vs,
+                kv_is_q8,
+                tc_bufs,
+            ) = {
                 let res = &mut ws.resident;
                 Self::ensure_device_buf(
                     &self.fns,
@@ -6553,6 +7476,40 @@ impl CudaAccelerator {
                     ffn_bytes,
                     4096,
                 )?;
+                let kv_is_q8 = res.kv_is_q8;
+                let kv_ks = if kv_is_q8 { res.kv_k_scales[p.layer_idx] } else { 0 };
+                let kv_vs = if kv_is_q8 { res.kv_v_scales[p.layer_idx] } else { 0 };
+                let tc_bufs = if b >= 16 {
+                    let max_k = h.max(q_dim).max(ffn_dim);
+                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
+                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    let ok_x = Self::ensure_device_buf(
+                        &self.fns,
+                        stream,
+                        &mut res.d_tc_x_f16,
+                        &mut res.tc_x_f16_cap,
+                        tc_x_bytes,
+                        4096,
+                    )
+                    .is_ok();
+                    let ok_w = ok_x
+                        && Self::ensure_device_buf(
+                            &self.fns,
+                            stream,
+                            &mut res.d_tc_w_f16,
+                            &mut res.tc_w_f16_cap,
+                            TC_W_STRIP_BYTES,
+                            65_536,
+                        )
+                        .is_ok();
+                    if ok_w {
+                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 (
                     res.d_hidden,
                     res.d_normed,
@@ -6565,6 +7522,10 @@ impl CudaAccelerator {
                     res.d_up,
                     res.kv_k_layers[p.layer_idx],
                     res.kv_v_layers[p.layer_idx],
+                    kv_ks,
+                    kv_vs,
+                    kv_is_q8,
+                    tc_bufs,
                 )
             };
 
@@ -6574,11 +7535,11 @@ impl CudaAccelerator {
 
             // 2. Q / K / V Projections
             let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
-            self.launch_device_matmul(stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, b)?;
+            self.launch_device_matmul(stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, b, tc_bufs)?;
             let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
-            self.launch_device_matmul(stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b)?;
+            self.launch_device_matmul(stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b, tc_bufs)?;
             let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
-            self.launch_device_matmul(stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, b)?;
+            self.launch_device_matmul(stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, b, tc_bufs)?;
 
             // 3. Optional Q / K / V Biases
             if let Some(bq) = p.bq {
@@ -6639,8 +7600,48 @@ impl CudaAccelerator {
                 is_neox,
             )?;
 
-            // 6. Append K, V to GPU-Resident FP16 KV-Cache
-            {
+            // 6. Append K, V to GPU-Resident KV-Cache (Q8_0 or FP16)
+            if kv_is_q8 {
+                let mut a_kq = kv_k;
+                let mut a_ks = kv_ks;
+                let mut a_vq = kv_v;
+                let mut a_vs = kv_vs;
+                let mut a_ki = d_k;
+                let mut a_vi = d_v;
+                let mut a_kv_dim = kv_dim as u32;
+                let mut a_start_pos = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut params: [*mut c_void; 9] = [
+                    (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_kv_dim as *mut u32) as *mut c_void,
+                    (&mut a_start_pos as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((b * (kv_dim / 32)) as u32).max(1);
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_kv_append_q8,
+                    grid_x,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel kv_append_q8 failed",
+                    ));
+                }
+            } else {
                 let mut a_kc = kv_k;
                 let mut a_vc = kv_v;
                 let mut a_ki = d_k;
@@ -6678,8 +7679,53 @@ impl CudaAccelerator {
                 }
             }
 
-            // 7. Batched Causal FlashAttention directly from GPU-Resident FP16 KV-Cache
-            {
+            // 7. Batched Causal FlashAttention directly from GPU-Resident KV-Cache (Q8_0 or FP16)
+            if kv_is_q8 {
+                let mut a_q = d_q;
+                let mut a_kq = kv_k;
+                let mut a_ks = kv_ks;
+                let mut a_vq = kv_v;
+                let mut a_vs = kv_vs;
+                let mut a_out = d_attn_out;
+                let mut a_nh = p.n_heads as u32;
+                let mut a_nkv = p.n_kv_heads as u32;
+                let mut a_hd = p.head_dim as u32;
+                let mut a_start = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut a_scale = 1.0f32 / (p.head_dim as f32).sqrt();
+                let mut params: [*mut c_void; 12] = [
+                    (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_nh as *mut u32) as *mut c_void,
+                    (&mut a_nkv as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                    (&mut a_start as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                    (&mut a_scale as *mut f32) as *mut c_void,
+                ];
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_flash_attn_q8_batch,
+                    p.n_heads as u32,
+                    b as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel flash_attn_q8_batch failed",
+                    ));
+                }
+            } else {
                 let mut a_q = d_q;
                 let mut a_k = kv_k;
                 let mut a_v = kv_v;
@@ -6750,6 +7796,7 @@ impl CudaAccelerator {
                         h,
                         q_dim,
                         b,
+                        tc_bufs,
                     )?;
                     if let Some(bo_ptr) = d_bo {
                         self.launch_add_bias(stream, d_proj_out, bo_ptr, b * h, h)?;
@@ -6765,6 +7812,7 @@ impl CudaAccelerator {
                         ffn_dim,
                         h,
                         b,
+                        tc_bufs,
                     )?;
                     self.launch_device_matmul(
                         stream,
@@ -6775,6 +7823,7 @@ impl CudaAccelerator {
                         ffn_dim,
                         h,
                         b,
+                        tc_bufs,
                     )?;
                     {
                         let mut a_g = d_gate;
@@ -6814,6 +7863,7 @@ impl CudaAccelerator {
                         h,
                         ffn_dim,
                         b,
+                        tc_bufs,
                     )?;
                     self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
                     Ok(())
@@ -6915,6 +7965,7 @@ impl CudaAccelerator {
                     h,
                     q_dim,
                     b,
+                    tc_bufs,
                 )?;
                 if let Some(bo_ptr) = d_bo {
                     self.launch_add_bias(stream, d_proj_out, bo_ptr, b * h, h)?;
@@ -6935,6 +7986,7 @@ impl CudaAccelerator {
                     ffn_dim,
                     h,
                     b,
+                    tc_bufs,
                 )?;
 
                 let d_wup = match cached_wup {
@@ -6950,6 +8002,7 @@ impl CudaAccelerator {
                     ffn_dim,
                     h,
                     b,
+                    tc_bufs,
                 )?;
                 {
                     let mut a_g = d_gate;
@@ -6994,6 +8047,7 @@ impl CudaAccelerator {
                     h,
                     ffn_dim,
                     b,
+                    tc_bufs,
                 )?;
                 self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
             }
@@ -7112,6 +8166,7 @@ impl CudaAccelerator {
                         vocab_size,
                         hidden_dim,
                         1,
+                        None,
                     )?;
                 } else {
                     // Stream huge non-cached `lm_head` matrices (e.g., 487 MiB on Qwen3 152K vocab)
@@ -7143,6 +8198,7 @@ impl CudaAccelerator {
                             rows,
                             hidden_dim,
                             1,
+                            None,
                         )?;
                         row_start += rows;
                     }
@@ -7169,6 +8225,57 @@ impl CudaAccelerator {
             }
         }
 
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn test_tc_quantized_matmul(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x_batch: &[f32],
+        batch_size: usize,
+        out_batch: &mut [f32],
+    ) -> Result<()> {
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("cuCtxSetCurrent failed"));
+            }
+            let stream = ws.stream;
+            let x_bytes = std::mem::size_of_val(x_batch);
+            let y_bytes = std::mem::size_of_val(out_batch);
+            let tc_x_bytes = batch_size * n_cols * 2;
+            let tc_w_bytes = (n_rows * n_cols * 2).min(32 * 1024 * 1024);
+            let (d_x, d_y, d_tc_x, d_tc_w, tc_w_cap) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_hidden, &mut res.hidden_cap, x_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, y_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, tc_w_bytes, 65_536)?;
+                (res.d_hidden, res.d_proj_out, res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap)
+            };
+            let d_w = Self::upload_scratch_w(&self.fns, &mut ws, weight_bytes)?;
+            let _ = (self.fns.cu_memcpy_htod_async)(d_x, x_batch.as_ptr() as *const c_void, x_bytes, stream);
+            self.launch_device_matmul(
+                stream,
+                d_w,
+                weight_type,
+                d_x,
+                d_y,
+                n_rows,
+                n_cols,
+                batch_size,
+                Some((d_tc_x, d_tc_w, tc_w_cap)),
+            )?;
+            let _ = (self.fns.cu_memcpy_dtoh_async)(out_batch.as_mut_ptr() as *mut c_void, d_y, y_bytes, stream);
+            let _ = (self.fns.cu_stream_synchronize)(stream);
+        }
         Ok(())
     }
 
@@ -7279,7 +8386,9 @@ impl CudaAccelerator {
                     let mut candidates: Vec<((usize, u128), u64, u64, usize)> = ws
                         .vram_cache
                         .iter()
-                        .filter(|(_, e)| !e.pinned && e.access_count < heat as u64)
+                        // Strict anti-thrashing margin (+2): prevents uniform dense streaming layers
+                        // from evicting each other cyclically while hot MoE experts promote cleanly.
+                        .filter(|(_, e)| !e.pinned && e.access_count.saturating_add(2) <= heat as u64)
                         .map(|(&k, e)| (k, e.access_count, e.last_tick, e.bytes))
                         .collect();
                     candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
@@ -7421,6 +8530,7 @@ impl CudaAccelerator {
         n_rows: usize,
         n_cols: usize,
         batch_size: usize,
+        tc_bufs: Option<(CUdeviceptr, CUdeviceptr, usize)>,
     ) -> Result<()> {
         let func = match weight_type {
             GgmlType::F32 => self.fn_matvec_f32,
@@ -7456,6 +8566,172 @@ impl CudaAccelerator {
 
         let mut b = 0usize;
         unsafe {
+            // Hardware Tensor Core WMMA m16n16k16 prefill fast-path for F16, Q4_K, Q6_K, Q8_0!
+            // Dequantizes compact row strips (<= 32 MiB) into FP16 VRAM and runs Tensor Core GEMM
+            // (~5-10x faster prompt prefill than scalar FP32 matmul on Turing/Ampere/Ada/Blackwell).
+            if let Some((d_tc_x_f16, d_tc_w_f16, tc_w_cap)) = tc_bufs
+                && batch_size >= 16
+                && n_rows >= 16
+                && n_rows.is_multiple_of(16)
+                && n_cols >= 16
+                && n_cols.is_multiple_of(16)
+            {
+                let dequant_spec: Option<(Option<CUfunction>, usize, usize)> = match weight_type {
+                    GgmlType::F16 => Some((None, 1, n_cols * 2)),
+                    GgmlType::Q4_K if batch_size >= 32 && n_cols.is_multiple_of(256) => {
+                        Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144))
+                    }
+                    GgmlType::Q6_K if batch_size >= 32 && n_cols.is_multiple_of(256) => {
+                        Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210))
+                    }
+                    GgmlType::Q8_0 if batch_size >= 32 && n_cols.is_multiple_of(32) => {
+                        Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34))
+                    }
+                    _ => None,
+                };
+                if let Some((dequant_fn, blk_elems, src_row_bytes)) = dequant_spec {
+                    let m_aligned = batch_size & !15;
+                    let f16_row_bytes = n_cols * 2;
+                    let max_strip_rows = ((tc_w_cap / f16_row_bytes.max(1)) & !15).min(n_rows);
+                    if dequant_fn.is_none() || max_strip_rows >= 16 {
+                        // Convert X[0..m_aligned, K] F32 -> F16 once for all row strips.
+                        let n_x = (m_aligned * n_cols) as u32;
+                        let mut a_src = d_x;
+                        let mut a_dst = d_tc_x_f16;
+                        let mut a_nx = n_x;
+                        let mut cvt_params: [*mut c_void; 3] = [
+                            (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+                            (&mut a_dst as *mut CUdeviceptr) as *mut c_void,
+                            (&mut a_nx as *mut u32) as *mut c_void,
+                        ];
+                        if (self.fns.cu_launch_kernel)(
+                            self.fn_f32_to_f16,
+                            n_x.div_ceil(256).max(1),
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            cvt_params.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ) != CUDA_SUCCESS
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuLaunchKernel f32_to_f16 (TC prefill) failed",
+                            ));
+                        }
+
+                        if let Some(dq_fn) = dequant_fn {
+                            let blks_per_row = n_cols / blk_elems;
+                            let mut row_start = 0usize;
+                            while row_start < n_rows {
+                                let strip_rows = (n_rows - row_start).min(max_strip_rows);
+                                let total_blks = (strip_rows * blks_per_row) as u32;
+                                let mut a_dq_src = d_w + (row_start * src_row_bytes) as u64;
+                                let mut a_dq_dst = d_tc_w_f16;
+                                let mut a_dq_blks = total_blks;
+                                let mut dq_params: [*mut c_void; 3] = [
+                                    (&mut a_dq_src as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_dq_dst as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_dq_blks as *mut u32) as *mut c_void,
+                                ];
+                                if (self.fns.cu_launch_kernel)(
+                                    dq_fn,
+                                    total_blks,
+                                    1,
+                                    1,
+                                    32,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    dq_params.as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                ) != CUDA_SUCCESS
+                                {
+                                    return Err(ComputeError::InvalidConfig(
+                                        "CUDA cuLaunchKernel dequant_to_f16 failed",
+                                    ));
+                                }
+
+                                let mut a_gx = d_tc_x_f16;
+                                let mut a_gw = d_tc_w_f16;
+                                let mut a_gy = d_y + (row_start * 4) as u64;
+                                let mut a_gm = m_aligned as u32;
+                                let mut a_gn = strip_rows as u32;
+                                let mut a_gk = n_cols as u32;
+                                let mut a_gldy = n_rows as u32;
+                                let mut gemm_params: [*mut c_void; 7] = [
+                                    (&mut a_gx as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_gw as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_gy as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_gm as *mut u32) as *mut c_void,
+                                    (&mut a_gn as *mut u32) as *mut c_void,
+                                    (&mut a_gk as *mut u32) as *mut c_void,
+                                    (&mut a_gldy as *mut u32) as *mut c_void,
+                                ];
+                                if (self.fns.cu_launch_kernel)(
+                                    self.fn_tc_gemm_f16,
+                                    (strip_rows as u32).div_ceil(64).max(1),
+                                    (m_aligned as u32).div_ceil(64).max(1),
+                                    1,
+                                    128,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    gemm_params.as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                ) != CUDA_SUCCESS
+                                {
+                                    return Err(ComputeError::InvalidConfig(
+                                        "CUDA cuLaunchKernel tc_gemm_f16 (quantized strip) failed",
+                                    ));
+                                }
+                                row_start += strip_rows;
+                            }
+                        } else {
+                            let mut a_gx = d_tc_x_f16;
+                            let mut a_gw = d_w;
+                            let mut a_gy = d_y;
+                            let mut a_gm = m_aligned as u32;
+                            let mut a_gn = n_rows as u32;
+                            let mut a_gk = n_cols as u32;
+                            let mut a_gldy = n_rows as u32;
+                            let mut gemm_params: [*mut c_void; 7] = [
+                                (&mut a_gx as *mut CUdeviceptr) as *mut c_void,
+                                (&mut a_gw as *mut CUdeviceptr) as *mut c_void,
+                                (&mut a_gy as *mut CUdeviceptr) as *mut c_void,
+                                (&mut a_gm as *mut u32) as *mut c_void,
+                                (&mut a_gn as *mut u32) as *mut c_void,
+                                (&mut a_gk as *mut u32) as *mut c_void,
+                                (&mut a_gldy as *mut u32) as *mut c_void,
+                            ];
+                            if (self.fns.cu_launch_kernel)(
+                                self.fn_tc_gemm_f16,
+                                (n_rows as u32).div_ceil(64).max(1),
+                                (m_aligned as u32).div_ceil(64).max(1),
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                gemm_params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            ) != CUDA_SUCCESS
+                            {
+                                return Err(ComputeError::InvalidConfig(
+                                    "CUDA cuLaunchKernel tc_gemm_f16 (f16) failed",
+                                ));
+                            }
+                        }
+                        b = m_aligned;
+                    }
+                }
+            }
             if let Some(func_b16) = fn_b16 {
                 while b + 16 <= batch_size {
                     let mut arg_x = d_x + (b as u64) * x_one_bytes;
@@ -7842,38 +9118,110 @@ impl CudaAccelerator {
         weight_bytes: &[u8],
     ) -> Result<CUdeviceptr> {
         let w_bytes = weight_bytes.len();
+        let slot = ws.w_scratch_idx;
+        ws.w_scratch_idx ^= 1;
         unsafe {
-            if ws.w_scratch_cap < w_bytes {
-                if ws.d_w_scratch != 0 {
+            if ws.w_scratch_cap[slot] < w_bytes {
+                if ws.d_w_scratch[slot] != 0 {
                     let _ = (fns.cu_stream_synchronize)(ws.stream);
-                    let _ = (fns.cu_mem_free)(ws.d_w_scratch);
-                    ws.d_w_scratch = 0;
-                    ws.w_scratch_cap = 0;
+                    let _ = (fns.cu_mem_free)(ws.d_w_scratch[slot]);
+                    ws.d_w_scratch[slot] = 0;
+                    ws.w_scratch_cap[slot] = 0;
                 }
                 let alloc_len = w_bytes.next_multiple_of(65_536);
-                let mut allocated = (fns.cu_mem_alloc)(&mut ws.d_w_scratch, alloc_len) == CUDA_SUCCESS;
+                let mut allocated =
+                    (fns.cu_mem_alloc)(&mut ws.d_w_scratch[slot], alloc_len) == CUDA_SUCCESS;
                 while !allocated && Self::evict_vram_cache_for_bytes(fns, ws, alloc_len) {
-                    allocated = (fns.cu_mem_alloc)(&mut ws.d_w_scratch, alloc_len) == CUDA_SUCCESS;
+                    allocated =
+                        (fns.cu_mem_alloc)(&mut ws.d_w_scratch[slot], alloc_len) == CUDA_SUCCESS;
                 }
                 if !allocated {
-                    return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_w_scratch failed"));
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemAlloc d_w_scratch failed",
+                    ));
                 }
-                ws.w_scratch_cap = alloc_len;
+                ws.w_scratch_cap[slot] = alloc_len;
             }
-            if (fns.cu_memcpy_htod_async)(
-                ws.d_w_scratch,
-                weight_bytes.as_ptr() as *const c_void,
-                w_bytes,
-                ws.stream,
-            ) != CUDA_SUCCESS
+
+            // Use double-buffered page-locked (pinned) host staging for <= 64 MiB streaming weights
+            // so Windows WDDM / Linux DMA transfers hit full PCIe hardware bandwidth without stalls.
+            const MAX_PINNED_STAGING: usize = 64 * 1024 * 1024;
+            let mut src_ptr = weight_bytes.as_ptr() as *const c_void;
+            let mut used_pinned = false;
+            if w_bytes <= MAX_PINNED_STAGING
+                && let (Some(alloc_h), Some(free_h), Some(ev_create), Some(ev_rec), Some(ev_sync)) = (
+                    fns.cu_mem_alloc_host,
+                    fns.cu_mem_free_host,
+                    fns.cu_event_create,
+                    fns.cu_event_record,
+                    fns.cu_event_synchronize,
+                )
+            {
+                if ws.w_scratch_events[slot].is_null() {
+                    let mut ev = std::ptr::null_mut();
+                    // CU_EVENT_DISABLE_TIMING = 0x2 for lowest overhead
+                    if ev_create(&mut ev, 0x2) == CUDA_SUCCESS {
+                        ws.w_scratch_events[slot] = ev;
+                    }
+                }
+                if !ws.w_scratch_events[slot].is_null() {
+                    if ws.w_pinned_in_flight[slot] {
+                        let _ = ev_sync(ws.w_scratch_events[slot]);
+                        ws.w_pinned_in_flight[slot] = false;
+                    }
+                    if ws.h_w_pinned_cap[slot] < w_bytes {
+                        if !ws.h_w_pinned[slot].is_null() {
+                            let _ = free_h(ws.h_w_pinned[slot] as *mut c_void);
+                            ws.h_w_pinned[slot] = std::ptr::null_mut();
+                            ws.h_w_pinned_cap[slot] = 0;
+                        }
+                        let pin_len = w_bytes.next_multiple_of(65_536).min(MAX_PINNED_STAGING);
+                        let mut p = std::ptr::null_mut();
+                        if alloc_h(&mut p, pin_len) == CUDA_SUCCESS && !p.is_null() {
+                            ws.h_w_pinned[slot] = p as *mut u8;
+                            ws.h_w_pinned_cap[slot] = pin_len;
+                        }
+                    }
+                    if !ws.h_w_pinned[slot].is_null() && ws.h_w_pinned_cap[slot] >= w_bytes {
+                        std::ptr::copy_nonoverlapping(
+                            weight_bytes.as_ptr(),
+                            ws.h_w_pinned[slot],
+                            w_bytes,
+                        );
+                        src_ptr = ws.h_w_pinned[slot] as *const c_void;
+                        used_pinned = true;
+                        if (fns.cu_memcpy_htod_async)(
+                            ws.d_w_scratch[slot],
+                            src_ptr,
+                            w_bytes,
+                            ws.stream,
+                        ) != CUDA_SUCCESS
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuMemcpyHtoDAsync d_w_scratch (pinned) failed",
+                            ));
+                        }
+                        let _ = ev_rec(ws.w_scratch_events[slot], ws.stream);
+                        ws.w_pinned_in_flight[slot] = true;
+                    }
+                }
+            }
+
+            if !used_pinned
+                && (fns.cu_memcpy_htod_async)(
+                    ws.d_w_scratch[slot],
+                    src_ptr,
+                    w_bytes,
+                    ws.stream,
+                ) != CUDA_SUCCESS
             {
                 return Err(ComputeError::InvalidConfig(
                     "CUDA cuMemcpyHtoDAsync d_w_scratch failed",
                 ));
             }
+            ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
+            Ok(ws.d_w_scratch[slot])
         }
-        ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
-        Ok(ws.d_w_scratch)
     }
 }
 
@@ -7894,14 +9242,18 @@ impl Drop for CudaAccelerator {
                 } else {
                     ws.resident.ffn_graphs.clear();
                 }
-                for ptr in ws.resident.kv_k_layers.drain(..) {
-                    if ptr != 0 {
-                        let _ = (self.fns.cu_mem_free)(ptr);
-                    }
-                }
-                for ptr in ws.resident.kv_v_layers.drain(..) {
-                    if ptr != 0 {
-                        let _ = (self.fns.cu_mem_free)(ptr);
+                {
+                    let res = &mut ws.resident;
+                    for ptr in res
+                        .kv_k_layers
+                        .drain(..)
+                        .chain(res.kv_v_layers.drain(..))
+                        .chain(res.kv_k_scales.drain(..))
+                        .chain(res.kv_v_scales.drain(..))
+                    {
+                        if ptr != 0 {
+                            let _ = (self.fns.cu_mem_free)(ptr);
+                        }
                     }
                 }
                 {
@@ -7917,6 +9269,8 @@ impl Drop for CudaAccelerator {
                         &mut res.d_gate,
                         &mut res.d_up,
                         &mut res.d_logits,
+                        &mut res.d_tc_x_f16,
+                        &mut res.d_tc_w_f16,
                     ] {
                         if *ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(*ptr);
@@ -7931,9 +9285,23 @@ impl Drop for CudaAccelerator {
                 }
                 ws.vram_miss_heat.clear();
                 ws.vram_cache_bytes = 0;
-                if ws.d_w_scratch != 0 {
-                    let _ = (self.fns.cu_mem_free)(ws.d_w_scratch);
-                    ws.d_w_scratch = 0;
+                for slot in 0..2 {
+                    if ws.d_w_scratch[slot] != 0 {
+                        let _ = (self.fns.cu_mem_free)(ws.d_w_scratch[slot]);
+                        ws.d_w_scratch[slot] = 0;
+                    }
+                    if !ws.h_w_pinned[slot].is_null()
+                        && let Some(free_h) = self.fns.cu_mem_free_host
+                    {
+                        let _ = free_h(ws.h_w_pinned[slot] as *mut c_void);
+                        ws.h_w_pinned[slot] = std::ptr::null_mut();
+                    }
+                    if !ws.w_scratch_events[slot].is_null()
+                        && let Some(ev_destroy) = self.fns.cu_event_destroy
+                    {
+                        let _ = ev_destroy(ws.w_scratch_events[slot]);
+                        ws.w_scratch_events[slot] = std::ptr::null_mut();
+                    }
                 }
                 if ws.d_x != 0 {
                     let _ = (self.fns.cu_mem_free)(ws.d_x);
