@@ -9309,7 +9309,7 @@ mod tests {
         let sw = String::from_utf8(send_bytes("GET", "/sw.js")).unwrap();
         assert!(sw.starts_with("HTTP/1.1 200 OK"), "sw={sw}");
         assert!(sw.contains("Service-Worker-Allowed: /"), "sw={sw}");
-        assert!(sw.contains("cipanion-studio-shell-v17"), "sw={sw}");
+        assert!(sw.contains("cipanion-studio-shell-v18"), "sw={sw}");
 
         let net_info = String::from_utf8(send_bytes("GET", "/api/system/network")).unwrap();
         assert!(net_info.starts_with("HTTP/1.1 200 OK"), "net_info={net_info}");

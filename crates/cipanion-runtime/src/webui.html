@@ -8064,12 +8064,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const copyBtn = $("btnModalCopyStartCmd");
         const dlBtn = $("lnkModalDownloadApp");
         const note = $("engineAutoReconnectNote");
+        const uaPlat = (navigator.platform || navigator.userAgent || "");
+        const isMac = /Mac/i.test(uaPlat) && !IS_MOBILE_DEVICE;
+        const isLinux = /Linux|X11/i.test(uaPlat) && !IS_MOBILE_DEVICE;
+        const appMenuEn = isMac ? "Applications / Spotlight" : (isLinux ? "your App Launcher" : "your Start Menu");
+        const appMenuBm = isMac ? "Applications / Spotlight" : (isLinux ? "App Launcher" : "Start Menu");
         if (title) title.textContent = isBm
           ? "Enjin Cipanion belum berjalan di komputer ini"
           : "Cipanion engine is not running on this computer";
         if (desc) desc.textContent = isBm
-          ? "Ini biasa berlaku selepas restart PC atau kemas kini. Klik butang di bawah atau buka Cipanion Studio dari Start Menu — Studio akan bersambung semula secara automatik."
-          : "This usually happens after restarting your PC or installing an update. Start Cipanion below or open Cipanion Studio from your Start Menu — Studio will reconnect automatically.";
+          ? `Ini biasa berlaku selepas restart PC atau kemas kini. Klik butang di bawah atau buka Cipanion Studio dari ${appMenuBm} — Studio akan bersambung semula secara automatik.`
+          : `This usually happens after restarting your PC or installing an update. Start Cipanion below or open Cipanion Studio from ${appMenuEn} — Studio will reconnect automatically.`;
         if (launchBtn) {
           launchBtn.textContent = launching
             ? (isBm ? "Memulakan enjin..." : "Starting engine...")
@@ -8080,8 +8085,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (note) {
           note.textContent = launching
             ? (isBm
-                ? "Menunggu enjin Cipanion bersambung... (Jika tiada apa berlaku, buka Cipanion Studio dari Start Menu atau pasang versi terkini.)"
-                : "Waiting for Cipanion engine to respond... (If nothing opens, launch Cipanion Studio from Start Menu or install the latest build.)")
+                ? `Menunggu enjin Cipanion bersambung... (Jika tiada apa berlaku, buka Cipanion Studio dari ${appMenuBm} atau jalankan cipanion ui.)`
+                : `Waiting for Cipanion engine to respond... (If nothing opens, launch Cipanion Studio from ${appMenuEn} or run cipanion ui.)`)
             : (isBm
                 ? "Menyemak sambungan secara automatik setiap beberapa saat..."
                 : "Checking automatically every few seconds — Studio connects the moment Cipanion starts.");
