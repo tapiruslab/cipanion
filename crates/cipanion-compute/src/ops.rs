@@ -62,7 +62,7 @@ impl RopeStyle {
             "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next"
             | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4-assistant"
             | "gemma-embedding" | "gemma-embedding2" | "gpt-oss" | "phi3" | "gptneox"
-            | "starcoder2" | "olmo2" => Self::NeoX,
+            | "starcoder2" | "olmo2" | "olmoe" => Self::NeoX,
             _ => Self::Interleaved,
         }
     }

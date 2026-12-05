@@ -3308,6 +3308,12 @@ pub(crate) fn forward_general_moe_ffn(
             arch.expert_weights_scale.unwrap_or(1.0),
             false,
         ),
+        "olmoe" => (
+            ExpertGatingFunc::Softmax,
+            arch.expert_weights_norm.unwrap_or(false),
+            arch.expert_weights_scale.unwrap_or(1.0),
+            false,
+        ),
         _ => (
             match arch.expert_gating_func {
                 Some(2) => ExpertGatingFunc::Sigmoid,

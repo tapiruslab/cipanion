@@ -5059,6 +5059,290 @@ L_tcs_store:
     ret;
 }
 
+// Software-Pipelined 64x128 8-Warp WMMA Tensor Core GEMM with FP16 Accumulators (`m16n16k16.f16.f16`).
+// Unlocks 2x Tensor Core throughput on consumer GeForce Ampere/Ada GPUs (512 vs 256 FLOP/clk/SM)
+// and halves accumulator register pressure (16 vs 32 regs/thread), converting via warp-private smem staging to F32.
+.visible .entry cipanion_tc_gemm_f16_acc_smem(
+    .param .u64 param_x_f16,
+    .param .u64 param_w_f16,
+    .param .u64 param_y_f32,
+    .param .u32 param_m,
+    .param .u32 param_n,
+    .param .u32 param_k,
+    .param .u32 param_ld_y
+)
+{
+    .shared .align 16 .b8 smem_a[5120];
+    .shared .align 16 .b8 smem_b[10240];
+
+    .reg .pred %p_loop, %p_has_k, %p_ga, %p_gb0, %p_gb1, %p_m0, %p_n0, %p_mn00, %p_m1, %p_n1, %p_mn11, %p_st;
+    .reg .u32 %r_tid, %warp, %lane, %lane_r, %lane_c, %wm, %wn, %cta_m, %cta_n, %tile_m, %tile_n;
+    .reg .u32 %m, %n, %k_dim, %ld_y, %k, %sm_ld, %t2, %grow, %gcol;
+    .reg .u32 %load_row, %load_col, %ga_row, %gb_row0, %gb_row1;
+    .reg .b32 %va0, %va1, %va2, %va3;
+    .reg .b32 %vb0_0, %vb0_1, %vb0_2, %vb0_3;
+    .reg .b32 %vb1_0, %vb1_1, %vb1_2, %vb1_3;
+    .reg .u64 %x_base, %w_base, %y_base, %kdim64, %tmp64, %off, %col_bytes;
+    .reg .u64 %ga_ptr, %gb_ptr0, %gb_ptr1, %sm_a_base, %sm_b_base, %sm_a_st, %sm_b_st0, %sm_b_st1;
+    .reg .u64 %sm_a_w0, %sm_a_w1, %sm_b_w0, %sm_b_w1, %sm_w_out, %sm_lane_rd, %d_ptr, %ldy64, %y_row_bytes;
+    .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7;
+    .reg .b32 %b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7;
+    .reg .b32 %b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7;
+    .reg .b32 %c00_0, %c00_1, %c00_2, %c00_3;
+    .reg .b32 %c01_0, %c01_1, %c01_2, %c01_3;
+    .reg .b32 %c10_0, %c10_1, %c10_2, %c10_3;
+    .reg .b32 %c11_0, %c11_1, %c11_2, %c11_3;
+    .reg .b32 %pk0, %pk1, %pk2, %pk3;
+    .reg .b16 %h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7;
+    .reg .f32 %f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7;
+
+    ld.param.u64 %x_base, [param_x_f16];
+    ld.param.u64 %w_base, [param_w_f16];
+    ld.param.u64 %y_base, [param_y_f32];
+    ld.param.u32 %m, [param_m];
+    ld.param.u32 %n, [param_n];
+    ld.param.u32 %k_dim, [param_k];
+    ld.param.u32 %ld_y, [param_ld_y];
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    and.b32 %lane, %r_tid, 31;
+    shr.u32 %wm, %warp, 2;
+    and.b32 %wn, %warp, 3;
+
+    mov.u32 %cta_n, %ctaid.x;
+    mov.u32 %cta_m, %ctaid.y;
+    shl.b32 %cta_n, %cta_n, 7;
+    shl.b32 %cta_m, %cta_m, 6;
+    shl.b32 %t2, %wm, 5; add.u32 %tile_m, %cta_m, %t2;
+    shl.b32 %t2, %wn, 5; add.u32 %tile_n, %cta_n, %t2;
+
+    mov.b32 %c00_0, 0; mov.b32 %c00_1, 0; mov.b32 %c00_2, 0; mov.b32 %c00_3, 0;
+    mov.b32 %c01_0, 0; mov.b32 %c01_1, 0; mov.b32 %c01_2, 0; mov.b32 %c01_3, 0;
+    mov.b32 %c10_0, 0; mov.b32 %c10_1, 0; mov.b32 %c10_2, 0; mov.b32 %c10_3, 0;
+    mov.b32 %c11_0, 0; mov.b32 %c11_1, 0; mov.b32 %c11_2, 0; mov.b32 %c11_3, 0;
+
+    mov.u64 %sm_a_base, smem_a;
+    mov.u64 %sm_b_base, smem_b;
+
+    setp.gt.u32 %p_has_k, %k_dim, 0;
+    @!%p_has_k bra L_tcs16_store;
+
+    shr.u32 %load_row, %r_tid, 2;
+    and.b32 %load_col, %r_tid, 3;
+    cvt.u64.u32 %col_bytes, %load_col;
+    shl.b64 %col_bytes, %col_bytes, 4;
+
+    cvt.u64.u32 %tmp64, %load_row;
+    mul.lo.u64 %off, %tmp64, 80;
+    add.u64 %off, %off, %col_bytes;
+    add.u64 %sm_a_st, %sm_a_base, %off;
+    add.u64 %sm_b_st0, %sm_b_base, %off;
+    add.u64 %sm_b_st1, %sm_b_st0, 5120;
+
+    cvt.u64.u32 %tmp64, %wm;
+    mul.lo.u64 %off, %tmp64, 2560;
+    add.u64 %sm_a_w0, %sm_a_base, %off;
+    add.u64 %sm_a_w1, %sm_a_w0, 1280;
+
+    cvt.u64.u32 %tmp64, %wn;
+    mul.lo.u64 %off, %tmp64, 2560;
+    add.u64 %sm_b_w0, %sm_b_base, %off;
+    add.u64 %sm_b_w1, %sm_b_w0, 1280;
+
+    cvt.u64.u32 %kdim64, %k_dim;
+    add.u32 %ga_row, %cta_m, %load_row;
+    setp.lt.u32 %p_ga, %ga_row, %m;
+    cvt.u64.u32 %tmp64, %ga_row;
+    mul.lo.u64 %off, %tmp64, %kdim64; shl.b64 %off, %off, 1;
+    add.u64 %ga_ptr, %x_base, %off;
+    add.u64 %ga_ptr, %ga_ptr, %col_bytes;
+
+    add.u32 %gb_row0, %cta_n, %load_row;
+    setp.lt.u32 %p_gb0, %gb_row0, %n;
+    cvt.u64.u32 %tmp64, %gb_row0;
+    mul.lo.u64 %off, %tmp64, %kdim64; shl.b64 %off, %off, 1;
+    add.u64 %gb_ptr0, %w_base, %off;
+    add.u64 %gb_ptr0, %gb_ptr0, %col_bytes;
+
+    add.u32 %gb_row1, %gb_row0, 64;
+    setp.lt.u32 %p_gb1, %gb_row1, %n;
+    cvt.u64.u32 %tmp64, %gb_row1;
+    mul.lo.u64 %off, %tmp64, %kdim64; shl.b64 %off, %off, 1;
+    add.u64 %gb_ptr1, %w_base, %off;
+    add.u64 %gb_ptr1, %gb_ptr1, %col_bytes;
+
+    mov.u32 %sm_ld, 40;
+
+    // Prologue: load K=0 into shared memory
+    mov.b32 %va0, 0; mov.b32 %va1, 0; mov.b32 %va2, 0; mov.b32 %va3, 0;
+    @%p_ga ld.global.v4.b32 {%va0, %va1, %va2, %va3}, [%ga_ptr];
+    st.shared.v4.b32 [%sm_a_st], {%va0, %va1, %va2, %va3};
+    mov.b32 %vb0_0, 0; mov.b32 %vb0_1, 0; mov.b32 %vb0_2, 0; mov.b32 %vb0_3, 0;
+    @%p_gb0 ld.global.v4.b32 {%vb0_0, %vb0_1, %vb0_2, %vb0_3}, [%gb_ptr0];
+    st.shared.v4.b32 [%sm_b_st0], {%vb0_0, %vb0_1, %vb0_2, %vb0_3};
+    mov.b32 %vb1_0, 0; mov.b32 %vb1_1, 0; mov.b32 %vb1_2, 0; mov.b32 %vb1_3, 0;
+    @%p_gb1 ld.global.v4.b32 {%vb1_0, %vb1_1, %vb1_2, %vb1_3}, [%gb_ptr1];
+    st.shared.v4.b32 [%sm_b_st1], {%vb1_0, %vb1_1, %vb1_2, %vb1_3};
+    bar.sync 0;
+
+    mov.u32 %k, 32;
+L_tcs16_k:
+    setp.ge.u32 %p_loop, %k, %k_dim;
+    @%p_loop bra L_tcs16_epilogue_mma;
+
+    add.u64 %ga_ptr, %ga_ptr, 64;
+    add.u64 %gb_ptr0, %gb_ptr0, 64;
+    add.u64 %gb_ptr1, %gb_ptr1, 64;
+    mov.b32 %va0, 0; mov.b32 %va1, 0; mov.b32 %va2, 0; mov.b32 %va3, 0;
+    @%p_ga ld.global.v4.b32 {%va0, %va1, %va2, %va3}, [%ga_ptr];
+    mov.b32 %vb0_0, 0; mov.b32 %vb0_1, 0; mov.b32 %vb0_2, 0; mov.b32 %vb0_3, 0;
+    @%p_gb0 ld.global.v4.b32 {%vb0_0, %vb0_1, %vb0_2, %vb0_3}, [%gb_ptr0];
+    mov.b32 %vb1_0, 0; mov.b32 %vb1_1, 0; mov.b32 %vb1_2, 0; mov.b32 %vb1_3, 0;
+    @%p_gb1 ld.global.v4.b32 {%vb1_0, %vb1_1, %vb1_2, %vb1_3}, [%gb_ptr1];
+
+    // k_sub = 0..16 (FP16-accumulate Tensor Core MMA @ 2x rate!)
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, [%sm_b_w0], %sm_ld;
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, [%sm_b_w1], %sm_ld;
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w0], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c00_0, %c00_1, %c00_2, %c00_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c00_0, %c00_1, %c00_2, %c00_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c01_0, %c01_1, %c01_2, %c01_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c01_0, %c01_1, %c01_2, %c01_3};
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w1], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c10_0, %c10_1, %c10_2, %c10_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c10_0, %c10_1, %c10_2, %c10_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c11_0, %c11_1, %c11_2, %c11_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c11_0, %c11_1, %c11_2, %c11_3};
+
+    // k_sub = 16..32
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, [%sm_b_w0 + 32], %sm_ld;
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, [%sm_b_w1 + 32], %sm_ld;
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w0 + 32], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c00_0, %c00_1, %c00_2, %c00_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c00_0, %c00_1, %c00_2, %c00_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c01_0, %c01_1, %c01_2, %c01_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c01_0, %c01_1, %c01_2, %c01_3};
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w1 + 32], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c10_0, %c10_1, %c10_2, %c10_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c10_0, %c10_1, %c10_2, %c10_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c11_0, %c11_1, %c11_2, %c11_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c11_0, %c11_1, %c11_2, %c11_3};
+
+    bar.sync 0;
+
+    st.shared.v4.b32 [%sm_a_st], {%va0, %va1, %va2, %va3};
+    st.shared.v4.b32 [%sm_b_st0], {%vb0_0, %vb0_1, %vb0_2, %vb0_3};
+    st.shared.v4.b32 [%sm_b_st1], {%vb1_0, %vb1_1, %vb1_2, %vb1_3};
+    bar.sync 0;
+
+    add.u32 %k, %k, 32;
+    bra L_tcs16_k;
+
+L_tcs16_epilogue_mma:
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, [%sm_b_w0], %sm_ld;
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, [%sm_b_w1], %sm_ld;
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w0], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c00_0, %c00_1, %c00_2, %c00_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c00_0, %c00_1, %c00_2, %c00_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c01_0, %c01_1, %c01_2, %c01_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c01_0, %c01_1, %c01_2, %c01_3};
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w1], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c10_0, %c10_1, %c10_2, %c10_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c10_0, %c10_1, %c10_2, %c10_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c11_0, %c11_1, %c11_2, %c11_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c11_0, %c11_1, %c11_2, %c11_3};
+
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, [%sm_b_w0 + 32], %sm_ld;
+    wmma.load.b.sync.aligned.col.m16n16k16.shared.f16 {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, [%sm_b_w1 + 32], %sm_ld;
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w0 + 32], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c00_0, %c00_1, %c00_2, %c00_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c00_0, %c00_1, %c00_2, %c00_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c01_0, %c01_1, %c01_2, %c01_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c01_0, %c01_1, %c01_2, %c01_3};
+    wmma.load.a.sync.aligned.row.m16n16k16.shared.f16 {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, [%sm_a_w1 + 32], %sm_ld;
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c10_0, %c10_1, %c10_2, %c10_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0_0, %b0_1, %b0_2, %b0_3, %b0_4, %b0_5, %b0_6, %b0_7}, {%c10_0, %c10_1, %c10_2, %c10_3};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f16.f16 {%c11_0, %c11_1, %c11_2, %c11_3}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b1_0, %b1_1, %b1_2, %b1_3, %b1_4, %b1_5, %b1_6, %b1_7}, {%c11_0, %c11_1, %c11_2, %c11_3};
+
+    bar.sync 0;
+
+L_tcs16_store:
+    setp.lt.u32 %p_m0, %tile_m, %m;
+    setp.lt.u32 %p_n0, %tile_n, %n;
+    and.pred %p_mn00, %p_m0, %p_n0;
+    @!%p_mn00 ret;
+
+    add.u32 %t2, %tile_m, 16; setp.lt.u32 %p_m1, %t2, %m;
+    add.u32 %t2, %tile_n, 16; setp.lt.u32 %p_n1, %t2, %n;
+    and.pred %p_mn11, %p_m1, %p_n1;
+
+    // Warp-private 512-byte FP16 staging inside smem_a[5120] (8 warps x 512B = 4096B).
+    cvt.u64.u32 %tmp64, %warp;
+    shl.b64 %off, %tmp64, 9;
+    add.u64 %sm_w_out, %sm_a_base, %off;
+    cvt.u64.u32 %tmp64, %lane;
+    shl.b64 %off, %tmp64, 4;
+    add.u64 %sm_lane_rd, %sm_w_out, %off;
+
+    shr.u32 %lane_r, %lane, 1;
+    and.b32 %lane_c, %lane, 1;
+    shl.b32 %lane_c, %lane_c, 3;
+
+    add.u32 %grow, %tile_m, %lane_r;
+    add.u32 %gcol, %tile_n, %lane_c;
+    cvt.u64.u32 %ldy64, %ld_y;
+    cvt.u64.u32 %tmp64, %grow;
+    mul.lo.u64 %off, %tmp64, %ldy64;
+    cvt.u64.u32 %tmp64, %gcol;
+    add.u64 %off, %off, %tmp64;
+    shl.b64 %off, %off, 2;
+    add.u64 %d_ptr, %y_base, %off;
+    shl.b64 %y_row_bytes, %ldy64, 6;
+
+    // Subtile (0, 0)
+    wmma.store.d.sync.aligned.row.m16n16k16.shared.f16 [%sm_w_out], {%c00_0, %c00_1, %c00_2, %c00_3}, 16;
+    bar.warp.sync 0xffffffff;
+    ld.shared.v4.b32 {%pk0, %pk1, %pk2, %pk3}, [%sm_lane_rd];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    mov.b32 {%h4, %h5}, %pk2; mov.b32 {%h6, %h7}, %pk3;
+    cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;
+    cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;
+    setp.lt.u32 %p_st, %grow, %m;
+    @%p_st st.global.v4.f32 [%d_ptr], {%f0, %f1, %f2, %f3};
+    @%p_st st.global.v4.f32 [%d_ptr + 16], {%f4, %f5, %f6, %f7};
+
+    // Subtile (0, 1)
+    @!%p_n1 bra L_tcs16_st_row1;
+    bar.warp.sync 0xffffffff;
+    wmma.store.d.sync.aligned.row.m16n16k16.shared.f16 [%sm_w_out], {%c01_0, %c01_1, %c01_2, %c01_3}, 16;
+    bar.warp.sync 0xffffffff;
+    ld.shared.v4.b32 {%pk0, %pk1, %pk2, %pk3}, [%sm_lane_rd];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    mov.b32 {%h4, %h5}, %pk2; mov.b32 {%h6, %h7}, %pk3;
+    cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;
+    cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;
+    @%p_st st.global.v4.f32 [%d_ptr + 64], {%f0, %f1, %f2, %f3};
+    @%p_st st.global.v4.f32 [%d_ptr + 80], {%f4, %f5, %f6, %f7};
+
+L_tcs16_st_row1:
+    @!%p_m1 ret;
+    add.u64 %d_ptr, %d_ptr, %y_row_bytes;
+    add.u32 %grow, %grow, 16;
+    setp.lt.u32 %p_st, %grow, %m;
+
+    // Subtile (1, 0)
+    bar.warp.sync 0xffffffff;
+    wmma.store.d.sync.aligned.row.m16n16k16.shared.f16 [%sm_w_out], {%c10_0, %c10_1, %c10_2, %c10_3}, 16;
+    bar.warp.sync 0xffffffff;
+    ld.shared.v4.b32 {%pk0, %pk1, %pk2, %pk3}, [%sm_lane_rd];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    mov.b32 {%h4, %h5}, %pk2; mov.b32 {%h6, %h7}, %pk3;
+    cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;
+    cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;
+    @%p_st st.global.v4.f32 [%d_ptr], {%f0, %f1, %f2, %f3};
+    @%p_st st.global.v4.f32 [%d_ptr + 16], {%f4, %f5, %f6, %f7};
+
+    // Subtile (1, 1)
+    @!%p_mn11 ret;
+    bar.warp.sync 0xffffffff;
+    wmma.store.d.sync.aligned.row.m16n16k16.shared.f16 [%sm_w_out], {%c11_0, %c11_1, %c11_2, %c11_3}, 16;
+    bar.warp.sync 0xffffffff;
+    ld.shared.v4.b32 {%pk0, %pk1, %pk2, %pk3}, [%sm_lane_rd];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    mov.b32 {%h4, %h5}, %pk2; mov.b32 {%h6, %h7}, %pk3;
+    cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; cvt.f32.f16 %f2, %h2; cvt.f32.f16 %f3, %h3;
+    cvt.f32.f16 %f4, %h4; cvt.f32.f16 %f5, %h5; cvt.f32.f16 %f6, %h6; cvt.f32.f16 %f7, %h7;
+    @%p_st st.global.v4.f32 [%d_ptr + 64], {%f0, %f1, %f2, %f3};
+    @%p_st st.global.v4.f32 [%d_ptr + 80], {%f4, %f5, %f6, %f7};
+    ret;
+}
+
 // FlashAttention-2 Tensor Core WMMA Prefill (FP16 KV-Cache, Br=16, Bc=32, 2 warps, 21.8 KB smem = 4 CTAs/SM).
 // Vectorized 128-bit Q/O and 64-bit K/V loads, aliased smem_s inside smem_kv, and register-cached P fragments.
 .visible .entry cipanion_flash_attn_prefill_tc_f16(
@@ -7685,6 +7969,8 @@ pub struct CudaAccelerator {
     fn_matvec_q6_k_dp4a: CUfunction,
     fn_tc_gemm_f16: CUfunction,
     fn_tc_gemm_f16_smem: CUfunction,
+    fn_tc_gemm_f16_acc_smem: CUfunction,
+    use_tc_fp16_acc: bool,
     fn_dequant_q4_k_to_f16: CUfunction,
     fn_dequant_q6_k_to_f16: CUfunction,
     fn_dequant_q8_0_to_f16: CUfunction,
@@ -7973,6 +8259,7 @@ impl CudaAccelerator {
             let mut fn_matvec_q6_k_dp4a: CUfunction = std::ptr::null_mut();
             let mut fn_tc_gemm_f16: CUfunction = std::ptr::null_mut();
             let mut fn_tc_gemm_f16_smem: CUfunction = std::ptr::null_mut();
+            let mut fn_tc_gemm_f16_acc_smem: CUfunction = std::ptr::null_mut();
             let mut fn_dequant_q4_k_to_f16: CUfunction = std::ptr::null_mut();
             let mut fn_dequant_q6_k_to_f16: CUfunction = std::ptr::null_mut();
             let mut fn_dequant_q8_0_to_f16: CUfunction = std::ptr::null_mut();
@@ -8097,6 +8384,14 @@ impl CudaAccelerator {
             );
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuModuleGetFunction tc_gemm_f16_smem failed: {rc}"));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_tc_gemm_f16_acc_smem,
+                module,
+                b"cipanion_tc_gemm_f16_acc_smem\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuModuleGetFunction tc_gemm_f16_acc_smem failed: {rc}"));
             }
             let rc = cu_module_get_function(
                 &mut fn_flash_attn_prefill_tc_f16,
@@ -8477,6 +8772,8 @@ impl CudaAccelerator {
                 fn_matvec_q6_k_dp4a,
                 fn_tc_gemm_f16,
                 fn_tc_gemm_f16_smem,
+                fn_tc_gemm_f16_acc_smem,
+                use_tc_fp16_acc: std::env::var("CIPANION_CUDA_TC_FP32").as_deref() != Ok("1"),
                 fn_dequant_q4_k_to_f16,
                 fn_dequant_q6_k_to_f16,
                 fn_dequant_q8_0_to_f16,
@@ -8698,8 +8995,13 @@ impl CudaAccelerator {
             ];
             let rc_gemm = if rc_cvt == CUDA_SUCCESS {
                 if n_cols.is_multiple_of(32) {
+                    let smem_fn = if self.use_tc_fp16_acc && n_cols <= 4096 {
+                        self.fn_tc_gemm_f16_acc_smem
+                    } else {
+                        self.fn_tc_gemm_f16_smem
+                    };
                     (self.fns.cu_launch_kernel)(
-                        self.fn_tc_gemm_f16_smem,
+                        smem_fn,
                         (n_rows as u32).div_ceil(128).max(1),
                         (batch_size as u32).div_ceil(64).max(1),
                         1,
@@ -13037,7 +13339,11 @@ impl CudaAccelerator {
                                 ];
                                 let (gemm_fn, gx, gy, bx) = if n_cols.is_multiple_of(32) {
                                     (
-                                        self.fn_tc_gemm_f16_smem,
+                                        if self.use_tc_fp16_acc && n_cols <= 4096 {
+                                            self.fn_tc_gemm_f16_acc_smem
+                                        } else {
+                                            self.fn_tc_gemm_f16_smem
+                                        },
                                         (strip_rows as u32).div_ceil(128).max(1),
                                         (m_aligned as u32).div_ceil(64).max(1),
                                         256u32,
@@ -13089,7 +13395,11 @@ impl CudaAccelerator {
                             ];
                             let (gemm_fn, gx, gy, bx) = if n_cols.is_multiple_of(32) {
                                 (
-                                    self.fn_tc_gemm_f16_smem,
+                                    if self.use_tc_fp16_acc && n_cols <= 4096 {
+                                        self.fn_tc_gemm_f16_acc_smem
+                                    } else {
+                                        self.fn_tc_gemm_f16_smem
+                                    },
                                     (n_rows as u32).div_ceil(128).max(1),
                                     (m_aligned as u32).div_ceil(64).max(1),
                                     256u32,

@@ -47,6 +47,7 @@ const OP_F_MUL: u16 = 133;
 const OP_U_DIV: u16 = 134;
 const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
+const OP_I_NOT_EQUAL: u16 = 171;
 const OP_U_GREATER_THAN_EQUAL: u16 = 173;
 const OP_U_LESS_THAN: u16 = 176;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
@@ -3852,6 +3853,1048 @@ fn build_spirv_flash_attn_impl(is_f16: bool) -> Vec<u32> {
     a.finish()
 }
 
+/// Compact structured SPIR-V 1.0 builder for 4-SSBO quantized matvec shaders (`W[u32]`, `X[f32]`, `Y[f32]`, `P[u32, u32]`).
+struct QuantSpv {
+    a: SpvAsm,
+    main_fn: u32,
+    ty_void: u32,
+    ty_fn_void: u32,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_f32: u32,
+    ty_uvec3: u32,
+    var_gid: u32,
+    ty_ptr_uni_u32: u32,
+    ty_ptr_uni_f32: u32,
+    var_w: u32,
+    var_x: u32,
+    var_y: u32,
+    var_params: u32,
+    ty_ptr_fn_f32: u32,
+    ty_ptr_fn_u32: u32,
+    ty_ptr_fn_arr_f32_16: Option<u32>,
+    c_u32: std::collections::HashMap<u32, u32>,
+    c_f32: std::collections::HashMap<u32, u32>,
+    c_lut: Option<u32>,
+}
+
+impl QuantSpv {
+    fn new(u32_consts: &[u32], f32_consts: &[f32], iq4_lut: Option<&[f32; 16]>) -> Self {
+        let mut a = SpvAsm::new();
+        let main_fn = a.id();
+        let ty_void = a.id();
+        let ty_fn_void = a.id();
+        let ty_bool = a.id();
+        let ty_u32 = a.id();
+        let ty_f32 = a.id();
+        let ty_uvec3 = a.id();
+        let ty_ptr_in_uvec3 = a.id();
+        let var_gid = a.id();
+
+        let ty_rta_u32 = a.id();
+        let ty_buf_u32 = a.id();
+        let ty_ptr_buf_u32 = a.id();
+        let ty_ptr_uni_u32 = a.id();
+        let var_w = a.id();
+
+        let ty_rta_f32 = a.id();
+        let ty_buf_f32 = a.id();
+        let ty_ptr_buf_f32 = a.id();
+        let ty_ptr_uni_f32 = a.id();
+        let var_x = a.id();
+        let var_y = a.id();
+
+        let ty_buf_params = a.id();
+        let ty_ptr_buf_params = a.id();
+        let var_params = a.id();
+
+        let ty_ptr_fn_f32 = a.id();
+        let ty_ptr_fn_u32 = a.id();
+
+        a.op(OP_CAPABILITY, &[CAP_SHADER]);
+        a.op(OP_MEMORY_MODEL, &[ADDR_LOGICAL, MEM_GLSL450]);
+        a.op_entry_point(main_fn, "main", &[var_gid]);
+        a.op(OP_EXECUTION_MODE, &[main_fn, EXEC_MODE_LOCAL_SIZE, 64, 1, 1]);
+
+        a.op(OP_DECORATE, &[var_gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID]);
+        a.op(OP_DECORATE, &[ty_rta_u32, DEC_ARRAY_STRIDE, 4]);
+        a.op(OP_DECORATE, &[ty_buf_u32, DEC_BUFFER_BLOCK]);
+        a.op(OP_MEMBER_DECORATE, &[ty_buf_u32, 0, DEC_OFFSET, 0]);
+        a.op(OP_DECORATE, &[var_w, DEC_DESCRIPTOR_SET, 0]);
+        a.op(OP_DECORATE, &[var_w, DEC_BINDING, 0]);
+
+        a.op(OP_DECORATE, &[ty_rta_f32, DEC_ARRAY_STRIDE, 4]);
+        a.op(OP_DECORATE, &[ty_buf_f32, DEC_BUFFER_BLOCK]);
+        a.op(OP_MEMBER_DECORATE, &[ty_buf_f32, 0, DEC_OFFSET, 0]);
+        a.op(OP_DECORATE, &[var_x, DEC_DESCRIPTOR_SET, 0]);
+        a.op(OP_DECORATE, &[var_x, DEC_BINDING, 1]);
+        a.op(OP_DECORATE, &[var_y, DEC_DESCRIPTOR_SET, 0]);
+        a.op(OP_DECORATE, &[var_y, DEC_BINDING, 2]);
+
+        a.op(OP_DECORATE, &[ty_buf_params, DEC_BUFFER_BLOCK]);
+        a.op(OP_MEMBER_DECORATE, &[ty_buf_params, 0, DEC_OFFSET, 0]);
+        a.op(OP_MEMBER_DECORATE, &[ty_buf_params, 1, DEC_OFFSET, 4]);
+        a.op(OP_DECORATE, &[var_params, DEC_DESCRIPTOR_SET, 0]);
+        a.op(OP_DECORATE, &[var_params, DEC_BINDING, 3]);
+
+        a.op(OP_TYPE_VOID, &[ty_void]);
+        a.op(OP_TYPE_FUNCTION, &[ty_fn_void, ty_void]);
+        a.op(OP_TYPE_BOOL, &[ty_bool]);
+        a.op(OP_TYPE_INT, &[ty_u32, 32, 0]);
+        a.op(OP_TYPE_FLOAT, &[ty_f32, 32]);
+        a.op(OP_TYPE_VECTOR, &[ty_uvec3, ty_u32, 3]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_in_uvec3, SC_INPUT, ty_uvec3]);
+        a.op(OP_VARIABLE, &[ty_ptr_in_uvec3, var_gid, SC_INPUT]);
+
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[ty_rta_u32, ty_u32]);
+        a.op(OP_TYPE_STRUCT, &[ty_buf_u32, ty_rta_u32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_buf_u32, SC_UNIFORM, ty_buf_u32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_uni_u32, SC_UNIFORM, ty_u32]);
+        a.op(OP_VARIABLE, &[ty_ptr_buf_u32, var_w, SC_UNIFORM]);
+
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[ty_rta_f32, ty_f32]);
+        a.op(OP_TYPE_STRUCT, &[ty_buf_f32, ty_rta_f32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_buf_f32, SC_UNIFORM, ty_buf_f32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_uni_f32, SC_UNIFORM, ty_f32]);
+        a.op(OP_VARIABLE, &[ty_ptr_buf_f32, var_x, SC_UNIFORM]);
+        a.op(OP_VARIABLE, &[ty_ptr_buf_f32, var_y, SC_UNIFORM]);
+
+        a.op(OP_TYPE_STRUCT, &[ty_buf_params, ty_u32, ty_u32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_buf_params, SC_UNIFORM, ty_buf_params]);
+        a.op(OP_VARIABLE, &[ty_ptr_buf_params, var_params, SC_UNIFORM]);
+
+        a.op(OP_TYPE_POINTER, &[ty_ptr_fn_f32, SC_FUNCTION, ty_f32]);
+        a.op(OP_TYPE_POINTER, &[ty_ptr_fn_u32, SC_FUNCTION, ty_u32]);
+
+        let mut c_u32 = std::collections::HashMap::new();
+        let base_u32 = [
+            0, 1, 2, 3, 4, 8, 13, 15, 16, 24, 32, 0xFF, 0x7FFF, 0x8000, 0x0400, 0x1C000,
+        ];
+        for &v in base_u32.iter().chain(u32_consts.iter()) {
+            c_u32.entry(v).or_insert_with(|| {
+                let id = a.id();
+                a.op(OP_CONSTANT, &[ty_u32, id, v]);
+                id
+            });
+        }
+
+        let mut c_f32 = std::collections::HashMap::new();
+        let base_f32 = [0.0f32, f32::from_bits(0x3380_0000)];
+        for &v in base_f32.iter().chain(f32_consts.iter()) {
+            c_f32.entry(v.to_bits()).or_insert_with(|| {
+                let id = a.id();
+                a.op(OP_CONSTANT, &[ty_f32, id, v.to_bits()]);
+                id
+            });
+        }
+
+        let (ty_ptr_fn_arr_f32_16, c_lut) = if let Some(lut) = iq4_lut {
+            let ty_arr = a.id();
+            let ty_ptr_arr = a.id();
+            let c16 = c_u32[&16];
+            a.op(OP_TYPE_ARRAY, &[ty_arr, ty_f32, c16]);
+            a.op(OP_TYPE_POINTER, &[ty_ptr_arr, SC_FUNCTION, ty_arr]);
+            let mut elems = [0u32; 16];
+            for (i, &val) in lut.iter().enumerate() {
+                let id = a.id();
+                a.op(OP_CONSTANT, &[ty_f32, id, val.to_bits()]);
+                elems[i] = id;
+            }
+            let lut_id = a.id();
+            let mut ops = Vec::with_capacity(18);
+            ops.push(ty_arr);
+            ops.push(lut_id);
+            ops.extend_from_slice(&elems);
+            a.op(OP_CONSTANT_COMPOSITE, &ops);
+            (Some(ty_ptr_arr), Some(lut_id))
+        } else {
+            (None, None)
+        };
+
+        Self {
+            a,
+            main_fn,
+            ty_void,
+            ty_fn_void,
+            ty_bool,
+            ty_u32,
+            ty_f32,
+            ty_uvec3,
+            var_gid,
+            ty_ptr_uni_u32,
+            ty_ptr_uni_f32,
+            var_w,
+            var_x,
+            var_y,
+            var_params,
+            ty_ptr_fn_f32,
+            ty_ptr_fn_u32,
+            ty_ptr_fn_arr_f32_16,
+            c_u32,
+            c_f32,
+            c_lut,
+        }
+    }
+
+    #[inline]
+    fn u(&self, v: u32) -> u32 {
+        self.c_u32[&v]
+    }
+
+    #[inline]
+    fn f(&self, v: f32) -> u32 {
+        self.c_f32[&v.to_bits()]
+    }
+
+    fn bin_u(&mut self, op: u16, x: u32, y: u32) -> u32 {
+        let r = self.a.id();
+        self.a.op(op, &[self.ty_u32, r, x, y]);
+        r
+    }
+
+    fn bin_f(&mut self, op: u16, x: u32, y: u32) -> u32 {
+        let r = self.a.id();
+        self.a.op(op, &[self.ty_f32, r, x, y]);
+        r
+    }
+
+    fn u_to_f(&mut self, x: u32) -> u32 {
+        let r = self.a.id();
+        self.a.op(OP_CONVERT_U_TO_F, &[self.ty_f32, r, x]);
+        r
+    }
+
+    fn read_byte(&mut self, byte_off: u32) -> u32 {
+        let word_idx = self.bin_u(OP_SHIFT_RIGHT_LOGICAL, byte_off, self.u(2));
+        let rem = self.bin_u(OP_BITWISE_AND, byte_off, self.u(3));
+        let sh = self.bin_u(OP_SHIFT_LEFT_LOGICAL, rem, self.u(3));
+        let ptr = self.a.id();
+        let word = self.a.id();
+        let c0 = self.u(0);
+        self.a.op(OP_ACCESS_CHAIN, &[self.ty_ptr_uni_u32, ptr, self.var_w, c0, word_idx]);
+        self.a.op(OP_LOAD, &[self.ty_u32, word, ptr]);
+        let shifted = self.bin_u(OP_SHIFT_RIGHT_LOGICAL, word, sh);
+        self.bin_u(OP_BITWISE_AND, shifted, self.u(0xFF))
+    }
+
+    fn read_u16_le(&mut self, byte_off: u32) -> u32 {
+        let b0 = self.read_byte(byte_off);
+        let off1 = self.bin_u(OP_I_ADD, byte_off, self.u(1));
+        let b1 = self.read_byte(off1);
+        let b1s = self.bin_u(OP_SHIFT_LEFT_LOGICAL, b1, self.u(8));
+        self.bin_u(OP_BITWISE_OR, b0, b1s)
+    }
+
+    fn read_u32_le(&mut self, byte_off: u32) -> u32 {
+        let lo = self.read_u16_le(byte_off);
+        let off2 = self.bin_u(OP_I_ADD, byte_off, self.u(2));
+        let hi = self.read_u16_le(off2);
+        let his = self.bin_u(OP_SHIFT_LEFT_LOGICAL, hi, self.u(16));
+        self.bin_u(OP_BITWISE_OR, lo, his)
+    }
+
+    fn read_f16(&mut self, byte_off: u32) -> u32 {
+        let h = self.read_u16_le(byte_off);
+        let sign = self.bin_u(OP_BITWISE_AND, h, self.u(0x8000));
+        let sign_sh = self.bin_u(OP_SHIFT_LEFT_LOGICAL, sign, self.u(16));
+        let em = self.bin_u(OP_BITWISE_AND, h, self.u(0x7FFF));
+        let is_sub = self.a.id();
+        let c0400 = self.u(0x0400);
+        self.a.op(OP_U_LESS_THAN, &[self.ty_bool, is_sub, em, c0400]);
+        let norm_add = self.bin_u(OP_I_ADD, em, self.u(0x1C000));
+        let norm_bits = self.bin_u(OP_SHIFT_LEFT_LOGICAL, norm_add, self.u(13));
+        let sub_f = self.u_to_f(em);
+        let sub_scaled = self.bin_f(OP_F_MUL, sub_f, self.f(f32::from_bits(0x3380_0000)));
+        let sub_bits = self.a.id();
+        self.a.op(OP_BITCAST, &[self.ty_u32, sub_bits, sub_scaled]);
+        let mag_bits = self.a.id();
+        self.a.op(OP_SELECT, &[self.ty_u32, mag_bits, is_sub, sub_bits, norm_bits]);
+        let f32_bits = self.bin_u(OP_BITWISE_OR, sign_sh, mag_bits);
+        let res = self.a.id();
+        self.a.op(OP_BITCAST, &[self.ty_f32, res, f32_bits]);
+        res
+    }
+
+    fn load_x(&mut self, idx: u32) -> u32 {
+        let ptr = self.a.id();
+        let val = self.a.id();
+        let c0 = self.u(0);
+        self.a.op(OP_ACCESS_CHAIN, &[self.ty_ptr_uni_f32, ptr, self.var_x, c0, idx]);
+        self.a.op(OP_LOAD, &[self.ty_f32, val, ptr]);
+        val
+    }
+
+    fn load_f(&mut self, var: u32) -> u32 {
+        let v = self.a.id();
+        self.a.op(OP_LOAD, &[self.ty_f32, v, var]);
+        v
+    }
+
+    fn load_u(&mut self, var: u32) -> u32 {
+        let v = self.a.id();
+        self.a.op(OP_LOAD, &[self.ty_u32, v, var]);
+        v
+    }
+
+    fn add_to_f(&mut self, var: u32, delta: u32) {
+        let cur = self.load_f(var);
+        let next = self.bin_f(OP_F_ADD, cur, delta);
+        self.a.op(OP_STORE, &[var, next]);
+    }
+}
+
+/// Generates a SPIR-V 1.0 compute shader for `Q5_0` matrix-vector multiply (`22` bytes / `32` elements).
+pub fn build_spirv_matvec_q5_0() -> Vec<u32> {
+    let mut s = QuantSpv::new(&[5, 6, 22], &[16.0], None);
+    s.a.op(OP_FUNCTION, &[s.ty_void, s.main_fn, 0, s.ty_fn_void]);
+    let (lbl_entry, lbl_body, lbl_ret) = (s.a.id(), s.a.id(), s.a.id());
+    let (lbl_bh, lbl_bb, lbl_bc, lbl_be) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_jh, lbl_jb, lbl_jc, lbl_je) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+
+    s.a.op(OP_LABEL, &[lbl_entry]);
+    let (var_acc, var_blk, var_j, var_sub) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_acc, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_blk, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_j, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_sub, SC_FUNCTION]);
+
+    let (gid, row, p_rows, n_rows, p_cols, n_cols, cmp_oob) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_LOAD, &[s.ty_uvec3, gid, s.var_gid]);
+    s.a.op(OP_COMPOSITE_EXTRACT, &[s.ty_u32, row, gid, 0]);
+    let (c0, c1) = (s.u(0), s.u(1));
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_rows, s.var_params, c0]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_rows, p_rows]);
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_cols, s.var_params, c1]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_cols, p_cols]);
+    s.a.op(OP_U_GREATER_THAN_EQUAL, &[s.ty_bool, cmp_oob, row, n_rows]);
+    s.a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cmp_oob, lbl_ret, lbl_body]);
+
+    s.a.op(OP_LABEL, &[lbl_body]);
+    let n_blocks = s.bin_u(OP_U_DIV, n_cols, s.u(32));
+    let row_blocks = s.bin_u(OP_I_MUL, row, n_blocks);
+    let row_base = s.bin_u(OP_I_MUL, row_blocks, s.u(22));
+    let f0 = s.f(0.0);
+    s.a.op(OP_STORE, &[var_acc, f0]);
+    s.a.op(OP_STORE, &[var_blk, c0]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_bh]);
+    let cur_blk = s.load_u(var_blk);
+    let cond_b = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_b, cur_blk, n_blocks]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_be, lbl_bc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_b, lbl_bb, lbl_be]);
+
+    s.a.op(OP_LABEL, &[lbl_bb]);
+    let blk_rel = s.bin_u(OP_I_MUL, cur_blk, s.u(22));
+    let blk_off = s.bin_u(OP_I_ADD, row_base, blk_rel);
+    let d_f = s.read_f16(blk_off);
+    let qh_off = s.bin_u(OP_I_ADD, blk_off, s.u(2));
+    let qh = s.read_u32_le(qh_off);
+    let qs_base = s.bin_u(OP_I_ADD, blk_off, s.u(6));
+    let x_base = s.bin_u(OP_SHIFT_LEFT_LOGICAL, cur_blk, s.u(5));
+    s.a.op(OP_STORE, &[var_sub, f0]);
+    s.a.op(OP_STORE, &[var_j, c0]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_jh]);
+    let j = s.load_u(var_j);
+    let cond_j = s.a.id();
+    let c16 = s.u(16);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_j, j, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_je, lbl_jc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_j, lbl_jb, lbl_je]);
+
+    s.a.op(OP_LABEL, &[lbl_jb]);
+    let q_off = s.bin_u(OP_I_ADD, qs_base, j);
+    let qb = s.read_byte(q_off);
+    let lo_n = s.bin_u(OP_BITWISE_AND, qb, s.u(15));
+    let hi_n = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qb, s.u(4));
+    let xh0_b = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qh, j);
+    let xh0_1 = s.bin_u(OP_BITWISE_AND, xh0_b, s.u(1));
+    let xh0 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, xh0_1, s.u(4));
+    let j16 = s.bin_u(OP_I_ADD, j, s.u(16));
+    let xh1_b = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qh, j16);
+    let xh1_1 = s.bin_u(OP_BITWISE_AND, xh1_b, s.u(1));
+    let xh1 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, xh1_1, s.u(4));
+    let q0_u = s.bin_u(OP_BITWISE_OR, lo_n, xh0);
+    let q1_u = s.bin_u(OP_BITWISE_OR, hi_n, xh1);
+    let q0_uf = s.u_to_f(q0_u);
+    let q1_uf = s.u_to_f(q1_u);
+    let q0 = s.bin_f(OP_F_SUB, q0_uf, s.f(16.0));
+    let q1 = s.bin_f(OP_F_SUB, q1_uf, s.f(16.0));
+    let xi0 = s.bin_u(OP_I_ADD, x_base, j);
+    let xi1 = s.bin_u(OP_I_ADD, xi0, s.u(16));
+    let x0 = s.load_x(xi0);
+    let x1 = s.load_x(xi1);
+    let p0 = s.bin_f(OP_F_MUL, q0, x0);
+    let p1 = s.bin_f(OP_F_MUL, q1, x1);
+    let ps = s.bin_f(OP_F_ADD, p0, p1);
+    s.add_to_f(var_sub, ps);
+    s.a.op(OP_BRANCH, &[lbl_jc]);
+
+    s.a.op(OP_LABEL, &[lbl_jc]);
+    let j_next = s.bin_u(OP_I_ADD, j, s.u(1));
+    s.a.op(OP_STORE, &[var_j, j_next]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_je]);
+    let sub = s.load_f(var_sub);
+    let scaled = s.bin_f(OP_F_MUL, sub, d_f);
+    s.add_to_f(var_acc, scaled);
+    s.a.op(OP_BRANCH, &[lbl_bc]);
+
+    s.a.op(OP_LABEL, &[lbl_bc]);
+    let blk_next = s.bin_u(OP_I_ADD, cur_blk, s.u(1));
+    s.a.op(OP_STORE, &[var_blk, blk_next]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_be]);
+    let final_acc = s.load_f(var_acc);
+    let p_y = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_f32, p_y, s.var_y, c0, row]);
+    s.a.op(OP_STORE, &[p_y, final_acc]);
+    s.a.op(OP_BRANCH, &[lbl_ret]);
+
+    s.a.op(OP_LABEL, &[lbl_ret]);
+    s.a.op(OP_RETURN, &[]);
+    s.a.op(OP_FUNCTION_END, &[]);
+    s.a.finish()
+}
+
+/// Generates a SPIR-V 1.0 compute shader for `Q5_1` matrix-vector multiply (`24` bytes / `32` elements).
+pub fn build_spirv_matvec_q5_1() -> Vec<u32> {
+    let mut s = QuantSpv::new(&[5], &[], None);
+    s.a.op(OP_FUNCTION, &[s.ty_void, s.main_fn, 0, s.ty_fn_void]);
+    let (lbl_entry, lbl_body, lbl_ret) = (s.a.id(), s.a.id(), s.a.id());
+    let (lbl_bh, lbl_bb, lbl_bc, lbl_be) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_jh, lbl_jb, lbl_jc, lbl_je) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+
+    s.a.op(OP_LABEL, &[lbl_entry]);
+    let (var_acc, var_blk, var_j, var_qs, var_xs) = (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_acc, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_blk, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_j, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_qs, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_xs, SC_FUNCTION]);
+
+    let (gid, row, p_rows, n_rows, p_cols, n_cols, cmp_oob) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_LOAD, &[s.ty_uvec3, gid, s.var_gid]);
+    s.a.op(OP_COMPOSITE_EXTRACT, &[s.ty_u32, row, gid, 0]);
+    let (c0, c1) = (s.u(0), s.u(1));
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_rows, s.var_params, c0]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_rows, p_rows]);
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_cols, s.var_params, c1]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_cols, p_cols]);
+    s.a.op(OP_U_GREATER_THAN_EQUAL, &[s.ty_bool, cmp_oob, row, n_rows]);
+    s.a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cmp_oob, lbl_ret, lbl_body]);
+
+    s.a.op(OP_LABEL, &[lbl_body]);
+    let n_blocks = s.bin_u(OP_U_DIV, n_cols, s.u(32));
+    let row_blocks = s.bin_u(OP_I_MUL, row, n_blocks);
+    let row_base = s.bin_u(OP_I_MUL, row_blocks, s.u(24));
+    let f0 = s.f(0.0);
+    s.a.op(OP_STORE, &[var_acc, f0]);
+    s.a.op(OP_STORE, &[var_blk, c0]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_bh]);
+    let cur_blk = s.load_u(var_blk);
+    let cond_b = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_b, cur_blk, n_blocks]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_be, lbl_bc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_b, lbl_bb, lbl_be]);
+
+    s.a.op(OP_LABEL, &[lbl_bb]);
+    let blk_rel = s.bin_u(OP_I_MUL, cur_blk, s.u(24));
+    let blk_off = s.bin_u(OP_I_ADD, row_base, blk_rel);
+    let d_f = s.read_f16(blk_off);
+    let m_off = s.bin_u(OP_I_ADD, blk_off, s.u(2));
+    let m_f = s.read_f16(m_off);
+    let qh_off = s.bin_u(OP_I_ADD, blk_off, s.u(4));
+    let qh = s.read_u32_le(qh_off);
+    let qs_base = s.bin_u(OP_I_ADD, blk_off, s.u(8));
+    let x_base = s.bin_u(OP_SHIFT_LEFT_LOGICAL, cur_blk, s.u(5));
+    s.a.op(OP_STORE, &[var_qs, f0]);
+    s.a.op(OP_STORE, &[var_xs, f0]);
+    s.a.op(OP_STORE, &[var_j, c0]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_jh]);
+    let j = s.load_u(var_j);
+    let cond_j = s.a.id();
+    let c16 = s.u(16);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_j, j, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_je, lbl_jc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_j, lbl_jb, lbl_je]);
+
+    s.a.op(OP_LABEL, &[lbl_jb]);
+    let q_off = s.bin_u(OP_I_ADD, qs_base, j);
+    let qb = s.read_byte(q_off);
+    let lo_n = s.bin_u(OP_BITWISE_AND, qb, s.u(15));
+    let hi_n = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qb, s.u(4));
+    let xh0_b = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qh, j);
+    let xh0_1 = s.bin_u(OP_BITWISE_AND, xh0_b, s.u(1));
+    let xh0 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, xh0_1, s.u(4));
+    let j16 = s.bin_u(OP_I_ADD, j, s.u(16));
+    let xh1_b = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qh, j16);
+    let xh1_1 = s.bin_u(OP_BITWISE_AND, xh1_b, s.u(1));
+    let xh1 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, xh1_1, s.u(4));
+    let q0_u = s.bin_u(OP_BITWISE_OR, lo_n, xh0);
+    let q1_u = s.bin_u(OP_BITWISE_OR, hi_n, xh1);
+    let q0 = s.u_to_f(q0_u);
+    let q1 = s.u_to_f(q1_u);
+    let xi0 = s.bin_u(OP_I_ADD, x_base, j);
+    let xi1 = s.bin_u(OP_I_ADD, xi0, s.u(16));
+    let x0 = s.load_x(xi0);
+    let x1 = s.load_x(xi1);
+    let p0 = s.bin_f(OP_F_MUL, q0, x0);
+    let p1 = s.bin_f(OP_F_MUL, q1, x1);
+    let ps = s.bin_f(OP_F_ADD, p0, p1);
+    let xs = s.bin_f(OP_F_ADD, x0, x1);
+    s.add_to_f(var_qs, ps);
+    s.add_to_f(var_xs, xs);
+    s.a.op(OP_BRANCH, &[lbl_jc]);
+
+    s.a.op(OP_LABEL, &[lbl_jc]);
+    let j_next = s.bin_u(OP_I_ADD, j, s.u(1));
+    s.a.op(OP_STORE, &[var_j, j_next]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_je]);
+    let qsum = s.load_f(var_qs);
+    let xsum = s.load_f(var_xs);
+    let td = s.bin_f(OP_F_MUL, d_f, qsum);
+    let tm = s.bin_f(OP_F_MUL, m_f, xsum);
+    let blk_sum = s.bin_f(OP_F_ADD, td, tm);
+    s.add_to_f(var_acc, blk_sum);
+    s.a.op(OP_BRANCH, &[lbl_bc]);
+
+    s.a.op(OP_LABEL, &[lbl_bc]);
+    let blk_next = s.bin_u(OP_I_ADD, cur_blk, s.u(1));
+    s.a.op(OP_STORE, &[var_blk, blk_next]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_be]);
+    let final_acc = s.load_f(var_acc);
+    let p_y = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_f32, p_y, s.var_y, c0, row]);
+    s.a.op(OP_STORE, &[p_y, final_acc]);
+    s.a.op(OP_BRANCH, &[lbl_ret]);
+
+    s.a.op(OP_LABEL, &[lbl_ret]);
+    s.a.op(OP_RETURN, &[]);
+    s.a.op(OP_FUNCTION_END, &[]);
+    s.a.finish()
+}
+
+/// Generates a SPIR-V 1.0 compute shader for `Q2_K` matrix-vector multiply (`84` bytes / `256` elements).
+pub fn build_spirv_matvec_q2_k() -> Vec<u32> {
+    let mut s = QuantSpv::new(&[5, 80, 82, 84, 256], &[], None);
+    s.a.op(OP_FUNCTION, &[s.ty_void, s.main_fn, 0, s.ty_fn_void]);
+    let (lbl_entry, lbl_body, lbl_ret) = (s.a.id(), s.a.id(), s.a.id());
+    let (lbl_bh, lbl_bb, lbl_bc, lbl_be) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_sh, lbl_sb, lbl_sc, lbl_se) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_lh, lbl_lb, lbl_lc, lbl_le) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+
+    s.a.op(OP_LABEL, &[lbl_entry]);
+    let (var_acc, var_blk, var_is, var_l, var_qs, var_xs) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_acc, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_blk, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_is, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_l, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_qs, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_xs, SC_FUNCTION]);
+
+    let (gid, row, p_rows, n_rows, p_cols, n_cols, cmp_oob) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_LOAD, &[s.ty_uvec3, gid, s.var_gid]);
+    s.a.op(OP_COMPOSITE_EXTRACT, &[s.ty_u32, row, gid, 0]);
+    let (c0, c1) = (s.u(0), s.u(1));
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_rows, s.var_params, c0]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_rows, p_rows]);
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_cols, s.var_params, c1]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_cols, p_cols]);
+    s.a.op(OP_U_GREATER_THAN_EQUAL, &[s.ty_bool, cmp_oob, row, n_rows]);
+    s.a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cmp_oob, lbl_ret, lbl_body]);
+
+    s.a.op(OP_LABEL, &[lbl_body]);
+    let n_blocks = s.bin_u(OP_U_DIV, n_cols, s.u(256));
+    let row_blocks = s.bin_u(OP_I_MUL, row, n_blocks);
+    let row_base = s.bin_u(OP_I_MUL, row_blocks, s.u(84));
+    let f0 = s.f(0.0);
+    s.a.op(OP_STORE, &[var_acc, f0]);
+    s.a.op(OP_STORE, &[var_blk, c0]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_bh]);
+    let cur_blk = s.load_u(var_blk);
+    let cond_b = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_b, cur_blk, n_blocks]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_be, lbl_bc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_b, lbl_bb, lbl_be]);
+
+    s.a.op(OP_LABEL, &[lbl_bb]);
+    let blk_rel = s.bin_u(OP_I_MUL, cur_blk, s.u(84));
+    let blk_off = s.bin_u(OP_I_ADD, row_base, blk_rel);
+    let d_off = s.bin_u(OP_I_ADD, blk_off, s.u(80));
+    let dm_off = s.bin_u(OP_I_ADD, blk_off, s.u(82));
+    let d_f = s.read_f16(d_off);
+    let dmin_f = s.read_f16(dm_off);
+    let qs_blk = s.bin_u(OP_I_ADD, blk_off, s.u(16));
+    let x_blk = s.bin_u(OP_SHIFT_LEFT_LOGICAL, cur_blk, s.u(8));
+    s.a.op(OP_STORE, &[var_is, c0]);
+    s.a.op(OP_BRANCH, &[lbl_sh]);
+
+    // Loop over all 16 sub-blocks of 16 elements
+    s.a.op(OP_LABEL, &[lbl_sh]);
+    let is = s.load_u(var_is);
+    let cond_s = s.a.id();
+    let c16 = s.u(16);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_s, is, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_se, lbl_sc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_s, lbl_sb, lbl_se]);
+
+    s.a.op(OP_LABEL, &[lbl_sb]);
+    let sc_off = s.bin_u(OP_I_ADD, blk_off, is);
+    let sc = s.read_byte(sc_off);
+    let sc_lo = s.bin_u(OP_BITWISE_AND, sc, s.u(15));
+    let sc_hi = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, sc, s.u(4));
+    let sc_lo_f = s.u_to_f(sc_lo);
+    let sc_hi_f = s.u_to_f(sc_hi);
+    let dl = s.bin_f(OP_F_MUL, d_f, sc_lo_f);
+    let ml = s.bin_f(OP_F_MUL, dmin_f, sc_hi_f);
+
+    // n = is >> 3, step = (is >> 1) & 3, half16 = is & 1
+    let n_half = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, is, s.u(3));
+    let is_r1 = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, is, s.u(1));
+    let step = s.bin_u(OP_BITWISE_AND, is_r1, s.u(3));
+    let shift = s.bin_u(OP_SHIFT_LEFT_LOGICAL, step, s.u(1));
+    let half16 = s.bin_u(OP_BITWISE_AND, is, s.u(1));
+    let n32 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, n_half, s.u(5));
+    let h16 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, half16, s.u(4));
+    let q_rel = s.bin_u(OP_I_ADD, n32, h16);
+    let q_base = s.bin_u(OP_I_ADD, qs_blk, q_rel);
+    let is16 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, is, s.u(4));
+    let x_sub = s.bin_u(OP_I_ADD, x_blk, is16);
+
+    s.a.op(OP_STORE, &[var_qs, f0]);
+    s.a.op(OP_STORE, &[var_xs, f0]);
+    s.a.op(OP_STORE, &[var_l, c0]);
+    s.a.op(OP_BRANCH, &[lbl_lh]);
+
+    s.a.op(OP_LABEL, &[lbl_lh]);
+    let l = s.load_u(var_l);
+    let cond_l = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_l, l, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_le, lbl_lc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_l, lbl_lb, lbl_le]);
+
+    s.a.op(OP_LABEL, &[lbl_lb]);
+    let q_off = s.bin_u(OP_I_ADD, q_base, l);
+    let qb = s.read_byte(q_off);
+    let q_sh = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qb, shift);
+    let q2_u = s.bin_u(OP_BITWISE_AND, q_sh, s.u(3));
+    let q2_f = s.u_to_f(q2_u);
+    let x_idx = s.bin_u(OP_I_ADD, x_sub, l);
+    let xv = s.load_x(x_idx);
+    let prod = s.bin_f(OP_F_MUL, q2_f, xv);
+    s.add_to_f(var_qs, prod);
+    s.add_to_f(var_xs, xv);
+    s.a.op(OP_BRANCH, &[lbl_lc]);
+
+    s.a.op(OP_LABEL, &[lbl_lc]);
+    let l_next = s.bin_u(OP_I_ADD, l, s.u(1));
+    s.a.op(OP_STORE, &[var_l, l_next]);
+    s.a.op(OP_BRANCH, &[lbl_lh]);
+
+    s.a.op(OP_LABEL, &[lbl_le]);
+    let qsum = s.load_f(var_qs);
+    let xsum = s.load_f(var_xs);
+    let td = s.bin_f(OP_F_MUL, dl, qsum);
+    let tm = s.bin_f(OP_F_MUL, ml, xsum);
+    let diff = s.bin_f(OP_F_SUB, td, tm);
+    s.add_to_f(var_acc, diff);
+    s.a.op(OP_BRANCH, &[lbl_sc]);
+
+    s.a.op(OP_LABEL, &[lbl_sc]);
+    let is_next = s.bin_u(OP_I_ADD, is, s.u(1));
+    s.a.op(OP_STORE, &[var_is, is_next]);
+    s.a.op(OP_BRANCH, &[lbl_sh]);
+
+    s.a.op(OP_LABEL, &[lbl_se]);
+    s.a.op(OP_BRANCH, &[lbl_bc]);
+
+    s.a.op(OP_LABEL, &[lbl_bc]);
+    let blk_next = s.bin_u(OP_I_ADD, cur_blk, s.u(1));
+    s.a.op(OP_STORE, &[var_blk, blk_next]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_be]);
+    let final_acc = s.load_f(var_acc);
+    let p_y = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_f32, p_y, s.var_y, c0, row]);
+    s.a.op(OP_STORE, &[p_y, final_acc]);
+    s.a.op(OP_BRANCH, &[lbl_ret]);
+
+    s.a.op(OP_LABEL, &[lbl_ret]);
+    s.a.op(OP_RETURN, &[]);
+    s.a.op(OP_FUNCTION_END, &[]);
+    s.a.finish()
+}
+
+/// Generates a SPIR-V 1.0 compute shader for `Q3_K` matrix-vector multiply (`110` bytes / `256` elements).
+pub fn build_spirv_matvec_q3_k() -> Vec<u32> {
+    let mut s = QuantSpv::new(&[5, 7, 96, 108, 110, 256], &[4.0, 32.0], None);
+    s.a.op(OP_FUNCTION, &[s.ty_void, s.main_fn, 0, s.ty_fn_void]);
+    let (lbl_entry, lbl_body, lbl_ret) = (s.a.id(), s.a.id(), s.a.id());
+    let (lbl_bh, lbl_bb, lbl_bc, lbl_be) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_sh, lbl_sb, lbl_sc, lbl_se) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_lh, lbl_lb, lbl_lc, lbl_le) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+
+    s.a.op(OP_LABEL, &[lbl_entry]);
+    let (var_acc, var_blk, var_is, var_l, var_sub) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_acc, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_blk, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_is, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_l, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_sub, SC_FUNCTION]);
+
+    let (gid, row, p_rows, n_rows, p_cols, n_cols, cmp_oob) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_LOAD, &[s.ty_uvec3, gid, s.var_gid]);
+    s.a.op(OP_COMPOSITE_EXTRACT, &[s.ty_u32, row, gid, 0]);
+    let (c0, c1) = (s.u(0), s.u(1));
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_rows, s.var_params, c0]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_rows, p_rows]);
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_cols, s.var_params, c1]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_cols, p_cols]);
+    s.a.op(OP_U_GREATER_THAN_EQUAL, &[s.ty_bool, cmp_oob, row, n_rows]);
+    s.a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cmp_oob, lbl_ret, lbl_body]);
+
+    s.a.op(OP_LABEL, &[lbl_body]);
+    let n_blocks = s.bin_u(OP_U_DIV, n_cols, s.u(256));
+    let row_blocks = s.bin_u(OP_I_MUL, row, n_blocks);
+    let row_base = s.bin_u(OP_I_MUL, row_blocks, s.u(110));
+    let f0 = s.f(0.0);
+    s.a.op(OP_STORE, &[var_acc, f0]);
+    s.a.op(OP_STORE, &[var_blk, c0]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_bh]);
+    let cur_blk = s.load_u(var_blk);
+    let cond_b = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_b, cur_blk, n_blocks]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_be, lbl_bc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_b, lbl_bb, lbl_be]);
+
+    s.a.op(OP_LABEL, &[lbl_bb]);
+    let blk_rel = s.bin_u(OP_I_MUL, cur_blk, s.u(110));
+    let blk_off = s.bin_u(OP_I_ADD, row_base, blk_rel);
+    let qs_blk = s.bin_u(OP_I_ADD, blk_off, s.u(32));
+    let sc_blk = s.bin_u(OP_I_ADD, blk_off, s.u(96));
+    let d_off = s.bin_u(OP_I_ADD, blk_off, s.u(108));
+    let d_f = s.read_f16(d_off);
+    let x_blk = s.bin_u(OP_SHIFT_LEFT_LOGICAL, cur_blk, s.u(8));
+    s.a.op(OP_STORE, &[var_is, c0]);
+    s.a.op(OP_BRANCH, &[lbl_sh]);
+
+    s.a.op(OP_LABEL, &[lbl_sh]);
+    let is = s.load_u(var_is);
+    let cond_s = s.a.id();
+    let c16 = s.u(16);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_s, is, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_se, lbl_sc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_s, lbl_sb, lbl_se]);
+
+    s.a.op(OP_LABEL, &[lbl_sb]);
+    // Branchless 6-bit scale decode for sub-block `is in 0..16`:
+    let low_idx = s.bin_u(OP_BITWISE_AND, is, s.u(7));
+    let n_half = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, is, s.u(3));
+    let low_sh = s.bin_u(OP_SHIFT_LEFT_LOGICAL, n_half, s.u(2));
+    let low_off = s.bin_u(OP_I_ADD, sc_blk, low_idx);
+    let low_b = s.read_byte(low_off);
+    let low_r = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, low_b, low_sh);
+    let low4 = s.bin_u(OP_BITWISE_AND, low_r, s.u(15));
+
+    let is_mod4 = s.bin_u(OP_BITWISE_AND, is, s.u(3));
+    let hi_idx = s.bin_u(OP_I_ADD, s.u(8), is_mod4);
+    let is_div4 = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, is, s.u(2));
+    let hi_sh = s.bin_u(OP_SHIFT_LEFT_LOGICAL, is_div4, s.u(1));
+    let hi_off = s.bin_u(OP_I_ADD, sc_blk, hi_idx);
+    let hi_b = s.read_byte(hi_off);
+    let hi_r = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, hi_b, hi_sh);
+    let hi2 = s.bin_u(OP_BITWISE_AND, hi_r, s.u(3));
+    let hi2_sh = s.bin_u(OP_SHIFT_LEFT_LOGICAL, hi2, s.u(4));
+    let sc_u = s.bin_u(OP_BITWISE_OR, low4, hi2_sh);
+    let sc_uf = s.u_to_f(sc_u);
+    let sc_signed = s.bin_f(OP_F_SUB, sc_uf, s.f(32.0));
+    let dl = s.bin_f(OP_F_MUL, d_f, sc_signed);
+
+    // Sub-block indexing: step = (is >> 1) & 3, half16 = is & 1
+    let is_r1 = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, is, s.u(1));
+    let step = s.bin_u(OP_BITWISE_AND, is_r1, s.u(3));
+    let shift = s.bin_u(OP_SHIFT_LEFT_LOGICAL, step, s.u(1));
+    let half16 = s.bin_u(OP_BITWISE_AND, is, s.u(1));
+    let n4 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, n_half, s.u(2));
+    let m_sh = s.bin_u(OP_I_ADD, n4, step);
+    let m_bit = s.bin_u(OP_SHIFT_LEFT_LOGICAL, s.u(1), m_sh);
+
+    let n32 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, n_half, s.u(5));
+    let h16 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, half16, s.u(4));
+    let q_rel = s.bin_u(OP_I_ADD, n32, h16);
+    let q_base = s.bin_u(OP_I_ADD, qs_blk, q_rel);
+    let hm_base = s.bin_u(OP_I_ADD, blk_off, h16);
+    let is16 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, is, s.u(4));
+    let x_sub = s.bin_u(OP_I_ADD, x_blk, is16);
+
+    s.a.op(OP_STORE, &[var_sub, f0]);
+    s.a.op(OP_STORE, &[var_l, c0]);
+    s.a.op(OP_BRANCH, &[lbl_lh]);
+
+    s.a.op(OP_LABEL, &[lbl_lh]);
+    let l = s.load_u(var_l);
+    let cond_l = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_l, l, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_le, lbl_lc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_l, lbl_lb, lbl_le]);
+
+    s.a.op(OP_LABEL, &[lbl_lb]);
+    let q_off = s.bin_u(OP_I_ADD, q_base, l);
+    let qb = s.read_byte(q_off);
+    let q_sh = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qb, shift);
+    let q2_u = s.bin_u(OP_BITWISE_AND, q_sh, s.u(3));
+    let q2_f = s.u_to_f(q2_u);
+    let q2_m4 = s.bin_f(OP_F_SUB, q2_f, s.f(4.0));
+    let hm_off = s.bin_u(OP_I_ADD, hm_base, l);
+    let hmb = s.read_byte(hm_off);
+    let h_and = s.bin_u(OP_BITWISE_AND, hmb, m_bit);
+    let has_h = s.a.id();
+    s.a.op(OP_I_NOT_EQUAL, &[s.ty_bool, has_h, h_and, c0]);
+    let q3_f = s.a.id();
+    s.a.op(OP_SELECT, &[s.ty_f32, q3_f, has_h, q2_f, q2_m4]);
+    let x_idx = s.bin_u(OP_I_ADD, x_sub, l);
+    let xv = s.load_x(x_idx);
+    let prod = s.bin_f(OP_F_MUL, q3_f, xv);
+    s.add_to_f(var_sub, prod);
+    s.a.op(OP_BRANCH, &[lbl_lc]);
+
+    s.a.op(OP_LABEL, &[lbl_lc]);
+    let l_next = s.bin_u(OP_I_ADD, l, s.u(1));
+    s.a.op(OP_STORE, &[var_l, l_next]);
+    s.a.op(OP_BRANCH, &[lbl_lh]);
+
+    s.a.op(OP_LABEL, &[lbl_le]);
+    let sub = s.load_f(var_sub);
+    let scaled = s.bin_f(OP_F_MUL, dl, sub);
+    s.add_to_f(var_acc, scaled);
+    s.a.op(OP_BRANCH, &[lbl_sc]);
+
+    s.a.op(OP_LABEL, &[lbl_sc]);
+    let is_next = s.bin_u(OP_I_ADD, is, s.u(1));
+    s.a.op(OP_STORE, &[var_is, is_next]);
+    s.a.op(OP_BRANCH, &[lbl_sh]);
+
+    s.a.op(OP_LABEL, &[lbl_se]);
+    s.a.op(OP_BRANCH, &[lbl_bc]);
+
+    s.a.op(OP_LABEL, &[lbl_bc]);
+    let blk_next = s.bin_u(OP_I_ADD, cur_blk, s.u(1));
+    s.a.op(OP_STORE, &[var_blk, blk_next]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_be]);
+    let final_acc = s.load_f(var_acc);
+    let p_y = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_f32, p_y, s.var_y, c0, row]);
+    s.a.op(OP_STORE, &[p_y, final_acc]);
+    s.a.op(OP_BRANCH, &[lbl_ret]);
+
+    s.a.op(OP_LABEL, &[lbl_ret]);
+    s.a.op(OP_RETURN, &[]);
+    s.a.op(OP_FUNCTION_END, &[]);
+    s.a.finish()
+}
+
+/// Generates a SPIR-V 1.0 compute shader for `IQ4_XS` matrix-vector multiply (`136` bytes / `256` elements).
+pub fn build_spirv_matvec_iq4_xs() -> Vec<u32> {
+    const KVALUES_IQ4NL_F32: [f32; 16] = [
+        -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0,
+        69.0, 89.0, 113.0,
+    ];
+    let mut s = QuantSpv::new(&[5, 136, 256], &[32.0], Some(&KVALUES_IQ4NL_F32));
+    s.a.op(OP_FUNCTION, &[s.ty_void, s.main_fn, 0, s.ty_fn_void]);
+    let (lbl_entry, lbl_body, lbl_ret) = (s.a.id(), s.a.id(), s.a.id());
+    let (lbl_bh, lbl_bb, lbl_bc, lbl_be) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_ih, lbl_ib, lbl_ic, lbl_ie) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    let (lbl_jh, lbl_jb, lbl_jc, lbl_je) = (s.a.id(), s.a.id(), s.a.id(), s.a.id());
+
+    s.a.op(OP_LABEL, &[lbl_entry]);
+    let (var_acc, var_blk, var_ib, var_j, var_sub, var_lut) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_acc, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_blk, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_ib, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_u32, var_j, SC_FUNCTION]);
+    s.a.op(OP_VARIABLE, &[s.ty_ptr_fn_f32, var_sub, SC_FUNCTION]);
+    let ty_ptr_lut = s.ty_ptr_fn_arr_f32_16.unwrap();
+    let c_lut = s.c_lut.unwrap();
+    s.a.op(OP_VARIABLE, &[ty_ptr_lut, var_lut, SC_FUNCTION]);
+
+    let (gid, row, p_rows, n_rows, p_cols, n_cols, cmp_oob) =
+        (s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id(), s.a.id());
+    s.a.op(OP_LOAD, &[s.ty_uvec3, gid, s.var_gid]);
+    s.a.op(OP_COMPOSITE_EXTRACT, &[s.ty_u32, row, gid, 0]);
+    let (c0, c1) = (s.u(0), s.u(1));
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_rows, s.var_params, c0]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_rows, p_rows]);
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_u32, p_cols, s.var_params, c1]);
+    s.a.op(OP_LOAD, &[s.ty_u32, n_cols, p_cols]);
+    s.a.op(OP_U_GREATER_THAN_EQUAL, &[s.ty_bool, cmp_oob, row, n_rows]);
+    s.a.op(OP_SELECTION_MERGE, &[lbl_ret, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cmp_oob, lbl_ret, lbl_body]);
+
+    s.a.op(OP_LABEL, &[lbl_body]);
+    s.a.op(OP_STORE, &[var_lut, c_lut]);
+    let n_blocks = s.bin_u(OP_U_DIV, n_cols, s.u(256));
+    let row_blocks = s.bin_u(OP_I_MUL, row, n_blocks);
+    let row_base = s.bin_u(OP_I_MUL, row_blocks, s.u(136));
+    let f0 = s.f(0.0);
+    s.a.op(OP_STORE, &[var_acc, f0]);
+    s.a.op(OP_STORE, &[var_blk, c0]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_bh]);
+    let cur_blk = s.load_u(var_blk);
+    let cond_b = s.a.id();
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_b, cur_blk, n_blocks]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_be, lbl_bc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_b, lbl_bb, lbl_be]);
+
+    s.a.op(OP_LABEL, &[lbl_bb]);
+    let blk_rel = s.bin_u(OP_I_MUL, cur_blk, s.u(136));
+    let blk_off = s.bin_u(OP_I_ADD, row_base, blk_rel);
+    let d_f = s.read_f16(blk_off);
+    let sh_off = s.bin_u(OP_I_ADD, blk_off, s.u(2));
+    let scales_h = s.read_u16_le(sh_off);
+    let sl_base = s.bin_u(OP_I_ADD, blk_off, s.u(4));
+    let qs_blk = s.bin_u(OP_I_ADD, blk_off, s.u(8));
+    let x_blk = s.bin_u(OP_SHIFT_LEFT_LOGICAL, cur_blk, s.u(8));
+    s.a.op(OP_STORE, &[var_ib, c0]);
+    s.a.op(OP_BRANCH, &[lbl_ih]);
+
+    // Loop over 8 sub-blocks of 32 elements
+    s.a.op(OP_LABEL, &[lbl_ih]);
+    let ib = s.load_u(var_ib);
+    let cond_i = s.a.id();
+    let c8 = s.u(8);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_i, ib, c8]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_ie, lbl_ic, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_i, lbl_ib, lbl_ie]);
+
+    s.a.op(OP_LABEL, &[lbl_ib]);
+    let sl_idx = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, ib, s.u(1));
+    let sl_off = s.bin_u(OP_I_ADD, sl_base, sl_idx);
+    let sl_b = s.read_byte(sl_off);
+    let ib_mod2 = s.bin_u(OP_BITWISE_AND, ib, s.u(1));
+    let sl_sh = s.bin_u(OP_SHIFT_LEFT_LOGICAL, ib_mod2, s.u(2));
+    let sl_r = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, sl_b, sl_sh);
+    let ls_lo = s.bin_u(OP_BITWISE_AND, sl_r, s.u(15));
+
+    let sh_sh = s.bin_u(OP_SHIFT_LEFT_LOGICAL, ib, s.u(1));
+    let sh_r = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, scales_h, sh_sh);
+    let ls_hi = s.bin_u(OP_BITWISE_AND, sh_r, s.u(3));
+    let ls_hi4 = s.bin_u(OP_SHIFT_LEFT_LOGICAL, ls_hi, s.u(4));
+    let ls = s.bin_u(OP_BITWISE_OR, ls_lo, ls_hi4);
+    let ls_f = s.u_to_f(ls);
+    let ls_signed = s.bin_f(OP_F_SUB, ls_f, s.f(32.0));
+    let dl = s.bin_f(OP_F_MUL, d_f, ls_signed);
+
+    let q_rel = s.bin_u(OP_SHIFT_LEFT_LOGICAL, ib, s.u(4));
+    let q_base = s.bin_u(OP_I_ADD, qs_blk, q_rel);
+    let x_rel = s.bin_u(OP_SHIFT_LEFT_LOGICAL, ib, s.u(5));
+    let x_sub = s.bin_u(OP_I_ADD, x_blk, x_rel);
+
+    s.a.op(OP_STORE, &[var_sub, f0]);
+    s.a.op(OP_STORE, &[var_j, c0]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_jh]);
+    let j = s.load_u(var_j);
+    let cond_j = s.a.id();
+    let c16 = s.u(16);
+    s.a.op(OP_U_LESS_THAN, &[s.ty_bool, cond_j, j, c16]);
+    s.a.op(OP_LOOP_MERGE, &[lbl_je, lbl_jc, 0]);
+    s.a.op(OP_BRANCH_CONDITIONAL, &[cond_j, lbl_jb, lbl_je]);
+
+    s.a.op(OP_LABEL, &[lbl_jb]);
+    let q_off = s.bin_u(OP_I_ADD, q_base, j);
+    let qb = s.read_byte(q_off);
+    let q_lo_u = s.bin_u(OP_BITWISE_AND, qb, s.u(15));
+    let q_hi_u = s.bin_u(OP_SHIFT_RIGHT_LOGICAL, qb, s.u(4));
+    let p_lo = s.a.id();
+    let q_lo_f = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_fn_f32, p_lo, var_lut, q_lo_u]);
+    s.a.op(OP_LOAD, &[s.ty_f32, q_lo_f, p_lo]);
+    let p_hi = s.a.id();
+    let q_hi_f = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_fn_f32, p_hi, var_lut, q_hi_u]);
+    s.a.op(OP_LOAD, &[s.ty_f32, q_hi_f, p_hi]);
+    let xi0 = s.bin_u(OP_I_ADD, x_sub, j);
+    let xi1 = s.bin_u(OP_I_ADD, xi0, s.u(16));
+    let x0 = s.load_x(xi0);
+    let x1 = s.load_x(xi1);
+    let p0 = s.bin_f(OP_F_MUL, q_lo_f, x0);
+    let p1 = s.bin_f(OP_F_MUL, q_hi_f, x1);
+    let ps = s.bin_f(OP_F_ADD, p0, p1);
+    s.add_to_f(var_sub, ps);
+    s.a.op(OP_BRANCH, &[lbl_jc]);
+
+    s.a.op(OP_LABEL, &[lbl_jc]);
+    let j_next = s.bin_u(OP_I_ADD, j, s.u(1));
+    s.a.op(OP_STORE, &[var_j, j_next]);
+    s.a.op(OP_BRANCH, &[lbl_jh]);
+
+    s.a.op(OP_LABEL, &[lbl_je]);
+    let sub = s.load_f(var_sub);
+    let scaled = s.bin_f(OP_F_MUL, dl, sub);
+    s.add_to_f(var_acc, scaled);
+    s.a.op(OP_BRANCH, &[lbl_ic]);
+
+    s.a.op(OP_LABEL, &[lbl_ic]);
+    let ib_next = s.bin_u(OP_I_ADD, ib, s.u(1));
+    s.a.op(OP_STORE, &[var_ib, ib_next]);
+    s.a.op(OP_BRANCH, &[lbl_ih]);
+
+    s.a.op(OP_LABEL, &[lbl_ie]);
+    s.a.op(OP_BRANCH, &[lbl_bc]);
+
+    s.a.op(OP_LABEL, &[lbl_bc]);
+    let blk_next = s.bin_u(OP_I_ADD, cur_blk, s.u(1));
+    s.a.op(OP_STORE, &[var_blk, blk_next]);
+    s.a.op(OP_BRANCH, &[lbl_bh]);
+
+    s.a.op(OP_LABEL, &[lbl_be]);
+    let final_acc = s.load_f(var_acc);
+    let p_y = s.a.id();
+    s.a.op(OP_ACCESS_CHAIN, &[s.ty_ptr_uni_f32, p_y, s.var_y, c0, row]);
+    s.a.op(OP_STORE, &[p_y, final_acc]);
+    s.a.op(OP_BRANCH, &[lbl_ret]);
+
+    s.a.op(OP_LABEL, &[lbl_ret]);
+    s.a.op(OP_RETURN, &[]);
+    s.a.op(OP_FUNCTION_END, &[]);
+    s.a.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3863,10 +4906,15 @@ mod tests {
             build_spirv_matvec_f16(),
             build_spirv_matvec_q8_0(),
             build_spirv_matvec_q4_0(),
+            build_spirv_matvec_q5_0(),
+            build_spirv_matvec_q5_1(),
+            build_spirv_matvec_q2_k(),
+            build_spirv_matvec_q3_k(),
             build_spirv_matvec_q4_k(),
             build_spirv_matvec_q5_k(),
             build_spirv_matvec_q6_k(),
             build_spirv_matvec_iq4_nl(),
+            build_spirv_matvec_iq4_xs(),
             build_spirv_flash_attn_f32(),
             build_spirv_flash_attn_f16(),
         ] {

@@ -19,9 +19,10 @@ use crate::error::{ComputeError, Result};
 use crate::quant::row_byte_size;
 use crate::spirv::{
     build_spirv_flash_attn_f16, build_spirv_flash_attn_f32, build_spirv_matvec_f16,
-    build_spirv_matvec_f32, build_spirv_matvec_iq4_nl, build_spirv_matvec_q4_0,
-    build_spirv_matvec_q4_k, build_spirv_matvec_q5_k, build_spirv_matvec_q6_k,
-    build_spirv_matvec_q8_0,
+    build_spirv_matvec_f32, build_spirv_matvec_iq4_nl, build_spirv_matvec_iq4_xs,
+    build_spirv_matvec_q2_k, build_spirv_matvec_q3_k, build_spirv_matvec_q4_0,
+    build_spirv_matvec_q4_k, build_spirv_matvec_q5_0, build_spirv_matvec_q5_1,
+    build_spirv_matvec_q5_k, build_spirv_matvec_q6_k, build_spirv_matvec_q8_0,
 };
 
 type VkResult = i32;
@@ -455,10 +456,15 @@ struct VkComputeState {
     pipe_f16: VkPipeline,
     pipe_q8_0: VkPipeline,
     pipe_q4_0: VkPipeline,
+    pipe_q5_0: VkPipeline,
+    pipe_q5_1: VkPipeline,
+    pipe_q2_k: VkPipeline,
+    pipe_q3_k: VkPipeline,
     pipe_q4_k: VkPipeline,
     pipe_q5_k: VkPipeline,
     pipe_q6_k: VkPipeline,
     pipe_iq4_nl: VkPipeline,
+    pipe_iq4_xs: VkPipeline,
     pipe_flash_attn_f32: VkPipeline,
     pipe_flash_attn_f16: VkPipeline,
     mem_props: VkPhysicalDeviceMemoryProperties,
@@ -504,10 +510,15 @@ impl Drop for VkComputeState {
                 self.pipe_f16,
                 self.pipe_q8_0,
                 self.pipe_q4_0,
+                self.pipe_q5_0,
+                self.pipe_q5_1,
+                self.pipe_q2_k,
+                self.pipe_q3_k,
                 self.pipe_q4_k,
                 self.pipe_q5_k,
                 self.pipe_q6_k,
                 self.pipe_iq4_nl,
+                self.pipe_iq4_xs,
                 self.pipe_flash_attn_f32,
                 self.pipe_flash_attn_f16,
             ] {
@@ -765,10 +776,15 @@ impl VulkanAccelerator {
                 | GgmlType::F16
                 | GgmlType::Q8_0
                 | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Q5_1
+                | GgmlType::Q2_K
+                | GgmlType::Q3_K
                 | GgmlType::Q4_K
                 | GgmlType::Q5_K
                 | GgmlType::Q6_K
                 | GgmlType::IQ4_NL
+                | GgmlType::IQ4_XS
         )
     }
 
@@ -1010,10 +1026,15 @@ impl VulkanAccelerator {
                 GgmlType::F16 => st.pipe_f16,
                 GgmlType::Q8_0 => st.pipe_q8_0,
                 GgmlType::Q4_0 => st.pipe_q4_0,
+                GgmlType::Q5_0 => st.pipe_q5_0,
+                GgmlType::Q5_1 => st.pipe_q5_1,
+                GgmlType::Q2_K => st.pipe_q2_k,
+                GgmlType::Q3_K => st.pipe_q3_k,
                 GgmlType::Q4_K => st.pipe_q4_k,
                 GgmlType::Q5_K => st.pipe_q5_k,
                 GgmlType::Q6_K => st.pipe_q6_k,
                 GgmlType::IQ4_NL => st.pipe_iq4_nl,
+                GgmlType::IQ4_XS => st.pipe_iq4_xs,
                 other => return Err(ComputeError::UnsupportedQuantType(other)),
             };
 
@@ -1871,14 +1892,19 @@ unsafe fn init_vulkan_compute(
             build_spirv_matvec_f16(),
             build_spirv_matvec_q8_0(),
             build_spirv_matvec_q4_0(),
+            build_spirv_matvec_q5_0(),
+            build_spirv_matvec_q5_1(),
+            build_spirv_matvec_q2_k(),
+            build_spirv_matvec_q3_k(),
             build_spirv_matvec_q4_k(),
             build_spirv_matvec_q5_k(),
             build_spirv_matvec_q6_k(),
             build_spirv_matvec_iq4_nl(),
+            build_spirv_matvec_iq4_xs(),
             build_spirv_flash_attn_f32(),
             build_spirv_flash_attn_f16(),
         ];
-        let mut pipes = [0u64; 10];
+        let mut pipes = [0u64; 15];
         let destroy_pipes = |created: &[VkPipeline]| {
             for &p in created {
                 if p != 0 {
@@ -1903,10 +1929,15 @@ unsafe fn init_vulkan_compute(
             pipe_f16,
             pipe_q8_0,
             pipe_q4_0,
+            pipe_q5_0,
+            pipe_q5_1,
+            pipe_q2_k,
+            pipe_q3_k,
             pipe_q4_k,
             pipe_q5_k,
             pipe_q6_k,
             pipe_iq4_nl,
+            pipe_iq4_xs,
             pipe_flash_attn_f32,
             pipe_flash_attn_f16,
         ] = pipes;
@@ -1998,10 +2029,15 @@ unsafe fn init_vulkan_compute(
             pipe_f16,
             pipe_q8_0,
             pipe_q4_0,
+            pipe_q5_0,
+            pipe_q5_1,
+            pipe_q2_k,
+            pipe_q3_k,
             pipe_q4_k,
             pipe_q5_k,
             pipe_q6_k,
             pipe_iq4_nl,
+            pipe_iq4_xs,
             pipe_flash_attn_f32,
             pipe_flash_attn_f16,
             mem_props,

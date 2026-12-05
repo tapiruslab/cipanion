@@ -15,7 +15,8 @@ use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
-    LocalJsonMemoryBank, McpHostBridge, Modelfile, RuntimeConfig, RuntimeProfile, SamplingParams,
+    LocalJsonMemoryBank, McpHostBridge, Modelfile, MultimodalMessage, RuntimeConfig, RuntimeProfile,
+    SamplingParams,
     ServerConfig, StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine,
     TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
     delete_model_alias, json_string, list_model_aliases, models_dir, offload_local_model,
@@ -1803,9 +1804,18 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     let mut chat_mode = false;
 
     let mut lora_specs: Vec<(String, f32)> = Vec::new();
+    let mut image_paths: Vec<String> = Vec::new();
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
+            "--image" | "-i" => {
+                if let Some(val) = flags.get(i + 1) {
+                    image_paths.push(val.clone());
+                    chat_mode = true;
+                    i += 2;
+                    continue;
+                }
+            }
             "--lora" => {
                 if let Some(val) = flags.get(i + 1) {
                     if let Some((lp, sc)) = val.rsplit_once(':')
@@ -1997,7 +2007,53 @@ fn cmd_run(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
     };
 
     let mut stdout = io::stdout().lock();
-    let stats = if chat_mode {
+    let stats = if !image_paths.is_empty() {
+        let mut image_urls = Vec::with_capacity(image_paths.len());
+        for img_path in &image_paths {
+            let bytes = std::fs::read(img_path)?;
+            let mime = if img_path.to_ascii_lowercase().ends_with(".jpg")
+                || img_path.to_ascii_lowercase().ends_with(".jpeg")
+            {
+                "image/jpeg"
+            } else if img_path.to_ascii_lowercase().ends_with(".bmp") {
+                "image/bmp"
+            } else {
+                "image/png"
+            };
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                b64.push(B64[((n >> 18) & 63) as usize] as char);
+                b64.push(B64[((n >> 12) & 63) as usize] as char);
+                b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+                b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+            }
+            image_urls.push(format!("data:{mime};base64,{b64}"));
+        }
+        let mut msgs = Vec::new();
+        if let Some(sys) = system_prompt {
+            msgs.push(MultimodalMessage {
+                role: ChatRole::System,
+                content: sys,
+                images: Vec::new(),
+            });
+        }
+        msgs.push(MultimodalMessage {
+            role: ChatRole::User,
+            content: prompt,
+            images: image_urls,
+        });
+        runtime.generate_multimodal_chat(&msgs, &gen_params, |tok| {
+            let _ = stdout.write_all(tok.text.as_bytes());
+            let _ = stdout.flush();
+            true
+        })?
+    } else if chat_mode {
         let mut msgs = Vec::new();
         if let Some(sys) = system_prompt {
             msgs.push(ChatMessage {

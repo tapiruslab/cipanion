@@ -31,6 +31,7 @@ use crate::metal::MetalAccelerator;
 use crate::quant::{
     QuantizedActivationQ8, row_byte_size, vec_dot_q8_activated_unchecked, vec_dot_row_unchecked,
 };
+use crate::rocm::RocmAccelerator;
 use crate::vulkan::VulkanAccelerator;
 
 /// Detected CPU SIMD instruction set acceleration path.
@@ -454,6 +455,7 @@ pub struct ComputeEngine {
     simd_isa: SimdIsa,
     pool: Option<PersistentWorkerPool>,
     cuda_pool: Option<CudaMultiGpuPool>,
+    rocm: Option<RocmAccelerator>,
     vulkan: Option<VulkanAccelerator>,
     metal: Option<MetalAccelerator>,
     matvec_calls: AtomicU64,
@@ -497,6 +499,11 @@ impl ComputeEngine {
         } else {
             None
         };
+        let rocm = if cfg.use_gpu && cuda_pool.is_none() {
+            RocmAccelerator::try_init()
+        } else {
+            None
+        };
         let vulkan = if cfg.use_gpu {
             VulkanAccelerator::try_init()
         } else {
@@ -517,6 +524,7 @@ impl ComputeEngine {
             simd_isa: SimdIsa::detect(),
             pool,
             cuda_pool,
+            rocm,
             vulkan,
             metal,
             matvec_calls: AtomicU64::new(0),
@@ -574,6 +582,12 @@ impl ComputeEngine {
     #[inline]
     pub fn has_cuda_gpu(&self) -> bool {
         self.cuda_accelerator().is_some()
+    }
+
+    /// Returns a reference to the live AMD ROCm/HIP GPU accelerator when available.
+    #[inline]
+    pub fn rocm_accelerator(&self) -> Option<&RocmAccelerator> {
+        self.rocm.as_ref()
     }
 
     /// Returns a reference to the live Vulkan Compute accelerator (AMD/Intel/NVIDIA/Apple).
@@ -700,6 +714,24 @@ impl ComputeEngine {
                 .fetch_add(elapsed_ns, Ordering::Relaxed);
             return Ok(());
         }
+        if let Some(rocm) = &self.rocm
+            && rocm.supports_type(weight_type)
+        {
+            let start = Instant::now();
+            if rocm
+                .matvec(weight_bytes, weight_type, n_rows, n_cols, x, out)
+                .is_ok()
+            {
+                let ops = n_rows.saturating_mul(n_cols);
+                let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                self.matvec_calls.fetch_add(1, Ordering::Relaxed);
+                self.total_flops
+                    .fetch_add((ops as u64).saturating_mul(2), Ordering::Relaxed);
+                self.total_matvec_ns
+                    .fetch_add(elapsed_ns, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
         if let Some(metal) = &self.metal
             && metal.supports_type(weight_type)
         {
@@ -824,6 +856,18 @@ impl ComputeEngine {
                 batch_size,
                 out_batch,
             )?;
+        } else if self.use_gpu
+            && matrix_ops >= self.gpu_min_ops
+            && let Some(rocm) = &self.rocm
+            && rocm.supports_type(weight_type)
+            && (0..batch_size).all(|b| {
+                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
+                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
+                rocm.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)
+                    .is_ok()
+            })
+        {
+            // Dispatched live via AMD ROCm/HIP compute kernel.
         } else if self.use_gpu
             && matrix_ops >= self.gpu_min_ops
             && let Some(metal) = &self.metal
@@ -1233,6 +1277,9 @@ impl ComputeEngine {
             return false;
         }
         if self.cuda_accelerator().is_some_and(|c| c.supports_type(ty)) {
+            return true;
+        }
+        if self.rocm.as_ref().is_some_and(|r| r.supports_type(ty)) {
             return true;
         }
         #[cfg(target_os = "macos")]

@@ -798,6 +798,8 @@ impl Tokenizer {
         let is_gemma = arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_image>");
         let has_gemma_img_tags = self.token_to_id.contains_key("<start_of_image>")
             && self.token_to_id.contains_key("<end_of_image>");
+        let has_qwen_vision_tags = self.token_to_id.contains_key("<|vision_start|>")
+            && self.token_to_id.contains_key("<|vision_end|>");
 
         for m in messages {
             if m.images.is_empty() {
@@ -813,6 +815,10 @@ impl Tokenizer {
                         combined.push_str("\n\n<start_of_image>");
                         combined.push_str(IMAGE_PLACEHOLDER_SENTINEL);
                         combined.push_str("<end_of_image>\n\n");
+                    } else if has_qwen_vision_tags {
+                        combined.push_str("<|vision_start|>");
+                        combined.push_str(IMAGE_PLACEHOLDER_SENTINEL);
+                        combined.push_str("<|vision_end|>");
                     } else {
                         combined.push_str(IMAGE_PLACEHOLDER_SENTINEL);
                         combined.push('\n');

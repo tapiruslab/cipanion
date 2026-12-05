@@ -434,10 +434,20 @@ impl VisionProjector {
         }
 
         let reader = GgufFileReader::open(&m.path, AccessPattern::Sequential)?;
-        let resized = resize_bilinear(img, m.image_size, m.image_size);
-
         let p = m.patch_size;
-        let grid = m.image_size / p;
+        let merge_s = m_scale_or(m.scale_factor, 2);
+        // Qwen2-VL / Qwen3-VL / Qwen3.5-VL support native dynamic resolution (multiples of `p * merge_s`).
+        // Cap working side at 256px (e.g. 16x16=256 patches -> 64 merged vision tokens) so interactive
+        // laptop vision stays sub-second while preserving full spatial fidelity.
+        let eff_size = if m.kind == VisionProjectorKind::Qwen2Vl && m.image_size > 256 {
+            let unit = (p * merge_s).max(1);
+            ((256 / unit).max(1)) * unit
+        } else {
+            m.image_size
+        };
+        let resized = resize_bilinear(img, eff_size, eff_size);
+
+        let grid = eff_size / p;
         let n_patches = grid * grid;
         let patch_dim = 3 * p * p;
         let d = m.embedding_length;
@@ -462,7 +472,7 @@ impl VisionProjector {
                         let iy = gy * p + py;
                         for px in 0..p {
                             let ix = gx * p + px;
-                            let pix = resized.rgb[(iy * m.image_size + ix) * 3 + c] as f32 / 255.0;
+                            let pix = resized.rgb[(iy * eff_size + ix) * 3 + c] as f32 / 255.0;
                             dst[(c * p + py) * p + px] = (pix - mean) * inv_std;
                         }
                     }
@@ -471,6 +481,9 @@ impl VisionProjector {
         }
 
         // 2. Patch embedding projection (`v.patch_embd.weight` [p, p, 3, d] -> [patch_dim, d]).
+        //    Qwen2-VL / Qwen3-VL / Qwen3.5-VL also store a second temporal frame kernel
+        //    (`v.patch_embd.weight.1`); for static images both frames are identical, so their
+        //    projections sum directly.
         let patch_w_info = self
             .index
             .tensor("v.patch_embd.weight")
@@ -487,6 +500,22 @@ impl VisionProjector {
             &mut hidden,
         )?;
         drop(patch_w_bytes);
+        if let Some(patch_w1_info) = self.index.tensor("v.patch_embd.weight.1") {
+            let patch_w1_bytes = read_tensor_bytes(&reader, patch_w1_info)?;
+            let mut hidden_t1 = vec![0.0f32; n_patches * d];
+            engine.matmul(
+                &patch_w1_bytes,
+                patch_w1_info.dtype,
+                d,
+                patch_dim,
+                &patches,
+                n_patches,
+                &mut hidden_t1,
+            )?;
+            for (h, &h1) in hidden.iter_mut().zip(hidden_t1.iter()) {
+                *h += h1;
+            }
+        }
         drop(patches);
 
         if let Some(bias_t) = self.index.tensor("v.patch_embd.bias") {
@@ -508,13 +537,43 @@ impl VisionProjector {
                     *h += pv;
                 }
             } else if n_pos > 0 {
-                // Nearest/bilinear fallback for mismatched resolution.
-                for i in 0..n_patches {
-                    let src_idx = (i * n_pos / n_patches).min(n_pos - 1);
-                    let dst_row = &mut hidden[i * d..(i + 1) * d];
-                    let src_row = &pos_w[src_idx * d..(src_idx + 1) * d];
-                    for (a, &b) in dst_row.iter_mut().zip(src_row.iter()) {
-                        *a += b;
+                let orig_g = (n_pos as f64).sqrt().round() as usize;
+                if orig_g * orig_g == n_pos && orig_g >= 2 && grid >= 2 {
+                    // Exact bilinear interpolation with align_corners=true (matches Qwen3-VL / llama.cpp).
+                    let scale = (orig_g - 1) as f32 / (grid - 1) as f32;
+                    for gy in 0..grid {
+                        let sy = gy as f32 * scale;
+                        let y0 = (sy.floor() as usize).min(orig_g - 1);
+                        let y1 = (y0 + 1).min(orig_g - 1);
+                        let wy = sy - y0 as f32;
+                        for gx in 0..grid {
+                            let sx = gx as f32 * scale;
+                            let x0 = (sx.floor() as usize).min(orig_g - 1);
+                            let x1 = (x0 + 1).min(orig_g - 1);
+                            let wx = sx - x0 as f32;
+                            let dst = &mut hidden[(gy * grid + gx) * d..(gy * grid + gx + 1) * d];
+                            let p00 = &pos_w[(y0 * orig_g + x0) * d..];
+                            let p01 = &pos_w[(y0 * orig_g + x1) * d..];
+                            let p10 = &pos_w[(y1 * orig_g + x0) * d..];
+                            let p11 = &pos_w[(y1 * orig_g + x1) * d..];
+                            let w00 = (1.0 - wy) * (1.0 - wx);
+                            let w01 = (1.0 - wy) * wx;
+                            let w10 = wy * (1.0 - wx);
+                            let w11 = wy * wx;
+                            for k in 0..d {
+                                dst[k] +=
+                                    w00 * p00[k] + w01 * p01[k] + w10 * p10[k] + w11 * p11[k];
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..n_patches {
+                        let src_idx = (i * n_pos / n_patches).min(n_pos - 1);
+                        let dst_row = &mut hidden[i * d..(i + 1) * d];
+                        let src_row = &pos_w[src_idx * d..(src_idx + 1) * d];
+                        for (a, &b) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *a += b;
+                        }
                     }
                 }
             }
@@ -563,43 +622,101 @@ impl VisionProjector {
                 )?;
             }
 
-            // Q, K, V projections.
-            linear_proj(
-                engine,
-                &reader,
-                &self.index,
-                &format!("{prefix}.attn_q.weight"),
-                Some(&format!("{prefix}.attn_q.bias")),
-                &norm_buf,
-                n_patches,
-                d,
-                d,
-                &mut q_buf,
-            )?;
-            linear_proj(
-                engine,
-                &reader,
-                &self.index,
-                &format!("{prefix}.attn_k.weight"),
-                Some(&format!("{prefix}.attn_k.bias")),
-                &norm_buf,
-                n_patches,
-                d,
-                d,
-                &mut k_buf,
-            )?;
-            linear_proj(
-                engine,
-                &reader,
-                &self.index,
-                &format!("{prefix}.attn_v.weight"),
-                Some(&format!("{prefix}.attn_v.bias")),
-                &norm_buf,
-                n_patches,
-                d,
-                d,
-                &mut v_buf,
-            )?;
+            // Q, K, V projections (supports fused `attn_qkv.weight` for Qwen3-VL / Qwen3.5-VL
+            // as well as separate `attn_q` / `attn_k` / `attn_v` tensors).
+            let qkv_name = format!("{prefix}.attn_qkv.weight");
+            if self.index.tensor(&qkv_name).is_some() {
+                let mut qkv_buf = vec![0.0f32; n_patches * 3 * d];
+                linear_proj(
+                    engine,
+                    &reader,
+                    &self.index,
+                    &qkv_name,
+                    Some(&format!("{prefix}.attn_qkv.bias")),
+                    &norm_buf,
+                    n_patches,
+                    d,
+                    3 * d,
+                    &mut qkv_buf,
+                )?;
+                for i in 0..n_patches {
+                    let row = &qkv_buf[i * 3 * d..(i + 1) * 3 * d];
+                    q_buf[i * d..(i + 1) * d].copy_from_slice(&row[..d]);
+                    k_buf[i * d..(i + 1) * d].copy_from_slice(&row[d..2 * d]);
+                    v_buf[i * d..(i + 1) * d].copy_from_slice(&row[2 * d..3 * d]);
+                }
+            } else {
+                linear_proj(
+                    engine,
+                    &reader,
+                    &self.index,
+                    &format!("{prefix}.attn_q.weight"),
+                    Some(&format!("{prefix}.attn_q.bias")),
+                    &norm_buf,
+                    n_patches,
+                    d,
+                    d,
+                    &mut q_buf,
+                )?;
+                linear_proj(
+                    engine,
+                    &reader,
+                    &self.index,
+                    &format!("{prefix}.attn_k.weight"),
+                    Some(&format!("{prefix}.attn_k.bias")),
+                    &norm_buf,
+                    n_patches,
+                    d,
+                    d,
+                    &mut k_buf,
+                )?;
+                linear_proj(
+                    engine,
+                    &reader,
+                    &self.index,
+                    &format!("{prefix}.attn_v.weight"),
+                    Some(&format!("{prefix}.attn_v.bias")),
+                    &norm_buf,
+                    n_patches,
+                    d,
+                    d,
+                    &mut v_buf,
+                )?;
+            }
+
+            // 2D Vision M-RoPE for Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Qwen3.5-VL
+            // (`GGML_ROPE_TYPE_VISION`, base=10000, quarter=head_dim/4).
+            if m.kind == VisionProjectorKind::Qwen2Vl && head_dim >= 4 && head_dim % 4 == 0 {
+                let half = head_dim / 2;
+                let quarter = head_dim / 4;
+                let inv_q = -1.0f32 / (quarter as f32);
+                let ln_base = 10_000.0f32.ln();
+                for gy in 0..grid {
+                    for gx in 0..grid {
+                        let tok = gy * grid + gx;
+                        for buf in [&mut q_buf, &mut k_buf] {
+                            let row = &mut buf[tok * d..(tok + 1) * d];
+                            for h in 0..n_heads {
+                                let head = &mut row[h * head_dim..(h + 1) * head_dim];
+                                for k in 0..quarter {
+                                    let inv_freq = ((k as f32) * inv_q * ln_base).exp();
+                                    let (sy, cy) = ((gy as f32) * inv_freq).sin_cos();
+                                    let y0 = head[k];
+                                    let y1 = head[k + half];
+                                    head[k] = y0 * cy - y1 * sy;
+                                    head[k + half] = y0 * sy + y1 * cy;
+
+                                    let (sx, cx) = ((gx as f32) * inv_freq).sin_cos();
+                                    let x0 = head[quarter + k];
+                                    let x1 = head[quarter + k + half];
+                                    head[quarter + k] = x0 * cx - x1 * sx;
+                                    head[quarter + k + half] = x0 * sx + x1 * cx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Full bidirectional multi-head self-attention.
             attn_ctx.fill(0.0);

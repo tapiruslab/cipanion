@@ -307,6 +307,217 @@ kernel void cipanion_metal_matvec_q6_k(
     if (tid == 0) Y[row] = total;
 }
 
+struct BlockQ5_0 {
+    half d;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+
+kernel void cipanion_metal_matvec_q5_0(
+    device const BlockQ5_0* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 5;
+    device const BlockQ5_0* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    for (uint b = tid; b < nb; b += 32) {
+        float d = float(wr[b].d);
+        uint qh = uint(wr[b].qh[0]) | (uint(wr[b].qh[1]) << 8)
+                | (uint(wr[b].qh[2]) << 16) | (uint(wr[b].qh[3]) << 24);
+        uint x_base = b << 5;
+        float s = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            uint8_t qb = wr[b].qs[j];
+            uint xh0 = ((qh >> j) & 1u) << 4;
+            uint xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            float q0 = float(int((uint(qb & 0x0F) | xh0)) - 16);
+            float q1 = float(int((uint(qb >> 4) | xh1)) - 16);
+            s += q0 * X[x_base + j] + q1 * X[x_base + 16 + j];
+        }
+        acc = fma(s, d, acc);
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockQ5_1 {
+    half d;
+    half m;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+
+kernel void cipanion_metal_matvec_q5_1(
+    device const BlockQ5_1* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 5;
+    device const BlockQ5_1* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    for (uint b = tid; b < nb; b += 32) {
+        float d = float(wr[b].d);
+        float m = float(wr[b].m);
+        uint qh = uint(wr[b].qh[0]) | (uint(wr[b].qh[1]) << 8)
+                | (uint(wr[b].qh[2]) << 16) | (uint(wr[b].qh[3]) << 24);
+        uint x_base = b << 5;
+        float qs = 0.0f;
+        float xs = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            uint8_t qb = wr[b].qs[j];
+            uint xh0 = ((qh >> j) & 1u) << 4;
+            uint xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            float x0 = X[x_base + j];
+            float x1 = X[x_base + 16 + j];
+            qs += float(uint(qb & 0x0F) | xh0) * x0 + float(uint(qb >> 4) | xh1) * x1;
+            xs += x0 + x1;
+        }
+        acc += d * qs + m * xs;
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockQ2_K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    half d;
+    half dmin;
+};
+
+kernel void cipanion_metal_matvec_q2_k(
+    device const BlockQ2_K* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockQ2_K* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    uint is_base = tid >> 4;
+    uint l = tid & 15u;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        float dmin = float(wr[b].dmin);
+        uint x_base = b << 8;
+        for (uint g = 0; g < 8; ++g) {
+            uint is = g * 2 + is_base;
+            uint8_t sc = wr[b].scales[is];
+            float dl = d * float(sc & 0x0F);
+            float ml = dmin * float(sc >> 4);
+            uint n_half = is >> 3;
+            uint step = (is >> 1) & 3u;
+            uint half16 = is & 1u;
+            uint8_t qb = wr[b].qs[n_half * 32 + half16 * 16 + l];
+            float q2 = float((qb >> (step * 2)) & 3u);
+            float xv = X[x_base + is * 16 + l];
+            acc += (dl * q2 - ml) * xv;
+        }
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockQ3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    half d;
+};
+
+kernel void cipanion_metal_matvec_q3_k(
+    device const BlockQ3_K* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockQ3_K* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    uint is_base = tid >> 4;
+    uint l = tid & 15u;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        uint x_base = b << 8;
+        for (uint g = 0; g < 8; ++g) {
+            uint is = g * 2 + is_base;
+            uint n_half = is >> 3;
+            uint step = (is >> 1) & 3u;
+            uint half16 = is & 1u;
+            uint low4 = (wr[b].scales[is & 7u] >> (n_half << 2)) & 0x0Fu;
+            uint hi2 = (wr[b].scales[8u + (is & 3u)] >> ((is >> 2) << 1)) & 3u;
+            float dl = d * float(int(low4 | (hi2 << 4)) - 32);
+            uint8_t qb = wr[b].qs[n_half * 32 + half16 * 16 + l];
+            uint8_t hm = wr[b].hmask[half16 * 16 + l];
+            uint m_bit = 1u << (n_half * 4 + step);
+            int q3 = int((qb >> (step * 2)) & 3u) - ((hm & m_bit) != 0 ? 0 : 4);
+            acc += dl * float(q3) * X[x_base + is * 16 + l];
+        }
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
+struct BlockIQ4_XS {
+    half d;
+    uint16_t scales_h;
+    uint8_t scales_l[4];
+    uint8_t qs[128];
+};
+
+kernel void cipanion_metal_matvec_iq4_xs(
+    device const BlockIQ4_XS* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MatvecParams& P [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= P.rows) return;
+    threadgroup float smem[32];
+    uint nb = P.cols >> 8;
+    device const BlockIQ4_XS* wr = W + (ulong)row * (ulong)nb;
+    float acc = 0.0f;
+    uint ib_base = tid >> 4;
+    uint j = tid & 15u;
+    for (uint b = 0; b < nb; ++b) {
+        float d = float(wr[b].d);
+        uint sh = uint(wr[b].scales_h);
+        uint x_base = b << 8;
+        for (uint g = 0; g < 4; ++g) {
+            uint ib = g * 2 + ib_base;
+            uint ls = ((uint(wr[b].scales_l[ib >> 1]) >> ((ib & 1u) << 2)) & 0x0Fu)
+                    | (((sh >> (ib << 1)) & 3u) << 4);
+            float dl = d * float(int(ls) - 32);
+            uint8_t qb = wr[b].qs[ib * 16 + j];
+            float q0 = float(KVALUES_IQ4NL[qb & 0x0F]);
+            float q1 = float(KVALUES_IQ4NL[qb >> 4]);
+            acc += dl * (q0 * X[x_base + ib * 32 + j] + q1 * X[x_base + ib * 32 + 16 + j]);
+        }
+    }
+    float total = reduce_tg32(smem, tid, acc);
+    if (tid == 0) Y[row] = total;
+}
+
 struct FlashAttnParams {
     uint n_heads;
     uint n_kv_heads;
@@ -460,10 +671,15 @@ pub struct MetalAccelerator {
     pso_f16: *mut std::ffi::c_void,
     pso_q8_0: *mut std::ffi::c_void,
     pso_q4_0: *mut std::ffi::c_void,
+    pso_q5_0: *mut std::ffi::c_void,
+    pso_q5_1: *mut std::ffi::c_void,
+    pso_q2_k: *mut std::ffi::c_void,
+    pso_q3_k: *mut std::ffi::c_void,
     pso_q4_k: *mut std::ffi::c_void,
     pso_q5_k: *mut std::ffi::c_void,
     pso_q6_k: *mut std::ffi::c_void,
     pso_iq4_nl: *mut std::ffi::c_void,
+    pso_iq4_xs: *mut std::ffi::c_void,
     pso_flash_attn_f32: *mut std::ffi::c_void,
     pso_flash_attn_f16: *mut std::ffi::c_void,
     /// Content-addressed persistent `MTLBuffer` weight cache: `(byte_len, fingerprint_128) -> id<MTLBuffer>`.
@@ -686,10 +902,15 @@ impl MetalAccelerator {
                 pso_f16: make_pso(b"cipanion_metal_matvec_f16\0")?,
                 pso_q8_0: make_pso(b"cipanion_metal_matvec_q8_0\0")?,
                 pso_q4_0: make_pso(b"cipanion_metal_matvec_q4_0\0")?,
+                pso_q5_0: make_pso(b"cipanion_metal_matvec_q5_0\0")?,
+                pso_q5_1: make_pso(b"cipanion_metal_matvec_q5_1\0")?,
+                pso_q2_k: make_pso(b"cipanion_metal_matvec_q2_k\0")?,
+                pso_q3_k: make_pso(b"cipanion_metal_matvec_q3_k\0")?,
                 pso_q4_k: make_pso(b"cipanion_metal_matvec_q4_k\0")?,
                 pso_q5_k: make_pso(b"cipanion_metal_matvec_q5_k\0")?,
                 pso_q6_k: make_pso(b"cipanion_metal_matvec_q6_k\0")?,
                 pso_iq4_nl: make_pso(b"cipanion_metal_matvec_iq4_nl\0")?,
+                pso_iq4_xs: make_pso(b"cipanion_metal_matvec_iq4_xs\0")?,
                 pso_flash_attn_f32: make_pso(b"cipanion_metal_flash_attn_f32\0")?,
                 pso_flash_attn_f16: make_pso(b"cipanion_metal_flash_attn_f16\0")?,
                 weight_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -708,10 +929,15 @@ impl MetalAccelerator {
                 | GgmlType::F16
                 | GgmlType::Q8_0
                 | GgmlType::Q4_0
+                | GgmlType::Q5_0
+                | GgmlType::Q5_1
+                | GgmlType::Q2_K
+                | GgmlType::Q3_K
                 | GgmlType::Q4_K
                 | GgmlType::Q5_K
                 | GgmlType::Q6_K
                 | GgmlType::IQ4_NL
+                | GgmlType::IQ4_XS
         )
     }
 
@@ -750,10 +976,15 @@ impl MetalAccelerator {
                 GgmlType::F16 => self.pso_f16,
                 GgmlType::Q8_0 => self.pso_q8_0,
                 GgmlType::Q4_0 => self.pso_q4_0,
+                GgmlType::Q5_0 => self.pso_q5_0,
+                GgmlType::Q5_1 => self.pso_q5_1,
+                GgmlType::Q2_K => self.pso_q2_k,
+                GgmlType::Q3_K => self.pso_q3_k,
                 GgmlType::Q4_K => self.pso_q4_k,
                 GgmlType::Q5_K => self.pso_q5_k,
                 GgmlType::Q6_K => self.pso_q6_k,
                 GgmlType::IQ4_NL => self.pso_iq4_nl,
+                GgmlType::IQ4_XS => self.pso_iq4_xs,
                 other => return Err(ComputeError::UnsupportedQuantType(other)),
             };
             #[repr(C)]
@@ -1116,10 +1347,15 @@ mod tests {
             "cipanion_metal_matvec_f16",
             "cipanion_metal_matvec_q8_0",
             "cipanion_metal_matvec_q4_0",
+            "cipanion_metal_matvec_q5_0",
+            "cipanion_metal_matvec_q5_1",
+            "cipanion_metal_matvec_q2_k",
+            "cipanion_metal_matvec_q3_k",
             "cipanion_metal_matvec_q4_k",
             "cipanion_metal_matvec_q5_k",
             "cipanion_metal_matvec_q6_k",
             "cipanion_metal_matvec_iq4_nl",
+            "cipanion_metal_matvec_iq4_xs",
             "cipanion_metal_flash_attn_f32",
             "cipanion_metal_flash_attn_f16",
             "threadgroup_barrier",
