@@ -11,7 +11,7 @@ To verify integrity and run safely:
 1. Verify the downloaded `.zip` or `-setup.exe` SHA-256 digest against the release `SHA256SUMS.txt` (or the checksum displayed at `https://tapirusdb.com/cipanion#download`):
 
    ```powershell
-   Get-FileHash .\Cipanion-Studio-0.3.15-Windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\Cipanion-Studio-0.3.16-Windows-x64.zip -Algorithm SHA256
    ```
 
 2. When launching for the first time, click **More info** -> **Run anyway**.
