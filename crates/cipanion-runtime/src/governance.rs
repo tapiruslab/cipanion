@@ -431,6 +431,8 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             path,
             "/api/chat"
                 | "/api/generate"
+                | "/api/generation/stop"
+                | "/api/stop"
                 | "/api/embed"
                 | "/api/embeddings"
                 | "/api/systemone"

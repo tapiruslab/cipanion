@@ -362,6 +362,7 @@ pub fn serve_on_listener(
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
+        cancel_generation: Arc::new(AtomicBool::new(false)),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
         primary_keep_alive_ms: AtomicI64::new(-1),
         mcp_registry: McpClientRegistry::open_default(),
@@ -479,6 +480,7 @@ pub fn serve_on_listener_optional_with_backends(
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
+        cancel_generation: Arc::new(AtomicBool::new(false)),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
         primary_keep_alive_ms: AtomicI64::new(-1),
         mcp_registry: McpClientRegistry::open_default(),
@@ -679,6 +681,7 @@ struct ServerShared {
     neural_rag: Arc<NeuralRagVectorStore>,
     rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     generating: AtomicBool,
+    cancel_generation: Arc<AtomicBool>,
     primary_last_used_ms: AtomicU64,
     primary_keep_alive_ms: AtomicI64,
     mcp_registry: McpClientRegistry,
@@ -983,11 +986,15 @@ impl ServerShared {
         match &self.slot {
             RuntimeSlot::Fixed(m) => {
                 let mut g = Self::lock_fixed_recover(m);
+                g.set_cancel_flag(Some(Arc::clone(&self.cancel_generation)));
                 Ok(Some(f(&mut g)))
             }
             RuntimeSlot::Optional(m) => {
                 let mut g = Self::lock_optional_recover(m);
-                Ok(g.as_mut().map(f))
+                Ok(g.as_mut().map(|rt| {
+                    rt.set_cancel_flag(Some(Arc::clone(&self.cancel_generation)));
+                    f(rt)
+                }))
             }
         }
     }
@@ -1015,6 +1022,7 @@ impl ServerShared {
 
             if let Some(arc_rt) = self.pool.acquire(Some(&resolved_name)) {
                 let mut g = Self::lock_fixed_recover(&arc_rt);
+                g.set_cancel_flag(Some(Arc::clone(&self.cancel_generation)));
                 return Ok(Some(f(&mut g)));
             }
 
@@ -1387,11 +1395,26 @@ impl ServerShared {
     }
 }
 
-struct BusyGuard<'a>(&'a AtomicBool);
+struct BusyGuard<'a> {
+    generating: &'a AtomicBool,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> BusyGuard<'a> {
+    fn enter(shared: &'a ServerShared) -> Self {
+        shared.cancel_generation.store(false, Ordering::SeqCst);
+        shared.generating.store(true, Ordering::SeqCst);
+        Self {
+            generating: &shared.generating,
+            cancel: &shared.cancel_generation,
+        }
+    }
+}
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.cancel.store(false, Ordering::SeqCst);
+        self.generating.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1584,6 +1607,18 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 "OK",
                 r#"{"status":"ok","engine":"cipanion"}"#,
             )?;
+        }
+        ("POST", "/api/generation/stop") | ("POST", "/api/stop") => {
+            let was_generating = shared.generating.load(Ordering::Relaxed);
+            if was_generating {
+                shared.cancel_generation.store(true, Ordering::SeqCst);
+            } else {
+                shared.cancel_generation.store(false, Ordering::SeqCst);
+            }
+            let body = format!(
+                r#"{{"ok":true,"was_generating":{was_generating},"stopping":{was_generating}}}"#
+            );
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("GET", "/api/system/network") => {
             let body = format_network_info_json(shared, None);
@@ -2496,8 +2531,7 @@ fn handle_completions(
     let req_id = format!("cmpl-cipanion-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     if !is_stream {
         match shared.run_text_completion_batched(
@@ -2789,8 +2823,7 @@ fn handle_chat_completions(
     );
     let created = unix_timestamp();
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     if !is_stream && !has_images {
@@ -3169,8 +3202,7 @@ fn handle_embeddings(
     let req_model = json.get("model").and_then(JsonValue::as_str);
     let _ = ensure_model_loaded_for_request(shared, req_model);
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     type EmbeddingBatch = (String, Vec<(Vec<f32>, usize)>);
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<EmbeddingBatch> {
@@ -3409,8 +3441,7 @@ fn handle_anthropic_messages(
     }
     let msg_id = format!("msg_cipanion_{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
@@ -4514,8 +4545,7 @@ fn handle_ollama_chat(
         apply_modelfile_defaults(mf, &mut messages, &mut gen_params);
     }
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
@@ -4739,8 +4769,7 @@ fn handle_ollama_generate(
         apply_modelfile_defaults(mf, &mut dummy, &mut gen_params);
     }
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
@@ -4912,8 +4941,7 @@ fn handle_ollama_embed(
     let req_model = json.get("model").and_then(JsonValue::as_str);
     let _ = ensure_model_loaded_for_request(shared, req_model);
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     type EmbedOut = (String, Vec<(Vec<f32>, usize)>);
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<EmbedOut> {
@@ -9475,8 +9503,7 @@ fn handle_openai_responses(
     let item_id = format!("msg_cipanion_{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
     let created = unix_timestamp();
 
-    shared.generating.store(true, Ordering::Relaxed);
-    let _busy = BusyGuard(&shared.generating);
+    let _busy = BusyGuard::enter(shared);
 
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
@@ -10217,6 +10244,10 @@ mod tests {
             bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
             "bad_resp={bad_resp}"
         );
+
+        let stop_resp = String::from_utf8(send_bytes("POST", "/api/generation/stop")).unwrap();
+        assert!(stop_resp.starts_with("HTTP/1.1 200 OK"), "stop_resp={stop_resp}");
+        assert!(stop_resp.contains("\"ok\":true"), "stop_resp={stop_resp}");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();

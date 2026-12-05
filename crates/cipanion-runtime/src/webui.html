@@ -2733,6 +2733,8 @@
           </div>
         </div>
         <div class="top-right">
+          <button type="button" class="btn btn-sm btn-danger" id="btnGlobalStop" style="display:none"
+            title="Stop active token generation">Stop</button>
           <button type="button" class="btn btn-sm btn-emerald" id="btnUpdatePill" style="display:none"
             title="New Cipanion engine update available">
             <svg class="ico ico-sm" viewBox="0 0 24 24">
@@ -3614,6 +3616,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             </label>
           </div>
           <div id="hubStatusMsg" style="font-size:12px;color:var(--emerald);display:none"></div>
+          <div id="hubBusyStopRow" style="display:none;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm btn-danger" id="btnHubForceStop">Stop Active Generation</button>
+            <span style="font-size:11.5px;color:var(--text-dim)" id="hubBusyStopHint">Interrupts active generation so you can switch models immediately.</span>
+          </div>
         </div>
 
         <!-- Co-Resident Models (MultiModelPool) & Runtime GGUF LoRA Adapters -->
@@ -4681,6 +4687,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               b.classList.toggle("active", b.dataset.prof === state.profile);
             });
           }
+          const gStop = $("btnGlobalStop");
+          if (gStop) {
+            const showGlobalStop = !!(d.generating && !isBusy);
+            gStop.style.display = showGlobalStop ? "inline-flex" : "none";
+            if (!showGlobalStop) {
+              gStop.disabled = false;
+              gStop.textContent = state.lang === "bm" ? "Henti" : "Stop";
+            }
+          }
+          if (!d.generating) {
+            const row = $("hubBusyStopRow");
+            if (row) row.style.display = "none";
+          }
           const loaded = d.loaded !== false && !!d.model;
           $("connDot").className = "dot" + (d.generating ? " busy" : (!loaded ? " busy" : ""));
           $("modelDot").className = "dot" + (d.generating ? " busy" : (!loaded ? " busy" : ""));
@@ -5363,6 +5382,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       async function loadModelByPath(path) {
         if (!path) return;
         const msg = $("hubStatusMsg");
+        const stopRow = $("hubBusyStopRow");
+        if (stopRow) stopRow.style.display = "none";
         msg.style.display = "block";
         msg.style.color = "var(--amber)";
         msg.textContent = `Loading ${path} (profile=${state.profile})...`;
@@ -5401,6 +5422,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         } catch (e) {
           msg.style.color = "var(--rose)";
           msg.textContent = "Error: " + e.message;
+          if (stopRow && /generation is in progress/i.test(String(e.message || ""))) {
+            stopRow.style.display = "flex";
+            const btn = $("btnHubForceStop");
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = state.lang === "bm" ? "Hentikan Penjanaan Aktif" : "Stop Active Generation";
+            }
+          }
         }
       }
 
@@ -6260,9 +6289,42 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         ta.style.height = Math.min(180, ta.scrollHeight) + "px";
       }
 
+      async function requestServerStopGeneration(btnEl) {
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = state.lang === "bm" ? "Menghenti..." : "Stopping...";
+        }
+        try { abortCtrl?.abort(); } catch (_) { }
+        try {
+          await fetch("/api/generation/stop", { method: "POST" });
+        } catch (_) { }
+        for (let i = 0; i < 12; i++) {
+          await new Promise(r => setTimeout(r, 300));
+          await pollStatus();
+          if (!statusData?.generating) break;
+        }
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = btnEl.id === "btnHubForceStop"
+            ? (state.lang === "bm" ? "Hentikan Penjanaan Aktif" : "Stop Active Generation")
+            : (state.lang === "bm" ? "Henti" : "Stop");
+        }
+      }
+
       // Wire events
       $("btnSend").addEventListener("click", sendMessage);
-      $("btnStop").addEventListener("click", () => abortCtrl?.abort());
+      $("btnStop").addEventListener("click", () => requestServerStopGeneration($("btnStop")));
+      $("btnGlobalStop")?.addEventListener("click", () => requestServerStopGeneration($("btnGlobalStop")));
+      $("btnHubForceStop")?.addEventListener("click", async () => {
+        await requestServerStopGeneration($("btnHubForceStop"));
+        const msg = $("hubStatusMsg");
+        if (msg && !statusData?.generating) {
+          msg.style.color = "var(--emerald)";
+          msg.textContent = state.lang === "bm"
+            ? "Penjanaan dihentikan. Kini anda boleh memuat atau menukar model."
+            : "Generation stopped. You can now load or switch models.";
+        }
+      });
       $("btnAttach").addEventListener("click", () => $("fileInput").click());
       $("fileInput").addEventListener("change", e => {
         if (e.target.files?.length) addFiles(e.target.files);

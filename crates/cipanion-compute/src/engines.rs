@@ -3234,8 +3234,389 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     Ok((selected, hits, misses))
 }
 
+fn moe_routing_config(
+    arch: &ModelArchMeta,
+    has_exp_probs_b: bool,
+) -> (ExpertGatingFunc, bool, f32, bool) {
+    match arch.architecture.as_str() {
+        "llama4" => (
+            ExpertGatingFunc::Llama4Sigmoid,
+            false,
+            arch.expert_weights_scale.unwrap_or(1.0),
+            true,
+        ),
+        "gpt-oss" => (
+            ExpertGatingFunc::SoftmaxWeight,
+            false,
+            arch.expert_weights_scale.unwrap_or(1.0),
+            false,
+        ),
+        "deepseek2" => {
+            let g = match arch.expert_gating_func {
+                Some(2) => ExpertGatingFunc::Sigmoid,
+                _ if has_exp_probs_b => ExpertGatingFunc::Sigmoid,
+                _ => ExpertGatingFunc::Softmax,
+            };
+            (
+                g,
+                arch.expert_weights_norm.unwrap_or(true),
+                arch.expert_weights_scale.unwrap_or(1.0),
+                false,
+            )
+        }
+        "qwen35moe" | "qwen3next" => (
+            ExpertGatingFunc::Softmax,
+            arch.expert_weights_norm.unwrap_or(true),
+            arch.expert_weights_scale.unwrap_or(1.0),
+            false,
+        ),
+        "olmoe" => (
+            ExpertGatingFunc::Softmax,
+            arch.expert_weights_norm.unwrap_or(false),
+            arch.expert_weights_scale.unwrap_or(1.0),
+            false,
+        ),
+        _ => (
+            match arch.expert_gating_func {
+                Some(2) => ExpertGatingFunc::Sigmoid,
+                Some(3) => ExpertGatingFunc::SoftmaxWeight,
+                _ => ExpertGatingFunc::Softmax,
+            },
+            arch.expert_weights_norm.unwrap_or(true),
+            arch.expert_weights_scale.unwrap_or(1.0),
+            false,
+        ),
+    }
+}
+
+fn apply_shared_expert_batched(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    batch_size: usize,
+    hidden_dim: usize,
+    scratch: &mut TransformerScratch,
+) -> Result<()> {
+    let Some((sg_opt, su, sd)) = find_shared_expert_tensors(index, layer) else {
+        return Ok(());
+    };
+    scratch
+        .expert_out
+        .resize(batch_size.saturating_mul(hidden_dim), 0.0);
+    if let Some(sg) = sg_opt {
+        scratch.gate.resize(batch_size * sg.n_rows, 0.0);
+        scratch.up.resize(batch_size * su.n_rows, 0.0);
+        let mut sgu_tasks = [
+            CudaMatmulTask {
+                weight_bytes: sg.bytes,
+                weight_type: sg.ggml_type,
+                n_rows: sg.n_rows,
+                out_batch: &mut scratch.gate,
+            },
+            CudaMatmulTask {
+                weight_bytes: su.bytes,
+                weight_type: su.ggml_type,
+                n_rows: su.n_rows,
+                out_batch: &mut scratch.up,
+            },
+        ];
+        engine.matmul_group(sg.n_cols, &scratch.normed, batch_size, &mut sgu_tasks)?;
+        if arch.uses_geglu() {
+            geglu_inplace(&mut scratch.gate, &scratch.up)?;
+        } else {
+            swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+        }
+        engine.matmul(
+            sd.bytes,
+            sd.ggml_type,
+            sd.n_rows,
+            sd.n_cols,
+            &scratch.gate,
+            batch_size,
+            &mut scratch.expert_out,
+        )?;
+    } else {
+        scratch.up.resize(batch_size * su.n_rows, 0.0);
+        engine.matmul(
+            su.bytes,
+            su.ggml_type,
+            su.n_rows,
+            su.n_cols,
+            &scratch.normed,
+            batch_size,
+            &mut scratch.up,
+        )?;
+        relu_sqr_inplace(&mut scratch.up);
+        engine.matmul(
+            sd.bytes,
+            sd.ggml_type,
+            sd.n_rows,
+            sd.n_cols,
+            &scratch.up,
+            batch_size,
+            &mut scratch.expert_out,
+        )?;
+    }
+
+    if let Some(shexp_gate) =
+        find_any_vector_tensor(index, layer, LayerTensorRole::FfnGateInpShexp, None)
+    {
+        dequantize_1d_into(shexp_gate, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            let n_row = &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim];
+            let s = sigmoid(dot_f32(&scratch.tmp_1d, n_row));
+            let dst = &mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim];
+            let src = &scratch.expert_out[b * hidden_dim..(b + 1) * hidden_dim];
+            add_scaled_assign(dst, src, s)?;
+        }
+    } else {
+        add_assign(&mut scratch.ffn_out, &scratch.expert_out)?;
+    }
+    Ok(())
+}
+
+/// Executes an expert-grouped batched sparse MoE FFN block across `batch_size` tokens on
+/// `scratch.normed`, loading each unique active expert at most **once** per layer and running
+/// batched GEMMs per active expert before applying optional `ffn_post_norm` and residual add into
+/// `hidden_batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_general_moe_ffn_batch(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    router_w: LayerMatrix<'_>,
+    batch_size: usize,
+    hidden_dim: usize,
+    hidden_batch: &mut [f32],
+    moe_store: &mut MoeExpertStore,
+    scratch: &mut TransformerScratch,
+) -> Result<(Vec<crate::moe::SelectedExpert>, usize, usize)> {
+    let layer_idx = layer.layer_index;
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+    let arch_name = arch.architecture.as_str();
+    let n_experts = router_w.n_rows.max(1);
+
+    scratch.router_logits.resize(batch_size * n_experts, 0.0);
+    engine.matmul(
+        router_w.bytes,
+        router_w.ggml_type,
+        router_w.n_rows,
+        router_w.n_cols,
+        &scratch.normed,
+        batch_size,
+        &mut scratch.router_logits,
+    )?;
+    if let Some(rb) = find_1d_tensor(index, layer, LayerTensorRole::FfnGateInp, true) {
+        dequantize_1d_into(rb, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(
+                &mut scratch.router_logits[b * n_experts..(b + 1) * n_experts],
+                &scratch.tmp_1d,
+            )?;
+        }
+    }
+
+    let has_exp_probs_b =
+        if let Some(pb) = find_any_vector_tensor(index, layer, LayerTensorRole::FfnExpProbsB, None)
+        {
+            dequantize_1d_into(pb, &mut scratch.exp_bias)?;
+            true
+        } else {
+            false
+        };
+    let exp_probs_b = has_exp_probs_b.then_some(scratch.exp_bias.as_slice());
+
+    let (gating, normalize_w, weight_scale, weight_before_ffn) =
+        moe_routing_config(arch, has_exp_probs_b);
+    let top_k = arch.expert_used_count.unwrap_or(2) as usize;
+
+    let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    let mut last_selected = Vec::new();
+    for b in 0..batch_size {
+        let logits_b = &scratch.router_logits[b * n_experts..(b + 1) * n_experts];
+        let sel_list = route_top_k_ex(
+            logits_b,
+            exp_probs_b,
+            top_k,
+            gating,
+            normalize_w,
+            weight_scale,
+        );
+        for sel in &sel_list {
+            if let Some(bucket) = buckets.get_mut(sel.expert_id as usize) {
+                bucket.push((b, sel.weight));
+            }
+        }
+        if b + 1 == batch_size {
+            last_selected = sel_list;
+        }
+    }
+
+    let unique_active_ids: Vec<u32> = buckets
+        .iter()
+        .enumerate()
+        .filter_map(|(eid, list)| (!list.is_empty()).then_some(eid as u32))
+        .collect();
+    let next_layer = arch
+        .block_count
+        .filter(|&bc| layer_idx + 1 < bc)
+        .map(|_| layer_idx + 1);
+    moe_store.hint_layer_routed(layer_idx, &unique_active_ids, next_layer);
+
+    scratch.ffn_out.resize(batch_size * hidden_dim, 0.0);
+    scratch.ffn_out.fill(0.0);
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+
+    for (eid, assigns) in buckets.iter().enumerate() {
+        if assigns.is_empty() {
+            continue;
+        }
+        let loaded_exp = moe_store.load_expert(layer_idx, eid as u32)?;
+        if loaded_exp.cache_hit {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+        let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
+        let k_tok = assigns.len();
+
+        scratch.aux_a.resize(k_tok * hidden_dim, 0.0);
+        for (r, &(b, w)) in assigns.iter().enumerate() {
+            let src = &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim];
+            let dst = &mut scratch.aux_a[r * hidden_dim..(r + 1) * hidden_dim];
+            if weight_before_ffn {
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s * w;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+
+        scratch.expert_out.resize(k_tok * hidden_dim, 0.0);
+        if let Some(gate_w) = exp_w.gate {
+            let ffn_dim = gate_w.n_rows;
+            scratch.gate.resize(k_tok * ffn_dim, 0.0);
+            scratch.up.resize(k_tok * exp_w.up.n_rows, 0.0);
+            let mut gu_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: gate_w.bytes,
+                    weight_type: gate_w.ggml_type,
+                    n_rows: gate_w.n_rows,
+                    out_batch: &mut scratch.gate,
+                },
+                CudaMatmulTask {
+                    weight_bytes: exp_w.up.bytes,
+                    weight_type: exp_w.up.ggml_type,
+                    n_rows: exp_w.up.n_rows,
+                    out_batch: &mut scratch.up,
+                },
+            ];
+            engine.matmul_group(gate_w.n_cols, &scratch.aux_a, k_tok, &mut gu_tasks)?;
+            if let Some(gb) = exp_w.gate_bias {
+                scratch.tmp_1d.resize(gb.len, 0.0);
+                dequantize_row(gb.bytes, gb.ggml_type, &mut scratch.tmp_1d)?;
+                for r in 0..k_tok {
+                    add_assign(&mut scratch.gate[r * ffn_dim..(r + 1) * ffn_dim], &scratch.tmp_1d)?;
+                }
+            }
+            if let Some(ub) = exp_w.up_bias {
+                let up_dim = exp_w.up.n_rows;
+                scratch.tmp_1d.resize(ub.len, 0.0);
+                dequantize_row(ub.bytes, ub.ggml_type, &mut scratch.tmp_1d)?;
+                for r in 0..k_tok {
+                    add_assign(&mut scratch.up[r * up_dim..(r + 1) * up_dim], &scratch.tmp_1d)?;
+                }
+            }
+            if arch_name == "gpt-oss" {
+                swiglu_oai_inplace(&mut scratch.gate, &scratch.up, 1.702, 7.0)?;
+            } else if arch.uses_geglu() {
+                geglu_inplace(&mut scratch.gate, &scratch.up)?;
+            } else {
+                swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+            }
+            engine.matmul(
+                exp_w.down.bytes,
+                exp_w.down.ggml_type,
+                exp_w.down.n_rows,
+                exp_w.down.n_cols,
+                &scratch.gate,
+                k_tok,
+                &mut scratch.expert_out,
+            )?;
+        } else {
+            let up_dim = exp_w.up.n_rows;
+            scratch.up.resize(k_tok * up_dim, 0.0);
+            engine.matmul(
+                exp_w.up.bytes,
+                exp_w.up.ggml_type,
+                exp_w.up.n_rows,
+                exp_w.up.n_cols,
+                &scratch.aux_a,
+                k_tok,
+                &mut scratch.up,
+            )?;
+            if let Some(ub) = exp_w.up_bias {
+                scratch.tmp_1d.resize(ub.len, 0.0);
+                dequantize_row(ub.bytes, ub.ggml_type, &mut scratch.tmp_1d)?;
+                for r in 0..k_tok {
+                    add_assign(&mut scratch.up[r * up_dim..(r + 1) * up_dim], &scratch.tmp_1d)?;
+                }
+            }
+            relu_sqr_inplace(&mut scratch.up);
+            engine.matmul(
+                exp_w.down.bytes,
+                exp_w.down.ggml_type,
+                exp_w.down.n_rows,
+                exp_w.down.n_cols,
+                &scratch.up,
+                k_tok,
+                &mut scratch.expert_out,
+            )?;
+        }
+
+        if let Some(db) = exp_w.down_bias {
+            scratch.tmp_1d.resize(db.len, 0.0);
+            dequantize_row(db.bytes, db.ggml_type, &mut scratch.tmp_1d)?;
+            for r in 0..k_tok {
+                add_assign(
+                    &mut scratch.expert_out[r * hidden_dim..(r + 1) * hidden_dim],
+                    &scratch.tmp_1d,
+                )?;
+            }
+        }
+
+        for (r, &(b, w)) in assigns.iter().enumerate() {
+            let out_scale = if weight_before_ffn { 1.0 } else { w };
+            let src = &scratch.expert_out[r * hidden_dim..(r + 1) * hidden_dim];
+            let dst = &mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim];
+            add_scaled_assign(dst, src, out_scale)?;
+        }
+    }
+
+    apply_shared_expert_batched(engine, index, arch, layer, batch_size, hidden_dim, scratch)?;
+
+    if let Some(post_ffn_w) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false) {
+        dequantize_1d_into(post_ffn_w, &mut scratch.tmp_1d)?;
+        scratch.normed.copy_from_slice(&scratch.ffn_out);
+        for b in 0..batch_size {
+            rms_norm(
+                &mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+                &scratch.tmp_1d,
+                eps,
+            )?;
+        }
+    }
+    add_assign(hidden_batch, &scratch.ffn_out)?;
+    Ok((last_selected, hits, misses))
+}
+
 /// Executes a general MoE block (Llama 4, OpenAI `gpt-oss`, DeepSeek V2/V3/R1, Qwen3.5-MoE,
-/// Qwen3-Next, Qwen2/3-MoE, Mixtral) on `scratch.normed`, applying optional `ffn_post_norm`
+/// Qwen3-Next, Qwen2/3-MoE, Mixtral, OLMoE) on `scratch.normed`, applying optional `ffn_post_norm`
 /// and adding the residual into `hidden`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_general_moe_ffn(
@@ -3276,55 +3657,8 @@ pub(crate) fn forward_general_moe_ffn(
             None
         };
 
-    let (gating, normalize_w, weight_scale, weight_before_ffn) = match arch_name {
-        "llama4" => (
-            ExpertGatingFunc::Llama4Sigmoid,
-            false,
-            arch.expert_weights_scale.unwrap_or(1.0),
-            true,
-        ),
-        "gpt-oss" => (
-            ExpertGatingFunc::SoftmaxWeight,
-            false,
-            arch.expert_weights_scale.unwrap_or(1.0),
-            false,
-        ),
-        "deepseek2" => {
-            let g = match arch.expert_gating_func {
-                Some(2) => ExpertGatingFunc::Sigmoid,
-                _ if exp_probs_b.is_some() => ExpertGatingFunc::Sigmoid,
-                _ => ExpertGatingFunc::Softmax,
-            };
-            (
-                g,
-                arch.expert_weights_norm.unwrap_or(true),
-                arch.expert_weights_scale.unwrap_or(1.0),
-                false,
-            )
-        }
-        "qwen35moe" | "qwen3next" => (
-            ExpertGatingFunc::Softmax,
-            arch.expert_weights_norm.unwrap_or(true),
-            arch.expert_weights_scale.unwrap_or(1.0),
-            false,
-        ),
-        "olmoe" => (
-            ExpertGatingFunc::Softmax,
-            arch.expert_weights_norm.unwrap_or(false),
-            arch.expert_weights_scale.unwrap_or(1.0),
-            false,
-        ),
-        _ => (
-            match arch.expert_gating_func {
-                Some(2) => ExpertGatingFunc::Sigmoid,
-                Some(3) => ExpertGatingFunc::SoftmaxWeight,
-                _ => ExpertGatingFunc::Softmax,
-            },
-            arch.expert_weights_norm.unwrap_or(true),
-            arch.expert_weights_scale.unwrap_or(1.0),
-            false,
-        ),
-    };
+    let (gating, normalize_w, weight_scale, weight_before_ffn) =
+        moe_routing_config(arch, exp_probs_b.is_some());
 
     let top_k = arch.expert_used_count.unwrap_or(2) as usize;
     let selected_experts = route_top_k_ex(

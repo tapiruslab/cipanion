@@ -1103,6 +1103,45 @@ mod tests {
         assert_eq!(moe_store.io_stats().disk_reads, 2);
         assert!(h1.iter().all(|v| v.is_finite()));
 
+        // Verify batched grouped MoE execution across `[h0_init, h1_init]` matches sequential parity
+        // and loads each active expert only once across the whole token batch.
+        let mut seq_expected = Vec::with_capacity(hidden * 2);
+        seq_expected.extend_from_slice(&h0);
+        seq_expected.extend_from_slice(&h1);
+
+        let mut kv_batch = KvCache::new(KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads,
+            head_dim,
+            max_seq_len: 8,
+            precision: KvCachePrecision::F32,
+        })
+        .unwrap();
+        let mut h_batch = Vec::with_capacity(hidden * 2);
+        h_batch.extend_from_slice(&vec![0.5f32; hidden]);
+        h_batch.extend_from_slice(&vec![0.6f32; hidden]);
+        let rb = forward_layer_batch(
+            &engine,
+            &index,
+            &layout.arch,
+            &loaded,
+            0,
+            2,
+            &mut h_batch,
+            &mut kv_batch,
+            Some(&mut moe_store),
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(rb.used_moe);
+        assert_eq!(rb.moe_cache_hits + rb.moe_cache_misses, 2);
+        let max_diff = h_batch
+            .iter()
+            .zip(seq_expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "grouped MoE batch parity diff too high: {max_diff}");
+
         prefetcher.release_layer(loaded, false).unwrap();
         let _ = fs::remove_file(&path);
     }

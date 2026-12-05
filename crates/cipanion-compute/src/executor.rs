@@ -12,9 +12,10 @@ use crate::engines::{
     can_use_mamba2_ssd_batch, can_use_nextgen_dense_batch, dequantize_1d_into, find_1d_tensor,
     find_2d_tensor, forward_deepseek_mla_attention, forward_gated_delta_net_attention,
     forward_gated_deltanet_layer_batch, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
-    forward_mamba2_or_nemotron_layer, forward_mamba2_ssd_layer_batch,
-    forward_nextgen_dense_layer_batch, is_deepseek_mla_layer, is_gated_delta_net_layer,
-    is_mamba_or_nemotron_arch, rope_scaling_for_arch, uses_nextgen_layer_path,
+    forward_general_moe_ffn_batch, forward_mamba2_or_nemotron_layer,
+    forward_mamba2_ssd_layer_batch, forward_nextgen_dense_layer_batch, is_deepseek_mla_layer,
+    is_gated_delta_net_layer, is_mamba_or_nemotron_arch, rope_scaling_for_arch,
+    uses_nextgen_layer_path,
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
@@ -1084,10 +1085,19 @@ fn forward_layer_batch_ex_inner(
         );
     }
 
-    // For MoE, fused QKV, MLA, or recurrent SSM / DeltaNet layers, run token-by-token on the
-    // ALREADY-STREAMED `layer` in RAM (still just 1 single NVMe read across all `batch_size` tokens!).
+    let router_opt = find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp);
+    let can_use_grouped_moe = router_opt.is_some()
+        && moe_store.is_some()
+        && ctx.loop_pass == 0
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_none()
+        && !uses_nextgen_layer_path(index, arch, layer)
+        && find_1d_tensor(index, layer, LayerTensorRole::FfnPreNorm2, false).is_none()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnLatentDown).is_none();
+
+    // Fallback to per-token execution only for fused QKV, Looped > 0, next-gen MLA/SSM/Gemma4,
+    // or MoE layers without a grouped batch path.
     if ctx.loop_pass > 0
-        || find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
+        || (router_opt.is_some() && !can_use_grouped_moe)
         || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some()
         || uses_nextgen_layer_path(index, arch, layer)
     {
@@ -1342,7 +1352,11 @@ fn forward_layer_batch_ex_inner(
             )?;
         }
     }
-    if let Some(post_attn_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false) {
+    let ffn_norm_opt = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false);
+    let attn_post_norm_opt = find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false);
+    if ffn_norm_opt.is_some()
+        && let Some(post_attn_w) = attn_post_norm_opt
+    {
         dequantize_1d_into(post_attn_w, &mut scratch.tmp_1d)?;
         scratch.normed.copy_from_slice(&scratch.proj_out);
         for b in 0..batch_size {
@@ -1359,15 +1373,15 @@ fn forward_layer_batch_ex_inner(
     let attn_duration = attn_start.elapsed();
 
     // -----------------------------------------------------------------------
-    // 2. Batched Pre-FFN RMSNorm + Batched Dense SwiGLU/GeGLU GEMM (`matmul`)
+    // 2. Batched Pre-FFN RMSNorm + Expert-Grouped MoE OR Dense SwiGLU/GeGLU
     // -----------------------------------------------------------------------
     let ffn_start = Instant::now();
-    let ffn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).ok_or(
-        ComputeError::MissingTensor {
+    let ffn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false)
+        .or_else(|| find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false))
+        .ok_or(ComputeError::MissingTensor {
             layer_index: layer_idx,
             role: LayerTensorRole::FfnNorm,
-        },
-    )?;
+        })?;
     dequantize_1d_into(ffn_norm_w, &mut scratch.tmp_1d)?;
     for b in 0..batch_size {
         rms_norm(
@@ -1376,6 +1390,31 @@ fn forward_layer_batch_ex_inner(
             &scratch.tmp_1d,
             eps,
         )?;
+    }
+
+    if let (Some(router_w), Some(store)) = (router_opt, moe_store.take()) {
+        let (selected_experts, moe_cache_hits, moe_cache_misses) = forward_general_moe_ffn_batch(
+            engine,
+            index,
+            arch,
+            layer,
+            router_w,
+            batch_size,
+            hidden_dim,
+            hidden_batch,
+            store,
+            scratch,
+        )?;
+        let ffn_duration = ffn_start.elapsed();
+        return Ok(LayerForwardReport {
+            layer_index: layer_idx,
+            used_moe: true,
+            selected_experts,
+            moe_cache_hits,
+            moe_cache_misses,
+            attn_duration,
+            ffn_duration,
+        });
     }
 
     let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(

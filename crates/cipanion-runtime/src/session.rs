@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
@@ -439,6 +440,7 @@ pub struct CipanionRuntime {
     hidden: Vec<f32>,
     logits: Vec<f32>,
     max_seq_len: usize,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl CipanionRuntime {
@@ -881,7 +883,21 @@ impl CipanionRuntime {
             hidden: vec![0.0; hidden_dim],
             logits: vec![0.0; vocab_size],
             max_seq_len,
+            cancel_flag: None,
         })
+    }
+
+    /// Attaches an optional external cancellation flag checked between layers and tokens so UI or
+    /// HTTP stop requests interrupt even long prefill passes immediately.
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
     }
 
     pub fn shard_count(&self) -> usize {
@@ -1631,6 +1647,9 @@ impl CipanionRuntime {
                 let _ = self.prefetcher.prefetch_layer(first_layer)?;
             }
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
                     && next_id != layer_id
@@ -1846,6 +1865,9 @@ impl CipanionRuntime {
                 .gpu_begin_forward(hidden_batch, batch_size, hidden_dim)?;
 
             for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&next_id) = self.layer_ids.get(step + 1) {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
@@ -1901,6 +1923,9 @@ impl CipanionRuntime {
                 let _ = self.prefetcher.prefetch_layer(first_layer)?;
             }
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
                     && next_id != layer_id
@@ -2340,6 +2365,9 @@ impl CipanionRuntime {
             }
             let arch = &self.layout.arch;
             for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&next_id) = self.layer_ids.get(step + 1) {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
@@ -2668,15 +2696,51 @@ impl CipanionRuntime {
         } else {
             128
         };
+        let cancelled_stats = |rt: &Self, prefill_elapsed: Duration| GenerationStats {
+            text: String::new(),
+            prompt_tokens: prompt_slice.len(),
+            prefix_cache_tokens: prefix_reuse,
+            generated_tokens: 0,
+            stop_reason: StopReason::Cancelled,
+            prefill_duration: prefill_elapsed,
+            decode_duration: Duration::ZERO,
+            total_duration: total_start.elapsed(),
+            nvme_bytes_read: rt.total_nvme_bytes().saturating_sub(io_before),
+            moe_cache_hits: 0,
+            moe_cache_misses: 0,
+            speculative_rounds: 0,
+            speculative_drafted: 0,
+            speculative_accepted: 0,
+            kv_context_shifts: 0,
+        };
         let mut chunk_start = 0usize;
         while chunk_start < uncached.len() {
+            if self.is_cancelled() {
+                self.cached_tokens.truncate(prefix_reuse);
+                self.kv_cache.truncate(prefix_reuse);
+                if prefix_reuse == 0 {
+                    self.recurrent.clear();
+                }
+                return Ok(cancelled_stats(self, prefill_start.elapsed()));
+            }
             let chunk_end = (chunk_start + prefill_batch_chunk).min(uncached.len());
             let is_last_chunk = chunk_end == uncached.len();
-            self.forward_tokens_batch(
+            match self.forward_tokens_batch(
                 &uncached[chunk_start..chunk_end],
                 prefix_reuse + chunk_start,
                 is_last_chunk,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(RuntimeError::Http(ref msg)) if msg == "generation cancelled" => {
+                    self.cached_tokens.truncate(prefix_reuse);
+                    self.kv_cache.truncate(prefix_reuse);
+                    if prefix_reuse == 0 {
+                        self.recurrent.clear();
+                    }
+                    return Ok(cancelled_stats(self, prefill_start.elapsed()));
+                }
+                Err(e) => return Err(e),
+            }
             chunk_start = chunk_end;
         }
         let prefill_duration = prefill_start.elapsed();
@@ -2859,6 +2923,9 @@ impl CipanionRuntime {
                     let _ = self.prefetcher.prefetch_layer(first_l)?;
                 }
                 for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
+                    if self.is_cancelled() {
+                        return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                    }
                     let loaded = self.prefetcher.take_layer(layer_id)?;
                     if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
                         && next_id != layer_id
@@ -2966,6 +3033,15 @@ impl CipanionRuntime {
         let mut active_ple: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(slots.len());
 
         loop {
+            if self.is_cancelled() {
+                for slot in &mut slots {
+                    if !slot.done {
+                        slot.stop_reason = StopReason::Cancelled;
+                        slot.done = true;
+                    }
+                }
+                break;
+            }
             active_indices.clear();
             active_ple.clear();
 
@@ -3106,6 +3182,9 @@ impl CipanionRuntime {
             let lora_ref = (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters);
 
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
                     && next_id != layer_id
@@ -3584,6 +3663,9 @@ impl CipanionRuntime {
                 let _ = self.prefetcher.prefetch_layer(first_l)?;
             }
             for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                if self.is_cancelled() {
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&next_id) = self.layer_ids.get(step + 1) {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
@@ -3798,6 +3880,10 @@ impl CipanionRuntime {
 
             // 2. Speculative Decode Rounds: Draft K tokens in VRAM -> Verify K+1 tokens in 1 NVMe pass.
             while generated_tokens < params.max_tokens {
+                if self.is_cancelled() {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
                 if base_pos >= self.max_seq_len {
                     if let Some(new_pos) = self.try_shift_kv_context()? {
                         kv_context_shifts += 1;
@@ -4176,6 +4262,10 @@ impl CipanionRuntime {
         };
 
         while generated_tokens < params.max_tokens {
+            if self.is_cancelled() {
+                stop_reason = StopReason::Cancelled;
+                break;
+            }
             if pos >= self.max_seq_len {
                 if let Some(new_pos) = self.try_shift_kv_context()? {
                     kv_context_shifts += 1;
