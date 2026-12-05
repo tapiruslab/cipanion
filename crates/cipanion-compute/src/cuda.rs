@@ -8994,7 +8994,7 @@ impl CudaAccelerator {
                 (&mut arg_ld_y as *mut u32) as *mut c_void,
             ];
             let rc_gemm = if rc_cvt == CUDA_SUCCESS {
-                if n_cols.is_multiple_of(32) {
+                if n_cols % 32 == 0 {
                     let smem_fn = if self.use_tc_fp16_acc && n_cols <= 4096 {
                         self.fn_tc_gemm_f16_acc_smem
                     } else {
@@ -9240,7 +9240,7 @@ impl CudaAccelerator {
                 ws.y_cap = alloc_len;
             }
 
-            let tc_bufs = if batch_size >= 32 && n_cols.is_multiple_of(16) {
+            let tc_bufs = if batch_size >= 32 && n_cols % 16 == 0 {
                 let tc_x_bytes = (batch_size & !15).saturating_mul(n_cols).saturating_mul(2);
                 const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
                 let stream = ws.stream;
@@ -9869,7 +9869,7 @@ impl CudaAccelerator {
         // Automatically use compact GPU-resident Q8_0 KV-cache when `head_dim` is a multiple of 32
         // (64/128/256), cutting KV VRAM by ~47% (e.g. 1152 MiB -> 612 MiB on Qwen3-8B 8K ctx) so
         // 5-7 more full layers stay resident in GPU VRAM.
-        let use_q8 = head_dim.is_multiple_of(32);
+        let use_q8 = head_dim % 32 == 0;
         let Some(layer_kv_bytes) = max_seq_len
             .checked_mul(n_kv_heads)
             .and_then(|v| v.checked_mul(head_dim))
@@ -10488,8 +10488,8 @@ impl CudaAccelerator {
             || ws.resident.kv_n_layers == 0
             || pos >= ws.resident.kv_max_seq_len
             || ws.resident.kv_head_dim > 128
-            || (ws.resident.kv_is_q8 && !ws.resident.kv_head_dim.is_multiple_of(32))
-            || (!ws.resident.kv_is_q8 && !ws.resident.kv_head_dim.is_multiple_of(4))
+            || (ws.resident.kv_is_q8 && ws.resident.kv_head_dim % 32 != 0)
+            || (!ws.resident.kv_is_q8 && ws.resident.kv_head_dim % 4 != 0)
         {
             return Ok(false);
         }
@@ -10594,7 +10594,7 @@ impl CudaAccelerator {
                     let d_hidden = ws.resident.d_hidden;
                     let d_normed = ws.resident.d_normed;
                     let d_logits = ws.resident.d_logits;
-                    let d_lm_xq8 = if hidden_dim.is_multiple_of(256)
+                    let d_lm_xq8 = if hidden_dim % 256 == 0
                         && Self::supports_dp4a(lm_head.lm_head.ggml_type)
                         && ws.resident.d_x_q8_1 != 0
                     {
@@ -10819,9 +10819,9 @@ impl CudaAccelerator {
                 let kv_is_q8 = ws.resident.kv_is_q8;
                 let hd_ok = p.head_dim <= 128
                     && if kv_is_q8 {
-                        p.head_dim.is_multiple_of(32)
+                        p.head_dim % 32 == 0
                     } else {
-                        p.head_dim.is_multiple_of(4)
+                        p.head_dim % 4 == 0
                     };
                 let max_k = h.max(q_dim).max(ffn_dim);
                 let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
@@ -10960,7 +10960,7 @@ impl CudaAccelerator {
                 // Emit entire dense layer into the captured stream using dynamic `d_pos` kernels.
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, 1, h, p.eps)?;
                 let qkv_dp4a = if let Some(xq8) = d_x_q8
-                    && h.is_multiple_of(256)
+                    && h % 256 == 0
                     && (Self::supports_dp4a(p.wq.ggml_type)
                         || Self::supports_dp4a(p.wk.ggml_type)
                         || Self::supports_dp4a(p.wv.ggml_type))
@@ -11012,7 +11012,7 @@ impl CudaAccelerator {
                     stream, kv_is_q8, d_q, kv_k, kv_ks, kv_v, kv_vs, d_attn_out, p.n_heads, p.n_kv_heads, p.head_dim, d_pos, d_fa_partial,
                 )?;
                 let wo_dp4a = if let Some(xq8) = d_x_q8
-                    && q_dim.is_multiple_of(256)
+                    && q_dim % 256 == 0
                     && Self::supports_dp4a(p.wo.ggml_type)
                 {
                     self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
@@ -11029,7 +11029,7 @@ impl CudaAccelerator {
                 self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, 1, h, p.eps)?;
                 let gu_dp4a = if let Some(xq8) = d_x_q8
-                    && h.is_multiple_of(256)
+                    && h % 256 == 0
                     && (Self::supports_dp4a(p.w_gate.ggml_type) || Self::supports_dp4a(p.w_up.ggml_type))
                 {
                     self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
@@ -11072,7 +11072,7 @@ impl CudaAccelerator {
                     }
                 }
                 let down_dp4a = if let Some(xq8) = d_x_q8
-                    && ffn_dim.is_multiple_of(256)
+                    && ffn_dim % 256 == 0
                     && Self::supports_dp4a(p.w_down.ggml_type)
                 {
                     self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
@@ -11282,7 +11282,7 @@ impl CudaAccelerator {
             let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             let qkv_dp4a = if let Some(xq8) = d_x_q8
-                && h.is_multiple_of(256)
+                && h % 256 == 0
                 && (Self::supports_dp4a(p.wq.ggml_type)
                     || Self::supports_dp4a(p.wk.ggml_type)
                     || Self::supports_dp4a(p.wv.ggml_type))
@@ -11448,8 +11448,8 @@ impl CudaAccelerator {
             let mut ran_vec_decode_fa = false;
             if b == 1
                 && p.head_dim <= 128
-                && ((kv_is_q8 && p.head_dim.is_multiple_of(32))
-                    || (!kv_is_q8 && p.head_dim.is_multiple_of(4)))
+                && ((kv_is_q8 && p.head_dim % 32 == 0)
+                    || (!kv_is_q8 && p.head_dim % 4 == 0))
             {
                 if ws.resident.d_pos == 0 {
                     let mut ptr: CUdeviceptr = 0;
@@ -11525,7 +11525,7 @@ impl CudaAccelerator {
                     (&mut a_scale as *mut f32) as *mut c_void,
                 ];
                 let use_tc_fa_q8 =
-                    b >= 16 && p.head_dim >= 32 && p.head_dim <= 128 && p.head_dim.is_multiple_of(32);
+                    b >= 16 && p.head_dim >= 32 && p.head_dim <= 128 && p.head_dim % 32 == 0;
                 let (fa_fn, fa_gx, fa_gy, fa_bx) = if use_tc_fa_q8 {
                     (
                         self.fn_flash_attn_prefill_tc_q8,
@@ -11583,7 +11583,7 @@ impl CudaAccelerator {
                     (&mut a_scale as *mut f32) as *mut c_void,
                 ];
                 let use_tc_fa_f16 =
-                    b >= 16 && p.head_dim >= 16 && p.head_dim <= 128 && p.head_dim.is_multiple_of(16);
+                    b >= 16 && p.head_dim >= 16 && p.head_dim <= 128 && p.head_dim % 16 == 0;
                 let (fa_fn, fa_gx, fa_gy, fa_bx) = if use_tc_fa_f16 {
                     (
                         self.fn_flash_attn_prefill_tc_f16,
@@ -11641,7 +11641,7 @@ impl CudaAccelerator {
             {
                 let emit_post_attn_ffn = || -> Result<()> {
                     let wo_dp4a = if let Some(xq8) = d_x_q8
-                        && q_dim.is_multiple_of(256)
+                        && q_dim % 256 == 0
                         && Self::supports_dp4a(p.wo.ggml_type)
                     {
                         self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
@@ -11658,7 +11658,7 @@ impl CudaAccelerator {
                     self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
                     self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
                     let gu_dp4a = if let Some(xq8) = d_x_q8
-                        && h.is_multiple_of(256)
+                        && h % 256 == 0
                         && (Self::supports_dp4a(p.w_gate.ggml_type)
                             || Self::supports_dp4a(p.w_up.ggml_type))
                     {
@@ -11703,7 +11703,7 @@ impl CudaAccelerator {
                         }
                     }
                     let down_dp4a = if let Some(xq8) = d_x_q8
-                        && ffn_dim.is_multiple_of(256)
+                        && ffn_dim % 256 == 0
                         && Self::supports_dp4a(p.w_down.ggml_type)
                     {
                         self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
@@ -12005,7 +12005,7 @@ impl CudaAccelerator {
                         vocab_size * 4,
                         4096,
                     )?;
-                    let lm_xq8 = if hidden_dim.is_multiple_of(256)
+                    let lm_xq8 = if hidden_dim % 256 == 0
                         && Self::supports_dp4a(lm.lm_head.ggml_type)
                     {
                         let q8_bytes = (hidden_dim / 32) * 36;
@@ -12601,6 +12601,7 @@ impl CudaAccelerator {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     /// Test helper: compares `flash_attn_prefill_tc_q8` against `flash_attn_q8_batch` on identical GPU buffers.
     pub fn test_flash_attn_prefill_tc_parity(
         &self,
@@ -12690,6 +12691,7 @@ impl CudaAccelerator {
         Ok((out_ref, out_tc))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn test_tc_quantized_matmul(
         &self,
         weight_bytes: &[u8],
@@ -13157,7 +13159,7 @@ impl CudaAccelerator {
 
         // Hardware dp4a.u32.s32 Q8_1 x Q4_K / Q6_K single-token decode fast path!
         if batch_size == 1
-            && n_cols.is_multiple_of(256)
+            && n_cols % 256 == 0
             && let Some(xq8) = d_x_q8_1
             && let Some(dp4a_fn) = match weight_type {
                 GgmlType::Q4_K => Some(self.fn_matvec_q4_k_dp4a),
@@ -13234,19 +13236,19 @@ impl CudaAccelerator {
             if let Some((d_tc_x_f16, d_tc_w_f16, tc_w_cap)) = tc_bufs
                 && batch_size >= 16
                 && n_rows >= 16
-                && n_rows.is_multiple_of(16)
+                && n_rows % 16 == 0
                 && n_cols >= 16
-                && n_cols.is_multiple_of(16)
+                && n_cols % 16 == 0
             {
                 let dequant_spec: Option<(Option<CUfunction>, usize, usize)> = match weight_type {
                     GgmlType::F16 => Some((None, 1, n_cols * 2)),
-                    GgmlType::Q4_K if batch_size >= 32 && n_cols.is_multiple_of(256) => {
+                    GgmlType::Q4_K if batch_size >= 32 && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144))
                     }
-                    GgmlType::Q6_K if batch_size >= 32 && n_cols.is_multiple_of(256) => {
+                    GgmlType::Q6_K if batch_size >= 32 && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210))
                     }
-                    GgmlType::Q8_0 if batch_size >= 32 && n_cols.is_multiple_of(32) => {
+                    GgmlType::Q8_0 if batch_size >= 32 && n_cols % 32 == 0 => {
                         Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34))
                     }
                     _ => None,
@@ -13337,7 +13339,7 @@ impl CudaAccelerator {
                                     (&mut a_gk as *mut u32) as *mut c_void,
                                     (&mut a_gldy as *mut u32) as *mut c_void,
                                 ];
-                                let (gemm_fn, gx, gy, bx) = if n_cols.is_multiple_of(32) {
+                                let (gemm_fn, gx, gy, bx) = if n_cols % 32 == 0 {
                                     (
                                         if self.use_tc_fp16_acc && n_cols <= 4096 {
                                             self.fn_tc_gemm_f16_acc_smem
@@ -13393,7 +13395,7 @@ impl CudaAccelerator {
                                 (&mut a_gk as *mut u32) as *mut c_void,
                                 (&mut a_gldy as *mut u32) as *mut c_void,
                             ];
-                            let (gemm_fn, gx, gy, bx) = if n_cols.is_multiple_of(32) {
+                            let (gemm_fn, gx, gy, bx) = if n_cols % 32 == 0 {
                                 (
                                     if self.use_tc_fp16_acc && n_cols <= 4096 {
                                         self.fn_tc_gemm_f16_acc_smem
@@ -14145,7 +14147,8 @@ impl CudaAccelerator {
         unsafe {
             let _ = (fns.cu_stream_synchronize)(ws.stream);
             Self::destroy_all_graphs(fns, &mut ws.resident);
-            let mut keys: Vec<((usize, u128), bool, u64, u64, usize)> = ws
+            type VramEvictCandidate = ((usize, u128), bool, u64, u64, usize);
+            let mut keys: Vec<VramEvictCandidate> = ws
                 .vram_cache
                 .iter()
                 .map(|(&k, e)| (k, e.pinned, e.access_count, e.last_tick, e.bytes))

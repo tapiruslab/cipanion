@@ -4508,10 +4508,12 @@ mod tests {
         build_custom_gguf(&base_path, "llama", 7, |b| write_meta(b, 0), &base_tensors);
         build_custom_gguf(&mtp_path, "llama", 8, |b| write_meta(b, 1), &mtp_tensors);
 
-        let mut cfg = RuntimeConfig::default();
-        cfg.use_gpu = false;
-        cfg.ngram_speculative = false;
-        cfg.context_len = Some(64);
+        let cfg = RuntimeConfig {
+            use_gpu: false,
+            ngram_speculative: false,
+            context_len: Some(64),
+            ..Default::default()
+        };
         let mut base_rt = CipanionRuntime::open(&base_path, cfg.clone()).unwrap();
         let mut mtp_rt = CipanionRuntime::open(&mtp_path, cfg).unwrap();
 
@@ -4607,9 +4609,11 @@ mod tests {
             &tensors,
         );
 
-        let mut cfg = RuntimeConfig::default();
-        cfg.use_gpu = false;
-        cfg.context_len = Some(64);
+        let cfg = RuntimeConfig {
+            use_gpu: false,
+            context_len: Some(64),
+            ..Default::default()
+        };
         let mut rt = CipanionRuntime::open(&path, cfg).unwrap();
         assert!(rt.is_looped_arch());
         // 1 prelude + (2 core * 3 loops) + 1 coda = 8 logical layers!

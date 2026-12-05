@@ -1646,7 +1646,7 @@ impl DownloadManager {
                                 let _ = fs::remove_file(&step_part);
                             }
                             if attempt < MAX_CURL_ATTEMPTS {
-                                let wait_ticks = (attempt.min(4) * 10) as usize;
+                                let wait_ticks = attempt.min(4) * 10;
                                 for _ in 0..wait_ticks {
                                     if cancel_cl.load(Ordering::SeqCst) {
                                         let _ = fs::remove_file(&step_part);

@@ -958,7 +958,7 @@ impl RocmAccelerator {
             if rtc_create(
                 &mut prog,
                 src_c.as_ptr(),
-                b"cipanion_rocm.hip\0".as_ptr() as *const c_char,
+                c"cipanion_rocm.hip".as_ptr(),
                 0,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -966,7 +966,7 @@ impl RocmAccelerator {
             {
                 return None;
             }
-            let opt_o3 = b"-O3\0".as_ptr() as *const c_char;
+            let opt_o3 = c"-O3".as_ptr();
             let opts = [opt_o3];
             let compile_rc = rtc_compile(prog, opts.len() as c_int, opts.as_ptr());
             if compile_rc != HIP_SUCCESS {

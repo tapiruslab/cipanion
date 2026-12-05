@@ -1295,10 +1295,12 @@ fn cmd_verify(args: &[String]) -> cipanion_runtime::Result<()> {
         ));
     };
 
-    let mut gpu_cfg = RuntimeConfig::default();
-    gpu_cfg.use_gpu = true;
-    gpu_cfg.context_len = Some(ctx_len);
-    gpu_cfg.ngram_speculative = false;
+    let gpu_cfg = RuntimeConfig {
+        use_gpu: true,
+        context_len: Some(ctx_len),
+        ngram_speculative: false,
+        ..Default::default()
+    };
     let mut gpu_rt = CipanionRuntime::open(&path_str, gpu_cfg)?;
     if !gpu_rt.compute_engine().has_cuda_gpu() {
         return Err(cipanion_runtime::RuntimeError::InvalidConfig(
@@ -1306,11 +1308,13 @@ fn cmd_verify(args: &[String]) -> cipanion_runtime::Result<()> {
         ));
     }
 
-    let mut cpu_cfg = RuntimeConfig::default();
-    cpu_cfg.use_gpu = false;
-    cpu_cfg.context_len = Some(ctx_len);
-    cpu_cfg.kv_precision = KvCachePrecision::Q8_0;
-    cpu_cfg.ngram_speculative = false;
+    let cpu_cfg = RuntimeConfig {
+        use_gpu: false,
+        context_len: Some(ctx_len),
+        kv_precision: KvCachePrecision::Q8_0,
+        ngram_speculative: false,
+        ..Default::default()
+    };
     let mut cpu_rt = CipanionRuntime::open(&path_str, cpu_cfg)?;
 
     let prompt_tokens = cpu_rt.tokenizer().encode(&prompt, None);
@@ -1422,8 +1426,8 @@ fn cmd_verify(args: &[String]) -> cipanion_runtime::Result<()> {
 
     // 2. Teacher-Forced Multi-Step Decode Parity (exercises normal decode + Full CUDA Graph capture & replay)
     let mut next_tok = p_c1 as u32;
-    let mut pos = prompt_tokens.len();
     for step in 0..steps {
+        let pos = prompt_tokens.len() + step;
         cpu_rt.forward_token(next_tok, pos, true)?;
         gpu_rt.forward_token(next_tok, pos, true)?;
         let (cos, kl, max_a, mean_a, c1, g1, ov5) =
@@ -1451,7 +1455,6 @@ fn cmd_verify(args: &[String]) -> cipanion_runtime::Result<()> {
             );
         }
         next_tok = c1 as u32;
-        pos += 1;
     }
 
     if let Some(cuda) = gpu_rt.compute_engine().cuda_accelerator() {
