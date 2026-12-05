@@ -7045,23 +7045,53 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       function postJsonWithUploadProgress(url, payloadObj, onUploadProgress) {
+        const isEnginePath = typeof url === "string" && (url.startsWith("/api/") || url.startsWith("/v1/") || url === "/health" || url === "/metrics");
+        const base = isEnginePath ? getEngineBase() : "";
+        const targetUrl = base ? (base + url) : url;
+        const bodyJson = JSON.stringify(payloadObj);
+
+        const fallbackFetch = async () => {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: bodyJson
+          });
+          let data = {};
+          try { data = await res.json(); } catch (_) { }
+          return { ok: res.ok, status: res.status, data };
+        };
+
         return new Promise((resolve, reject) => {
           const xhr = new XMLHttpRequest();
-          xhr.open("POST", url, true);
+          xhr.open("POST", targetUrl, true);
           xhr.setRequestHeader("Content-Type", "application/json");
+          if (isEnginePath) {
+            const apiKey = getSavedEngineKey();
+            if (apiKey) xhr.setRequestHeader("Authorization", "Bearer " + apiKey);
+          }
           xhr.upload.onprogress = e => {
             if (e.lengthComputable && typeof onUploadProgress === "function") {
               onUploadProgress(e.loaded, e.total);
             }
           };
           xhr.onload = () => {
+            if (xhr.status === 0 && isEnginePath) {
+              fallbackFetch().then(resolve, reject);
+              return;
+            }
             let data = {};
             try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) { }
             resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
           };
-          xhr.onerror = () => reject(new Error("Network error while uploading to local server"));
+          xhr.onerror = () => {
+            if (isEnginePath) {
+              fallbackFetch().then(resolve, () => reject(new Error("Network error while uploading to local server")));
+            } else {
+              reject(new Error("Network error while uploading to local server"));
+            }
+          };
           xhr.ontimeout = () => reject(new Error("Upload timed out"));
-          xhr.send(JSON.stringify(payloadObj));
+          xhr.send(bodyJson);
         });
       }
 

@@ -1550,28 +1550,10 @@ impl DownloadManager {
                     guard.completed_base_bytes = base_bytes;
                 }
 
-                let mut child = match Command::new(curl_bin)
-                    .args(["-fL", "--retry", "3", "-o"])
-                    .arg(&step_part)
-                    .arg(&step_url)
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let mut guard = state_cl
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.active = false;
-                        guard.status = "error".to_owned();
-                        guard.error = Some(format!("failed to spawn curl: {e}"));
-                        return;
-                    }
-                };
-
-                let exit_status = loop {
+                const MAX_CURL_ATTEMPTS: usize = 6;
+                let mut step_done = false;
+                for attempt in 1..=MAX_CURL_ATTEMPTS {
                     if cancel_cl.load(Ordering::SeqCst) {
-                        let _ = child.kill();
-                        let _ = child.wait();
                         let _ = fs::remove_file(&step_part);
                         let mut guard = state_cl
                             .lock()
@@ -1583,49 +1565,134 @@ impl DownloadManager {
                         guard.error = None;
                         return;
                     }
-                    match child.try_wait() {
-                        Ok(Some(st)) => break Ok(st),
-                        Ok(None) => thread::sleep(Duration::from_millis(100)),
-                        Err(e) => break Err(e),
-                    }
-                };
 
-                match exit_status {
-                    Ok(s) if s.success() => {
-                        let final_len = fs::metadata(&step_part).map(|m| m.len()).unwrap_or(0);
-                        if let Err(e) = fs::rename(&step_part, &step_dest) {
+                    let has_partial = fs::metadata(&step_part)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                    let mut cmd = Command::new(curl_bin);
+                    cmd.args([
+                        "-fL",
+                        "--connect-timeout",
+                        "20",
+                        "--speed-limit",
+                        "1024",
+                        "--speed-time",
+                        "30",
+                        "--retry",
+                        "2",
+                        "--retry-delay",
+                        "2",
+                    ]);
+                    if has_partial {
+                        cmd.args(["-C", "-"]);
+                    }
+                    cmd.arg("-o").arg(&step_part).arg(&step_url);
+
+                    let mut child = match cmd.spawn() {
+                        Ok(c) => c,
+                        Err(e) => {
                             let mut guard = state_cl
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             guard.active = false;
                             guard.status = "error".to_owned();
-                            guard.error = Some(format!("failed to finalize downloaded file: {e}"));
+                            guard.error = Some(format!("failed to spawn curl: {e}"));
                             return;
                         }
-                        base_bytes = base_bytes.saturating_add(final_len);
+                    };
+
+                    let exit_status = loop {
+                        if cancel_cl.load(Ordering::SeqCst) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = fs::remove_file(&step_part);
+                            let mut guard = state_cl
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.active = false;
+                            guard.downloaded_bytes = 0;
+                            guard.part_path.clear();
+                            guard.status = "cancelled".to_owned();
+                            guard.error = None;
+                            return;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(st)) => break Ok(st),
+                            Ok(None) => thread::sleep(Duration::from_millis(100)),
+                            Err(e) => break Err(e),
+                        }
+                    };
+
+                    match exit_status {
+                        Ok(s) if s.success() => {
+                            let final_len = fs::metadata(&step_part).map(|m| m.len()).unwrap_or(0);
+                            if let Err(e) = fs::rename(&step_part, &step_dest) {
+                                let mut guard = state_cl
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.active = false;
+                                guard.status = "error".to_owned();
+                                guard.error = Some(format!("failed to finalize downloaded file: {e}"));
+                                return;
+                            }
+                            base_bytes = base_bytes.saturating_add(final_len);
+                            step_done = true;
+                            break;
+                        }
+                        Ok(s) => {
+                            let code = s.code();
+                            // Range errors (33) or HTTP 4xx/416 (22) cannot safely resume from the existing .part file.
+                            if matches!(code, Some(22) | Some(33)) {
+                                let _ = fs::remove_file(&step_part);
+                            }
+                            if attempt < MAX_CURL_ATTEMPTS {
+                                let wait_ticks = (attempt.min(4) * 10) as usize;
+                                for _ in 0..wait_ticks {
+                                    if cancel_cl.load(Ordering::SeqCst) {
+                                        let _ = fs::remove_file(&step_part);
+                                        let mut guard = state_cl
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                        guard.active = false;
+                                        guard.downloaded_bytes = 0;
+                                        guard.part_path.clear();
+                                        guard.status = "cancelled".to_owned();
+                                        guard.error = None;
+                                        return;
+                                    }
+                                    thread::sleep(Duration::from_millis(100));
+                                }
+                                continue;
+                            }
+                            let mut guard = state_cl
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.active = false;
+                            guard.part_path.clear();
+                            guard.status = "error".to_owned();
+                            guard.error = Some(format!(
+                                "curl exited with status {s} on {step_name} after {MAX_CURL_ATTEMPTS} attempts"
+                            ));
+                            return;
+                        }
+                        Err(e) => {
+                            if attempt < MAX_CURL_ATTEMPTS {
+                                thread::sleep(Duration::from_secs(1));
+                                continue;
+                            }
+                            let mut guard = state_cl
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.active = false;
+                            guard.part_path.clear();
+                            guard.status = "error".to_owned();
+                            guard.error = Some(format!("failed waiting on curl: {e}"));
+                            return;
+                        }
                     }
-                    Ok(s) => {
-                        let _ = fs::remove_file(&step_part);
-                        let mut guard = state_cl
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.active = false;
-                        guard.part_path.clear();
-                        guard.status = "error".to_owned();
-                        guard.error = Some(format!("curl exited with status {s} on {step_name}"));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&step_part);
-                        let mut guard = state_cl
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.active = false;
-                        guard.part_path.clear();
-                        guard.status = "error".to_owned();
-                        guard.error = Some(format!("failed waiting on curl: {e}"));
-                        return;
-                    }
+                }
+                if !step_done {
+                    return;
                 }
             }
 
