@@ -1132,7 +1132,9 @@ fn forward_layer_batch_ex_inner(
             total_misses += rep.moe_cache_misses;
             last_report = Some(rep);
         }
-        let mut rep = last_report.unwrap();
+        let mut rep = last_report.ok_or(ComputeError::InvalidConfig(
+            "forward_layer_batch_ex empty batch fallback",
+        ))?;
         rep.attn_duration = total_attn;
         rep.ffn_duration = total_ffn;
         rep.moe_cache_hits = total_hits;
@@ -1460,6 +1462,250 @@ fn forward_layer_batch_ex_inner(
     })
 }
 
+/// Returns `true` if `layer` can execute lock-step multi-slot batched GEMM decode across
+/// multiple independent concurrent user sessions (`forward_layer_multi_slot_batch`).
+pub fn can_use_multi_slot_dense_batch(
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+) -> bool {
+    find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_none()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_none()
+        && !uses_nextgen_layer_path(index, arch, layer)
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnQ).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnK).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnV).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnGate).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnUp).is_some()
+        && find_2d_tensor(index, layer, LayerTensorRole::FfnDown).is_some()
+}
+
+/// Executes one dense Pre-Norm Transformer layer across `M` independent concurrent user sessions
+/// simultaneously, sharing **one** batched GPU/SIMD weight pass for QKV, Wo, Gate, Up, and Wdown
+/// while isolating each session's RoPE position and KV-cache!
+#[allow(clippy::too_many_arguments)]
+pub fn forward_layer_multi_slot_batch(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    slot_positions: &[usize],
+    hidden_batch: &mut [f32],
+    slot_kvs: &mut [&mut KvCache],
+    lora: Option<&LoraAdapterStack>,
+    kv_layer_override: Option<usize>,
+    scratch: &mut TransformerScratch,
+) -> Result<LayerForwardReport> {
+    let batch_size = slot_positions.len();
+    if batch_size == 0 || slot_kvs.len() != batch_size {
+        return Err(ComputeError::InvalidConfig(
+            "forward_layer_multi_slot_batch slot count mismatch",
+        ));
+    }
+    let hidden_dim = arch
+        .embedding_length
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing embedding_length",
+        ))? as usize;
+    if hidden_batch.len() != batch_size * hidden_dim {
+        return Err(ComputeError::DimensionMismatch {
+            context: "forward_layer_multi_slot_batch hidden_batch",
+            expected: batch_size * hidden_dim,
+            actual: hidden_batch.len(),
+        });
+    }
+
+    let n_heads = arch
+        .head_count
+        .ok_or(ComputeError::InvalidConfig("ModelArchMeta missing head_count"))? as usize;
+    let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
+    let head_dim = arch.effective_head_dim().ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+    let layer_idx = layer.layer_index;
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
+    let rope_scaling = rope_scaling_for_arch(arch);
+    let rope_dim = arch.layer_rope_dim(layer_idx, head_dim);
+    let rope_style = RopeStyle::for_architecture(&arch.architecture);
+
+    let attn_start = Instant::now();
+    let attn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnNorm,
+        },
+    )?;
+    dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
+    scratch.normed.resize(batch_size * hidden_dim, 0.0);
+    for b in 0..batch_size {
+        rms_norm(
+            &mut scratch.normed[b * hidden_dim..(b + 1) * hidden_dim],
+            &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim],
+            &scratch.tmp_1d,
+            eps,
+        )?;
+    }
+
+    let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::AttnQ },
+    )?;
+    let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::AttnK },
+    )?;
+    let wv = find_2d_tensor(index, layer, LayerTensorRole::AttnV).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::AttnV },
+    )?;
+
+    scratch.q.resize(batch_size * q_dim, 0.0);
+    scratch.k.resize(batch_size * kv_dim, 0.0);
+    scratch.v.resize(batch_size * kv_dim, 0.0);
+    let mut qkv_tasks = [
+        CudaMatmulTask { weight_bytes: wq.bytes, weight_type: wq.ggml_type, n_rows: wq.n_rows, out_batch: &mut scratch.q },
+        CudaMatmulTask { weight_bytes: wk.bytes, weight_type: wk.ggml_type, n_rows: wk.n_rows, out_batch: &mut scratch.k },
+        CudaMatmulTask { weight_bytes: wv.bytes, weight_type: wv.ggml_type, n_rows: wv.n_rows, out_batch: &mut scratch.v },
+    ];
+    engine.matmul_group(wq.n_cols, &scratch.normed, batch_size, &mut qkv_tasks)?;
+    apply_lora_batch(lora, layer_idx, "attn_q.weight", &scratch.normed, hidden_dim, &mut scratch.q, q_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(lora, layer_idx, "attn_k.weight", &scratch.normed, hidden_dim, &mut scratch.k, kv_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(lora, layer_idx, "attn_v.weight", &scratch.normed, hidden_dim, &mut scratch.v, kv_dim, batch_size, &mut scratch.aux_f);
+
+    if let Some(bq) = find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true) {
+        dequantize_1d_into(bq, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(&mut scratch.q[b * q_dim..(b + 1) * q_dim], &scratch.tmp_1d)?;
+        }
+    }
+    if let Some(bk) = find_1d_tensor(index, layer, LayerTensorRole::AttnK, true) {
+        dequantize_1d_into(bk, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(&mut scratch.k[b * kv_dim..(b + 1) * kv_dim], &scratch.tmp_1d)?;
+        }
+    }
+    if let Some(bv) = find_1d_tensor(index, layer, LayerTensorRole::AttnV, true) {
+        dequantize_1d_into(bv, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(&mut scratch.v[b * kv_dim..(b + 1) * kv_dim], &scratch.tmp_1d)?;
+        }
+    }
+    if let Some(q_norm_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnQNorm, false) {
+        dequantize_1d_into(q_norm_w, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            rms_norm_heads_inplace(&mut scratch.q[b * q_dim..(b + 1) * q_dim], n_heads, head_dim, &scratch.tmp_1d, eps)?;
+        }
+    }
+    if let Some(k_norm_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnKNorm, false) {
+        dequantize_1d_into(k_norm_w, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            rms_norm_heads_inplace(&mut scratch.k[b * kv_dim..(b + 1) * kv_dim], n_kv_heads, head_dim, &scratch.tmp_1d, eps)?;
+        }
+    }
+
+    scratch.attn_out.resize(batch_size * q_dim, 0.0);
+    let kv_slot = kv_layer_override.unwrap_or(layer_idx as usize);
+    for b in 0..batch_size {
+        let pos = slot_positions[b];
+        let q_b = &mut scratch.q[b * q_dim..(b + 1) * q_dim];
+        let k_b = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+        let v_b = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
+        apply_rope_yarn_inplace(q_b, n_heads, head_dim, rope_dim, pos, freq_base, rope_scaling, rope_style)?;
+        apply_rope_yarn_inplace(k_b, n_kv_heads, head_dim, rope_dim, pos, freq_base, rope_scaling, rope_style)?;
+        slot_kvs[b].append(kv_slot, pos, k_b, v_b)?;
+        engine.flash_attention_gqa_with_scale(
+            slot_kvs[b],
+            kv_slot,
+            pos,
+            q_b,
+            n_heads,
+            arch.attn_logit_softcapping,
+            arch.layer_sliding_window(layer_idx),
+            arch.attn_scale,
+            &mut scratch.attn_out[b * q_dim..(b + 1) * q_dim],
+        )?;
+    }
+
+    let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::AttnOutput },
+    )?;
+    scratch.proj_out.resize(batch_size * hidden_dim, 0.0);
+    engine.matmul(wo.bytes, wo.ggml_type, wo.n_rows, wo.n_cols, &scratch.attn_out, batch_size, &mut scratch.proj_out)?;
+    apply_lora_batch(lora, layer_idx, "attn_output.weight", &scratch.attn_out, q_dim, &mut scratch.proj_out, hidden_dim, batch_size, &mut scratch.aux_f);
+    if let Some(bo) = find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true) {
+        dequantize_1d_into(bo, &mut scratch.tmp_1d)?;
+        for b in 0..batch_size {
+            add_assign(&mut scratch.proj_out[b * hidden_dim..(b + 1) * hidden_dim], &scratch.tmp_1d)?;
+        }
+    }
+    if let Some(post_attn_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false) {
+        dequantize_1d_into(post_attn_w, &mut scratch.tmp_1d)?;
+        scratch.normed.copy_from_slice(&scratch.proj_out);
+        for b in 0..batch_size {
+            rms_norm(&mut scratch.proj_out[b * hidden_dim..(b + 1) * hidden_dim], &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim], &scratch.tmp_1d, eps)?;
+        }
+    }
+    add_assign(hidden_batch, &scratch.proj_out)?;
+    let attn_duration = attn_start.elapsed();
+
+    let ffn_start = Instant::now();
+    let ffn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::FfnNorm },
+    )?;
+    dequantize_1d_into(ffn_norm_w, &mut scratch.tmp_1d)?;
+    for b in 0..batch_size {
+        rms_norm(&mut scratch.normed[b * hidden_dim..(b + 1) * hidden_dim], &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim], &scratch.tmp_1d, eps)?;
+    }
+
+    let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::FfnGate },
+    )?;
+    let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::FfnUp },
+    )?;
+    let w_down = find_2d_tensor(index, layer, LayerTensorRole::FfnDown).ok_or(
+        ComputeError::MissingTensor { layer_index: layer_idx, role: LayerTensorRole::FfnDown },
+    )?;
+    let ffn_dim = w_gate.n_rows;
+    scratch.gate.resize(batch_size * ffn_dim, 0.0);
+    scratch.up.resize(batch_size * ffn_dim, 0.0);
+    scratch.ffn_out.resize(batch_size * hidden_dim, 0.0);
+    let mut gu_tasks = [
+        CudaMatmulTask { weight_bytes: w_gate.bytes, weight_type: w_gate.ggml_type, n_rows: w_gate.n_rows, out_batch: &mut scratch.gate },
+        CudaMatmulTask { weight_bytes: w_up.bytes, weight_type: w_up.ggml_type, n_rows: w_up.n_rows, out_batch: &mut scratch.up },
+    ];
+    engine.matmul_group(w_gate.n_cols, &scratch.normed, batch_size, &mut gu_tasks)?;
+    apply_lora_batch(lora, layer_idx, "ffn_gate.weight", &scratch.normed, hidden_dim, &mut scratch.gate, ffn_dim, batch_size, &mut scratch.aux_f);
+    apply_lora_batch(lora, layer_idx, "ffn_up.weight", &scratch.normed, hidden_dim, &mut scratch.up, ffn_dim, batch_size, &mut scratch.aux_f);
+    if arch.uses_geglu() {
+        geglu_inplace(&mut scratch.gate, &scratch.up)?;
+    } else {
+        swiglu_inplace(&mut scratch.gate, &scratch.up)?;
+    }
+    engine.matmul(w_down.bytes, w_down.ggml_type, w_down.n_rows, w_down.n_cols, &scratch.gate, batch_size, &mut scratch.ffn_out)?;
+    apply_lora_batch(lora, layer_idx, "ffn_down.weight", &scratch.gate, ffn_dim, &mut scratch.ffn_out, hidden_dim, batch_size, &mut scratch.aux_f);
+    if let Some(post_ffn_w) = find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false) {
+        dequantize_1d_into(post_ffn_w, &mut scratch.tmp_1d)?;
+        scratch.normed.copy_from_slice(&scratch.ffn_out);
+        for b in 0..batch_size {
+            rms_norm(&mut scratch.ffn_out[b * hidden_dim..(b + 1) * hidden_dim], &scratch.normed[b * hidden_dim..(b + 1) * hidden_dim], &scratch.tmp_1d, eps)?;
+        }
+    }
+    add_assign(hidden_batch, &scratch.ffn_out)?;
+    let ffn_duration = ffn_start.elapsed();
+
+    Ok(LayerForwardReport {
+        layer_index: layer_idx,
+        used_moe: false,
+        selected_experts: Vec::new(),
+        moe_cache_hits: 0,
+        moe_cache_misses: 0,
+        attn_duration,
+        ffn_duration,
+    })
+}
+
 /// Applies final `output_norm` RMSNorm and projects `hidden` through the LM head (`output.weight`)
 /// to produce vocabulary `logits`.
 #[allow(clippy::too_many_arguments)]
@@ -1593,6 +1839,63 @@ pub fn forward_layer_gpu_resident(
     start_pos: usize,
     batch_size: usize,
 ) -> Result<LayerForwardReport> {
+    forward_layer_gpu_resident_ext(engine, index, arch, layer, start_pos, batch_size, 0, None)
+}
+
+/// GPU-resident layer forward writing into partitioned KV-cache offset `kv_base_offset`.
+pub fn forward_layer_gpu_resident_at_kv_base(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+    kv_base_offset: usize,
+) -> Result<LayerForwardReport> {
+    forward_layer_gpu_resident_ext(
+        engine,
+        index,
+        arch,
+        layer,
+        start_pos,
+        batch_size,
+        kv_base_offset,
+        None,
+    )
+}
+
+/// GPU-resident multi-slot batched layer forward across `slot_positions.len()` concurrent users.
+pub fn forward_layer_gpu_resident_multi_slot(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    slot_kv_bases: &[usize],
+    slot_positions: &[usize],
+) -> Result<LayerForwardReport> {
+    forward_layer_gpu_resident_ext(
+        engine,
+        index,
+        arch,
+        layer,
+        0,
+        slot_positions.len(),
+        0,
+        Some((slot_kv_bases, slot_positions)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_gpu_resident_ext(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+    kv_base_offset: usize,
+    multi_slot: Option<(&[usize], &[usize])>,
+) -> Result<LayerForwardReport> {
     let hidden_dim = arch
         .embedding_length
         .ok_or(ComputeError::InvalidConfig(
@@ -1719,7 +2022,13 @@ pub fn forward_layer_gpu_resident(
     };
 
     let t0 = Instant::now();
-    engine.gpu_forward_dense_layer(&params)?;
+    if let Some((kv_bases, positions)) = multi_slot {
+        engine.gpu_forward_dense_layer_multi_slot(&params, kv_bases, positions)?;
+    } else if kv_base_offset > 0 {
+        engine.gpu_forward_dense_layer_with_kv_offset(&params, kv_base_offset)?;
+    } else {
+        engine.gpu_forward_dense_layer(&params)?;
+    }
     let elapsed = t0.elapsed();
 
     Ok(LayerForwardReport {

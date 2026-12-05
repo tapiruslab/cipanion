@@ -1176,9 +1176,12 @@ impl ServerShared {
                 while guard.is_none() {
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
-                return match guard.take().unwrap() {
-                    Ok((mid, stats)) => Ok(Some((mid, stats, None))),
-                    Err(msg) => Err(RuntimeError::Http(msg)),
+                return match guard.take() {
+                    Some(Ok((mid, stats))) => Ok(Some((mid, stats, None))),
+                    Some(Err(msg)) => Err(RuntimeError::Http(msg)),
+                    None => Err(RuntimeError::Http(
+                        "micro-batch worker returned empty reply".to_owned(),
+                    )),
                 };
             }
         }
@@ -3828,7 +3831,11 @@ fn handle_ollama_pull(
         }
         let repo = format!("{}/{}", parts[0], parts[1]);
         let file = parts[2..].join("/");
-        let fname = parts.last().unwrap().to_string();
+        let fname = parts
+            .last()
+            .copied()
+            .unwrap_or("model.gguf")
+            .to_string();
         let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
         (clean.to_owned(), fname, url, 0, None)
     } else {
@@ -9437,6 +9444,112 @@ mod tests {
         assert!(
             bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
             "bad_resp={bad_resp}"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn http_studio_openai_anthropic_ollama_and_error_handling_e2e() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(Duration::from_secs(5)),
+            api_key: Some("test-secret-key".to_owned()),
+            rbac_file: None,
+            audit_log: None,
+            max_loaded_models: 2,
+            num_parallel: 4,
+        };
+        let handle = std::thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+            );
+        });
+
+        let send = |method: &str, path: &str, auth: Option<&str>, body: &str| -> String {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            let auth_hdr = auth
+                .map(|k| format!("Authorization: Bearer {k}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Auth enforcement: protected API without key must return 401 (never panic!)
+        let unauth = send("GET", "/v1/models", None, "");
+        assert!(
+            unauth.starts_with("HTTP/1.1 401"),
+            "expected 401 without API key: {unauth}"
+        );
+
+        // 2. Public health & Studio HTML shell accessible cleanly
+        let health = send("GET", "/health", None, "");
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "health={health}");
+        let html = send("GET", "/", None, "");
+        assert!(html.starts_with("HTTP/1.1 200 OK"), "html={html}");
+        assert!(html.contains("Cipanion"), "missing Studio title in HTML");
+
+        // 3. Authenticated OpenAI / Ollama / Studio discovery & status endpoints
+        let models = send("GET", "/v1/models", Some("test-secret-key"), "");
+        assert!(models.starts_with("HTTP/1.1 200 OK"), "models={models}");
+        assert!(models.contains("\"object\":\"list\""), "models={models}");
+
+        let tags = send("GET", "/api/tags", Some("test-secret-key"), "");
+        assert!(tags.starts_with("HTTP/1.1 200 OK"), "tags={tags}");
+        assert!(tags.contains("\"models\""), "tags={tags}");
+
+        let ps = send("GET", "/api/ps", Some("test-secret-key"), "");
+        assert!(ps.starts_with("HTTP/1.1 200 OK"), "ps={ps}");
+
+        let status = send("GET", "/api/status", Some("test-secret-key"), "");
+        assert!(status.starts_with("HTTP/1.1 200 OK"), "status={status}");
+        assert!(status.contains("\"loaded\":false"), "status={status}");
+        assert!(status.contains("\"strategy\":\"Standby\""), "status={status}");
+
+        let local_models = send("GET", "/api/models/local", Some("test-secret-key"), "");
+        assert!(local_models.starts_with("HTTP/1.1 200 OK"), "local_models={local_models}");
+        assert!(local_models.contains("\"local_models\""), "local_models={local_models}");
+        assert!(local_models.contains("\"catalog\""), "local_models={local_models}");
+
+        let ver = send("GET", "/api/version", Some("test-secret-key"), "");
+        assert!(ver.starts_with("HTTP/1.1 200 OK"), "ver={ver}");
+
+        // 4. Malformed JSON & missing-model handling across OpenAI + Anthropic (must return clean 4xx/503 JSON, zero panics!)
+        let bad_oai = send("POST", "/v1/chat/completions", Some("test-secret-key"), "{not-valid-json");
+        assert!(
+            bad_oai.starts_with("HTTP/1.1 400") || bad_oai.starts_with("HTTP/1.1 503"),
+            "bad_oai={bad_oai}"
+        );
+        let bad_anth = send("POST", "/v1/messages", Some("test-secret-key"), "{broken");
+        assert!(
+            bad_anth.starts_with("HTTP/1.1 400") || bad_anth.starts_with("HTTP/1.1 503"),
+            "bad_anth={bad_anth}"
+        );
+        let bad_dl = send("POST", "/api/models/download", Some("test-secret-key"), r#"{"id":"nonexistent-model-id"}"#);
+        assert!(
+            bad_dl.starts_with("HTTP/1.1 404"),
+            "expected 404 on unknown catalog id: {bad_dl}"
+        );
+        let bad_pull = send("POST", "/api/pull", Some("test-secret-key"), r#"{"name":"hf://bad-spec"}"#);
+        assert!(
+            bad_pull.starts_with("HTTP/1.1 400"),
+            "expected 400 on invalid hf:// spec: {bad_pull}"
         );
 
         shutdown.store(true, Ordering::Relaxed);

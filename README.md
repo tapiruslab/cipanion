@@ -7,7 +7,7 @@ Website & Downloads: **[tapirusdb.com/cipanion](https://tapirusdb.com/cipanion)*
 
 Cipanion is a modular, pure-Rust LLM runtime designed to run dense and Mixture-of-Experts (MoE) GGUF models on ordinary laptops and desktops—without Python, PyTorch, or mandatory CUDA toolkits:
 
-- **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~3.2 MiB):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`), including a built-in pure-Rust `/FlateDecode` + `/ToUnicode` CMap PDF extractor, E-Means IVF topic clustering, and embedded Studio Web UI.
+- **Cipanion CLI & OpenAI/Anthropic/Ollama Server (`cipanion`, ~6.7 MiB on Windows x64):** 6-crate pure-Rust engine with **zero external runtime dependencies** (`cipanion-core` through `cipanion-cli`), including a built-in pure-Rust `/FlateDecode` + `/ToUnicode` CMap PDF extractor, E-Means IVF topic clustering, and embedded Studio Web UI.
 - **Cipanion Studio Desktop (`cipanion-studio.exe`, ~8.5 MiB on Windows x64):** Native standalone Win32 WebView2 desktop window bundling the 1-Click Model Hub, Project Folders + PDF/Web-URL/Vision attachment chat, live indexing progress bar, and embedded **TapirusDB v1.3.0** `.tapir` hybrid BM25/Vector memory & Disk IVF-EMEANS (`TPIVFE01`) RAG (or shared team **TapisaurusDB** cluster via `CIPANION_TAPISAURUS_URL`). On **macOS and Linux**, `cipanion ui` launches the identical Studio Web UI directly in your default browser.
 
 > **Supported Model Families & Capabilities (`v0.3.13`):** Unified Dual-System AI runtime combining **System-1 TAP Decision Engine** (`POST /v1/systemone`, JEV & Laya wire-compatible, BitNet 1.58-bit ternary, `<0.15ms` / `22,000+ decisions/sec`) with **System-2 Generative GGUF** (Llama 3/4, Qwen 2/2.5/3/3.5 + MoE, Gemma 1–4 + Vision `mmproj`, DeepSeek-V2/V3/R1 MLA, Inkling-2 Looped Transformer (`inkling2_loop`), OpenAI GPT-OSS, Nemotron-H Mamba-2, SmolLM2/SmolVLM2, Phi-3, StarCoder2, OLMo2 — `31` GGML quantization types). Accelerated by Tier-1 Adaptive Hot-Weight VRAM Cache + Async 2-Stage Lookahead MoE Expert Prefetching + Persistent `CIPHOT01` Hot-Expert Profiles + Native Multi-Token Prediction (`nextn` MTP), CUDA Tensor Core WMMA PTX + CUDA Graph Capture, Multi-GPU VRAM splitting, Live Vulkan SPIR-V (8 quant types + `DEVICE_LOCAL` VRAM weight cache + GPU FlashAttention `F32`/`F16`), Apple Metal (`Q4_K`/`Q5_K`/`Q6_K` + persistent `MTLBuffer` weight cache + GPU FlashAttention), AVX-512F/AVX2/FMA/NEON SIMD + physical-core prefill/decode threading, hybrid zero-copy OS `mmap`, Radix Paged Q4_0 KV-Cache + StreamingLLM in-place KV Context Shift + Persistent Disk `.ckv` KV Snapshots, Zero-RAM N-Gram Speculative Decoding + Adaptive `K`, Embedded **TapirusDB v1.3.0** (`DiskBackedIvfEmeansIndex` `TPIVFE01` + Hybrid RRF) + Zero-Dependency Remote **TapisaurusDB v0.2.0+** (`--tapisaurus-url`), **Live HuggingFace GGUF Auto-Discovery + Engine Compatibility Guard + Smart Quant Auto-Picker** (`GET /api/models/discover`, `GET /api/models/hf-repo`), Zero-Copy Ollama & LM Studio Model Auto-Import, On-Demand Auto-Load & `keep_alive` TTL Reaper, OpenAI `/v1/responses` + Native FIM `suffix` + Built-in MCP Server/Client (`POST /mcp`, `cipanion mcp`), Native Windows System Tray Daemon, Strict JSON Schema Grammar, Real-Time Tool Call Streaming, Multi-Model Pool, Enterprise RBAC + SHA-256 Audit Logs, Runtime GGUF LoRA, and `Modelfile` CLI (`pull`/`list`/`ps`/`rm`/`create`/`run`/`bench-ppl`/`systemone`/`mcp`).
@@ -41,7 +41,7 @@ Cipanion's core inference engine is structured as a 6-crate pure-Rust workspace 
 | `cipanion-core` | Phase 1 | Zero-weight GGUF v2/v3 parser, GGML quantization math (`Q4_0`–`Q8_K`, `IQ1`–`IQ4`, `TQ1`/`TQ2`, `MXFP4`), and per-layer SSD byte-offset planner (`ModelLayout`). | Ready |
 | `cipanion-scheduler` | Phase 2 | Zero-config CPU/RAM/VRAM auto-profiler, 3-tier memory scheduler (`FullVram`, `HybridVramRam`, `ThreeTierStreaming`, `MoeSmartCaching`), double-buffered `VramRingBuffer`, and byte-budgeted O(1) `MoeExpertCache` (LRU + pinning). | Ready |
 | `cipanion-io-streamer` | Phase 3 | Zero-churn 64-byte aligned buffer pool, coalesced positioned NVMe I/O (`seek_read`/`read_at`), async double-buffered `LayerPrefetcher`, MoE 3D/indexed expert slice streaming (`MoeExpertStore`), and OS page-cache / working-set eviction (`posix_fadvise` on Linux, `SetProcessWorkingSetSize` on Windows). | Ready |
-| `cipanion-compute` | Phase 4, 6–12 | Zero-dependency dynamic NVIDIA CUDA Driver API (`nvcuda.dll`/`libcuda.so.1`) + PTX 7.0 JIT GPU backend (`F32`/`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`) with Resident VRAM Weight Cache & async CUDA streams, cross-platform Vulkan Compute probe (`vulkan-1.dll`/`libvulkan.so.1`/`libMoltenVK.dylib`), hardware AVX2 `vpmaddubsw` int8 + `F16C` + `ARM64 NEON` kernels across 22 GGML types, persistent zero-spawn CPU worker pool, batched GEMM (`matmul`), QK-Norm / Post-Norm / Gemma-2 Soft-Capping / Partial RoPE, multi-precision GQA `KvCache`, MoE Top-K router, and 8-shader WGSL catalog. | Ready |
+| `cipanion-compute` | Phase 4, 6–12 | Zero-dependency dynamic NVIDIA CUDA Driver API (`nvcuda.dll`/`libcuda.so.1`) + PTX JIT GPU backend (12 quant types: `F32`/`F16`/`BF16`/`Q8_0`/`Q4_0`/`Q5_0`/`Q5_1`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`, Software-Pipelined 64×128 WMMA Tensor Core GEMM, `dp4a` Q8_1 matvec, FlashAttention-2 TC prefill + FlashDecoding Split-4 decode, Full-Model Single CUDA Graph capture/replay, and GPU-resident multi-slot batched serving), cross-platform Vulkan SPIR-V Compute (8 quant types + `DEVICE_LOCAL` VRAM cache + GPU FlashAttention), Apple Metal (8 quant types + persistent `MTLBuffer` cache + GPU FlashAttention), hardware AVX-512F/AVX2/FMA/F16C/ARM64 NEON SIMD across 31 GGML types, persistent zero-spawn CPU worker pool, GQA/MLA/Gated DeltaNet/Mamba-2, and multi-precision `KvCache`. | Ready |
 | `cipanion-runtime` | Phase 5–15 | Pure-Rust $O(N \log N)$ priority-queue GGUF tokenizer (SentencePiece + GPT-2/Qwen/Llama-3 BPE + zero-copy symbol arena + streaming UTF-8 decoder + chat templates), deterministic sampler + `JsonConstraint` structured JSON output (`response_format: json_object`), Layer-Major Batched Prompt Prefill (`forward_tokens_batch`), automatic Prefix KV-Cache reuse, pure-Rust RFC 1950/1951 `/FlateDecode` + `/ToUnicode` CMap PDF extractor (`pdf.rs`), 3-layer intelligent semantic chunking (`chunker-v3`) + **E-Means** IVF topic clustering (`emeans.rs`), end-to-end `CipanionRuntime` orchestrator, multi-threaded OpenAI/Anthropic/Ollama HTTP/SSE server, and zero-dependency embedded **Cipanion Studio Web UI** (`GET /`, `GET /api/studio/rag/progress`, `GET /api/studio/rag/clusters`, `GET /api/status`, `POST /api/cache/clear`). | Ready |
 | `cipanion-cli` | CLI | Single binary (`cipanion`) for hardware profiling, GGUF inspection, 3-tier planning, I/O, kernel & end-to-end model benchmarking (`bench-io`, `bench-compute`, `bench-model`), streaming text generation (`run`), interactive multi-turn chat REPL (`chat`), embedded browser Web UI (`ui`), Universal AI Gateway serving (`serve --open`), and 1-command coding agent launcher (`launch claude|codex|opencode`). | Ready |
 
@@ -69,9 +69,15 @@ cargo run -p cipanion-cli -- bench-io /path/to/model.gguf --passes 1 --ring-slot
 # Benchmark multi-threaded quantized CPU SIMD matvec & batched GEMM kernels
 cargo run --release -p cipanion-cli -- bench-compute --rows 2048 --cols 2048 --iters 10
 
-# Benchmark end-to-end batched prefill, decode & prefix KV-cache reuse (real GGUF or synthetic Dense/MoE)
-cargo run --release -p cipanion-cli -- bench-model --synthetic dense --prompt-tokens 32 --gen-tokens 16
-cargo run --release -p cipanion-cli -- bench-model --synthetic moe --prompt-tokens 32 --gen-tokens 16
+# Benchmark end-to-end batched prefill, decode & concurrent multi-user serving
+cargo run --release -p cipanion-cli -- bench-model /path/to/model.gguf --prompt-tokens 512 --gen-tokens 128 --no-spec
+cargo run --release -p cipanion-cli -- bench-model /path/to/model.gguf --batch 8 --prompt-tokens 64 --gen-tokens 64
+
+# Verify CPU vs GPU numerical parity (cosine similarity, KL divergence, top-1/top-5 match)
+cargo run --release -p cipanion-cli -- verify /path/to/model.gguf --steps 16
+
+# Measure real-text perplexity on any local GGUF model
+cargo run --release -p cipanion-cli -- bench-ppl /path/to/model.gguf
 
 # Run end-to-end streaming inference on a local GGUF model
 cargo run --release -p cipanion-cli -- run /path/to/model.gguf --prompt "Explain Rust ownership:" --max-tokens 128
@@ -88,6 +94,38 @@ cargo run --release -p cipanion-cli -- ui /path/to/model.gguf --profile eco
 # Enterprise / HPC Server mode (OpenAI API + Web UI + Prometheus GET /metrics)
 cargo run --release -p cipanion-cli -- serve /path/to/model.gguf --host 0.0.0.0 --port 11434 --profile hpc
 ```
+
+## Verified Benchmarks & Backend Matrix
+
+Measured on Windows 11 x64 (`AMD Ryzen 5 7640HS` + `NVIDIA GeForce RTX 3050 6GB Laptop GPU`, full LTO release binary `6.70 MiB`, `--no-spec` unassisted throughput):
+
+| Workload (`Qwen3-0.6B-Q4_K_M.gguf`) | Cipanion (`v0.3.13+`) | Reference (`llama.cpp` b13002 Vulkan) | Notes |
+| :--- | :---: | :---: | :--- |
+| **Pure Decode (`tg128`, pos 1..128)** | **238.2 tok/s** | 237.5 tok/s | 100.3% parity · `dp4a` + Full-Model Single CUDA Graph (`1` exec) |
+| **Long-Context Decode (`tg128`, ctx=512)** | **204.9 tok/s** | — | FlashDecoding Split-4 (`16` warps/head across all SMs) |
+| **Warm Prompt Prefill (`pp512`)** | **6,570.9 tok/s** (`77.9 ms` TTFT) | 9,176.5 tok/s | 64×128 Pipelined WMMA Tensor Core GEMM + TC FlashAttention-2 |
+| **Concurrent Multi-User (`x4` / `x8` / `x16`)** | **194.0 / 286–307 / 305.3 agg tok/s** | — | 100% GPU-resident partitioned VRAM KV-cache (zero PCIe bounce) |
+| **CPU vs GPU Parity (`verify`, 16 steps)** | **PASS** (`min_cos=0.99953`, `max_KL=0.00383`) | — | Perplexity: GPU `11.21` vs CPU `11.39` |
+
+| Real-Model Verification (`Qwen3.5-4B-Q4_K_M.gguf`, 32-layer Hybrid Gated DeltaNet 3:1) | Measured Result |
+| :--- | :--- |
+| **Perplexity (`bench-ppl`)** | **4.85** (`mean NLL = 1.5783 nats`) |
+| **CPU vs GPU Parity (`verify`, 8 steps)** | **PASS** (`min_cos=0.999987`, `max_KL=0.000053`, `top1=9/9`, `top5=100%`) |
+| **Real Inference (`EN` + `MS`)** | Accurate factual Q&A + native `<think>` support (`Hybrid-VRAM+RAM`) |
+
+### Backend & Quantization Coverage
+
+| Backend | Quantization Types | Key Optimizations |
+| :--- | :--- | :--- |
+| **NVIDIA CUDA (PTX JIT)** | **12** (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) | Pipelined 64×128 WMMA Tensor Core GEMM, `dp4a` Q8_1 matvec, FlashAttention-2 + FlashDecoding Split-4, Full Single CUDA Graph, Multi-GPU VRAM split |
+| **Vulkan Compute (SPIR-V)** | **8** (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`) | Live `DEVICE_LOCAL` VRAM weight cache + GPU FlashAttention (`F32`/`F16`) |
+| **Apple Metal** | **8** (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`) | Persistent `MTLBuffer` weight cache + GPU FlashAttention |
+| **CPU SIMD** | **31** (all standard `Q`, `K`, `IQ`, `TQ`, `MXFP4`, `F16`, `BF16`, `F32`) | AVX-512F / AVX2 `vpmaddubsw` / F16C / ARM64 NEON + physical-core pool |
+
+### Architecture Verification Status
+
+- **Real-GGUF End-to-End Verified (`run` + `verify` + `bench-ppl`):** `qwen3` (`Qwen3-0.6B`), `qwen35` Hybrid Gated DeltaNet (`Qwen3.5-4B`).
+- **Implemented & Synthetic/Unit-Tested (awaiting larger local GGUF hardware passes):** `llama` / `llama4`, `qwen2` / `qwen2moe` / `qwen3moe` / `qwen35moe` / `qwen3next`, `gemma` / `gemma2` / `gemma3` / `gemma4` (+ Vision `mmproj`), `deepseek2` MLA, `inkling2_loop`, `gpt-oss`, `nemotron_h` / `mamba2`, `phi3`, `starcoder2`, `olmo2`, `bitnet` (System-1 TAP).
 
 ## Multi-Edition Packaging & Installers
 

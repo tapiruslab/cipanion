@@ -9,9 +9,12 @@ use cipanion_compute::{
     ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
     GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, KvShiftRopeParams, LoraAdapter,
     LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache, RecurrentStateCache, RopeStyle,
-    TransformerScratch, dequantize_embedding_row, dequantize_row, forward_bidirectional_layer,
-    forward_layer_batch_ex, forward_layer_ex, forward_layer_gpu_resident,
-    forward_lm_head_with_softcap, is_supported_quant, rms_norm, rope_scaling_for_arch,
+    TransformerScratch, can_use_multi_slot_dense_batch, dequantize_embedding_row, dequantize_row,
+    forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
+    forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
+    forward_layer_gpu_resident_multi_slot, forward_layer_multi_slot_batch,
+    forward_lm_head_with_softcap,
+    is_supported_quant, rms_norm, rope_scaling_for_arch, softcap_logits_inplace,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -427,6 +430,7 @@ pub struct CipanionRuntime {
     engine: ComputeEngine,
     gpu_resident_active: bool,
     gpu_resident_status: &'static str,
+    gpu_full_graph_warmed: bool,
     kv_cache: KvCache,
     radix_kv: RadixPrefixKvCache,
     recurrent: RecurrentStateCache,
@@ -864,6 +868,7 @@ impl CipanionRuntime {
             engine,
             gpu_resident_active,
             gpu_resident_status,
+            gpu_full_graph_warmed: false,
             radix_kv: RadixPrefixKvCache::new(if gpu_resident_active {
                 0
             } else {
@@ -1493,59 +1498,138 @@ impl CipanionRuntime {
         let ple_per_layer =
             self.compute_ple_inputs(&self.hidden, Some(&[clamped_id as u32]), 1)?;
 
-        if let Some(&first_layer) = self.layer_ids.first() {
-            let _ = self.prefetcher.prefetch_layer(first_layer)?;
-        }
-
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
 
         if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
-            self.engine.gpu_begin_forward(&self.hidden, 1, hidden_dim)?;
-
-            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
-                let loaded = self.prefetcher.take_layer(layer_id)?;
-                if let Some(&next_id) = self.layer_ids.get(step + 1) {
-                    let _ = self.prefetcher.prefetch_layer(next_id)?;
-                }
-                let res = forward_layer_gpu_resident(
-                    &self.engine,
-                    &self.index,
-                    arch,
-                    &loaded,
+            // Ultra-fast single-launch full-model CUDA Graph decode replay: skips ALL 28-layer
+            // host prefetcher lookups, weight fingerprinting, and ~300 WDDM kernel submissions!
+            let mut ran_full_graph = false;
+            if compute_logits
+                && self.engine.gpu_try_replay_decode_graph(
+                    &mut self.hidden,
                     pos,
-                    1,
-                );
-                let keep_this_warm =
-                    self.keep_layers_warm || step < self.pinned_resident_layers;
-                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
-                res?;
-                release_res?;
+                    &mut self.logits,
+                )?
+            {
+                ran_full_graph = true;
+            } else if compute_logits && self.gpu_full_graph_warmed {
+                let n_heads = arch.head_count.unwrap_or(1) as usize;
+                let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
+                let head_dim = arch.effective_head_dim().unwrap_or(hidden_dim / n_heads.max(1));
+                let q_dim = n_heads * head_dim;
+                let kv_dim = n_kv_heads * head_dim;
+                let ffn_dim = arch.feed_forward_length.unwrap_or(hidden_dim as u32 * 4) as usize;
+                if self.engine.gpu_begin_decode_graph_capture(
+                    &self.hidden,
+                    pos,
+                    hidden_dim,
+                    q_dim,
+                    kv_dim,
+                    ffn_dim,
+                    self.globals.vocab_size,
+                )? {
+                    if let Some(&first_layer) = self.layer_ids.first() {
+                        let _ = self.prefetcher.prefetch_layer(first_layer)?;
+                    }
+                    for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                        let loaded = self.prefetcher.take_layer(layer_id)?;
+                        if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                            let _ = self.prefetcher.prefetch_layer(next_id)?;
+                        }
+                        let res = forward_layer_gpu_resident(
+                            &self.engine,
+                            &self.index,
+                            arch,
+                            &loaded,
+                            pos,
+                            1,
+                        );
+                        let keep_this_warm =
+                            self.keep_layers_warm || step < self.pinned_resident_layers;
+                        let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                        res?;
+                        release_res?;
+                    }
+                    let lm_head = GpuLmHeadParams {
+                        output_norm: GpuVectorRef {
+                            bytes: &self.globals.output_norm_bytes,
+                            ggml_type: self.globals.output_norm_type,
+                            len: hidden_dim,
+                        },
+                        lm_head: GpuMatrixRef {
+                            bytes: self.globals.lm_head_bytes(),
+                            ggml_type: self.globals.output_type,
+                            n_rows: self.globals.vocab_size,
+                            n_cols: hidden_dim,
+                        },
+                        eps,
+                        logits_out: &mut self.logits,
+                    };
+                    ran_full_graph = self.engine.gpu_finish_decode_graph_capture(
+                        hidden_dim,
+                        &mut self.hidden,
+                        lm_head,
+                    )?;
+                }
             }
 
-            let lm_head = if compute_logits {
-                Some(GpuLmHeadParams {
-                    output_norm: GpuVectorRef {
-                        bytes: &self.globals.output_norm_bytes,
-                        ggml_type: self.globals.output_norm_type,
-                        len: hidden_dim,
-                    },
-                    lm_head: GpuMatrixRef {
-                        bytes: self.globals.lm_head_bytes(),
-                        ggml_type: self.globals.output_type,
-                        n_rows: self.globals.vocab_size,
-                        n_cols: hidden_dim,
-                    },
-                    eps,
-                    logits_out: &mut self.logits,
-                })
-            } else {
-                None
-            };
-            self.engine
-                .gpu_finish_forward(1, hidden_dim, &mut self.hidden, lm_head)?;
+            if !ran_full_graph {
+                if let Some(&first_layer) = self.layer_ids.first() {
+                    let _ = self.prefetcher.prefetch_layer(first_layer)?;
+                }
+                self.engine.gpu_begin_forward(&self.hidden, 1, hidden_dim)?;
+
+                for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                    let loaded = self.prefetcher.take_layer(layer_id)?;
+                    if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                        let _ = self.prefetcher.prefetch_layer(next_id)?;
+                    }
+                    let res = forward_layer_gpu_resident(
+                        &self.engine,
+                        &self.index,
+                        arch,
+                        &loaded,
+                        pos,
+                        1,
+                    );
+                    let keep_this_warm =
+                        self.keep_layers_warm || step < self.pinned_resident_layers;
+                    let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                    res?;
+                    release_res?;
+                }
+
+                let lm_head = if compute_logits {
+                    Some(GpuLmHeadParams {
+                        output_norm: GpuVectorRef {
+                            bytes: &self.globals.output_norm_bytes,
+                            ggml_type: self.globals.output_norm_type,
+                            len: hidden_dim,
+                        },
+                        lm_head: GpuMatrixRef {
+                            bytes: self.globals.lm_head_bytes(),
+                            ggml_type: self.globals.output_type,
+                            n_rows: self.globals.vocab_size,
+                            n_cols: hidden_dim,
+                        },
+                        eps,
+                        logits_out: &mut self.logits,
+                    })
+                } else {
+                    None
+                };
+                self.engine
+                    .gpu_finish_forward(1, hidden_dim, &mut self.hidden, lm_head)?;
+                if compute_logits {
+                    self.gpu_full_graph_warmed = true;
+                }
+            }
         } else {
+            if let Some(&first_layer) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_layer)?;
+            }
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
@@ -1804,6 +1888,7 @@ impl CipanionRuntime {
                     &mut self.hidden,
                     Some(lm_head),
                 )?;
+                self.gpu_full_graph_warmed = true;
             } else {
                 self.engine
                     .gpu_finish_forward(batch_size, hidden_dim, hidden_batch, None)?;
@@ -1812,6 +1897,9 @@ impl CipanionRuntime {
                 self.hidden.copy_from_slice(last_hidden);
             }
         } else {
+            if let Some(&first_layer) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_layer)?;
+            }
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
@@ -1996,9 +2084,17 @@ impl CipanionRuntime {
         self.kv_cache.truncate(reuse);
 
         let uncached = &prefix_tokens[reuse..];
-        // Larger prefill chunks amortize PCIe/NVMe streaming passes across 4x more tokens
-        // (dramatically slashing TTFT on long chats for hybrid VRAM+RAM models).
-        let chunk = if self.gpu_resident_active { 256 } else { 128 };
+        // Larger prefill chunks amortize weight dequantization & PCIe/NVMe streaming passes across
+        // up to 512 tokens at once (matching llama.cpp `-ub 512` for peak Tensor Core GEMM & FlashAttn).
+        let chunk = if self.gpu_resident_active {
+            if self.layout.arch.feed_forward_length.unwrap_or(0) > 16_384 {
+                256
+            } else {
+                512
+            }
+        } else {
+            128
+        };
         let mut offset = 0usize;
         while offset < uncached.len() {
             let end = (offset + chunk).min(uncached.len());
@@ -2563,10 +2659,18 @@ impl CipanionRuntime {
         // 1. Layer-Major Batched Prompt Prefill for uncached suffix tokens.
         let prefill_start = Instant::now();
         let uncached = &prompt_slice[prefix_reuse..];
-        const PREFILL_BATCH_CHUNK: usize = 128;
+        let prefill_batch_chunk: usize = if self.gpu_resident_active {
+            if self.layout.arch.feed_forward_length.unwrap_or(0) > 16_384 {
+                256
+            } else {
+                512
+            }
+        } else {
+            128
+        };
         let mut chunk_start = 0usize;
         while chunk_start < uncached.len() {
-            let chunk_end = (chunk_start + PREFILL_BATCH_CHUNK).min(uncached.len());
+            let chunk_end = (chunk_start + prefill_batch_chunk).min(uncached.len());
             let is_last_chunk = chunk_end == uncached.len();
             self.forward_tokens_batch(
                 &uncached[chunk_start..chunk_end],
@@ -2650,6 +2754,28 @@ impl CipanionRuntime {
             return Ok(vec![self.generate_from_tokens(prompt_tokens, params, |_| true)?]);
         }
 
+        // Ultra-fast 100% GPU-Resident Multi-Slot Batched Prefill + Decode path!
+        // Partitions the already-allocated VRAM KV-cache across all concurrent requests with zero
+        // PCIe KV bounce, Tensor Core WMMA prefill, and 1x padded-b8 weight reads across up to 8+ users!
+        if self.gpu_resident_active && self.lora_adapters.is_empty() && !self.is_looped_arch {
+            let gpu_kv_cap = self.engine.gpu_resident_kv_max_seq_len();
+            let mut total_needed = 0usize;
+            let mut slot_caps = Vec::with_capacity(requests.len());
+            let mut all_valid = true;
+            for (raw_prompt, params) in requests {
+                if raw_prompt.is_empty() {
+                    all_valid = false;
+                    break;
+                }
+                let need = raw_prompt.len().saturating_add(params.max_tokens).saturating_add(2);
+                slot_caps.push(need);
+                total_needed = total_needed.saturating_add(need);
+            }
+            if all_valid && total_needed <= gpu_kv_cap {
+                return self.generate_batch_concurrent_gpu_resident(requests, &slot_caps);
+            }
+        }
+
         let total_start = Instant::now();
         let io_before = self.prefetcher.telemetry().total_bytes_read;
         let base_kv_cfg = self.kv_cache.config();
@@ -2717,25 +2843,18 @@ impl CipanionRuntime {
             let mut slot_hidden = vec![0.0f32; hidden_dim];
             let mut slot_logits = vec![0.0f32; vocab_size];
 
-            // Prefill remaining uncached prompt suffix into `slot_kv`.
+            // Prefill remaining uncached prompt suffix into `slot_kv` using chunked batched GEMM
+            // (Tensor Core WMMA / batched QKV & FFN instead of slow token-by-token prefill!).
             let suffix = &prompt_slice[prefix_reuse..];
-            for (i, &tid) in suffix.iter().enumerate() {
-                let pos = prefix_reuse + i;
-                let clamped = (tid as usize).min(vocab_size.saturating_sub(1));
-                dequantize_embedding_row(
-                    &self.globals.token_embd_bytes,
-                    self.globals.token_embd_type,
-                    hidden_dim,
-                    clamped,
-                    &mut slot_hidden,
-                )?;
-                if scales_embd {
-                    let s = (hidden_dim as f32).sqrt();
-                    for v in &mut slot_hidden {
-                        *v *= s;
-                    }
-                }
-                let ple = self.compute_ple_inputs(&slot_hidden, Some(&[clamped as u32]), 1)?;
+            let prefill_chunk = 256usize;
+            let mut off = 0usize;
+            while off < suffix.len() {
+                let end = (off + prefill_chunk).min(suffix.len());
+                let chunk_toks = &suffix[off..end];
+                let cb = chunk_toks.len();
+                let mut chunk_hidden = vec![0.0f32; cb * hidden_dim];
+                self.embed_tokens_into(chunk_toks, &mut chunk_hidden)?;
+                let ple = self.compute_ple_inputs(&chunk_hidden, Some(chunk_toks), cb)?;
                 if let Some(&first_l) = self.layer_ids.first() {
                     let _ = self.prefetcher.prefetch_layer(first_l)?;
                 }
@@ -2756,13 +2875,14 @@ impl CipanionRuntime {
                         kv_layer_override: self.is_looped_arch.then_some(step),
                         loop_pass,
                     };
-                    let res = forward_layer_ex(
+                    let res = forward_layer_batch_ex(
                         &self.engine,
                         &self.index,
                         &self.layout.arch,
                         &loaded,
-                        pos,
-                        &mut slot_hidden,
+                        prefix_reuse + off,
+                        cb,
+                        &mut chunk_hidden,
                         &mut slot_kv,
                         self.moe_store.as_mut(),
                         &mut ctx,
@@ -2775,6 +2895,10 @@ impl CipanionRuntime {
                     res?;
                     rel?;
                 }
+                if end == suffix.len() {
+                    slot_hidden.copy_from_slice(&chunk_hidden[(cb - 1) * hidden_dim..]);
+                }
+                off = end;
             }
 
             // Commit this slot's prefix pages to RadixPrefixKvCache so subsequent slots reuse them!
@@ -2963,10 +3087,24 @@ impl CipanionRuntime {
                 break;
             }
 
-            // Load EVERY layer ONCE and run forward across all active slots in lock-step!
+            // Load EVERY layer ONCE and run batched multi-slot GEMM across all active slots in lock-step!
             if let Some(&first_l) = self.layer_ids.first() {
                 let _ = self.prefetcher.prefetch_layer(first_l)?;
             }
+            let m_active = active_indices.len();
+            let mut multi_hidden = if m_active >= 2 {
+                let mut buf = vec![0.0f32; m_active * hidden_dim];
+                for (ai, &si) in active_indices.iter().enumerate() {
+                    buf[ai * hidden_dim..(ai + 1) * hidden_dim]
+                        .copy_from_slice(&slots[si].hidden);
+                }
+                buf
+            } else {
+                Vec::new()
+            };
+            let slot_positions: Vec<usize> = active_indices.iter().map(|&si| slots[si].pos).collect();
+            let lora_ref = (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters);
+
             for (step, &(layer_id, loop_pass)) in self.logical_steps.iter().enumerate() {
                 let loaded = self.prefetcher.take_layer(layer_id)?;
                 if let Some(&(next_id, _)) = self.logical_steps.get(step + 1)
@@ -2975,32 +3113,71 @@ impl CipanionRuntime {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
                 let mut step_err: Option<RuntimeError> = None;
-                for (ai, &si) in active_indices.iter().enumerate() {
-                    let slot = &mut slots[si];
-                    let mut ctx = ForwardLayerContext {
-                        recurrent: Some(&mut slot.recurrent),
-                        ple_input: active_ple[ai]
-                            .as_ref()
-                            .and_then(|p| p.get(layer_id as usize))
-                            .map(Vec::as_slice),
-                        lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
-                        kv_layer_override: self.is_looped_arch.then_some(step),
-                        loop_pass,
-                    };
-                    if let Err(e) = forward_layer_ex(
+                let use_multi_batched = m_active >= 2
+                    && loop_pass == 0
+                    && can_use_multi_slot_dense_batch(&self.index, &self.layout.arch, &loaded);
+                if use_multi_batched {
+                    let mut slot_kvs: Vec<&mut KvCache> = Vec::with_capacity(m_active);
+                    for (idx, s) in slots.iter_mut().enumerate() {
+                        if active_indices.contains(&idx) {
+                            slot_kvs.push(&mut s.kv_cache);
+                        }
+                    }
+                    if let Err(e) = forward_layer_multi_slot_batch(
                         &self.engine,
                         &self.index,
                         &self.layout.arch,
                         &loaded,
-                        slot.pos,
-                        &mut slot.hidden,
-                        &mut slot.kv_cache,
-                        self.moe_store.as_mut(),
-                        &mut ctx,
+                        &slot_positions,
+                        &mut multi_hidden,
+                        &mut slot_kvs,
+                        lora_ref,
+                        self.is_looped_arch.then_some(step),
                         &mut self.scratch,
                     ) {
                         step_err = Some(e.into());
-                        break;
+                    }
+                } else {
+                    if m_active >= 2 {
+                        for (ai, &si) in active_indices.iter().enumerate() {
+                            slots[si]
+                                .hidden
+                                .copy_from_slice(&multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim]);
+                        }
+                    }
+                    for (ai, &si) in active_indices.iter().enumerate() {
+                        let slot = &mut slots[si];
+                        let mut ctx = ForwardLayerContext {
+                            recurrent: Some(&mut slot.recurrent),
+                            ple_input: active_ple[ai]
+                                .as_ref()
+                                .and_then(|p| p.get(layer_id as usize))
+                                .map(Vec::as_slice),
+                            lora: lora_ref,
+                            kv_layer_override: self.is_looped_arch.then_some(step),
+                            loop_pass,
+                        };
+                        if let Err(e) = forward_layer_ex(
+                            &self.engine,
+                            &self.index,
+                            &self.layout.arch,
+                            &loaded,
+                            slot.pos,
+                            &mut slot.hidden,
+                            &mut slot.kv_cache,
+                            self.moe_store.as_mut(),
+                            &mut ctx,
+                            &mut self.scratch,
+                        ) {
+                            step_err = Some(e.into());
+                            break;
+                        }
+                    }
+                    if m_active >= 2 && step_err.is_none() {
+                        for (ai, &si) in active_indices.iter().enumerate() {
+                            multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim]
+                                .copy_from_slice(&slots[si].hidden);
+                        }
                     }
                 }
                 let keep_warm = self.keep_layers_warm
@@ -3013,30 +3190,81 @@ impl CipanionRuntime {
                 rel?;
             }
 
-            for &si in &active_indices {
-                let slot = &mut slots[si];
-                forward_lm_head_with_softcap(
-                    &self.engine,
-                    &slot.hidden,
+            if m_active >= 2 {
+                for (ai, &si) in active_indices.iter().enumerate() {
+                    slots[si]
+                        .hidden
+                        .copy_from_slice(&multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim]);
+                }
+                // Batched LM head: reads the giant `output.weight` matrix ONCE across all active users!
+                self.scratch.tmp_1d.resize(hidden_dim, 0.0);
+                dequantize_row(
                     &self.globals.output_norm_bytes,
                     self.globals.output_norm_type,
+                    &mut self.scratch.tmp_1d,
+                )?;
+                let mut batch_normed = vec![0.0f32; m_active * hidden_dim];
+                for ai in 0..m_active {
+                    rms_norm(
+                        &mut batch_normed[ai * hidden_dim..(ai + 1) * hidden_dim],
+                        &multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim],
+                        &self.scratch.tmp_1d,
+                        eps,
+                    )?;
+                }
+                let mut batch_logits = vec![0.0f32; m_active * vocab_size];
+                self.engine.matmul(
                     self.globals.lm_head_bytes(),
                     self.globals.output_type,
                     vocab_size,
-                    eps,
-                    final_softcap,
-                    &mut self.scratch,
-                    &mut slot.logits,
+                    hidden_dim,
+                    &batch_normed,
+                    m_active,
+                    &mut batch_logits,
                 )?;
-                if !self.lora_adapters.is_empty() {
-                    self.lora_adapters.apply_all(
-                        "output.weight",
-                        &self.scratch.normed,
-                        &mut slot.logits,
-                        &mut self.scratch.aux_f,
-                    );
+                for (ai, &si) in active_indices.iter().enumerate() {
+                    let slot = &mut slots[si];
+                    slot.logits
+                        .copy_from_slice(&batch_logits[ai * vocab_size..(ai + 1) * vocab_size]);
+                    if let Some(cap) = final_softcap {
+                        softcap_logits_inplace(&mut slot.logits, cap);
+                    }
+                    if !self.lora_adapters.is_empty() {
+                        self.lora_adapters.apply_all(
+                            "output.weight",
+                            &batch_normed[ai * hidden_dim..(ai + 1) * hidden_dim],
+                            &mut slot.logits,
+                            &mut self.scratch.aux_f,
+                        );
+                    }
+                    slot.pos += 1;
                 }
-                slot.pos += 1;
+            } else {
+                for &si in &active_indices {
+                    let slot = &mut slots[si];
+                    forward_lm_head_with_softcap(
+                        &self.engine,
+                        &slot.hidden,
+                        &self.globals.output_norm_bytes,
+                        self.globals.output_norm_type,
+                        self.globals.lm_head_bytes(),
+                        self.globals.output_type,
+                        vocab_size,
+                        eps,
+                        final_softcap,
+                        &mut self.scratch,
+                        &mut slot.logits,
+                    )?;
+                    if !self.lora_adapters.is_empty() {
+                        self.lora_adapters.apply_all(
+                            "output.weight",
+                            &self.scratch.normed,
+                            &mut slot.logits,
+                            &mut self.scratch.aux_f,
+                        );
+                    }
+                    slot.pos += 1;
+                }
             }
         }
 
@@ -3075,6 +3303,369 @@ impl CipanionRuntime {
                 speculative_rounds: 0,
                 speculative_drafted: 0,
                 speculative_accepted: 0,
+                kv_context_shifts: 0,
+            });
+        }
+        Ok(results)
+    }
+
+    /// 100% GPU-resident multi-slot concurrent batched generation sharing one VRAM weight pass
+    /// across all active concurrent users with partitioned VRAM KV-cache regions.
+    fn generate_batch_concurrent_gpu_resident(
+        &mut self,
+        requests: &[(&[u32], GenerationParams)],
+        slot_caps: &[usize],
+    ) -> Result<Vec<GenerationStats>> {
+        let total_start = Instant::now();
+        let io_before = self.prefetcher.telemetry().total_bytes_read;
+        let hidden_dim = self.globals.hidden_dim;
+        let vocab_size = self.globals.vocab_size;
+        let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
+        let scales_embd = self.layout.arch.scales_embeddings();
+
+        // Invalidate single-user prefix tracker since we partition the shared VRAM KV-cache.
+        self.clear_kv_cache();
+
+        struct GpuSlot {
+            kv_base: usize,
+            kv_cap: usize,
+            sampler: Sampler,
+            decoder: Utf8StreamDecoder,
+            json_constraint: Option<StructuredOutputConstraint>,
+            all_tokens: Vec<u32>,
+            prompt_tokens: usize,
+            pos: usize,
+            hidden: Vec<f32>,
+            logits: Vec<f32>,
+            text: String,
+            generated_tokens: usize,
+            stop_reason: StopReason,
+            prefill_duration: Duration,
+            done: bool,
+        }
+
+        let mut slots = Vec::with_capacity(requests.len());
+        let mut cursor = 0usize;
+
+        // 1. Prefill each concurrent slot directly in VRAM at full Tensor Core WMMA + FA2 speed!
+        for ((raw_prompt, params), &cap) in requests.iter().zip(slot_caps.iter()) {
+            let slot_prefill_start = Instant::now();
+            let kv_base = cursor;
+            cursor += cap;
+
+            let prompt_len = raw_prompt.len().min(cap.saturating_sub(1).max(1));
+            let prompt_slice = &raw_prompt[raw_prompt.len() - prompt_len..];
+            let mut slot_hidden = vec![0.0f32; hidden_dim];
+            let mut slot_logits = vec![0.0f32; vocab_size];
+
+            let prefill_chunk = 512usize;
+            let mut off = 0usize;
+            while off < prompt_slice.len() {
+                let end = (off + prefill_chunk).min(prompt_slice.len());
+                let chunk_toks = &prompt_slice[off..end];
+                let cb = chunk_toks.len();
+                let is_last_chunk = end == prompt_slice.len();
+                let mut chunk_hidden = vec![0.0f32; cb * hidden_dim];
+                self.embed_tokens_into(chunk_toks, &mut chunk_hidden)?;
+                self.engine.gpu_begin_forward(&chunk_hidden, cb, hidden_dim)?;
+
+                if let Some(&first_l) = self.layer_ids.first() {
+                    let _ = self.prefetcher.prefetch_layer(first_l)?;
+                }
+                for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                    let loaded = self.prefetcher.take_layer(layer_id)?;
+                    if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                        let _ = self.prefetcher.prefetch_layer(next_id)?;
+                    }
+                    let res = forward_layer_gpu_resident_at_kv_base(
+                        &self.engine,
+                        &self.index,
+                        &self.layout.arch,
+                        &loaded,
+                        off,
+                        cb,
+                        kv_base,
+                    );
+                    let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                    let rel = self.prefetcher.release_layer(loaded, keep_warm);
+                    res?;
+                    rel?;
+                }
+                if is_last_chunk {
+                    let lm_head = GpuLmHeadParams {
+                        output_norm: GpuVectorRef {
+                            bytes: &self.globals.output_norm_bytes,
+                            ggml_type: self.globals.output_norm_type,
+                            len: hidden_dim,
+                        },
+                        lm_head: GpuMatrixRef {
+                            bytes: self.globals.lm_head_bytes(),
+                            ggml_type: self.globals.output_type,
+                            n_rows: vocab_size,
+                            n_cols: hidden_dim,
+                        },
+                        eps,
+                        logits_out: &mut slot_logits,
+                    };
+                    self.engine.gpu_finish_forward(cb, hidden_dim, &mut slot_hidden, Some(lm_head))?;
+                } else {
+                    self.engine.gpu_finish_forward(cb, hidden_dim, &mut slot_hidden, None)?;
+                }
+                off = end;
+            }
+
+            let json_constraint = if let Some(ref schema) = params.json_schema {
+                Some(StructuredOutputConstraint::JsonSchema(Box::new(
+                    JsonSchemaConstraint::from_schema(schema, params.allow_thinking_in_schema),
+                )))
+            } else if params.json_mode {
+                Some(StructuredOutputConstraint::JsonObject(JsonConstraint::new()))
+            } else {
+                None
+            };
+
+            slots.push(GpuSlot {
+                kv_base,
+                kv_cap: cap,
+                sampler: Sampler::new(params.sampling),
+                decoder: Utf8StreamDecoder::new(),
+                json_constraint,
+                all_tokens: prompt_slice.to_vec(),
+                prompt_tokens: prompt_slice.len(),
+                pos: prompt_slice.len(),
+                hidden: slot_hidden,
+                logits: slot_logits,
+                text: String::new(),
+                generated_tokens: 0,
+                stop_reason: StopReason::MaxTokens,
+                prefill_duration: slot_prefill_start.elapsed(),
+                done: params.max_tokens == 0,
+            });
+        }
+
+        // 2. Zero-sync GPU-resident lock-step batched multi-slot decode!
+        let decode_start = Instant::now();
+        let mut masked_logits = Vec::new();
+        let mut active_indices: Vec<usize> = Vec::with_capacity(slots.len());
+        let mut active_kv_bases: Vec<usize> = Vec::with_capacity(slots.len());
+        let mut active_positions: Vec<usize> = Vec::with_capacity(slots.len());
+        let mut multi_hidden: Vec<f32> = Vec::new();
+        let mut multi_logits: Vec<f32> = Vec::new();
+
+        loop {
+            active_indices.clear();
+            active_kv_bases.clear();
+            active_positions.clear();
+
+            for (si, (slot, (_, params))) in slots.iter_mut().zip(requests.iter()).enumerate() {
+                if slot.done {
+                    continue;
+                }
+                if slot.generated_tokens >= params.max_tokens {
+                    slot.stop_reason = StopReason::MaxTokens;
+                    slot.done = true;
+                    continue;
+                }
+                if slot.pos >= slot.kv_cap {
+                    slot.stop_reason = StopReason::ContextLimit;
+                    slot.done = true;
+                    continue;
+                }
+
+                let next_tok = if let Some(ref jc) = slot.json_constraint {
+                    if jc.is_complete() {
+                        slot.stop_reason = StopReason::EndOfSequence;
+                        slot.done = true;
+                        continue;
+                    }
+                    masked_logits.resize(slot.logits.len(), f32::NEG_INFINITY);
+                    let mut any_valid = false;
+                    for (tid, (&l, dst)) in slot.logits.iter().zip(masked_logits.iter_mut()).enumerate() {
+                        let tid_u32 = tid as u32;
+                        if self.tokenizer.is_stop_token(tid_u32) {
+                            *dst = if jc.is_complete() { l } else { f32::NEG_INFINITY };
+                        } else {
+                            let bytes = self.tokenizer.token_to_bytes(tid_u32, true);
+                            if !bytes.is_empty() && jc.accepts_bytes(&bytes) {
+                                *dst = l;
+                                any_valid = true;
+                            } else {
+                                *dst = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    if any_valid {
+                        slot.sampler.sample(&masked_logits, &slot.all_tokens)
+                    } else {
+                        slot.sampler.sample(&slot.logits, &slot.all_tokens)
+                    }
+                } else {
+                    slot.sampler.sample(&slot.logits, &slot.all_tokens)
+                };
+
+                if self.tokenizer.is_stop_token(next_tok) {
+                    slot.stop_reason = StopReason::EndOfSequence;
+                    slot.done = true;
+                    continue;
+                }
+
+                let raw_bytes = self.tokenizer.token_to_bytes(next_tok, true);
+                if let Some(ref mut jc) = slot.json_constraint {
+                    jc.advance(&raw_bytes);
+                }
+                let mut delta = slot.decoder.push_bytes(&raw_bytes);
+                let mut matched_stop = false;
+                if !params.stop_sequences.is_empty() && !delta.is_empty() {
+                    let cand = format!("{}{delta}", slot.text);
+                    for stop in &params.stop_sequences {
+                        if !stop.is_empty() && cand.ends_with(stop.as_str()) {
+                            let keep = cand.len().saturating_sub(stop.len());
+                            delta = if keep >= slot.text.len() {
+                                cand[slot.text.len()..keep].to_owned()
+                            } else {
+                                String::new()
+                            };
+                            matched_stop = true;
+                            break;
+                        }
+                    }
+                }
+                slot.text.push_str(&delta);
+                slot.all_tokens.push(next_tok);
+                slot.generated_tokens += 1;
+
+                if matched_stop
+                    || slot.json_constraint.as_ref().is_some_and(|jc| jc.is_complete())
+                    || slot.generated_tokens >= params.max_tokens
+                {
+                    slot.stop_reason = if matched_stop {
+                        StopReason::StopSequence
+                    } else if slot.generated_tokens >= params.max_tokens {
+                        StopReason::MaxTokens
+                    } else {
+                        StopReason::EndOfSequence
+                    };
+                    slot.done = true;
+                    continue;
+                }
+
+                let clamped = (next_tok as usize).min(vocab_size.saturating_sub(1));
+                dequantize_embedding_row(
+                    &self.globals.token_embd_bytes,
+                    self.globals.token_embd_type,
+                    hidden_dim,
+                    clamped,
+                    &mut slot.hidden,
+                )?;
+                if scales_embd {
+                    let s = (hidden_dim as f32).sqrt();
+                    for v in &mut slot.hidden {
+                        *v *= s;
+                    }
+                }
+                active_indices.push(si);
+                active_kv_bases.push(slot.kv_base);
+                active_positions.push(slot.pos);
+            }
+
+            if active_indices.is_empty() {
+                break;
+            }
+
+            let m = active_indices.len();
+            multi_hidden.resize(m * hidden_dim, 0.0);
+            for (ai, &si) in active_indices.iter().enumerate() {
+                multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim]
+                    .copy_from_slice(&slots[si].hidden);
+            }
+            self.engine.gpu_begin_forward(&multi_hidden, m, hidden_dim)?;
+
+            if let Some(&first_l) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_l)?;
+            }
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+                let res = forward_layer_gpu_resident_multi_slot(
+                    &self.engine,
+                    &self.index,
+                    &self.layout.arch,
+                    &loaded,
+                    &active_kv_bases,
+                    &active_positions,
+                );
+                let keep_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                let rel = self.prefetcher.release_layer(loaded, keep_warm);
+                res?;
+                rel?;
+            }
+
+            multi_logits.resize(m * vocab_size, 0.0);
+            let lm_head = GpuLmHeadParams {
+                output_norm: GpuVectorRef {
+                    bytes: &self.globals.output_norm_bytes,
+                    ggml_type: self.globals.output_norm_type,
+                    len: hidden_dim,
+                },
+                lm_head: GpuMatrixRef {
+                    bytes: self.globals.lm_head_bytes(),
+                    ggml_type: self.globals.output_type,
+                    n_rows: vocab_size,
+                    n_cols: hidden_dim,
+                },
+                eps,
+                logits_out: &mut multi_logits,
+            };
+            self.engine
+                .gpu_finish_forward_multi_lm(m, hidden_dim, &mut multi_hidden, lm_head)?;
+
+            for (ai, &si) in active_indices.iter().enumerate() {
+                let slot = &mut slots[si];
+                slot.hidden
+                    .copy_from_slice(&multi_hidden[ai * hidden_dim..(ai + 1) * hidden_dim]);
+                slot.logits
+                    .copy_from_slice(&multi_logits[ai * vocab_size..(ai + 1) * vocab_size]);
+                slot.pos += 1;
+            }
+        }
+
+        let decode_duration = decode_start.elapsed();
+        let batch_toks: u64 = slots
+            .iter()
+            .map(|s| (s.prompt_tokens + s.generated_tokens) as u64)
+            .sum();
+        self.total_tokens_processed = self.total_tokens_processed.saturating_add(batch_toks);
+        let total_duration = total_start.elapsed();
+        let io_delta = self
+            .prefetcher
+            .telemetry()
+            .total_bytes_read
+            .saturating_sub(io_before);
+        let per_slot_io = io_delta / slots.len().max(1) as u64;
+
+        let mut results = Vec::with_capacity(slots.len());
+        for mut slot in slots {
+            let tail = slot.decoder.flush();
+            if !tail.is_empty() {
+                slot.text.push_str(&tail);
+            }
+            results.push(GenerationStats {
+                text: slot.text,
+                prompt_tokens: slot.prompt_tokens,
+                prefix_cache_tokens: 0,
+                generated_tokens: slot.generated_tokens,
+                stop_reason: slot.stop_reason,
+                prefill_duration: slot.prefill_duration,
+                decode_duration,
+                total_duration,
+                nvme_bytes_read: per_slot_io,
+                moe_cache_hits: 0,
+                moe_cache_misses: 0,
+                speculative_drafted: 0,
+                speculative_accepted: 0,
+                speculative_rounds: 0,
                 kv_context_shifts: 0,
             });
         }

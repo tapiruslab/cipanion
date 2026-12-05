@@ -1271,6 +1271,12 @@ impl ComputeEngine {
             .map_or(0, |c| c.gpu_resident_kv_bytes())
     }
 
+    /// Maximum total KV positions allocated in VRAM for GPU-resident execution.
+    pub fn gpu_resident_kv_max_seq_len(&self) -> usize {
+        self.cuda_accelerator()
+            .map_or(0, |c| c.gpu_resident_kv_max_seq_len())
+    }
+
     /// Synchronizes GPU-resident FP16 KV-cache (`0..seq_len`) down to host [`crate::KvCache`].
     pub fn gpu_sync_kv_to_host(&self, kv_cache: &mut crate::KvCache, seq_len: usize) -> Result<()> {
         let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
@@ -1300,13 +1306,81 @@ impl ComputeEngine {
         cuda.gpu_begin_forward(hidden_batch, batch_size, hidden_dim)
     }
 
+    /// Replays a captured full-model single-token decode CUDA Graph (all layers + LM head in ONE launch).
+    pub fn gpu_try_replay_decode_graph(
+        &self,
+        hidden_in_out: &mut [f32],
+        pos: usize,
+        logits_out: &mut [f32],
+    ) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.gpu_try_replay_decode_graph(hidden_in_out, pos, logits_out)
+    }
+
+    /// Begins capturing a full-model single-token decode CUDA Graph across all layers + LM head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_begin_decode_graph_capture(
+        &self,
+        hidden_in: &[f32],
+        pos: usize,
+        hidden_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        vocab_size: usize,
+    ) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.gpu_begin_decode_graph_capture(
+            hidden_in,
+            pos,
+            hidden_dim,
+            q_dim,
+            kv_dim,
+            ffn_dim,
+            vocab_size,
+        )
+    }
+
+    /// Finishes full-model decode CUDA Graph capture, instantiates, launches it once, and downloads outputs.
+    pub fn gpu_finish_decode_graph_capture(
+        &self,
+        hidden_dim: usize,
+        hidden_out: &mut [f32],
+        lm_head: GpuLmHeadParams<'_>,
+    ) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.gpu_finish_decode_graph_capture(hidden_dim, hidden_out, lm_head)
+    }
+
+    /// Invalidates any captured full-model decode CUDA Graph.
+    pub fn gpu_invalidate_decode_graph(&self) {
+        if let Some(cuda) = self.cuda_accelerator() {
+            cuda.gpu_invalidate_decode_graph();
+        }
+    }
+
     /// Queues a full dense Transformer decoder layer directly in GPU VRAM with zero stream syncs.
     pub fn gpu_forward_dense_layer(&self, params: &GpuDenseLayerParams<'_>) -> Result<()> {
+        self.gpu_forward_dense_layer_with_kv_offset(params, 0)
+    }
+
+    /// Queues a dense GPU-resident Transformer layer writing/reading KV-cache at `kv_base_offset`.
+    pub fn gpu_forward_dense_layer_with_kv_offset(
+        &self,
+        params: &GpuDenseLayerParams<'_>,
+        kv_base_offset: usize,
+    ) -> Result<()> {
         let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
             "GPU-resident forward requires active CUDA accelerator",
         ))?;
         let start = Instant::now();
-        cuda.gpu_forward_dense_layer(params)?;
+        cuda.gpu_forward_dense_layer_with_kv_offset(params, kv_base_offset)?;
         let b = params.batch_size as u64;
         let layer_ops = ((params.wq.n_rows * params.wq.n_cols)
             + (params.wk.n_rows * params.wk.n_cols)
@@ -1324,6 +1398,33 @@ impl ComputeEngine {
             Ordering::Relaxed,
         );
         Ok(())
+    }
+
+    /// Queues a GPU-resident multi-slot batched Transformer layer across `slot_positions.len()` concurrent users.
+    pub fn gpu_forward_dense_layer_multi_slot(
+        &self,
+        params: &GpuDenseLayerParams<'_>,
+        slot_kv_bases: &[usize],
+        slot_positions: &[usize],
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident multi-slot forward requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_forward_dense_layer_multi_slot(params, slot_kv_bases, slot_positions)
+    }
+
+    /// Finalizes a GPU-resident multi-slot decode step computing all slots' LM head logits in one pass.
+    pub fn gpu_finish_forward_multi_lm(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        hidden_out: &mut [f32],
+        lm_head: GpuLmHeadParams<'_>,
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident multi-slot forward requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_finish_forward_multi_lm(batch_size, hidden_dim, hidden_out, lm_head)
     }
 
     /// Completes a GPU-resident forward pass with optional on-GPU LM head and a single stream sync.
@@ -1353,8 +1454,7 @@ impl ComputeEngine {
                 && !cuda.can_keep_weight_in_vram(lm.lm_head.bytes)
         });
 
-        if offload_lm_to_cpu {
-            let lm = lm_head.unwrap();
+        if offload_lm_to_cpu && let Some(lm) = lm_head {
             cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, None)?;
             let last_hidden = if hidden_out.len() == batch_size.saturating_mul(hidden_dim) {
                 &hidden_out[(batch_size - 1) * hidden_dim..batch_size * hidden_dim]

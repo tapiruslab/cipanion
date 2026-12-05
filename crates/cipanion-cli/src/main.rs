@@ -89,6 +89,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("verify") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_verify(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("pull") => {
             let Some(target) = args.next() else {
                 eprintln!("Usage: cipanion pull <catalog-id | hf://owner/repo/file.gguf>");
@@ -222,6 +229,8 @@ fn main() {
             println!("                                                    Benchmark quantized CPU SIMD matvec & matmul kernels");
             println!("  cipanion bench-model [<model.gguf> | --synthetic dense|moe] [--prompt-tokens N] [--gen-tokens N]");
             println!("  cipanion bench-ppl <model.gguf> [--text \"...\" | --file <path>] [--ctx N] [--stride N] [--kv-prec f16|q8|q4|f32]");
+            println!("  cipanion verify <model.gguf> [--prompt \"...\"] [--steps N] [--ctx N]");
+            println!("                                                    Verify CPU vs GPU numerical parity (cosine, KL, top-1 & CUDA Graph)");
             println!("                                                    Benchmark end-to-end batched prefill, decode & KV reuse");
             println!("  cipanion pull <id | hf://org/repo/file.gguf>      Pull a GGUF model into local Model Hub");
             println!("  cipanion list (ls)                                List local GGUF models & Modelfile aliases");
@@ -944,7 +953,7 @@ fn cmd_bench_ppl(path: &str, flags: &[String]) -> cipanion_runtime::Result<()> {
         "Local inference engines optimize memory bandwidth, KV-cache quantization, prefix reuse, and speculative decoding so large language models run efficiently on ordinary personal computers without cloud latency."
             .to_owned()
     });
-    let tokens = runtime.tokenizer().encode(&sample, Some(true));
+    let tokens = runtime.tokenizer().encode(&sample, None);
     let eff_stride = stride.unwrap_or_else(|| (runtime.max_seq_len() / 2).max(1));
     let report = runtime.evaluate_perplexity(&tokens, eff_stride)?;
 
@@ -987,6 +996,7 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
     let mut synthetic_kind = "dense".to_owned();
     let mut prompt_tokens = 16usize;
     let mut gen_tokens = 8usize;
+    let mut concurrent_batch = 1usize;
     let mut rt_cfg = RuntimeConfig::default();
 
     let mut i = 0;
@@ -1030,6 +1040,18 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
             "--kv-prec" => {
                 if let Some(val) = flags.get(i + 1).and_then(|s| parse_kv_precision(s)) {
                     rt_cfg.kv_precision = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--no-spec" => {
+                rt_cfg.ngram_speculative = false;
+                i += 1;
+                continue;
+            }
+            "--batch" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    concurrent_batch = val.clamp(1, 32);
                     i += 2;
                     continue;
                 }
@@ -1110,10 +1132,42 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
         stats1.moe_cache_hits + stats1.moe_cache_misses
     );
 
-    // Turn 2: Warm Prefix KV-Cache Reuse + Follow-up Decode
+    // Turn 2: Warm Full Prompt Prefill (weights hot in RAM/VRAM, KV-cache cleared — apples-to-apples with llama-bench)
+    runtime.clear_kv_cache();
+    if let Some(cuda) = runtime.compute_engine().cuda_accelerator() {
+        let _ = cuda.take_gpu_profile();
+    }
+    let stats_warm = runtime.generate_from_tokens(&prompt_seq_1, &params, |_| true)?;
+    println!(
+        "  Turn 2 (Warm Full Prefill)    : prompt={} tok @ {:7.1} tok/s (TTFT={:.2} ms) | decode={} tok @ {:6.2} tok/s | NVMe={:.2} MiB",
+        stats_warm.prompt_tokens,
+        stats_warm.prefill_tok_per_sec(),
+        stats_warm.prefill_duration.as_secs_f64() * 1000.0,
+        stats_warm.generated_tokens,
+        stats_warm.decode_tok_per_sec(),
+        stats_warm.nvme_bytes_read as f64 / MIB
+    );
+    if let Some(cuda) = runtime.compute_engine().cuda_accelerator() {
+        let p = cuda.take_gpu_profile();
+        if p.layer_calls > 0 {
+            println!(
+                "  GPU Profile (Warm Prefill+Decode, {} layer calls): rmsnorm={:.1}ms qkv={:.1}ms qk+rope={:.1}ms kv_app={:.1}ms flash_attn={:.1}ms post+ffn={:.1}ms lm_head={:.1}ms",
+                p.layer_calls,
+                p.rmsnorm_us as f64 / 1000.0,
+                p.qkv_us as f64 / 1000.0,
+                p.qk_norm_rope_us as f64 / 1000.0,
+                p.kv_append_us as f64 / 1000.0,
+                p.flash_attn_us as f64 / 1000.0,
+                p.post_attn_ffn_us as f64 / 1000.0,
+                p.lm_head_us as f64 / 1000.0,
+            );
+        }
+    }
+
+    // Turn 3: Warm Prefix KV-Cache Reuse + Follow-up Decode
     let stats2 = runtime.generate_from_tokens(&prompt_seq_2, &params, |_| true)?;
     println!(
-        "  Turn 2 (Warm Prefix KV-Cache) : prompt={} tok (cached={} tok | {:.2} ms) | decode={} tok @ {:6.2} tok/s | NVMe={:.2} MiB | MoE hits={}/{}",
+        "  Turn 3 (Warm Prefix KV-Cache) : prompt={} tok (cached={} tok | {:.2} ms) | decode={} tok @ {:6.2} tok/s | NVMe={:.2} MiB | MoE hits={}/{}",
         stats2.prompt_tokens,
         stats2.prefix_cache_tokens,
         stats2.prefill_duration.as_secs_f64() * 1000.0,
@@ -1123,9 +1177,305 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
         stats2.moe_cache_hits,
         stats2.moe_cache_hits + stats2.moe_cache_misses
     );
+    if concurrent_batch > 1 {
+        let base_prompts = [
+            "Write a detailed explanation of how operating systems schedule threads on multi-core CPUs:",
+            "Describe the architecture of modern GPU memory hierarchies and why bandwidth limits LLM decode:",
+            "Explain how B-trees and LSM-trees differ in database storage engines with concrete examples:",
+            "Summarize the key principles of TCP congestion control and packet retransmission:",
+            "Explain how SIMD vector instructions accelerate matrix multiplication in Rust:",
+            "Describe how garbage collection compares to ownership and borrowing in systems languages:",
+            "Explain how attention mechanisms work inside decoder-only Transformer neural networks:",
+            "Describe the trade-offs between FP16, INT8, and 4-bit quantization for neural network weights:",
+        ];
+        let mut req_prompts: Vec<Vec<u32>> = Vec::with_capacity(concurrent_batch);
+        for slot_i in 0..concurrent_batch {
+            let text = base_prompts[slot_i % base_prompts.len()];
+            let mut toks = runtime.tokenizer().encode(text, None);
+            if toks.is_empty() {
+                toks = prompt_seq_1.clone();
+            }
+            req_prompts.push(toks);
+        }
+        let reqs: Vec<(&[u32], GenerationParams)> = req_prompts
+            .iter()
+            .map(|s| (s.as_slice(), params.clone()))
+            .collect();
+        let batch_t0 = Instant::now();
+        let batch_stats = runtime.generate_batch_concurrent(&reqs)?;
+        let batch_secs = batch_t0.elapsed().as_secs_f64().max(1e-6);
+        let total_gen: usize = batch_stats.iter().map(|s| s.generated_tokens).sum();
+        let total_prompt: usize = batch_stats.iter().map(|s| s.prompt_tokens).sum();
+        let total_reused: usize = batch_stats.iter().map(|s| s.prefix_cache_tokens).sum();
+        let max_decode_s = batch_stats
+            .iter()
+            .map(|s| s.decode_duration.as_secs_f64())
+            .fold(0.0f64, f64::max)
+            .max(1e-6);
+        println!(
+            "  Turn 4 (Concurrent x{:<2} Batch) : prompts={} tok (radix reused={}) | decode={} tok @ {:6.2} agg tok/s ({:.2} tok/s/user) | wall={:.2} ms",
+            concurrent_batch,
+            total_prompt,
+            total_reused,
+            total_gen,
+            total_gen as f64 / max_decode_s,
+            (total_gen as f64 / max_decode_s) / concurrent_batch as f64,
+            batch_secs * 1000.0,
+        );
+    }
+
+    if let Some(cuda) = runtime.compute_engine().cuda_accelerator() {
+        let (hits, misses, cached_bytes) = cuda.vram_cache_stats();
+        let (g_cap, g_launch) = cuda.cuda_graph_stats();
+        println!(
+            "  CUDA Stats : device={} | VRAM cache={:.1} MiB (hits={hits}, misses={misses}) | Graphs captured={g_cap}, launches={g_launch}",
+            cuda.device_name(),
+            cached_bytes as f64 / MIB
+        );
+    }
 
     if let Some(tmp) = temp_file {
         let _ = std::fs::remove_file(tmp);
+    }
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> cipanion_runtime::Result<()> {
+    let mut model_path: Option<String> = None;
+    let mut prompt = String::from(
+        "Explain how a Transformer language model uses key-value caching during autoregressive decoding, \
+         and why quantized matrix multiplication accelerates single-token generation on modern GPUs. \
+         Provide a concise technical summary covering prefill versus decode bottlenecks:",
+    );
+    let mut steps: usize = 16;
+    let mut ctx_len: usize = 1024;
+    let mut min_cos: f64 = 0.995;
+    let mut max_kl_limit: f64 = 0.05;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt" | "-p" if i + 1 < args.len() => {
+                prompt = args[i + 1].clone();
+                i += 2;
+                continue;
+            }
+            "--steps" | "-n" if i + 1 < args.len() => {
+                steps = args[i + 1].parse().unwrap_or(16).clamp(1, 256);
+                i += 2;
+                continue;
+            }
+            "--ctx" if i + 1 < args.len() => {
+                ctx_len = args[i + 1].parse().unwrap_or(1024).max(128);
+                i += 2;
+                continue;
+            }
+            "--min-cos" if i + 1 < args.len() => {
+                min_cos = args[i + 1].parse().unwrap_or(0.995);
+                i += 2;
+                continue;
+            }
+            "--max-kl" if i + 1 < args.len() => {
+                max_kl_limit = args[i + 1].parse().unwrap_or(0.05);
+                i += 2;
+                continue;
+            }
+            arg if !arg.starts_with("--") && model_path.is_none() => {
+                model_path = Some(arg.to_owned());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(path_str) = model_path else {
+        return Err(cipanion_runtime::RuntimeError::InvalidConfig(
+            "Usage: cipanion verify <model.gguf> [--prompt \"...\"] [--steps N] [--ctx N]",
+        ));
+    };
+
+    let mut gpu_cfg = RuntimeConfig::default();
+    gpu_cfg.use_gpu = true;
+    gpu_cfg.context_len = Some(ctx_len);
+    gpu_cfg.ngram_speculative = false;
+    let mut gpu_rt = CipanionRuntime::open(&path_str, gpu_cfg)?;
+    if !gpu_rt.compute_engine().has_cuda_gpu() {
+        return Err(cipanion_runtime::RuntimeError::InvalidConfig(
+            "cipanion verify requires an active CUDA GPU to compare against CPU reference",
+        ));
+    }
+
+    let mut cpu_cfg = RuntimeConfig::default();
+    cpu_cfg.use_gpu = false;
+    cpu_cfg.context_len = Some(ctx_len);
+    cpu_cfg.kv_precision = KvCachePrecision::Q8_0;
+    cpu_cfg.ngram_speculative = false;
+    let mut cpu_rt = CipanionRuntime::open(&path_str, cpu_cfg)?;
+
+    let prompt_tokens = cpu_rt.tokenizer().encode(&prompt, None);
+    if prompt_tokens.is_empty() {
+        return Err(cipanion_runtime::RuntimeError::InvalidConfig(
+            "Prompt encoded to zero tokens",
+        ));
+    }
+
+    println!(
+        "Cipanion Cross-Backend Numerical Parity Verification | {} ({})",
+        gpu_rt.model_id(),
+        gpu_rt.arch().architecture
+    );
+    println!(
+        "  Backends : CPU {} vs GPU-Resident ({}) | prompt={} tok | decode_steps={}",
+        cpu_rt.compute_engine().simd_isa(),
+        gpu_rt.gpu_resident_status(),
+        prompt_tokens.len(),
+        steps
+    );
+
+    let compare_logits = |cpu: &[f32], gpu: &[f32]| -> (f64, f64, f32, f32, usize, usize, usize) {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut max_abs, mut sum_abs) = (0.0f32, 0.0f64);
+        let (mut cpu_max, mut gpu_max) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut cpu_top1, mut gpu_top1) = (0usize, 0usize);
+        for (idx, (&c, &g)) in cpu.iter().zip(gpu.iter()).enumerate() {
+            dot += (c as f64) * (g as f64);
+            na += (c as f64) * (c as f64);
+            nb += (g as f64) * (g as f64);
+            let d = (c - g).abs();
+            max_abs = max_abs.max(d);
+            sum_abs += d as f64;
+            if c > cpu_max {
+                cpu_max = c;
+                cpu_top1 = idx;
+            }
+            if g > gpu_max {
+                gpu_max = g;
+                gpu_top1 = idx;
+            }
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        let mean_abs = (sum_abs / cpu.len().max(1) as f64) as f32;
+
+        let mut z_cpu = 0.0f64;
+        let mut z_gpu = 0.0f64;
+        for (&c, &g) in cpu.iter().zip(gpu.iter()) {
+            z_cpu += ((c - cpu_max) as f64).exp();
+            z_gpu += ((g - gpu_max) as f64).exp();
+        }
+        let log_z_cpu = z_cpu.ln();
+        let log_z_gpu = z_gpu.ln();
+        let mut kl = 0.0f64;
+        for (&c, &g) in cpu.iter().zip(gpu.iter()) {
+            let log_p = (c - cpu_max) as f64 - log_z_cpu;
+            let log_q = (g - gpu_max) as f64 - log_z_gpu;
+            let p = log_p.exp();
+            if p > 1e-12 {
+                kl += p * (log_p - log_q);
+            }
+        }
+
+        let top5 = |arr: &[f32]| -> [usize; 5] {
+            let mut best = [(0usize, f32::NEG_INFINITY); 5];
+            for (idx, &v) in arr.iter().enumerate() {
+                if v > best[4].1 {
+                    best[4] = (idx, v);
+                    let mut j = 4;
+                    while j > 0 && best[j].1 > best[j - 1].1 {
+                        best.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            [best[0].0, best[1].0, best[2].0, best[3].0, best[4].0]
+        };
+        let t5_c = top5(cpu);
+        let t5_g = top5(gpu);
+        let overlap = t5_c.iter().filter(|id| t5_g.contains(id)).count();
+
+        (cos, kl.max(0.0), max_abs, mean_abs, cpu_top1, gpu_top1, overlap)
+    };
+
+    // 1. Batched Prefill Parity
+    cpu_rt.forward_tokens_batch(&prompt_tokens, 0, true)?;
+    gpu_rt.forward_tokens_batch(&prompt_tokens, 0, true)?;
+    let (p_cos, p_kl, p_max, p_mean, p_c1, p_g1, p_ov5) =
+        compare_logits(cpu_rt.last_logits(), gpu_rt.last_logits());
+    println!(
+        "  [Prefill {} tok] cos={:.6} | KL={:.6} | max_abs={:.4} | mean_abs={:.4} | top1={} ({} vs {}) | top5={}/5",
+        prompt_tokens.len(),
+        p_cos,
+        p_kl,
+        p_max,
+        p_mean,
+        if p_c1 == p_g1 { "MATCH" } else { "DIFF" },
+        p_c1,
+        p_g1,
+        p_ov5
+    );
+
+    let mut worst_cos = p_cos;
+    let mut worst_kl = p_kl;
+    let mut top1_matches = usize::from(p_c1 == p_g1);
+    let mut top5_total = p_ov5;
+    let mut total_checks = 1usize;
+
+    // 2. Teacher-Forced Multi-Step Decode Parity (exercises normal decode + Full CUDA Graph capture & replay)
+    let mut next_tok = p_c1 as u32;
+    let mut pos = prompt_tokens.len();
+    for step in 0..steps {
+        cpu_rt.forward_token(next_tok, pos, true)?;
+        gpu_rt.forward_token(next_tok, pos, true)?;
+        let (cos, kl, max_a, mean_a, c1, g1, ov5) =
+            compare_logits(cpu_rt.last_logits(), gpu_rt.last_logits());
+        worst_cos = worst_cos.min(cos);
+        worst_kl = worst_kl.max(kl);
+        if c1 == g1 {
+            top1_matches += 1;
+        }
+        top5_total += ov5;
+        total_checks += 1;
+        if step < 4 || step + 1 == steps || c1 != g1 {
+            println!(
+                "  [Decode step {:2} pos {:3}] cos={:.6} | KL={:.6} | max_abs={:.4} | mean_abs={:.4} | top1={} ({} vs {}) | top5={}/5",
+                step + 1,
+                pos,
+                cos,
+                kl,
+                max_a,
+                mean_a,
+                if c1 == g1 { "MATCH" } else { "DIFF" },
+                c1,
+                g1,
+                ov5
+            );
+        }
+        next_tok = c1 as u32;
+        pos += 1;
+    }
+
+    if let Some(cuda) = gpu_rt.compute_engine().cuda_accelerator() {
+        let (g_cap, g_launch) = cuda.cuda_graph_stats();
+        println!("  CUDA Graphs : captured={g_cap}, launches={g_launch}");
+    }
+    let top1_pct = (top1_matches as f64 / total_checks as f64) * 100.0;
+    let top5_pct = (top5_total as f64 / (total_checks * 5) as f64) * 100.0;
+    let passed = worst_cos >= min_cos && worst_kl <= max_kl_limit;
+    println!(
+        "  Summary  : min_cos={:.6} (req>={:.4}) | max_KL={:.6} (req<={:.4}) | top1={}/{} ({:.1}%) | top5={:.1}% | RESULT={}",
+        worst_cos,
+        min_cos,
+        worst_kl,
+        max_kl_limit,
+        top1_matches,
+        total_checks,
+        top1_pct,
+        top5_pct,
+        if passed { "PASS" } else { "FAIL" }
+    );
+    if !passed {
+        return Err(cipanion_runtime::RuntimeError::InvalidConfig(
+            "CPU vs GPU parity check failed tolerance threshold",
+        ));
     }
     Ok(())
 }

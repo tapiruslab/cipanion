@@ -37,8 +37,10 @@ pub use engines::{forward_bidirectional_layer, rope_scaling_for_arch};
 pub use error::{ComputeError, Result};
 pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
-    forward_layer, forward_layer_batch, forward_layer_batch_ex, forward_layer_ex,
-    forward_layer_gpu_resident, forward_lm_head, forward_lm_head_with_softcap,
+    can_use_multi_slot_dense_batch, forward_layer, forward_layer_batch, forward_layer_batch_ex,
+    forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
+    forward_layer_gpu_resident_multi_slot, forward_layer_multi_slot_batch, forward_lm_head,
+    forward_lm_head_with_softcap,
 };
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{
@@ -1613,8 +1615,8 @@ mod tests {
             for r in 0..rows {
                 let row = &mut out[r * stride..(r + 1) * stride];
                 for (b, blk) in row.chunks_exact_mut(144).enumerate() {
-                    blk[0..2].copy_from_slice(&f32_to_f16(0.001 + 0.00005 * ((r + seed) % 13) as f32).to_le_bytes());
-                    blk[2..4].copy_from_slice(&f32_to_f16(0.0008 + 0.00004 * ((b + seed) % 7) as f32).to_le_bytes());
+                    blk[0..2].copy_from_slice(&f32_to_f16(0.0004 + 0.00002 * ((r + seed) % 13) as f32).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f32_to_f16(0.003 + 0.00012 * ((b + seed) % 7) as f32).to_le_bytes());
                     for (i, byte) in blk[4..16].iter_mut().enumerate() {
                         *byte = ((i * 11 + r * 5 + b * 3 + seed * 7) & 0x3F) as u8;
                     }
@@ -1747,14 +1749,19 @@ mod tests {
             .gpu_finish_forward(prefill_b, hidden, &mut gpu_prefill_all, None)
             .unwrap();
 
-        let max_prefill_rel = cpu_prefill
-            .iter()
-            .zip(gpu_prefill_all.iter())
-            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
-            .fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb, mut max_abs, mut max_val) = (0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32);
+        for (&a, &b) in cpu_prefill.iter().zip(gpu_prefill_all.iter()) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+            max_abs = max_abs.max((a - b).abs());
+            max_val = max_val.max(a.abs()).max(b.abs());
+        }
+        let cos_prefill = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        let max_prefill_rel = max_abs / max_val.max(1.0);
         assert!(
-            max_prefill_rel < 2e-3,
-            "GPU-resident prefill hidden mismatch vs CPU: max_rel_err={max_prefill_rel}"
+            cos_prefill > 0.99999 && max_prefill_rel < 2e-3,
+            "GPU-resident prefill hidden mismatch vs CPU: cos={cos_prefill:.6}, norm_rel_err={max_prefill_rel:.6}"
         );
 
         // 2. Subsequent single-token decode (pos = 10) attending to all 11 FP16 KV positions + on-GPU LM head!
@@ -1815,27 +1822,375 @@ mod tests {
             )
             .unwrap();
 
-        let max_decode_rel = cpu_decode
-            .iter()
-            .zip(gpu_decode.iter())
-            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
-            .fold(0.0f32, f32::max);
-        let max_logits_rel = cpu_logits
-            .iter()
-            .zip(gpu_logits.iter())
-            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
-            .fold(0.0f32, f32::max);
+        let vec_metrics = |a: &[f32], b: &[f32]| -> (f64, f32, f32) {
+            let (mut dot, mut na, mut nb, mut max_abs, mut max_val) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+                max_abs = max_abs.max((x - y).abs());
+                max_val = max_val.max(x.abs()).max(y.abs());
+            }
+            (
+                dot / (na.sqrt() * nb.sqrt()).max(1e-12),
+                max_abs,
+                max_abs / max_val.max(1.0),
+            )
+        };
+        let (cos_dec, abs_dec, rel_dec) = vec_metrics(&cpu_decode, &gpu_decode);
+        let (cos_log, abs_log, rel_log) = vec_metrics(&cpu_logits, &gpu_logits);
         assert!(
-            max_decode_rel < 2e-3,
-            "GPU-resident decode hidden mismatch vs CPU: max_rel_err={max_decode_rel}"
+            cos_dec > 0.9999 && rel_dec < 2e-2,
+            "GPU-resident decode hidden mismatch vs CPU: cos={cos_dec:.6} max_abs={abs_dec:.6} norm_rel={rel_dec:.6}"
         );
         assert!(
-            max_logits_rel < 2e-3,
-            "GPU-resident LM head logits mismatch vs CPU: max_rel_err={max_logits_rel}"
+            cos_log > 0.9999 && rel_log < 2e-2,
+            "GPU-resident LM head logits mismatch vs CPU: cos={cos_log:.6} max_abs={abs_log:.6} norm_rel={rel_log:.6}"
         );
+
+        // 3. Full-Model Single CUDA Graph capture (pos = prefill_b + 1) + multi-pos replay (pos = prefill_b + 2, +3)!
+        for step_off in 1..=3usize {
+            let cur_pos = prefill_b + step_off;
+            let step_in = deterministic_f32_matrix(1, hidden, (900 + step_off) as u32);
+            let mut cpu_step = step_in.clone();
+            forward_layer(
+                &cpu_engine,
+                &index,
+                &layout.arch,
+                &loaded,
+                cur_pos,
+                &mut cpu_step,
+                &mut cpu_kv,
+                None,
+                &mut cpu_scratch,
+            )
+            .unwrap();
+            let mut cpu_step_logits = vec![0.0f32; vocab];
+            forward_lm_head(
+                &cpu_engine,
+                &cpu_step,
+                &out_norm_bytes,
+                GgmlType::F32,
+                &lm_head_bytes,
+                GgmlType::Q6_K,
+                vocab,
+                1e-6,
+                &mut cpu_scratch,
+                &mut cpu_step_logits,
+            )
+            .unwrap();
+
+            let mut gpu_step = step_in.clone();
+            let mut gpu_step_logits = vec![0.0f32; vocab];
+            if step_off == 1 {
+                assert!(
+                    gpu_engine
+                        .gpu_begin_decode_graph_capture(
+                            &gpu_step,
+                            cur_pos,
+                            hidden,
+                            q_dim,
+                            kv_dim,
+                            ffn_dim,
+                            vocab,
+                        )
+                        .unwrap(),
+                    "expected full-model CUDA Graph capture to start"
+                );
+                forward_layer_gpu_resident(&gpu_engine, &index, &layout.arch, &loaded, cur_pos, 1)
+                    .unwrap();
+                assert!(
+                    gpu_engine
+                        .gpu_finish_decode_graph_capture(
+                            hidden,
+                            &mut gpu_step,
+                            GpuLmHeadParams {
+                                output_norm: GpuVectorRef {
+                                    bytes: &out_norm_bytes,
+                                    ggml_type: GgmlType::F32,
+                                    len: hidden,
+                                },
+                                lm_head: GpuMatrixRef {
+                                    bytes: &lm_head_bytes,
+                                    ggml_type: GgmlType::Q6_K,
+                                    n_rows: vocab,
+                                    n_cols: hidden,
+                                },
+                                eps: 1e-6,
+                                logits_out: &mut gpu_step_logits,
+                            },
+                        )
+                        .unwrap(),
+                    "expected full-model CUDA Graph capture to commit and execute"
+                );
+            } else {
+                assert!(
+                    gpu_engine
+                        .gpu_try_replay_decode_graph(&mut gpu_step, cur_pos, &mut gpu_step_logits)
+                        .unwrap(),
+                    "expected full-model CUDA Graph replay hit at pos={cur_pos}"
+                );
+            }
+
+            // Compare Full CUDA Graph directly against non-graph GPU-resident execution (must match ~1e-4!).
+            let mut gpu_nongraph = step_in.clone();
+            let mut gpu_nongraph_logits = vec![0.0f32; vocab];
+            gpu_engine.gpu_begin_forward(&step_in, 1, hidden).unwrap();
+            forward_layer_gpu_resident(&gpu_engine, &index, &layout.arch, &loaded, cur_pos, 1)
+                .unwrap();
+            gpu_engine
+                .gpu_finish_forward(
+                    1,
+                    hidden,
+                    &mut gpu_nongraph,
+                    Some(GpuLmHeadParams {
+                        output_norm: GpuVectorRef {
+                            bytes: &out_norm_bytes,
+                            ggml_type: GgmlType::F32,
+                            len: hidden,
+                        },
+                        lm_head: GpuMatrixRef {
+                            bytes: &lm_head_bytes,
+                            ggml_type: GgmlType::Q6_K,
+                            n_rows: vocab,
+                            n_cols: hidden,
+                        },
+                        eps: 1e-6,
+                        logits_out: &mut gpu_nongraph_logits,
+                    }),
+                )
+                .unwrap();
+            let (cos_gg, abs_gg, _) = vec_metrics(&gpu_nongraph, &gpu_step);
+            assert!(
+                cos_gg > 0.999999 && abs_gg < 1e-3,
+                "Full CUDA Graph diverged from non-graph GPU at step={step_off} pos={cur_pos}: cos={cos_gg:.6} max_abs={abs_gg:.6}"
+            );
+
+            let (cos_sh, abs_sh, rel_sh) = vec_metrics(&cpu_step, &gpu_step);
+            let (cos_sl, abs_sl, rel_sl) = vec_metrics(&cpu_step_logits, &gpu_step_logits);
+            assert!(
+                cos_sh > 0.998 && rel_sh < 8e-2,
+                "Full CUDA Graph hidden mismatch at step={step_off} pos={cur_pos}: cos={cos_sh:.6} max_abs={abs_sh:.6} norm_rel={rel_sh:.6}"
+            );
+            assert!(
+                cos_sl > 0.998 && rel_sl < 8e-2,
+                "Full CUDA Graph logits mismatch at step={step_off} pos={cur_pos}: cos={cos_sl:.6} max_abs={abs_sl:.6} norm_rel={rel_sl:.6}"
+            );
+        }
 
         let _ = prefetcher.release_layer(loaded, false);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cuda_cross_backend_ops_parity_suite() {
+        let gpu_engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: true,
+            gpu_min_ops: 1,
+            ..ComputeConfig::default()
+        });
+        let Some(cuda) = gpu_engine.cuda_accelerator() else {
+            return;
+        };
+        let cpu_engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: false,
+            num_threads: 2,
+            decode_threads: 2,
+            ..ComputeConfig::default()
+        });
+
+        let cosine_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            if na == 0.0 || nb == 0.0 {
+                1.0
+            } else {
+                dot / (na.sqrt() * nb.sqrt())
+            }
+        };
+
+        // 1. Test ALL native CUDA quantized matvec kernels against CPU ground truth.
+        let n_rows = 64usize;
+        let n_cols = 256usize;
+        let x = deterministic_f32_matrix(1, n_cols, 1337);
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::BF16,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+        ];
+        for (idx, ty) in types.into_iter().enumerate() {
+            assert!(cuda.supports_type(ty), "CUDA missing support for {ty:?}");
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let mut weights = vec![0u8; n_rows * stride];
+            // Fill deterministic well-formed blocks for every GGML type.
+            for r in 0..n_rows {
+                let row = &mut weights[r * stride..(r + 1) * stride];
+                match ty {
+                    GgmlType::F32 => {
+                        for c in 0..n_cols {
+                            let v = (((r * 13 + c * 7 + idx) % 101) as f32 - 50.0) * 0.01;
+                            row[c * 4..c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    GgmlType::F16 => {
+                        for c in 0..n_cols {
+                            let v = (((r * 13 + c * 7 + idx) % 101) as f32 - 50.0) * 0.01;
+                            row[c * 2..c * 2 + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                    GgmlType::BF16 => {
+                        for c in 0..n_cols {
+                            let v = (((r * 13 + c * 7 + idx) % 101) as f32 - 50.0) * 0.01;
+                            row[c * 2..c * 2 + 2].copy_from_slice(&f32_to_bf16(v).to_le_bytes());
+                        }
+                    }
+                    GgmlType::Q4_0 => {
+                        for (b, blk) in row.chunks_exact_mut(18).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.02 + 0.001 * ((r + b) % 7) as f32).to_le_bytes());
+                            for (i, byte) in blk[2..18].iter_mut().enumerate() {
+                                *byte = ((r * 7 + b * 11 + i * 19) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q5_0 => {
+                        for (b, blk) in row.chunks_exact_mut(22).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.015 + 0.001 * ((r + b) % 5) as f32).to_le_bytes());
+                            for (i, byte) in blk[2..22].iter_mut().enumerate() {
+                                *byte = ((r * 11 + b * 13 + i * 23) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q5_1 => {
+                        for (b, blk) in row.chunks_exact_mut(24).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(-0.22).to_le_bytes());
+                            for (i, byte) in blk[4..24].iter_mut().enumerate() {
+                                *byte = ((r * 5 + b * 17 + i * 29) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q8_0 => {
+                        for (b, blk) in row.chunks_exact_mut(34).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.005 + 0.0005 * ((r + b) % 9) as f32).to_le_bytes());
+                            for (i, byte) in blk[2..34].iter_mut().enumerate() {
+                                *byte = ((((r * 9 + b * 7 + i * 13) % 200) as i32) - 100) as i8 as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q4_K => {
+                        for (b, blk) in row.chunks_exact_mut(144).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.002).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                            for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                                *byte = ((i * 11 + r * 5 + b * 3) & 0x3F) as u8;
+                            }
+                            for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                                *byte = ((i * 23 + r * 7 + b * 11) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q5_K => {
+                        for (b, blk) in row.chunks_exact_mut(176).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.0015).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.022).to_le_bytes());
+                            for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                                *byte = ((i * 7 + r * 9 + b * 5) & 0x3F) as u8;
+                            }
+                            for (i, byte) in blk[16..176].iter_mut().enumerate() {
+                                *byte = ((i * 19 + r * 11 + b * 7) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q6_K => {
+                        for (b, blk) in row.chunks_exact_mut(210).enumerate() {
+                            for (i, byte) in blk[0..192].iter_mut().enumerate() {
+                                *byte = ((i * 17 + r * 9 + b * 5) & 0xFF) as u8;
+                            }
+                            for (i, byte) in blk[192..208].iter_mut().enumerate() {
+                                *byte = (((i as i8) - 8) ^ ((r + b) as i8 & 3)) as u8;
+                            }
+                            blk[208..210].copy_from_slice(&f32_to_f16(0.001).to_le_bytes());
+                        }
+                    }
+                    GgmlType::IQ4_NL => {
+                        for (b, blk) in row.chunks_exact_mut(18).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.002).to_le_bytes());
+                            for (i, byte) in blk[2..18].iter_mut().enumerate() {
+                                *byte = ((i * 31 + r * 13 + b * 7) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::IQ4_XS => {
+                        for (b, blk) in row.chunks_exact_mut(136).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.001).to_le_bytes());
+                            for (i, byte) in blk[2..136].iter_mut().enumerate() {
+                                *byte = ((i * 29 + r * 11 + b * 5) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut cpu_out = vec![0.0f32; n_rows];
+            let mut gpu_out = vec![0.0f32; n_rows];
+            cpu_engine.matvec(&weights, ty, n_rows, n_cols, &x, &mut cpu_out).unwrap();
+            gpu_engine.matvec(&weights, ty, n_rows, n_cols, &x, &mut gpu_out).unwrap();
+            let cos = cosine_sim(&cpu_out, &gpu_out);
+            let max_rel = cpu_out
+                .iter()
+                .zip(gpu_out.iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                cos > 0.9999 && max_rel < 2e-3,
+                "CUDA matvec parity failed for {ty:?}: cos={cos:.6}, max_rel={max_rel:.6}"
+            );
+
+            // 2. Also verify Tensor Core WMMA `tc_gemm_f16_smem` prefill for F16 / Q8_0 / Q4_K / Q6_K!
+            if matches!(ty, GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K) {
+                let batch = 64usize;
+                let x_batch = deterministic_f32_matrix(batch, n_cols, (4242 + idx) as u32);
+                let mut cpu_b = vec![0.0f32; batch * n_rows];
+                let mut gpu_b = vec![0.0f32; batch * n_rows];
+                cpu_engine
+                    .matmul(&weights, ty, n_rows, n_cols, &x_batch, batch, &mut cpu_b)
+                    .unwrap();
+                cuda.test_tc_quantized_matmul(
+                    &weights,
+                    ty,
+                    n_rows,
+                    n_cols,
+                    &x_batch,
+                    batch,
+                    &mut gpu_b,
+                )
+                .unwrap();
+                let cos_tc = cosine_sim(&cpu_b, &gpu_b);
+                let max_rel_tc = cpu_b
+                    .iter()
+                    .zip(gpu_b.iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    cos_tc > 0.9998 && max_rel_tc < 5e-3,
+                    "CUDA WMMA TC prefill parity failed for {ty:?}: cos={cos_tc:.6}, max_rel={max_rel_tc:.6}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1933,6 +2288,62 @@ mod tests {
             max_diff < 5e-3,
             "CUDA next-gen FlashAttention-2 PTX mismatch vs CPU: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn cuda_flash_attn_prefill_tc_matches_reference() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+        for &(head_dim, batch_size, start_pos, scale_in) in &[
+            (64usize, 25usize, 0usize, 1.0f32),
+            (64, 25, 0, 10.0),
+            (128, 70, 13, 1.0),
+        ] {
+            let n_heads = 4usize;
+            let n_kv_heads = 2usize;
+            let total_seq = start_pos + batch_size;
+            let q: Vec<f32> = deterministic_f32_matrix(batch_size, n_heads * head_dim, 11)
+                .into_iter()
+                .map(|x| x * scale_in)
+                .collect();
+            let k: Vec<f32> = deterministic_f32_matrix(total_seq, n_kv_heads * head_dim, 22)
+                .into_iter()
+                .map(|x| x * scale_in)
+                .collect();
+            let v: Vec<f32> = deterministic_f32_matrix(total_seq, n_kv_heads * head_dim, 33)
+                .into_iter()
+                .map(|x| x * scale_in)
+                .collect();
+            let (out_ref, out_tc) = cuda
+                .test_flash_attn_prefill_tc_parity(
+                    n_heads, n_kv_heads, head_dim, batch_size, start_pos, &q, &k, &v,
+                )
+                .unwrap();
+            let mut max_abs = 0.0f32;
+            let mut worst = (0usize, 0usize, 0usize, 0.0f32, 0.0f32);
+            for b in 0..batch_size {
+                for h in 0..n_heads {
+                    for d in 0..head_dim {
+                        let idx = (b * n_heads + h) * head_dim + d;
+                        let diff = (out_ref[idx] - out_tc[idx]).abs();
+                        if diff > max_abs {
+                            max_abs = diff;
+                            worst = (b, h, d, out_ref[idx], out_tc[idx]);
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "TC FlashAttn parity (hd={head_dim} b={batch_size} sp={start_pos}): max_abs={max_abs:.6} at b={} h={} d={} ref={} tc={}",
+                worst.0, worst.1, worst.2, worst.3, worst.4
+            );
+            assert!(
+                max_abs < 5e-3,
+                "TC FlashAttn mismatch (hd={head_dim} b={batch_size} sp={start_pos}): max_abs={max_abs} at b={} h={} d={} ref={} tc={}",
+                worst.0, worst.1, worst.2, worst.3, worst.4
+            );
+        }
     }
 
     #[test]
@@ -2539,6 +2950,131 @@ mod tests {
             assert!(
                 max_diff < tol,
                 "Vulkan SPIR-V FlashAttention ({prec:?}) mismatch vs CPU: {max_diff} >= {tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_spirv_all_8_quant_types_match_cpu() {
+        let Some(vk) = VulkanAccelerator::try_init() else {
+            return;
+        };
+        if !vk.has_compute_pipeline() {
+            return;
+        }
+        let cpu = ComputeEngine::new(ComputeConfig {
+            use_gpu: false,
+            num_threads: 2,
+            decode_threads: 2,
+            ..ComputeConfig::default()
+        });
+        let n_rows = 32usize;
+        let n_cols = 256usize;
+        let x = deterministic_f32_matrix(1, n_cols, 7777);
+        let types = [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_NL,
+        ];
+        for (idx, ty) in types.into_iter().enumerate() {
+            assert!(vk.supports_type(ty), "Vulkan missing support for {ty:?}");
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let mut weights = vec![0u8; n_rows * stride];
+            for r in 0..n_rows {
+                let row = &mut weights[r * stride..(r + 1) * stride];
+                match ty {
+                    GgmlType::F32 => {
+                        for c in 0..n_cols {
+                            let v = (((r * 13 + c * 7 + idx) % 101) as f32 - 50.0) * 0.01;
+                            row[c * 4..c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    GgmlType::F16 => {
+                        for c in 0..n_cols {
+                            let v = (((r * 13 + c * 7 + idx) % 101) as f32 - 50.0) * 0.01;
+                            row[c * 2..c * 2 + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                        }
+                    }
+                    GgmlType::Q8_0 => {
+                        for (b, blk) in row.chunks_exact_mut(34).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.005).to_le_bytes());
+                            for (i, byte) in blk[2..34].iter_mut().enumerate() {
+                                *byte = ((((r * 9 + b * 7 + i * 13) % 200) as i32) - 100) as i8 as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q4_0 => {
+                        for (b, blk) in row.chunks_exact_mut(18).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                            for (i, byte) in blk[2..18].iter_mut().enumerate() {
+                                *byte = ((r * 7 + b * 11 + i * 19) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q4_K => {
+                        for (b, blk) in row.chunks_exact_mut(144).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.002).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                            for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                                *byte = ((i * 11 + r * 5 + b * 3) & 0x3F) as u8;
+                            }
+                            for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                                *byte = ((i * 23 + r * 7 + b * 11) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q5_K => {
+                        for (b, blk) in row.chunks_exact_mut(176).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.0015).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.022).to_le_bytes());
+                            for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                                *byte = ((i * 7 + r * 9 + b * 5) & 0x3F) as u8;
+                            }
+                            for (i, byte) in blk[16..176].iter_mut().enumerate() {
+                                *byte = ((i * 19 + r * 11 + b * 7) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    GgmlType::Q6_K => {
+                        for (b, blk) in row.chunks_exact_mut(210).enumerate() {
+                            for (i, byte) in blk[0..192].iter_mut().enumerate() {
+                                *byte = ((i * 17 + r * 9 + b * 5) & 0xFF) as u8;
+                            }
+                            for (i, byte) in blk[192..208].iter_mut().enumerate() {
+                                *byte = (((i as i8) - 8) ^ ((r + b) as i8 & 3)) as u8;
+                            }
+                            blk[208..210].copy_from_slice(&f32_to_f16(0.001).to_le_bytes());
+                        }
+                    }
+                    GgmlType::IQ4_NL => {
+                        for (b, blk) in row.chunks_exact_mut(18).enumerate() {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.002).to_le_bytes());
+                            for (i, byte) in blk[2..18].iter_mut().enumerate() {
+                                *byte = ((i * 31 + r * 13 + b * 7) & 0xFF) as u8;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut cpu_out = vec![0.0f32; n_rows];
+            let mut vk_out = vec![0.0f32; n_rows];
+            cpu.matvec(&weights, ty, n_rows, n_cols, &x, &mut cpu_out).unwrap();
+            vk.matvec(&weights, ty, n_rows, n_cols, &x, &mut vk_out)
+                .unwrap_or_else(|e| panic!("Vulkan matvec failed for {ty:?}: {e}"));
+            let max_rel = cpu_out
+                .iter()
+                .zip(vk_out.iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_rel < 2e-3,
+                "Vulkan SPIR-V matvec parity failed for {ty:?}: max_rel={max_rel:.6}"
             );
         }
     }

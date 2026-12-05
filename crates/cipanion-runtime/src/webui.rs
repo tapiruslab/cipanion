@@ -46,8 +46,11 @@ pub const MANIFEST_JSON: &str = r##"{
 
 /// Minimal offline-capable Service Worker served at `GET /sw.js`.
 /// Caches only the Studio shell assets and never intercepts live AI/API/SSE endpoints.
-pub const SERVICE_WORKER_JS: &str = r#"const CACHE_NAME = "cipanion-studio-shell-v22";
-const SHELL_ASSETS = ["./", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png"];
+pub const SERVICE_WORKER_JS: &str = concat!(
+    "const CACHE_NAME = \"cipanion-studio-shell-v22-",
+    env!("CARGO_PKG_VERSION"),
+    "\";\n",
+    r#"const SHELL_ASSETS = ["./", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -79,7 +82,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: "no-store" })
       .then((res) => {
         if (res && res.ok) {
           const copy = res.clone();
@@ -90,7 +93,8 @@ self.addEventListener("fetch", (event) => {
       .catch(() => caches.match(req).then((hit) => hit || caches.match("./")))
   );
 });
-"#;
+"#
+);
 
 /// Official 192x192 PNG app icon served at `GET /icons/icon-192.png`.
 pub const ICON_192_PNG: &[u8] = include_bytes!("assets/icon-192.png");

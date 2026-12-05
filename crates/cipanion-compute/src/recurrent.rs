@@ -155,10 +155,11 @@ pub fn step_gated_delta_net(
     }
 
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let repeat_group = (n_v_heads / n_k_heads).max(1);
 
     for hv in 0..n_v_heads {
-        let hk = (hv / repeat_group).min(n_k_heads - 1);
+        // GGML `ggml_compute_forward_gated_delta_net_one_chunk` broadcasts Q/K heads
+        // via modulo (`iq1 = iv1 % neq1`, `ik1 = iv1 % nek1`), matching GGUF Qwen3.5 V-head layout.
+        let hk = hv % n_k_heads;
         let q_h = &q[hk * head_dim..(hk + 1) * head_dim];
         let k_h = &k[hk * head_dim..(hk + 1) * head_dim];
         let v_h = &v[hv * head_dim..(hv + 1) * head_dim];
@@ -306,7 +307,6 @@ pub fn chunked_gated_delta_net_prefill(
     }
 
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let repeat_group = (n_v_heads / n_k_heads).max(1);
 
     // Reusable per-chunk working buffers (allocated once across all heads & chunks).
     let max_c = batch_size.min(RECURRENT_PREFILL_CHUNK_SIZE);
@@ -322,7 +322,7 @@ pub fn chunked_gated_delta_net_prefill(
         let c = (batch_size - chunk_start).min(RECURRENT_PREFILL_CHUNK_SIZE);
 
         for hv in 0..n_v_heads {
-            let hk = (hv / repeat_group).min(n_k_heads - 1);
+            let hk = hv % n_k_heads;
             let state_h = &mut ssm_state[hv * state_stride..(hv + 1) * state_stride];
 
             // 1. Cumulative log-decay within chunk (`g_cum[i] = sum_{u=0..=i} clamp(g_u, -40, 20)`).
@@ -770,5 +770,24 @@ mod tests {
         );
         assert!(y.iter().all(|v| v.is_finite()), "y={y:?}");
         assert!(state.iter().all(|v| v.is_finite()), "state={state:?}");
+    }
+
+    #[test]
+    fn deltanet_qk_head_broadcast_uses_ggml_modulo_mapping() {
+        // n_k_heads=2, n_v_heads=4, head_dim=2:
+        // V-heads 0 & 2 must pair with K-head 0; V-heads 1 & 3 must pair with K-head 1.
+        let mut state = vec![0.0f32; 4 * 4];
+        let q = [1.0f32, 0.0, 0.0, 1.0]; // K-head 0=[1,0], K-head 1=[0,1]
+        let k = [1.0f32, 0.0, 0.0, 1.0];
+        let v = [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]; // V0==V2, V1==V3
+        let g = [0.0f32; 4];
+        let beta = [1.0f32; 4];
+        let mut out = vec![0.0f32; 8];
+        step_gated_delta_net(&mut state, &q, &k, &v, &g, &beta, 2, 4, 2, &mut out);
+        // V0 & V2 must match (both paired with K0), and V1 & V3 must match (both paired with K1).
+        assert!((out[0] - out[4]).abs() < 1e-6 && (out[1] - out[5]).abs() < 1e-6);
+        assert!((out[2] - out[6]).abs() < 1e-6 && (out[3] - out[7]).abs() < 1e-6);
+        // V0 (K0, v=[1,2]) must differ from V1 (K1, v=[3,4]).
+        assert!((out[0] - out[2]).abs() > 1.0);
     }
 }
