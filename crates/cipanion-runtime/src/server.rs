@@ -42,16 +42,18 @@ use crate::memory_bank::{
     parse_candidate_facts_json,
 };
 use crate::model_hub::{
-    CURATED_MODELS, DownloadManager, format_models_hub_json, models_dir, offload_local_model,
-    resolve_managed_model_files, scan_local_models,
+    CURATED_MODELS, DownloadManager, format_models_hub_json, is_embedding_only_model, models_dir,
+    offload_local_model, resolve_managed_model_files, scan_local_models,
 };
 use crate::modelfile::{
     Modelfile, copy_model_alias, list_model_aliases, load_model_alias, resolve_local_model_spec,
     save_model_alias,
 };
 use crate::rag::{
-    FolderSyncReport, LocalJsonProjectRagStore, RagHit, RagProgressSnapshot, StudioDocument,
-    StudioProject, StudioProjectRagBackend,
+    BatchDocumentInput, FolderSyncReport, LocalJsonProjectRagStore, NeuralChunkVector,
+    NeuralRagVectorStore, RagChunkRecord, RagHit, RagProgressSnapshot, StudioDocument,
+    StudioProject, StudioProjectRagBackend, normalize_unicode_term, rerank_rag_hits_mmr,
+    split_expanded_rag_queries, stem_term_multilingual,
 };
 use crate::sampler::SamplingParams;
 use crate::session::{CipanionRuntime, GenerationParams, RuntimeConfig, RuntimeProfile, StopReason};
@@ -65,6 +67,7 @@ use crate::tools::{
 use crate::updater::{
     UpdateCheckCache, format_update_info_json, trigger_self_update,
 };
+use crate::web_crawler::{WebCrawlConfig, crawl_website_with_progress, fetch_url_resource};
 use crate::webui::{ICON_192_PNG, ICON_512_PNG, INDEX_HTML, MANIFEST_JSON, SERVICE_WORKER_JS};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -354,6 +357,7 @@ pub fn serve_on_listener(
             .map(|b| Arc::new(b) as Arc<dyn StudioMemoryBackend>),
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag: None,
+        neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
@@ -470,6 +474,7 @@ pub fn serve_on_listener_optional_with_backends(
         memory: resolved_memory,
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag,
+        neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
@@ -669,6 +674,7 @@ struct ServerShared {
     memory: Option<Arc<dyn StudioMemoryBackend>>,
     memory_worker: AsyncMemoryBankWorker,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
+    neural_rag: Arc<NeuralRagVectorStore>,
     rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     generating: AtomicBool,
     primary_last_used_ms: AtomicU64,
@@ -1878,6 +1884,15 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("POST", "/api/studio/rag/ingest-url") => {
             handle_studio_rag_ingest_url(stream, shared, &req.body)?;
+        }
+        ("POST", "/api/studio/rag/resync-urls") => {
+            handle_studio_rag_resync_urls(stream, shared, &req.body)?;
+        }
+        ("GET", "/api/studio/rag/neural/status") => {
+            handle_studio_rag_neural_status(stream, shared, &req.path)?;
+        }
+        ("POST", "/api/studio/rag/neural/index") => {
+            handle_studio_rag_neural_index(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/rag/delete") => {
             handle_studio_rag_delete(stream, shared, &req.body)?;
@@ -6734,6 +6749,9 @@ fn handle_studio_projects_delete(
     };
     match rag.delete_project(id) {
         Ok(deleted) => {
+            if deleted {
+                shared.neural_rag.delete_project(id);
+            }
             write_json_response(
                 stream,
                 200,
@@ -6809,6 +6827,9 @@ fn handle_studio_projects_sync(
     };
     match rag.sync_project_folder_with_progress(project_id, &reporter) {
         Ok(rep) => {
+            if rep.ingested_files > 0 || rep.removed_missing > 0 {
+                maybe_auto_embed_project_chunks(shared, rag.as_ref(), project_id);
+            }
             shared.update_rag_job(
                 job_id,
                 "done",
@@ -7155,6 +7176,9 @@ fn handle_studio_rag_ingest(
         &ingest_progress,
     ) {
         Ok(rep) => {
+            if !rep.deduplicated {
+                maybe_auto_embed_project_chunks(shared, rag.as_ref(), project_id);
+            }
             shared.update_rag_job(
                 job_id,
                 "done",
@@ -7187,140 +7211,178 @@ fn handle_studio_rag_ingest(
     Ok(())
 }
 
-fn html_to_clean_text(html: &str) -> String {
-    // 1. Strip script, style, svg, noscript blocks completely
-    let mut clean = String::with_capacity(html.len());
-    let mut chars = html.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '<' {
-            let mut tag_content = String::new();
-            while let Some(&nc) = chars.peek() {
-                chars.next();
-                if nc == '>' {
-                    break;
-                }
-                tag_content.push(nc);
-            }
-            let tag_lower = tag_content.trim().to_ascii_lowercase();
-            let tag_name = tag_lower.split_whitespace().next().unwrap_or("");
-            if matches!(
-                tag_name,
-                "script" | "style" | "svg" | "noscript" | "head" | "nav" | "footer" | "aside"
-            ) {
-                let closing = format!("</{}", tag_name);
-                let mut close_buf = String::new();
-                while let Some(sc) = chars.next() {
-                    close_buf.push(sc);
-                    if close_buf.to_ascii_lowercase().ends_with(&closing) {
-                        // Consume until '>'
-                        for cc in chars.by_ref() {
-                            if cc == '>' {
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            match tag_name {
-                "h1" => clean.push_str("\n# "),
-                "h2" => clean.push_str("\n## "),
-                "h3" => clean.push_str("\n### "),
-                "h4" | "h5" | "h6" => clean.push_str("\n#### "),
-                "br" | "br/" | "p" | "/p" | "div" | "/div" | "/h1" | "/h2" | "/h3" | "/h4"
-                | "/h5" | "/h6" | "li" | "/li" | "tr" | "/tr" | "blockquote" | "/blockquote"
-                | "article" | "/article" | "section" | "/section" => clean.push('\n'),
-                _ => {}
-            }
-        } else {
-            clean.push(c);
+fn synthesize_web_doc_filename(url: &str, title: &str) -> String {
+    let host_part = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("webpage");
+    let safe_host: String = host_part
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let path_tail: String = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split_once('/')
+        .map(|(_, p)| p.split('?').next().unwrap_or("").trim_matches('/'))
+        .unwrap_or("")
+        .chars()
+        .take(36)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+
+    if !title.is_empty() {
+        let safe_title: String = title
+            .chars()
+            .take(56)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+            .collect();
+        let slug = safe_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-");
+        if !slug.is_empty() {
+            return if path_tail.is_empty() {
+                format!("{slug}.md")
+            } else {
+                format!("{slug}-{path_tail}.md")
+            };
         }
     }
-
-    // 2. Decode common HTML & WordPress typographic entities
-    let decoded = clean
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&#8217;", "'")
-        .replace("&#8216;", "'")
-        .replace("&rsquo;", "'")
-        .replace("&lsquo;", "'")
-        .replace("&#8220;", "\"")
-        .replace("&#8221;", "\"")
-        .replace("&ldquo;", "\"")
-        .replace("&rdquo;", "\"")
-        .replace("&#8211;", "–")
-        .replace("&#8212;", "—")
-        .replace("&ndash;", "–")
-        .replace("&mdash;", "—")
-        .replace("&#8230;", "…")
-        .replace("&hellip;", "…");
-
-    // 3. Normalize multiple whitespace and blank lines
-    let mut out_lines = Vec::new();
-    for line in decoded.split('\n') {
-        let trimmed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !trimmed.is_empty() {
-            out_lines.push(trimmed);
-        }
+    if path_tail.is_empty() {
+        format!("{safe_host}.md")
+    } else {
+        format!("{safe_host}-{path_tail}.md")
     }
-    out_lines.join("\n\n")
 }
 
-fn fetch_url_content(url: &str) -> std::result::Result<(String, String), String> {
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = match std::process::Command::new(curl_bin)
-        .arg("-sSL")
-        .arg("--max-time")
-        .arg("20")
-        .arg("-A")
-        .arg("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-        .arg(url)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return Err(format!("failed to run curl: {e}")),
-    };
-
-    if !output.status.success() {
-        return Err(format!(
-            "HTTP request failed with status code {}",
-            output.status.code().unwrap_or(-1)
-        ));
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).to_string();
-    if raw.trim().is_empty() {
-        return Err("URL returned empty response".to_string());
-    }
-
-    // Extract title if available
-    let title = if let Some(start) = raw.to_ascii_lowercase().find("<title>") {
-        if let Some(end) = raw[start + 7..].to_ascii_lowercase().find("</title>") {
-            let t = raw[start + 7..start + 7 + end].trim().to_string();
-            t.replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-        } else {
-            String::new()
+fn find_resident_embedding_runtime(
+    shared: &Arc<ServerShared>,
+    preferred_model: Option<&str>,
+) -> Option<(String, Arc<Mutex<CipanionRuntime>>)> {
+    if let Some((id, arc_rt)) = shared.pool.acquire_embedding_model() {
+        if preferred_model.is_none_or(|req| {
+            let r = req.trim().to_ascii_lowercase();
+            r.is_empty() || id.to_ascii_lowercase().contains(&r)
+        }) {
+            return Some((id, arc_rt));
         }
-    } else {
-        String::new()
-    };
-
-    let text = html_to_clean_text(&raw);
-    if text.trim().is_empty() {
-        return Err("Web page content did not contain readable text".to_string());
     }
-    Ok((title, text))
+    None
+}
+
+fn embed_project_chunks_with_runtime(
+    shared: &Arc<ServerShared>,
+    rag: &dyn StudioProjectRagBackend,
+    project_id: &str,
+    emb_model_id: &str,
+    emb_rt_arc: &Arc<Mutex<CipanionRuntime>>,
+    job_id: Option<&str>,
+) -> std::result::Result<(usize, usize, usize, usize), String> {
+    let chunks = rag
+        .list_project_chunks(project_id)
+        .map_err(|e| e.to_string())?;
+    let total_chunks = chunks.len();
+    if total_chunks == 0 {
+        return Ok((0, 0, 0, 0));
+    }
+    let valid_keys: HashSet<(String, usize, String)> = chunks
+        .iter()
+        .map(|c| (c.doc_id.clone(), c.chunk_index, c.content_hash.clone()))
+        .collect();
+    shared.neural_rag.prune_project_chunks(project_id, &valid_keys);
+
+    let existing = shared.neural_rag.existing_hashes(project_id, emb_model_id);
+    let mut to_embed: Vec<RagChunkRecord> = Vec::new();
+    let mut skipped_cached = 0usize;
+    for c in chunks {
+        let key = (c.doc_id.clone(), c.chunk_index);
+        if existing.get(&key).is_some_and(|h| h == &c.content_hash) {
+            skipped_cached += 1;
+        } else {
+            to_embed.push(c);
+        }
+    }
+
+    if to_embed.is_empty() {
+        let status = shared.neural_rag.project_status(project_id, total_chunks);
+        return Ok((status.dims, 0, skipped_cached, total_chunks));
+    }
+
+    let mut vectors: Vec<NeuralChunkVector> = Vec::with_capacity(to_embed.len());
+    let mut dims = 0usize;
+    let total_new = to_embed.len();
+    for (idx, c) in to_embed.into_iter().enumerate() {
+        let embed_input = if c.section_title.is_empty() {
+            format!("{}\n{}", c.rel_path, c.content)
+        } else {
+            format!("{} — {}\n{}", c.rel_path, c.section_title, c.content)
+        };
+        let emb_res = {
+            let mut rt = ServerShared::lock_fixed_recover(emb_rt_arc);
+            rt.embed(&embed_input)
+        };
+        if let Ok((vec, _)) = emb_res {
+            if !vec.is_empty() {
+                if dims == 0 {
+                    dims = vec.len();
+                }
+                if vec.len() == dims {
+                    vectors.push(NeuralChunkVector {
+                        doc_id: c.doc_id,
+                        chunk_index: c.chunk_index,
+                        content_hash: c.content_hash,
+                        vector: vec,
+                    });
+                }
+            }
+        }
+        if idx % 4 == 0 || idx + 1 == total_new {
+            let pct = 15 + (((idx + 1) * 80) / total_new.max(1)).min(80) as u8;
+            shared.update_rag_job(
+                job_id,
+                "embedding",
+                &format!("Neural embedding ({}/{total_new}) with {emb_model_id}...", idx + 1),
+                idx + 1,
+                total_new,
+                pct,
+            );
+        }
+    }
+
+    let embedded_new = if dims > 0 && !vectors.is_empty() {
+        shared
+            .neural_rag
+            .upsert_vectors(project_id, emb_model_id, dims, vectors)
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+    let final_status = shared.neural_rag.project_status(project_id, total_chunks);
+    Ok((
+        final_status.dims.max(dims),
+        embedded_new,
+        skipped_cached,
+        total_chunks,
+    ))
+}
+
+fn maybe_auto_embed_project_chunks(
+    shared: &Arc<ServerShared>,
+    rag: &dyn StudioProjectRagBackend,
+    project_id: &str,
+) {
+    let status = shared.neural_rag.project_status(project_id, 0);
+    if status.embedded_chunks == 0 {
+        return;
+    }
+    if let Some((emb_id, emb_rt_arc)) = find_resident_embedding_runtime(shared, status.model_id.as_deref()) {
+        let _ = embed_project_chunks_with_runtime(shared, rag, project_id, &emb_id, &emb_rt_arc, None);
+    }
 }
 
 fn handle_studio_rag_ingest_url(
@@ -7396,17 +7458,62 @@ fn handle_studio_rag_ingest_url(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let max_depth = json
+        .get("max_depth")
+        .and_then(JsonValue::as_u64)
+        .map(|v| (v as usize).min(crate::web_crawler::MAX_WEB_CRAWL_DEPTH))
+        .unwrap_or(0);
+    let max_pages = json
+        .get("max_pages")
+        .and_then(JsonValue::as_u64)
+        .map(|v| (v as usize).clamp(1, crate::web_crawler::MAX_WEB_CRAWL_PAGES))
+        .unwrap_or(if max_depth == 0 { 1 } else { 15 });
+    let path_prefix = json
+        .get("path_prefix")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let same_path_prefix = json
+        .get("same_path_prefix")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let use_sitemap = json
+        .get("use_sitemap")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+
     shared.update_rag_job(
         job_id,
-        "fetching",
-        &format!("Fetching web page {url}..."),
+        "crawling",
+        &format!("Fetching {url}..."),
         0,
-        1,
-        20,
+        max_pages.max(1),
+        10,
     );
 
-    let (title, content) = match fetch_url_content(url) {
-        Ok(pair) => pair,
+    let cfg = WebCrawlConfig {
+        seed_url: url.to_owned(),
+        max_depth,
+        max_pages,
+        path_prefix,
+        same_path_prefix,
+        use_sitemap,
+        timeout_secs: 20,
+    };
+
+    let crawl_report = match crawl_website_with_progress(&cfg, |done, total, cur_url| {
+        let pct = 10 + (((done + 1) * 45) / total.max(1)).min(45) as u8;
+        shared.update_rag_job(
+            job_id,
+            "crawling",
+            &format!("Crawling ({}/{total}) {cur_url}", done + 1),
+            done + 1,
+            total.max(1),
+            pct,
+        );
+    }) {
+        Ok(rep) => rep,
         Err(err) => {
             shared.fail_rag_job(job_id, &err);
             write_json_response(
@@ -7422,60 +7529,85 @@ fn handle_studio_rag_ingest_url(
         }
     };
 
-    // Synthesize a clean virtual filename from the URL domain/path or page title
-    let host_part = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("webpage");
-    let safe_host: String = host_part
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+    let first_title = crawl_report
+        .pages
+        .first()
+        .map(|p| p.title.clone())
+        .unwrap_or_default();
+    let batch: Vec<BatchDocumentInput> = crawl_report
+        .pages
+        .iter()
+        .map(|page| {
+            let filename = synthesize_web_doc_filename(&page.url, &page.title);
+            let content = if !page.title.is_empty() {
+                format!("# {}\n\nSource URL: {}\n\n{}", page.title, page.url, page.markdown)
+            } else {
+                format!("Source URL: {}\n\n{}", page.url, page.markdown)
+            };
+            BatchDocumentInput {
+                filename,
+                rel_path: page.url.clone(),
+                source_path: Some(page.url.clone()),
+                content,
+            }
+        })
         .collect();
-    let filename = if !title.is_empty() {
-        let safe_title: String = title
-            .chars()
-            .take(60)
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
-            .collect();
-        format!("{}.md", safe_title.trim().replace(' ', "-"))
-    } else {
-        format!("{}.md", safe_host)
+
+    let ingest_progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
+        let mapped_pct = 55 + ((u16::from(pct) * 42) / 100).min(42) as u8;
+        shared.update_rag_job(job_id, phase, detail, cur, tot, mapped_pct);
     };
 
-    let full_content = if !title.is_empty() {
-        format!("# {}\n\nSource URL: {}\n\n{}", title, url, content)
-    } else {
-        format!("Source URL: {}\n\n{}", url, content)
-    };
+    match rag.ingest_documents_batch(project_id, &batch, &ingest_progress) {
+        Ok(reports) => {
+            maybe_auto_embed_project_chunks(shared, rag.as_ref(), project_id);
 
-    let url_progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
-        shared.update_rag_job(job_id, phase, detail, cur, tot, pct);
-    };
-    match rag.ingest_document_with_progress(
-        project_id,
-        &filename,
-        url,
-        Some(url),
-        &full_content,
-        &url_progress,
-    ) {
-        Ok(rep) => {
+            let first_doc = reports.first().map(|r| r.document.clone());
+            let first_dedup = reports.first().is_some_and(|r| r.deduplicated);
+            let pages_indexed = reports.iter().filter(|r| !r.deduplicated).count();
+            let pages_dedup = reports.iter().filter(|r| r.deduplicated).count();
+            let total_chunks: usize = reports.iter().map(|r| r.document.chunk_count).sum();
+
             shared.update_rag_job(
                 job_id,
                 "done",
-                &format!("Indexed web page ({} chunks)", rep.document.chunk_count),
-                rep.document.chunk_count,
-                rep.document.chunk_count.max(1),
+                &format!(
+                    "Indexed {} web page{} ({total_chunks} chunks)",
+                    reports.len(),
+                    if reports.len() == 1 { "" } else { "s" }
+                ),
+                reports.len(),
+                reports.len().max(1),
                 100,
             );
+
+            let doc_json = first_doc
+                .as_ref()
+                .map(format_doc_json)
+                .unwrap_or_else(|| "null".to_owned());
+            let docs_json = reports
+                .iter()
+                .map(|r| format_doc_json(&r.document))
+                .collect::<Vec<_>>()
+                .join(",");
+            let errs_json = crawl_report
+                .errors
+                .iter()
+                .take(8)
+                .map(|e| json_string(e))
+                .collect::<Vec<_>>()
+                .join(",");
+
             let body = format!(
-                r#"{{"ok":true,"url":{},"title":{},"deduplicated":{},"document":{}}}"#,
+                r#"{{"ok":true,"url":{},"title":{},"deduplicated":{first_dedup},"document":{doc_json},"crawl":{{"seed_url":{},"effective_prefix":{},"github_mode":{},"sitemap_urls_found":{},"pages_fetched":{},"pages_indexed":{pages_indexed},"pages_deduplicated":{pages_dedup},"pages_failed":{},"total_chunks":{total_chunks},"errors":[{errs_json}],"documents":[{docs_json}]}}}}"#,
                 json_string(url),
-                json_string(&title),
-                rep.deduplicated,
-                format_doc_json(&rep.document),
+                json_string(&first_title),
+                json_string(&crawl_report.seed_url),
+                json_string(&crawl_report.effective_prefix),
+                crawl_report.github_mode,
+                crawl_report.sitemap_urls_found,
+                crawl_report.pages.len(),
+                crawl_report.errors.len(),
             );
             write_json_response(stream, 200, "OK", &body)?;
         }
@@ -7490,6 +7622,447 @@ fn handle_studio_rag_ingest_url(
                     r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
                     json_string(&msg)
                 ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_studio_rag_resync_urls(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let job_id = json
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let docs = match rag.list_documents(project_id) {
+        Ok(d) => d,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    let web_urls: Vec<(String, String)> = docs
+        .into_iter()
+        .filter_map(|d| {
+            let url = d
+                .source_path
+                .as_deref()
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .or_else(|| {
+                    (d.rel_path.starts_with("http://") || d.rel_path.starts_with("https://"))
+                        .then_some(d.rel_path.as_str())
+                })?
+                .to_owned();
+            Some((url, d.rel_path))
+        })
+        .collect();
+
+    if web_urls.is_empty() {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"ok":true,"checked":0,"updated":0,"unchanged":0,"failed":0,"errors":[]}"#,
+        )?;
+        return Ok(());
+    }
+
+    let checked = web_urls.len();
+    let mut batch: Vec<BatchDocumentInput> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (idx, (url, existing_rel)) in web_urls.iter().enumerate() {
+        let pct = 10 + (((idx + 1) * 55) / checked.max(1)).min(55) as u8;
+        shared.update_rag_job(
+            job_id,
+            "crawling",
+            &format!("Re-syncing ({}/{checked}) {url}", idx + 1),
+            idx + 1,
+            checked,
+            pct,
+        );
+        if url.contains("raw.githubusercontent.com") {
+            match fetch_url_resource(url, 20) {
+                Ok(res) if !res.body.trim().is_empty() => {
+                    batch.push(BatchDocumentInput {
+                        filename: synthesize_web_doc_filename(url, ""),
+                        rel_path: existing_rel.clone(),
+                        source_path: Some(url.clone()),
+                        content: format!("Source URL: {url}\n\n{}", res.body.trim()),
+                    });
+                }
+                Ok(_) => errors.push(format!("{url}: empty response")),
+                Err(e) => errors.push(format!("{url}: {e}")),
+            }
+            continue;
+        }
+
+        let cfg = WebCrawlConfig {
+            seed_url: url.clone(),
+            max_depth: 0,
+            max_pages: 1,
+            path_prefix: None,
+            same_path_prefix: true,
+            use_sitemap: false,
+            timeout_secs: 20,
+        };
+        match crawl_website_with_progress(&cfg, |_, _, _| {}) {
+            Ok(rep) => {
+                if let Some(page) = rep.pages.into_iter().next() {
+                    let content = if !page.title.is_empty() {
+                        format!("# {}\n\nSource URL: {url}\n\n{}", page.title, page.markdown)
+                    } else {
+                        format!("Source URL: {url}\n\n{}", page.markdown)
+                    };
+                    batch.push(BatchDocumentInput {
+                        filename: synthesize_web_doc_filename(url, &page.title),
+                        rel_path: existing_rel.clone(),
+                        source_path: Some(url.clone()),
+                        content,
+                    });
+                }
+            }
+            Err(e) => errors.push(format!("{url}: {e}")),
+        }
+    }
+
+    let failed = errors.len();
+    let reports = if batch.is_empty() {
+        Vec::new()
+    } else {
+        let progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
+            let mapped = 68 + ((u16::from(pct) * 30) / 100).min(30) as u8;
+            shared.update_rag_job(job_id, phase, detail, cur, tot, mapped);
+        };
+        match rag.ingest_documents_batch(project_id, &batch, &progress) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                shared.fail_rag_job(job_id, &msg);
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#, json_string(&msg)),
+                )?;
+                return Ok(());
+            }
+        }
+    };
+
+    if reports.iter().any(|r| !r.deduplicated) {
+        maybe_auto_embed_project_chunks(shared, rag.as_ref(), project_id);
+    }
+
+    let updated = reports.iter().filter(|r| !r.deduplicated).count();
+    let unchanged = reports.iter().filter(|r| r.deduplicated).count();
+    shared.update_rag_job(
+        job_id,
+        "done",
+        &format!("Checked {checked} URLs ({updated} updated, {unchanged} unchanged)"),
+        checked,
+        checked,
+        100,
+    );
+
+    let errs_json = errors
+        .iter()
+        .take(8)
+        .map(|e| json_string(e))
+        .collect::<Vec<_>>()
+        .join(",");
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &format!(
+            r#"{{"ok":true,"checked":{checked},"updated":{updated},"unchanged":{unchanged},"failed":{failed},"errors":[{errs_json}]}}"#
+        ),
+    )?;
+    Ok(())
+}
+
+fn handle_studio_rag_neural_status(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"available":false,"loaded_embedding_model":null,"local_embedding_models":[],"project_model":null,"dims":0,"embedded_chunks":0,"total_chunks":0,"ready":false}"#,
+        )?;
+        return Ok(());
+    };
+    let Some(project_id) = query_param_from_path(raw_path, "project_id").filter(|s| !s.is_empty()) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    let total_chunks = rag.list_project_chunks(&project_id).map(|c| c.len()).unwrap_or(0);
+    let status = shared.neural_rag.project_status(&project_id, total_chunks);
+    let loaded_emb = find_resident_embedding_runtime(shared, None).map(|(id, _)| id);
+
+    let local_emb_json = scan_local_models(&shared.host_hw)
+        .into_iter()
+        .filter(|m| {
+            m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture)
+        })
+        .map(|m| {
+            format!(
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{}}}"#,
+                json_string(&m.name),
+                json_string(&m.filename),
+                json_string(&m.path),
+                m.size_bytes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let loaded_json = loaded_emb
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    let proj_model_json = status
+        .model_id
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &format!(
+            r#"{{"available":true,"project_id":{},"loaded_embedding_model":{loaded_json},"local_embedding_models":[{local_emb_json}],"project_model":{proj_model_json},"dims":{},"embedded_chunks":{},"total_chunks":{total_chunks},"ready":{}}}"#,
+            json_string(&project_id),
+            status.dims,
+            status.embedded_chunks,
+            status.ready
+        ),
+    )?;
+    Ok(())
+}
+
+fn handle_studio_rag_neural_index(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let Some(project_id) = json
+        .get("project_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let req_model = json
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let job_id = json
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    shared.update_rag_job(job_id, "loading", "Preparing local embedding model...", 0, 1, 8);
+
+    // 1. Reuse resident embedding model in pool, or auto-load a downloaded embedding GGUF into pool.
+    let (emb_id, emb_rt_arc) = if let Some(pair) = find_resident_embedding_runtime(shared, req_model) {
+        pair
+    } else {
+        let local_models = scan_local_models(&shared.host_hw);
+        let chosen = if let Some(req) = req_model {
+            let rl = req.to_ascii_lowercase();
+            local_models
+                .into_iter()
+                .find(|m| {
+                    m.filename.eq_ignore_ascii_case(req)
+                        || m.path == req
+                        || m.name.to_ascii_lowercase().contains(&rl)
+                })
+        } else {
+            local_models.into_iter().find(|m| {
+                m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture)
+            })
+        };
+
+        let Some(target) = chosen else {
+            let msg = "No local embedding GGUF model found. Download an embedding model (e.g. bge-m3, nomic-embed-text, qwen3-embedding) in Model Hub first.";
+            shared.fail_rag_job(job_id, msg);
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(r#"{{"error":{{"message":{},"type":"embedding_model_missing"}}}}"#, json_string(msg)),
+            )?;
+            return Ok(());
+        };
+
+        let cfg = RuntimeConfig::for_profile(shared.current_profile());
+        let rt = match CipanionRuntime::open(&target.path, cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Failed to load embedding model {}: {e}", target.filename);
+                shared.fail_rag_job(job_id, &msg);
+                write_json_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{{"message":{},"type":"load_error"}}}}"#, json_string(&msg)),
+                )?;
+                return Ok(());
+            }
+        };
+        let inserted_id = shared
+            .pool
+            .insert(rt, Some(PathBuf::from(&target.path)), false);
+        match find_resident_embedding_runtime(shared, Some(&inserted_id))
+            .or_else(|| find_resident_embedding_runtime(shared, None))
+        {
+            Some(pair) => pair,
+            None => {
+                let msg = "Loaded embedding model could not be acquired from pool";
+                shared.fail_rag_job(job_id, msg);
+                write_json_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!(r#"{{"error":{{"message":{},"type":"pool_error"}}}}"#, json_string(msg)),
+                )?;
+                return Ok(());
+            }
+        }
+    };
+
+    match embed_project_chunks_with_runtime(
+        shared,
+        rag.as_ref(),
+        project_id,
+        &emb_id,
+        &emb_rt_arc,
+        job_id,
+    ) {
+        Ok((dims, embedded_new, skipped_cached, total_chunks)) => {
+            shared.update_rag_job(
+                job_id,
+                "done",
+                &format!(
+                    "Neural index ready ({total_chunks} chunks • {dims}d • {emb_id})"
+                ),
+                total_chunks,
+                total_chunks.max(1),
+                100,
+            );
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &format!(
+                    r#"{{"ok":true,"project_id":{},"model_id":{},"dims":{dims},"embedded_new":{embedded_new},"skipped_cached":{skipped_cached},"total_chunks":{total_chunks}}}"#,
+                    json_string(project_id),
+                    json_string(&emb_id),
+                ),
+            )?;
+        }
+        Err(msg) => {
+            shared.fail_rag_job(job_id, &msg);
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(r#"{{"error":{{"message":{},"type":"embedding_error"}}}}"#, json_string(&msg)),
             )?;
         }
     }
@@ -7544,6 +8117,9 @@ fn handle_studio_rag_delete(
     };
     match rag.delete_document(project_id, doc_id) {
         Ok(deleted) => {
+            if deleted {
+                shared.neural_rag.delete_document(project_id, doc_id);
+            }
             write_json_response(
                 stream,
                 200,
@@ -7566,50 +8142,29 @@ fn handle_studio_rag_delete(
     Ok(())
 }
 
-/// Normalizes Latin diacritics/macrons (e.g. `farāid` -> `faraid`) and lowercases text for
-/// uniform corpus matching.
-fn fold_latin_lower(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        let mapped = match ch {
-            'ā' | 'Ā' | 'á' | 'Á' | 'à' | 'À' | 'â' | 'Â' | 'ä' | 'Ä' | 'ã' | 'Ã' => 'a',
-            'ē' | 'Ē' | 'é' | 'É' | 'è' | 'È' | 'ê' | 'Ê' | 'ë' | 'Ë' => 'e',
-            'ī' | 'Ī' | 'í' | 'Í' | 'ì' | 'Ì' | 'î' | 'Î' | 'ï' | 'Ï' => 'i',
-            'ō' | 'Ō' | 'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'ö' | 'Ö' | 'õ' | 'Õ' => 'o',
-            'ū' | 'Ū' | 'ú' | 'Ú' | 'ù' | 'Ù' | 'û' | 'Û' | 'ü' | 'Ü' => 'u',
-            '\u{0300}'..='\u{036f}' => continue,
-            other => other,
-        };
-        for lc in mapped.to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
-}
-
 /// Extracts content subject terms (`>= 4` chars, excluding pure grammatical particles and
-/// generic interrogative framing words across Bahasa Melayu and English — zero domain hardcoding).
+/// generic interrogative framing words across major global languages).
 fn extract_rag_subject_terms(query: &str) -> Vec<String> {
     const GRAMMAR_GLUE: &[&str] = &[
-        "apa", "ada", "mana", "bila", "siapa", "mengapa", "kenapa", "bagaimana", "berapa",
-        "macam", "boleh", "dapat", "tidak", "bukan", "jangan", "akan", "telah", "sudah",
-        "sedang", "masih", "lagi", "juga", "sahaja", "hanya", "sangat", "lebih", "kurang",
-        "dalam", "untuk", "dengan", "pada", "oleh", "dari", "daripada", "kepada", "terhadap",
-        "antara", "tentang", "mengenai", "seperti", "sebagai", "adalah", "ialah", "merupakan",
-        "kerana", "sebab", "kalau", "jika", "sekiranya", "supaya", "agar", "atau", "serta",
-        "yang", "sila", "mahu", "hendak", "cara", "bagi", "buat", "tahu", "mengetahui",
-        "what", "when", "where", "which", "whom", "whose", "that", "this", "these", "those",
-        "with", "from", "into", "onto", "about", "around", "does", "have", "has", "had",
-        "been", "will", "would", "could", "should", "shall", "explain", "check", "find",
+        "explain", "check", "find", "describe", "tell", "show", "give", "using", "used",
+        "comment", "pourquoi", "quand", "quel", "quelle", "welche", "warum", "wieso",
+        "como", "donde", "cual", "porque", "apa", "siapa", "mengapa", "kenapa", "bagaimana",
+        "berapa", "macam", "boleh", "dapat", "tidak", "bukan", "jangan", "akan", "telah",
+        "sudah", "sedang", "masih", "lagi", "juga", "sahaja", "hanya", "sangat", "lebih",
+        "kurang", "sila", "mahu", "hendak", "cara", "buat", "tahu", "mengetahui",
     ];
-    let folded = fold_latin_lower(query);
+    let folded = normalize_unicode_term(query);
     let mut terms: Vec<String> = Vec::new();
     for raw in folded.split(|c: char| !c.is_alphanumeric()) {
         if raw.chars().count() < 4 {
             continue;
         }
         let stem = raw.strip_suffix("kah").unwrap_or(raw);
-        if GRAMMAR_GLUE.contains(&raw) || GRAMMAR_GLUE.contains(&stem) {
+        if crate::rag::is_rag_stopword(raw)
+            || crate::rag::is_rag_stopword(stem)
+            || GRAMMAR_GLUE.contains(&raw)
+            || GRAMMAR_GLUE.contains(&stem)
+        {
             continue;
         }
         if !terms.iter().any(|t| t == raw) {
@@ -7619,48 +8174,56 @@ fn extract_rag_subject_terms(query: &str) -> Vec<String> {
     terms
 }
 
-/// Verifies that retrieved RAG hits genuinely cover the user's subject terms rather than
-/// accidentally colliding on a generic word while the actual entity is absent from the corpus,
-/// and prunes trailing low-signal noise hits.
-///
-/// Returns `true` if grounded hits remain, or `false` if all hits were rejected as out-of-scope.
+fn term_matches_hay(hay: &str, term: &str) -> bool {
+    if hay.contains(term) {
+        return true;
+    }
+    let stem = stem_term_multilingual(term);
+    stem.chars().count() >= 4 && hay.contains(&stem)
+}
+
+/// Verifies that retrieved RAG hits genuinely cover the user's subject terms (stem-aware and
+/// cross-lingual across expanded query variants) rather than accidentally colliding on a generic
+/// word when the queried entity is absent from the corpus, and prunes trailing low-signal hits.
 fn verify_and_prune_rag_hits(
     raw_query: &str,
     rewritten_query: Option<&str>,
+    expanded_queries: &[String],
+    neural_active: bool,
     hits: &mut Vec<RagHit>,
 ) -> bool {
     if hits.is_empty() {
         return false;
     }
-    let effective_query = rewritten_query.unwrap_or(raw_query);
-    let subject_terms = extract_rag_subject_terms(effective_query);
+
     let raw_terms = extract_rag_subject_terms(raw_query);
-    let check_terms = if subject_terms.is_empty() {
-        &raw_terms
-    } else {
-        &subject_terms
-    };
-    if check_terms.is_empty() {
+    let mut variant_term_lists: Vec<Vec<String>> = Vec::new();
+    for eq in expanded_queries {
+        let vt = extract_rag_subject_terms(eq);
+        if !vt.is_empty() {
+            variant_term_lists.push(vt);
+        }
+    }
+    if variant_term_lists.is_empty()
+        && let Some(rw) = rewritten_query
+    {
+        let vt = extract_rag_subject_terms(rw);
+        if !vt.is_empty() {
+            variant_term_lists.push(vt);
+        }
+    }
+    if variant_term_lists.is_empty() && !raw_terms.is_empty() {
+        variant_term_lists.push(raw_terms.clone());
+    }
+    if variant_term_lists.is_empty() {
         return true;
     }
 
     let hays: Vec<String> = hits
         .iter()
-        .map(|h| fold_latin_lower(&format!("{} {}", h.filename, h.content)))
+        .map(|h| normalize_unicode_term(&format!("{} {}", h.filename, h.content)))
         .collect();
 
-    let coverages: Vec<f32> = hays
-        .iter()
-        .map(|hay| {
-            let matched = check_terms
-                .iter()
-                .filter(|t| hay.contains(t.as_str()))
-                .count();
-            matched as f32 / check_terms.len() as f32
-        })
-        .collect();
-
-    let best_cov = coverages.iter().copied().fold(0.0f32, f32::max);
     let best_lex = hits
         .iter()
         .map(|h| h.lexical_score)
@@ -7670,33 +8233,73 @@ fn verify_and_prune_rag_hits(
         .map(|h| h.semantic_score)
         .fold(0.0f32, f32::max);
 
-    // Check distinctive long entities (>= 5 chars) preferentially from raw user query terms when
-    // the raw query has >= 2 terms so boilerplate verbs injected by an LLM rewriter don't mask
-    // real matches, while genuinely missing entities from the user's question ("zirafah") trigger!
-    let anchor_source = if raw_terms.len() >= 2 { &raw_terms } else { check_terms };
+    // If neural dense vector retrieval produced a strong semantic hit across languages, keep hits.
+    if neural_active && best_sem >= 0.52 {
+        return true;
+    }
+
+    // Evaluate per-hit max coverage across expanded/rewritten query variants.
+    let coverages: Vec<f32> = hays
+        .iter()
+        .map(|hay| {
+            variant_term_lists
+                .iter()
+                .map(|terms| {
+                    let matched = terms.iter().filter(|t| term_matches_hay(hay, t)).count();
+                    matched as f32 / terms.len() as f32
+                })
+                .fold(0.0f32, f32::max)
+        })
+        .collect();
+
+    let best_cov = coverages.iter().copied().fold(0.0f32, f32::max);
+    let primary_terms = &variant_term_lists[0];
+    let has_cross_lingual_expansion = variant_term_lists.len() > 1;
+
+    let anchor_source = if !has_cross_lingual_expansion && raw_terms.len() >= 2 {
+        &raw_terms
+    } else {
+        // When cross-lingual expansion exists, check whichever variant matches the corpus best.
+        variant_term_lists
+            .iter()
+            .max_by(|a, b| {
+                let ca = hays
+                    .iter()
+                    .map(|hay| a.iter().filter(|t| term_matches_hay(hay, t)).count() as f32 / a.len() as f32)
+                    .fold(0.0f32, f32::max);
+                let cb = hays
+                    .iter()
+                    .map(|hay| b.iter().filter(|t| term_matches_hay(hay, t)).count() as f32 / b.len() as f32)
+                    .fold(0.0f32, f32::max);
+                ca.total_cmp(&cb)
+            })
+            .unwrap_or(primary_terms)
+    };
+
     let has_unmatched_long_subject = anchor_source
         .iter()
-        .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| hay.contains(t.as_str())));
+        .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| term_matches_hay(hay, t)));
 
-    let raw_best_cov = if raw_terms.is_empty() {
+    let raw_best_cov = if raw_terms.is_empty() || has_cross_lingual_expansion {
         best_cov
     } else {
         hays.iter()
             .map(|hay| {
-                let matched = raw_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                let matched = raw_terms.iter().filter(|t| term_matches_hay(hay, t)).count();
                 matched as f32 / raw_terms.len() as f32
             })
             .fold(0.0f32, f32::max)
     };
 
-    let raw_missing_long = raw_terms.len() >= 2
+    let raw_missing_long = !has_cross_lingual_expansion
+        && raw_terms.len() >= 2
         && raw_terms
             .iter()
-            .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| hay.contains(t.as_str())));
+            .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| term_matches_hay(hay, t)));
 
     if best_sem < 0.48
-        && ((check_terms.len() == 1 && best_lex <= 0.0 && best_cov <= 0.0)
-            || (check_terms.len() >= 2
+        && ((anchor_source.len() == 1 && best_lex <= 0.0 && best_cov <= 0.0)
+            || (anchor_source.len() >= 2
                 && ((raw_missing_long && raw_best_cov < 0.55)
                     || (has_unmatched_long_subject && best_lex < 18.0 && best_cov <= 0.67)
                     || (!has_unmatched_long_subject && best_lex < 6.0 && best_cov < 0.50))))
@@ -7719,6 +8322,81 @@ fn verify_and_prune_rag_hits(
     }
 
     !hits.is_empty()
+}
+
+fn fuse_neural_rag_overlay(
+    shared: &Arc<ServerShared>,
+    rag: &dyn StudioProjectRagBackend,
+    project_id: &str,
+    query_for_embed: &str,
+    limit: usize,
+    doc_ids: Option<&[String]>,
+    hits: &mut Vec<RagHit>,
+) -> Option<String> {
+    let (emb_model_id, emb_rt_arc) = find_resident_embedding_runtime(shared, None)?;
+    let status = shared.neural_rag.project_status(project_id, 0);
+    if status.embedded_chunks == 0 || status.model_id.as_deref() != Some(emb_model_id.as_str()) {
+        return None;
+    }
+
+    let q_vec = {
+        let mut rt = ServerShared::lock_fixed_recover(&emb_rt_arc);
+        rt.embed(query_for_embed).ok().map(|(v, _)| v)
+    }?;
+    let allowed_docs: Option<HashSet<&str>> =
+        doc_ids.map(|ids| ids.iter().map(String::as_str).collect());
+    let neural_hits = shared.neural_rag.search(
+        project_id,
+        Some(&emb_model_id),
+        &q_vec,
+        (limit * 4).clamp(16, 48),
+        allowed_docs.as_ref(),
+    );
+    if neural_hits.is_empty() {
+        return None;
+    }
+
+    let chunks = rag.list_project_chunks(project_id).ok()?;
+    let chunk_map: HashMap<(String, usize), RagChunkRecord> = chunks
+        .into_iter()
+        .map(|c| ((c.doc_id.clone(), c.chunk_index), c))
+        .collect();
+
+    let mut fused: Vec<RagHit> = std::mem::take(hits);
+    let mut index_by_key: HashMap<(String, usize), usize> = fused
+        .iter()
+        .enumerate()
+        .map(|(i, h)| ((h.doc_id.clone(), h.chunk_index), i))
+        .collect();
+
+    for (rank, (doc_id, chunk_index, sim)) in neural_hits.into_iter().enumerate() {
+        let neural_rrf = 0.50 / (20.0 + rank as f32 + 1.0) + (sim * 0.25);
+        if let Some(&slot) = index_by_key.get(&(doc_id.clone(), chunk_index)) {
+            fused[slot].score += neural_rrf;
+            if sim > fused[slot].semantic_score {
+                fused[slot].semantic_score = sim;
+            }
+        } else if let Some(ch) = chunk_map.get(&(doc_id.clone(), chunk_index)) {
+            let slot = fused.len();
+            index_by_key.insert((doc_id, chunk_index), slot);
+            fused.push(RagHit {
+                doc_id: ch.doc_id.clone(),
+                project_id: project_id.to_owned(),
+                filename: ch.filename.clone(),
+                rel_path: ch.rel_path.clone(),
+                section_title: ch.section_title.clone(),
+                chunk_index: ch.chunk_index,
+                content: ch.content.clone(),
+                score: neural_rrf,
+                lexical_score: 0.0,
+                semantic_score: sim,
+            });
+        }
+    }
+
+    fused.sort_by(|a, b| b.score.total_cmp(&a.score));
+    *hits = rerank_rag_hits_mmr(fused, limit.clamp(1, 20), 0.72);
+    Some(emb_model_id)
 }
 
 fn handle_studio_rag_query(
@@ -7790,30 +8468,21 @@ fn handle_studio_rag_query(
                 .iter()
                 .map(|h| h.lexical_score)
                 .fold(0.0f32, f32::max);
-            // Corpus-Driven Term-Coverage Trigger (zero hardcoded dictionaries):
-            // Measure how many of the user's query terms actually appear in the top retrieved
-            // passage/filename. Formal queries ("Enakmen Wasiat Negeri Sembilan") hit >= 65%
-            // coverage and strong BM25 -> skip LLM rewrite (0 ms overhead). Slang, shortforms,
-            // typos, dialects, or contextual follow-ups have low term coverage in formal docs
-            // -> automatically trigger the KV-preserving LLM Query Rewriter!
-            let q_terms: Vec<String> = query
+            let q_terms: Vec<String> = normalize_unicode_term(query)
                 .split(|c: char| !c.is_alphanumeric())
-                .map(|w| w.to_ascii_lowercase())
                 .filter(|w| w.chars().count() >= 2)
+                .map(str::to_owned)
                 .collect();
-            let has_question_mark = query.contains('?');
+            let has_question_mark = query.contains('?') || query.contains('؟');
 
-            // Stage 1 Fast Corpus Gate (0 ms): if a short 1-2 word non-question utterance with
-            // only short terms (e.g. "malas", "penat", "ok", "awak la", "ya ka") has ZERO BM25
-            // lexical overlap with any document in the project, it is casual chitchat/reaction —
-            // skip RAG and skip the LLM rewriter immediately with 100% KV-cache preservation.
+            // Stage 1 Fast Corpus Gate (0 ms): short 1-2 word non-question banter with zero overlap.
             if !has_question_mark
                 && best_lex <= 0.0
                 && (q_terms.len() <= 1
                     || (q_terms.len() == 2 && q_terms.iter().all(|t| t.chars().count() <= 5)))
             {
                 let body = format!(
-                    r#"{{"available":true,"project_id":{},"rewritten_query":null,"skipped_chitchat":true,"out_of_scope":false,"rewrite_ms":0,"count":0,"hits":[]}}"#,
+                    r#"{{"available":true,"project_id":{},"rewritten_query":null,"expanded_queries":[],"neural_active":false,"embedding_model":null,"skipped_chitchat":true,"out_of_scope":false,"rewrite_ms":0,"count":0,"hits":[]}}"#,
                     json_string(project_id),
                 );
                 write_json_response(stream, 200, "OK", &body)?;
@@ -7823,15 +8492,11 @@ fn handle_studio_rag_query(
             let (top_coverage, has_long_match) = if let Some(top) = hits.first()
                 && !q_terms.is_empty()
             {
-                let hay = format!(
-                    "{} {}",
-                    top.filename.to_ascii_lowercase(),
-                    top.content.to_ascii_lowercase()
-                );
-                let matched = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                let hay = normalize_unicode_term(&format!("{} {}", top.filename, top.content));
+                let matched = q_terms.iter().filter(|t| term_matches_hay(&hay, t)).count();
                 let long_hit = q_terms
                     .iter()
-                    .any(|t| t.chars().count() >= 5 && hay.contains(t.as_str()));
+                    .any(|t| t.chars().count() >= 5 && term_matches_hay(&hay, t));
                 (matched as f32 / q_terms.len() as f32, long_hit)
             } else {
                 (0.0, false)
@@ -7847,6 +8512,7 @@ fn handle_studio_rag_query(
 
             let mut raw_hits_backup = hits.clone();
             let mut rewritten_query: Option<String> = None;
+            let mut expanded_queries: Vec<String> = Vec::new();
             let mut skipped_chitchat = false;
             let mut out_of_scope = false;
             let mut rewrite_ms: u64 = 0;
@@ -7880,40 +8546,64 @@ fn handle_studio_rag_query(
                 rewrite_ms = rw_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 match rw_out {
                     Ok(Some(Ok(crate::session::RagRewriteOutcome::SkipRag))) => {
-                        // LLM classified the utterance as casual chitchat/emotion unrelated to docs!
                         hits.clear();
                         raw_hits_backup.clear();
                         skipped_chitchat = true;
                     }
                     Ok(Some(Ok(crate::session::RagRewriteOutcome::Rewritten(rewritten)))) => {
-                        if let Ok(rw_hits) =
-                            rag.query_project(project_id, &rewritten, limit, doc_ids.as_deref())
-                        {
-                            if !rw_hits.is_empty() {
-                                // Prefer rewritten hits first; only backfill from initial hits if strong.
-                                let mut merged = rw_hits;
-                                for h in hits {
-                                    if h.lexical_score >= 12.0
-                                        && !merged.iter().any(|m| {
-                                            m.doc_id == h.doc_id && m.chunk_index == h.chunk_index
-                                        })
-                                    {
-                                        merged.push(h);
+                        let variants = split_expanded_rag_queries(&rewritten);
+                        let active_variants = if variants.is_empty() {
+                            vec![rewritten.clone()]
+                        } else {
+                            variants
+                        };
+
+                        // Multi-Query RRF across primary rewritten query + optional cross-lingual variant.
+                        let mut fused: Vec<RagHit> = Vec::new();
+                        let mut pos_map: HashMap<(String, usize), usize> = HashMap::new();
+                        for var_q in &active_variants {
+                            if let Ok(var_hits) =
+                                rag.query_project(project_id, var_q, limit.max(5), doc_ids.as_deref())
+                            {
+                                for (rank, h) in var_hits.into_iter().enumerate() {
+                                    let rrf = 0.55 / (20.0 + rank as f32 + 1.0);
+                                    let key = (h.doc_id.clone(), h.chunk_index);
+                                    if let Some(&slot) = pos_map.get(&key) {
+                                        fused[slot].score += rrf;
+                                        if h.lexical_score > fused[slot].lexical_score {
+                                            fused[slot].lexical_score = h.lexical_score;
+                                        }
+                                        if h.semantic_score > fused[slot].semantic_score {
+                                            fused[slot].semantic_score = h.semantic_score;
+                                        }
+                                    } else {
+                                        let mut pushed = h;
+                                        pushed.score = rrf + (pushed.lexical_score.min(10.0) * 0.01);
+                                        pos_map.insert(key, fused.len());
+                                        fused.push(pushed);
                                     }
                                 }
-                                merged.sort_by(|a, b| {
-                                    let a_lex = a.lexical_score > 0.0;
-                                    let b_lex = b.lexical_score > 0.0;
-                                    b_lex.cmp(&a_lex).then_with(|| {
-                                        b.score
-                                            .partial_cmp(&a.score)
-                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                    })
-                                });
-                                merged.truncate(limit.clamp(1, 20));
-                                hits = merged;
                             }
                         }
+
+                        if !fused.is_empty() {
+                            for h in hits {
+                                if h.lexical_score >= 12.0 {
+                                    let key = (h.doc_id.clone(), h.chunk_index);
+                                    if let std::collections::hash_map::Entry::Vacant(e) = pos_map.entry(key) {
+                                        e.insert(fused.len());
+                                        fused.push(h);
+                                    }
+                                }
+                            }
+                            fused.sort_by(|a, b| {
+                                let a_lex = a.lexical_score > 0.0;
+                                let b_lex = b.lexical_score > 0.0;
+                                b_lex.cmp(&a_lex).then_with(|| b.score.total_cmp(&a.score))
+                            });
+                            hits = rerank_rag_hits_mmr(fused, limit.clamp(1, 20), 0.72);
+                        }
+                        expanded_queries = active_variants;
                         rewritten_query = Some(rewritten);
                     }
                     _ => {
@@ -7924,18 +8614,38 @@ fn handle_studio_rag_query(
                 }
             }
 
-            // Corpus-Grounded Subject Verification (Zero-Hardcoding Defense-in-Depth):
-            // Prevents generic high-frequency word collisions (e.g. matching only "hukum" or
-            // "makan" across unrelated PDFs when the key entity like "zirafah" is absent) from
-            // injecting bogus passages and causing false [1], [2] citations.
+            // Parallel Dense Neural Vector Overlay (when an embedding GGUF model & neural vectors exist).
+            let mut active_emb_model: Option<String> = None;
+            if !skipped_chitchat {
+                let embed_q = expanded_queries
+                    .last()
+                    .map(String::as_str)
+                    .or(rewritten_query.as_deref())
+                    .unwrap_or(query);
+                active_emb_model = fuse_neural_rag_overlay(
+                    shared,
+                    rag.as_ref(),
+                    project_id,
+                    embed_q,
+                    limit,
+                    doc_ids.as_deref(),
+                    &mut hits,
+                );
+            }
+            let neural_active = active_emb_model.is_some();
+
             if !hits.is_empty()
-                && !verify_and_prune_rag_hits(query, rewritten_query.as_deref(), &mut hits)
+                && !verify_and_prune_rag_hits(
+                    query,
+                    rewritten_query.as_deref(),
+                    &expanded_queries,
+                    neural_active,
+                    &mut hits,
+                )
             {
-                // If a rewritten phrasing added unrelated framing words or dropped a domain word,
-                // rescue verified raw corpus hits ONLY when raw query has strong BM25 evidence (`>= 8.0`).
                 if rewritten_query.is_some()
                     && best_lex >= 7.0
-                    && verify_and_prune_rag_hits(query, None, &mut raw_hits_backup)
+                    && verify_and_prune_rag_hits(query, None, &[], neural_active, &mut raw_hits_backup)
                 {
                     hits = raw_hits_backup;
                 } else if rewritten_query.is_none()
@@ -7944,9 +8654,6 @@ fn handle_studio_rag_query(
                     && q_terms.len() <= 2
                     && q_terms.iter().all(|t| t.chars().count() <= 5)
                 {
-                    // Short 1-2 word non-question banter (e.g. "awak la", "ya ka", "ok je") with
-                    // zero corpus overlap should stay casual chat rather than triggering an
-                    // `out_of_scope` RAG error banner.
                     skipped_chitchat = true;
                 } else {
                     out_of_scope = true;
@@ -7968,8 +8675,17 @@ fn handle_studio_rag_query(
                 Some(rq) => json_string(rq),
                 None => "null".to_owned(),
             };
+            let emb_json = match active_emb_model.as_deref() {
+                Some(em) => json_string(em),
+                None => "null".to_owned(),
+            };
+            let exp_json = expanded_queries
+                .iter()
+                .map(|q| json_string(q))
+                .collect::<Vec<_>>()
+                .join(",");
             let body = format!(
-                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"skipped_chitchat":{skipped_chitchat},"out_of_scope":{out_of_scope},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
+                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"expanded_queries":[{exp_json}],"neural_active":{neural_active},"embedding_model":{emb_json},"skipped_chitchat":{skipped_chitchat},"out_of_scope":{out_of_scope},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
                 json_string(project_id),
                 hits.len(),
                 format_rag_hits_json(&hits),

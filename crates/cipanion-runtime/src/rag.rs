@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +103,27 @@ pub struct RagHit {
 pub struct IngestReport {
     pub document: StudioDocument,
     pub deduplicated: bool,
+}
+
+/// Input descriptor for batch document ingestion (crawled sites or synced folders).
+#[derive(Debug, Clone)]
+pub struct BatchDocumentInput {
+    pub filename: String,
+    pub rel_path: String,
+    pub source_path: Option<String>,
+    pub content: String,
+}
+
+/// Lightweight snapshot of a stored project chunk for neural vector indexing and reranking.
+#[derive(Debug, Clone)]
+pub struct RagChunkRecord {
+    pub doc_id: String,
+    pub filename: String,
+    pub rel_path: String,
+    pub section_title: String,
+    pub chunk_index: usize,
+    pub content: String,
+    pub content_hash: String,
 }
 
 /// Outcome of synchronizing a project's linked local folder on disk.
@@ -259,6 +281,40 @@ pub trait StudioProjectRagBackend: Send + Sync {
             100,
         );
         Ok(rep)
+    }
+
+    /// Ingests multiple grounding documents in a batch (avoiding per-document disk rewrites).
+    fn ingest_documents_batch(
+        &self,
+        project_id: &str,
+        docs: &[BatchDocumentInput],
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<Vec<IngestReport>> {
+        let mut reports = Vec::with_capacity(docs.len());
+        let total = docs.len().max(1);
+        for (idx, doc) in docs.iter().enumerate() {
+            let pct = 20 + (((idx + 1) * 75) / total).min(75) as u8;
+            on_progress(
+                "indexing",
+                &format!("Indexing ({}/{total}) {}", idx + 1, doc.filename),
+                idx + 1,
+                total,
+                pct,
+            );
+            reports.push(self.ingest_document(
+                project_id,
+                &doc.filename,
+                &doc.rel_path,
+                doc.source_path.as_deref(),
+                &doc.content,
+            )?);
+        }
+        Ok(reports)
+    }
+
+    /// Lists all indexed chunks for `project_id` (used by local neural dense vector indexing).
+    fn list_project_chunks(&self, _project_id: &str) -> Result<Vec<RagChunkRecord>> {
+        Ok(Vec::new())
     }
 
     /// Syncs a project's linked local folder while emitting live file-by-file progress callbacks.
@@ -1198,11 +1254,11 @@ pub fn is_readable_grounding_text(text: &str) -> bool {
             let real_words = tokens
                 .iter()
                 .filter(|tok| {
-                    let clean = tok.trim_matches(|c: char| c.is_ascii_punctuation());
+                    let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
                     clean.chars().count() >= 3
                         && clean.chars().all(|c| {
                             c.is_ascii_alphabetic()
-                                || (c.is_alphabetic() && (c as u32) >= 0x0250)
+                                || (c.is_alphabetic() && (c as u32) >= 0x00C0 && !matches!(c, 'Ã' | 'Â'))
                         })
                 })
                 .count();
@@ -1217,46 +1273,90 @@ pub fn is_readable_grounding_text(text: &str) -> bool {
     true
 }
 
-/// Returns `true` when `query` and `chunk` use disjoint scripts (e.g. a pure Latin-script query
-/// matching an Arabic-script chunk), which cannot be a genuine match for a feature-hashing embedder
-/// when BM25 lexical overlap is zero.
-pub fn is_cross_script_hash_mismatch(query: &str, chunk: &str) -> bool {
-    let is_arabic = |c: char| {
-        matches!(
-            c as u32,
-            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
-        )
-    };
-    let mut q_alpha = 0usize;
-    let mut q_arabic = 0usize;
-    for c in query.chars() {
-        if c.is_alphabetic() {
-            q_alpha += 1;
-            if is_arabic(c) {
-                q_arabic += 1;
-            }
-        }
-    }
-    let mut c_alpha = 0usize;
-    let mut c_arabic = 0usize;
-    for c in chunk.chars() {
-        if c.is_alphabetic() {
-            c_alpha += 1;
-            if is_arabic(c) {
-                c_arabic += 1;
-            }
-        }
-    }
-    if q_alpha == 0 || c_alpha == 0 {
-        return false;
-    }
-    let q_is_arabic = (q_arabic * 100 / q_alpha) >= 35;
-    let c_is_arabic = (c_arabic * 100 / c_alpha) >= 35;
-    q_is_arabic != c_is_arabic
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptFamily {
+    Latin,
+    Arabic,
+    Cjk,
+    Cyrillic,
+    Hangul,
+    Devanagari,
+    Thai,
+    Greek,
 }
 
-/// Detects document-level cover/author/title/summary questions (BM & EN) where Page 1 / chunk 0
-/// should always be considered alongside hybrid BM25/Vector hits.
+fn classify_char_script(c: char) -> Option<ScriptFamily> {
+    let code = c as u32;
+    if c.is_ascii_alphabetic() || (0x00C0..=0x024F).contains(&code) || (0x1E00..=0x1EFF).contains(&code) {
+        Some(ScriptFamily::Latin)
+    } else if matches!(
+        code,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+    ) {
+        Some(ScriptFamily::Arabic)
+    } else if matches!(
+        code,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x309F | 0x30A0..=0x30FF | 0xF900..=0xFAFF
+    ) {
+        Some(ScriptFamily::Cjk)
+    } else if (0x0400..=0x052F).contains(&code) {
+        Some(ScriptFamily::Cyrillic)
+    } else if matches!(code, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
+        Some(ScriptFamily::Hangul)
+    } else if (0x0900..=0x097F).contains(&code) {
+        Some(ScriptFamily::Devanagari)
+    } else if (0x0E00..=0x0E7F).contains(&code) {
+        Some(ScriptFamily::Thai)
+    } else if (0x0370..=0x03FF).contains(&code) {
+        Some(ScriptFamily::Greek)
+    } else {
+        None
+    }
+}
+
+fn dominant_script_family(text: &str) -> Option<ScriptFamily> {
+    let mut total = 0usize;
+    let mut counts = [0usize; 8];
+    for c in text.chars().take(4000) {
+        if c.is_alphabetic() {
+            total += 1;
+            if let Some(fam) = classify_char_script(c) {
+                counts[fam as usize] += 1;
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let families = [
+        ScriptFamily::Latin,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cjk,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Hangul,
+        ScriptFamily::Devanagari,
+        ScriptFamily::Thai,
+        ScriptFamily::Greek,
+    ];
+    let (best_idx, &best_cnt) = counts.iter().enumerate().max_by_key(|&(_, cnt)| cnt)?;
+    if best_cnt * 100 >= total * 45 {
+        Some(families[best_idx])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `query` and `chunk` use disjoint writing scripts (e.g. a pure Latin query
+/// vs a pure Arabic/Cyrillic/CJK chunk), preventing false feature-hash collisions when BM25 is 0.
+pub fn is_cross_script_hash_mismatch(query: &str, chunk: &str) -> bool {
+    match (dominant_script_family(query), dominant_script_family(chunk)) {
+        (Some(qs), Some(cs)) => qs != cs,
+        _ => false,
+    }
+}
+
+/// Detects document-level cover/author/title/summary questions (across global languages) where
+/// Page 1 / chunk 0 should always be considered alongside hybrid BM25/Vector hits.
 pub fn is_overview_or_author_query(query: &str) -> bool {
     let q = query.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
@@ -1278,6 +1378,11 @@ pub fn is_overview_or_author_query(query: &str) -> bool {
         "summary",
         "summarize",
         "overview",
+        "resumen",
+        "resume",
+        "zusammenfassung",
+        "autor",
+        "auteur",
         "tentang apa",
         "pasal apa",
         "mengenai apa",
@@ -1291,7 +1396,7 @@ pub fn is_overview_or_author_query(query: &str) -> bool {
     PATTERNS.iter().any(|p| q.contains(p))
 }
 
-/// Detects cross-document / whole-corpus research synthesis queries (BM & EN) where pulling one
+/// Detects cross-document / whole-corpus research synthesis queries where pulling one
 /// centroid-nearest medoid passage from each distinct **E-Means** topic cluster gives balanced
 /// coverage across all documents in a large research folder.
 pub fn is_global_corpus_overview_query(query: &str) -> bool {
@@ -1324,6 +1429,899 @@ pub fn is_global_corpus_overview_query(query: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Global Multilingual Retrieval Primitives (i18n Normalization, CJK Bigrams,
+// BM25F, Phrase Proximity, MMR)
+// ---------------------------------------------------------------------------
+
+/// Global function-word / stopword filter covering major worldwide languages (EN, ES, FR, DE, PT,
+/// ID/MS); BM25F IDF automatically downweights stopwords in all remaining scripts/languages.
+pub fn is_rag_stopword(term: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        // English
+        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
+        "had", "not", "but", "can", "will", "into", "about", "more", "also", "than", "then",
+        "they", "their", "them", "there", "these", "those", "which", "when", "where", "what",
+        "who", "whom", "whose", "how", "why", "its", "our", "your", "you", "all", "any", "one",
+        "two", "been", "being", "each", "other", "some", "such", "may", "only", "could", "would",
+        "should", "shall", "does", "did", "doing", "done", "over", "under", "between", "through",
+        // Spanish / Portuguese / French / German high-frequency glue
+        "los", "las", "una", "uno", "unos", "unas", "para", "por", "con", "sin", "como", "pero",
+        "más", "mas", "qué", "que", "donde", "cuando", "quien", "este", "esta", "estos", "estas",
+        "les", "des", "une", "dans", "pour", "avec", "sur", "sous", "par", "pas", "plus", "qui",
+        "comment", "pourquoi", "cette", "ces", "sont", "était", "der", "die", "das", "ein", "eine",
+        "einen", "einem", "einer", "und", "oder", "aber", "mit", "für", "fur", "von", "zu", "zum",
+        "zur", "ist", "sind", "war", "wie", "was", "wer", "wo", "wann", "warum", "com", "dos",
+        "das", "pelos", "pelas", "sobre", "isso", "isto",
+        // Malay / Indonesian
+        "yang", "dan", "untuk", "dengan", "pada", "dalam", "dari", "daripada", "kepada", "oleh",
+        "atau", "adalah", "ialah", "juga", "tidak", "akan", "telah", "boleh", "dapat", "bagi",
+        "sebagai", "kerana", "bahawa", "ini", "itu", "tersebut", "serta", "jika", "apabila",
+        "antara", "seperti", "hingga", "masih", "sudah", "belum", "sahaja", "hanya", "semua",
+        "setiap", "ada", "tiada", "merupakan", "terhadap", "melalui", "secara", "iaitu", "namun",
+        "tetapi", "manakala", "justeru", "maka", "kami", "kita", "anda", "mereka", "beliau",
+        "pula", "lagi", "apa", "apakah", "siapa", "siapakah", "bagaimana", "bagaimanakah",
+        "mengapa", "kenapa", "berapa", "bilakah", "dimana", "sila", "tolong", "hendak", "mahu",
+        "macam", "tentang", "pasal", "mengenai", "kah", "lah", "pun", "nya",
+    ];
+    STOPWORDS.contains(&term)
+}
+
+/// Normalizes Unicode terms worldwide: lowercases text, folds Latin diacritics (European &
+/// Vietnamese accents), strips Arabic diacritics/tatweel, and normalizes Arabic Alef/Ta-Marbuta/Alif-Maqsura.
+pub fn normalize_unicode_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars().flat_map(|c| c.to_lowercase()) {
+        let code = ch as u32;
+        // Strip Unicode combining diacritical marks + Arabic Tashkeel/Tatweel.
+        if (0x0300..=0x036F).contains(&code)
+            || (0x064B..=0x065F).contains(&code)
+            || code == 0x0670
+            || code == 0x0640
+        {
+            continue;
+        }
+        match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ą' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ'
+            | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => out.push('a'),
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể'
+            | 'ễ' | 'ệ' => out.push('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'ī' | 'į' | 'ı' | 'ị' | 'ỉ' | 'ĩ' => out.push('i'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ơ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ'
+            | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => out.push('o'),
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ư' | 'ụ' | 'ủ' | 'ũ' | 'ứ' | 'ừ'
+            | 'ử' | 'ữ' | 'ự' => out.push('u'),
+            'ý' | 'ÿ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
+            'ñ' | 'ń' => out.push('n'),
+            'ç' | 'ć' | 'č' => out.push('c'),
+            'ş' | 'ś' | 'š' => out.push('s'),
+            'ğ' => out.push('g'),
+            'ž' | 'ź' | 'ż' => out.push('z'),
+            'đ' | 'ď' => out.push('d'),
+            'ł' => out.push('l'),
+            'ř' => out.push('r'),
+            'ť' => out.push('t'),
+            'ß' => out.push_str("ss"),
+            'أ' | 'إ' | 'آ' | 'ٱ' => out.push('ا'),
+            'ة' => out.push('ه'),
+            'ى' => out.push('ي'),
+            'ؤ' => out.push('و'),
+            'ئ' => out.push('ي'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Fast, zero-dependency global multilingual stemmer.
+///
+/// Normalizes Unicode first (`normalize_unicode_term`), then applies conservative root-guarded
+/// inflectional/morphological stemming for Arabic (`ال-`), English, major European suffixes
+/// (`-cion/-ciones`, `-ung/-ungen`, `-mente`), and Austronesian (`ID`/`MS`) affixes.
+pub fn stem_term_multilingual(term: &str) -> String {
+    let mut s = normalize_unicode_term(term);
+    if s.chars().count() < 4 || s.chars().all(|c| c.is_ascii_digit()) {
+        return s;
+    }
+
+    // Arabic definite prefix `ال` (`al-`).
+    if let Some(stem) = s.strip_prefix("ال")
+        && stem.chars().count() >= 3
+    {
+        return stem.to_owned();
+    }
+
+    // Only apply Latin-script suffix/prefix rules when predominantly ASCII alphabetic.
+    if !s.is_ascii() || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return s;
+    }
+
+    // Austronesian enclitic particles (`-kannya`, `-inya`, `-nya`, `-lah`, `-kah`, `-tah`).
+    for particle in ["kannya", "inya", "lah", "kah", "tah", "nya"] {
+        if let Some(stem) = s.strip_suffix(particle)
+            && stem.chars().count() >= 4
+        {
+            s = stem.to_owned();
+            break;
+        }
+    }
+
+    // Common English & European derivational/inflectional suffixes (root-length guarded).
+    if let Some(stem) = s.strip_suffix("ations")
+        && stem.len() >= 3
+    {
+        s = format!("{stem}e");
+    } else if let Some(stem) = s.strip_suffix("ation")
+        && stem.len() >= 3
+    {
+        s = format!("{stem}e");
+    } else if let Some(stem) = s.strip_suffix("ciones")
+        && stem.len() >= 4
+    {
+        s = format!("{stem}c");
+    } else if let Some(stem) = s.strip_suffix("ungen")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ments")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ment")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("mente")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ities")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ity")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ness")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ings")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ing")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("ies")
+        && stem.len() >= 3
+    {
+        s = format!("{stem}y");
+    } else if let Some(stem) = s.strip_suffix("ed")
+        && stem.len() >= 4
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix("es")
+        && stem.len() >= 4
+        && (stem.ends_with("sh")
+            || stem.ends_with("ch")
+            || stem.ends_with("ss")
+            || stem.ends_with('x')
+            || stem.ends_with('z'))
+    {
+        s = stem.to_owned();
+    } else if let Some(stem) = s.strip_suffix('s')
+        && stem.len() >= 3
+        && !s.ends_with("ss")
+        && !s.ends_with("us")
+        && !s.ends_with("is")
+    {
+        s = stem.to_owned();
+    }
+
+    // Austronesian (ID/MS) prefixes with strict root guard and nasal-assimilation recovery.
+    for pref in [
+        "menge", "meng", "meny", "mem", "men", "pem", "pen", "peng", "peny", "ber", "ter", "per",
+        "di", "ke", "se", "me",
+    ] {
+        let min_root = if pref.len() <= 2 { 5 } else { 4 };
+        if let Some(stem) = s.strip_prefix(pref)
+            && stem.len() >= min_root
+        {
+            let starts_vowel = stem
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
+            s = if starts_vowel && matches!(pref, "meny" | "peny") {
+                format!("s{stem}")
+            } else if starts_vowel && matches!(pref, "mem" | "pem") {
+                format!("p{stem}")
+            } else {
+                stem.to_owned()
+            };
+            break;
+        }
+    }
+
+    for suf in ["kan", "an"] {
+        if let Some(stem) = s.strip_suffix(suf)
+            && stem.len() >= 4
+        {
+            s = stem.to_owned();
+            break;
+        }
+    }
+
+    s
+}
+
+#[inline]
+fn is_unspaced_script_char(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xF900..=0xFAFF
+            | 0x0E00..=0x0E7F
+    )
+}
+
+#[inline]
+fn is_combining_mark_char(ch: char) -> bool {
+    let code = ch as u32;
+    (0x0300..=0x036F).contains(&code)
+        || (0x064B..=0x065F).contains(&code)
+        || code == 0x0670
+        || code == 0x0640
+}
+
+fn split_script_aware_tokens(text: &str) -> Vec<String> {
+    let mut raw = Vec::new();
+    let mut cur = String::new();
+    let mut unspaced_run: Vec<char> = Vec::new();
+
+    let flush_word = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            if cur.chars().count() >= 2 {
+                out.push(std::mem::take(cur));
+            } else {
+                cur.clear();
+            }
+        }
+    };
+    let flush_unspaced = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            out.push(run[0].to_string());
+        } else {
+            for w in run.windows(2) {
+                let mut bi = String::with_capacity(8);
+                bi.push(w[0]);
+                bi.push(w[1]);
+                out.push(bi);
+            }
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if is_combining_mark_char(ch) {
+            continue;
+        }
+        if is_unspaced_script_char(ch) {
+            flush_word(&mut cur, &mut raw);
+            for lc in ch.to_lowercase() {
+                unspaced_run.push(lc);
+            }
+        } else if ch.is_alphanumeric() {
+            flush_unspaced(&mut unspaced_run, &mut raw);
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else {
+            flush_word(&mut cur, &mut raw);
+            flush_unspaced(&mut unspaced_run, &mut raw);
+        }
+    }
+    flush_word(&mut cur, &mut raw);
+    flush_unspaced(&mut unspaced_run, &mut raw);
+    raw
+}
+
+/// Script-aware universal tokenizer for BM25F scoring across ALL world languages.
+///
+/// - Emits overlapping 2-char bigrams for no-space scripts (Chinese, Japanese, Thai).
+/// - Emits accent-folded / Arabic-normalized tokens + [`stem_term_multilingual`] roots (`>= 3`
+///   chars) for space-delimited scripts (Latin, Cyrillic, Arabic, Hangul, Indic, etc.).
+pub fn tokenize_bm25_terms(text: &str) -> Vec<String> {
+    let raw = split_script_aware_tokens(text);
+    if raw.is_empty() {
+        return raw;
+    }
+    let normalized_raw: Vec<String> = raw.into_iter().map(|t| normalize_unicode_term(&t)).collect();
+    let filtered: Vec<String> = normalized_raw
+        .iter()
+        .filter(|t| !t.is_empty() && !is_rag_stopword(t))
+        .cloned()
+        .collect();
+    let base = if filtered.is_empty() {
+        normalized_raw
+    } else {
+        filtered
+    };
+    let mut out = Vec::with_capacity(base.len() * 2);
+    for tok in base {
+        if tok.is_empty() {
+            continue;
+        }
+        let stem = stem_term_multilingual(&tok);
+        out.push(tok);
+        if stem.chars().count() >= 3 && out.last().is_some_and(|prev| prev != &stem) {
+            out.push(stem);
+        }
+    }
+    out
+}
+
+/// Computes a bounded exact-phrase and tight-proximity boost (`0.0..=0.57`) across all scripts
+/// when query terms appear consecutively or inside a compact window inside `text`.
+pub fn compute_phrase_proximity_boost(query: &str, text: &str) -> f32 {
+    let q_words: Vec<String> = split_script_aware_tokens(query)
+        .into_iter()
+        .map(|t| normalize_unicode_term(&t))
+        .filter(|t| !t.is_empty() && !is_rag_stopword(t) && t.chars().count() >= 2)
+        .collect();
+    if q_words.len() < 2 {
+        return 0.0;
+    }
+
+    let q_stems: Vec<String> = q_words.iter().map(|w| stem_term_multilingual(w)).collect();
+    let doc_tokens: Vec<String> = split_script_aware_tokens(text)
+        .into_iter()
+        .map(|t| normalize_unicode_term(&t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if doc_tokens.is_empty() {
+        return 0.0;
+    }
+
+    let q_phrase = q_words.join(" ");
+    let hay_norm = normalize_unicode_term(text);
+    let exact_bonus = if q_phrase.chars().count() >= 5 && hay_norm.contains(&q_phrase) {
+        0.35f32
+    } else {
+        // Also check tight unspaced CJK/Thai substring when query contains no-space characters.
+        let q_compact: String = normalize_unicode_term(query).split_whitespace().collect();
+        if q_compact.chars().any(is_unspaced_script_char)
+            && q_compact.chars().count() >= 3
+            && hay_norm.contains(&q_compact)
+        {
+            0.35f32
+        } else {
+            0.0f32
+        }
+    };
+
+    let doc_stems: Vec<String> = doc_tokens.iter().map(|t| stem_term_multilingual(t)).collect();
+    let mut last_pos: Vec<Option<usize>> = vec![None; q_stems.len()];
+    let mut best_span = usize::MAX;
+    let mut matched_distinct = vec![false; q_stems.len()];
+
+    for (pos, (dt, ds)) in doc_tokens.iter().zip(doc_stems.iter()).enumerate() {
+        let mut updated = false;
+        for (qi, (qw, qs)) in q_words.iter().zip(q_stems.iter()).enumerate() {
+            if dt == qw || ds == qs {
+                last_pos[qi] = Some(pos);
+                matched_distinct[qi] = true;
+                updated = true;
+            }
+        }
+        if updated && last_pos.iter().all(Option::is_some) {
+            let min_p = last_pos.iter().flatten().copied().min().unwrap_or(pos);
+            let max_p = last_pos.iter().flatten().copied().max().unwrap_or(pos);
+            best_span = best_span.min(max_p - min_p + 1);
+        }
+    }
+
+    let prox_bonus = if best_span <= q_words.len() + 3 {
+        0.22
+    } else if best_span <= q_words.len() + 8 {
+        0.10
+    } else {
+        let distinct = matched_distinct.iter().filter(|&&b| b).count();
+        if distinct * 2 >= q_words.len() && distinct >= 2 {
+            0.04
+        } else {
+            0.0
+        }
+    };
+
+    (exact_bonus + prox_bonus).min(0.57)
+}
+
+/// Maximal Marginal Relevance (MMR) reranker balancing relevance and cross-chunk/cross-doc diversity.
+pub fn rerank_rag_hits_mmr(hits: Vec<RagHit>, limit: usize, lambda: f32) -> Vec<RagHit> {
+    if hits.len() <= 1 || limit <= 1 {
+        return hits.into_iter().take(limit).collect();
+    }
+    let k = limit.min(hits.len());
+    let lam = lambda.clamp(0.25, 0.98);
+    let max_score = hits
+        .iter()
+        .map(|h| h.score)
+        .fold(0.0f32, f32::max)
+        .max(1e-6);
+
+    let token_sets: Vec<HashSet<String>> = hits
+        .iter()
+        .map(|h| tokenize_bm25_terms(&h.content).into_iter().collect())
+        .collect();
+    let multi_doc = hits
+        .iter()
+        .map(|h| h.doc_id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        > 1;
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(k);
+    let mut used = vec![false; hits.len()];
+
+    while chosen.len() < k {
+        let mut best_idx = None;
+        let mut best_mmr = f32::NEG_INFINITY;
+
+        for (i, h) in hits.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let rel = (h.score / max_score).clamp(0.0, 1.0);
+            let max_sim = if chosen.is_empty() {
+                0.0
+            } else {
+                chosen
+                    .iter()
+                    .map(|&ci| {
+                        let a = &token_sets[i];
+                        let b = &token_sets[ci];
+                        let jaccard = if a.is_empty() || b.is_empty() {
+                            0.0
+                        } else {
+                            let inter = a.intersection(b).count() as f32;
+                            let union = (a.len() + b.len()) as f32 - inter;
+                            if union > 0.0 { inter / union } else { 0.0 }
+                        };
+                        let same_doc_penalty = if multi_doc && hits[ci].doc_id == h.doc_id {
+                            0.12
+                        } else {
+                            0.0
+                        };
+                        (jaccard + same_doc_penalty).min(1.0)
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+            let mmr = lam * rel - (1.0 - lam) * max_sim;
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_idx = Some(i);
+            }
+        }
+
+        match best_idx {
+            Some(idx) => {
+                used[idx] = true;
+                chosen.push(idx);
+            }
+            None => break,
+        }
+    }
+
+    let mut indexed_opts: Vec<Option<RagHit>> = hits.into_iter().map(Some).collect();
+    chosen
+        .into_iter()
+        .filter_map(|idx| indexed_opts.get_mut(idx).and_then(Option::take))
+        .collect()
+}
+
+/// Splits a cross-lingual rewritten query containing optional ` || ` separator into 1–2 unique
+/// search queries for multi-query RRF retrieval.
+pub fn split_expanded_rag_queries(rewritten: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    for part in rewritten.split("||") {
+        let clean = part
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*'))
+            .trim();
+        if clean.chars().count() < 2 {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(clean)) {
+            out.push(clean.to_owned());
+        }
+        if out.len() >= 2 {
+            break;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Local Neural Dense Vector Store (`CIPNVEC1`, zero-dep binary)
+// ---------------------------------------------------------------------------
+
+const NEURAL_VEC_MAGIC: &[u8; 8] = b"CIPNVEC1";
+
+/// One chunk's dense neural embedding vector for [`NeuralRagVectorStore`].
+#[derive(Debug, Clone)]
+pub struct NeuralChunkVector {
+    pub doc_id: String,
+    pub chunk_index: usize,
+    pub content_hash: String,
+    pub vector: Vec<f32>,
+}
+
+/// Readiness summary of local dense neural embeddings for a Studio project.
+#[derive(Debug, Clone, Default)]
+pub struct NeuralRagStatus {
+    pub project_id: String,
+    pub model_id: Option<String>,
+    pub dims: usize,
+    pub embedded_chunks: usize,
+    pub total_chunks: usize,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NeuralProjectVectors {
+    model_id: String,
+    dims: usize,
+    entries: Vec<NeuralChunkVector>,
+}
+
+/// Pure-Rust binary-persisted dense neural vector overlay stored in `~/.cipanion/rag_neural/*.nvec`.
+///
+/// Augments **all 3 RAG backends** (`LocalJsonProjectRagStore`, embedded `TapirusDB`, and remote
+/// `TapisaurusDB`) whenever an embedding GGUF model is loaded without changing their on-disk schemas.
+pub struct NeuralRagVectorStore {
+    dir: PathBuf,
+    cache: Mutex<HashMap<String, NeuralProjectVectors>>,
+}
+
+impl NeuralRagVectorStore {
+    /// Opens or creates `~/.cipanion/rag_neural`.
+    pub fn open_default() -> Self {
+        let home = env::var("USERPROFILE")
+            .or_else(|_| env::var("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env::temp_dir());
+        let dir = home.join(".cipanion").join("rag_neural");
+        Self::open(dir)
+    }
+
+    /// Opens or creates a neural vector directory at `dir`.
+    pub fn open(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            dir,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn project_file(&self, project_id: &str) -> PathBuf {
+        let safe: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if safe.is_empty() { "default" } else { &safe };
+        self.dir.join(format!("{stem}.nvec"))
+    }
+
+    fn load_project_unlocked(
+        &self,
+        cache: &mut HashMap<String, NeuralProjectVectors>,
+        project_id: &str,
+    ) -> NeuralProjectVectors {
+        if let Some(existing) = cache.get(project_id) {
+            return existing.clone();
+        }
+        let path = self.project_file(project_id);
+        let loaded = if path.is_file() {
+            fs::read(&path)
+                .ok()
+                .and_then(|bytes| decode_neural_vec_file(&bytes))
+                .unwrap_or_default()
+        } else {
+            NeuralProjectVectors::default()
+        };
+        cache.insert(project_id.to_owned(), loaded.clone());
+        loaded
+    }
+
+    fn flush_project(&self, project_id: &str, state: &NeuralProjectVectors) -> Result<()> {
+        let _ = fs::create_dir_all(&self.dir);
+        let path = self.project_file(project_id);
+        let bytes = encode_neural_vec_file(state);
+        let mut f = fs::File::create(&path).map_err(RuntimeError::Io)?;
+        f.write_all(&bytes).map_err(RuntimeError::Io)
+    }
+
+    /// Returns neural embedding coverage stats for `project_id`.
+    pub fn project_status(&self, project_id: &str, total_chunks: usize) -> NeuralRagStatus {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.load_project_unlocked(&mut cache, project_id);
+        let embedded = st.entries.len();
+        let model_id = if st.model_id.is_empty() {
+            None
+        } else {
+            Some(st.model_id.clone())
+        };
+        NeuralRagStatus {
+            project_id: project_id.to_owned(),
+            model_id,
+            dims: st.dims,
+            embedded_chunks: embedded,
+            total_chunks,
+            ready: embedded > 0 && (total_chunks == 0 || embedded >= total_chunks),
+        }
+    }
+
+    /// Returns a lookup map `(doc_id, chunk_index) -> content_hash` for `model_id` so unchanged
+    /// chunks can be skipped during incremental neural embedding.
+    pub fn existing_hashes(
+        &self,
+        project_id: &str,
+        model_id: &str,
+    ) -> HashMap<(String, usize), String> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.load_project_unlocked(&mut cache, project_id);
+        if st.model_id != model_id {
+            return HashMap::new();
+        }
+        st.entries
+            .into_iter()
+            .map(|e| ((e.doc_id, e.chunk_index), e.content_hash))
+            .collect()
+    }
+
+    /// Inserts or replaces dense unit-normalized vectors for `(project_id, model_id)`.
+    pub fn upsert_vectors(
+        &self,
+        project_id: &str,
+        model_id: &str,
+        dims: usize,
+        items: Vec<NeuralChunkVector>,
+    ) -> Result<usize> {
+        if model_id.trim().is_empty() || dims == 0 {
+            return Ok(0);
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.load_project_unlocked(&mut cache, project_id);
+        if st.model_id != model_id || st.dims != dims {
+            st = NeuralProjectVectors {
+                model_id: model_id.to_owned(),
+                dims,
+                entries: Vec::new(),
+            };
+        }
+        let mut by_key: HashMap<(String, usize), usize> = st
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ((e.doc_id.clone(), e.chunk_index), i))
+            .collect();
+
+        let mut added = 0usize;
+        for mut item in items {
+            if item.vector.len() != dims {
+                continue;
+            }
+            l2_normalize_vec(&mut item.vector);
+            let key = (item.doc_id.clone(), item.chunk_index);
+            if let Some(&slot) = by_key.get(&key) {
+                st.entries[slot] = item;
+            } else {
+                by_key.insert(key, st.entries.len());
+                st.entries.push(item);
+            }
+            added += 1;
+        }
+
+        self.flush_project(project_id, &st)?;
+        cache.insert(project_id.to_owned(), st);
+        Ok(added)
+    }
+
+    /// Removes any stale vector entries not present in `valid_keys`.
+    pub fn prune_project_chunks(
+        &self,
+        project_id: &str,
+        valid_keys: &HashSet<(String, usize, String)>,
+    ) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.load_project_unlocked(&mut cache, project_id);
+        let before = st.entries.len();
+        st.entries.retain(|e| {
+            valid_keys.contains(&(e.doc_id.clone(), e.chunk_index, e.content_hash.clone()))
+        });
+        if st.entries.len() != before {
+            let _ = self.flush_project(project_id, &st);
+            cache.insert(project_id.to_owned(), st);
+        }
+    }
+
+    /// Removes all vectors associated with `doc_id` from `project_id`.
+    pub fn delete_document(&self, project_id: &str, doc_id: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.load_project_unlocked(&mut cache, project_id);
+        let before = st.entries.len();
+        st.entries.retain(|e| e.doc_id != doc_id);
+        if st.entries.len() != before {
+            let _ = self.flush_project(project_id, &st);
+            cache.insert(project_id.to_owned(), st);
+        }
+    }
+
+    /// Deletes persisted neural vectors for an entire project.
+    pub fn delete_project(&self, project_id: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(project_id);
+        let _ = fs::remove_file(self.project_file(project_id));
+    }
+
+    /// Cosine similarity search over dense unit-normalized vectors matching `model_id`.
+    pub fn search(
+        &self,
+        project_id: &str,
+        model_id: Option<&str>,
+        query_vec: &[f32],
+        top_k: usize,
+        allowed_docs: Option<&HashSet<&str>>,
+    ) -> Vec<(String, usize, f32)> {
+        if query_vec.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let mut q_norm = query_vec.to_vec();
+        l2_normalize_vec(&mut q_norm);
+
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.load_project_unlocked(&mut cache, project_id);
+        if st.entries.is_empty() || st.dims != q_norm.len() {
+            return Vec::new();
+        }
+        if let Some(expected_model) = model_id
+            && !st.model_id.is_empty()
+            && st.model_id != expected_model
+        {
+            return Vec::new();
+        }
+
+        let mut scored: Vec<(String, usize, f32)> = Vec::new();
+        for e in &st.entries {
+            if let Some(allow) = allowed_docs
+                && !allow.contains(e.doc_id.as_str())
+            {
+                continue;
+            }
+            if e.vector.len() != q_norm.len() {
+                continue;
+            }
+            let sim: f32 = e
+                .vector
+                .iter()
+                .zip(q_norm.iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            if sim.is_finite() && sim > 0.15 {
+                scored.push((e.doc_id.clone(), e.chunk_index, sim));
+            }
+        }
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+        scored.truncate(top_k);
+        scored
+    }
+}
+
+fn l2_normalize_vec(v: &mut [f32]) {
+    let norm_sq: f32 = v.iter().map(|&x| x * x).sum();
+    if norm_sq > 1e-12 {
+        let inv = 1.0 / norm_sq.sqrt();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+fn encode_neural_vec_file(st: &NeuralProjectVectors) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 + st.entries.len() * (32 + st.dims * 4));
+    buf.extend_from_slice(NEURAL_VEC_MAGIC);
+    let mb = st.model_id.as_bytes();
+    buf.extend_from_slice(&(mb.len() as u32).to_le_bytes());
+    buf.extend_from_slice(mb);
+    buf.extend_from_slice(&(st.dims as u32).to_le_bytes());
+    buf.extend_from_slice(&(st.entries.len() as u32).to_le_bytes());
+    for e in &st.entries {
+        let db = e.doc_id.as_bytes();
+        buf.extend_from_slice(&(db.len() as u32).to_le_bytes());
+        buf.extend_from_slice(db);
+        buf.extend_from_slice(&(e.chunk_index as u64).to_le_bytes());
+        let hb = e.content_hash.as_bytes();
+        buf.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(hb);
+        for &val in &e.vector {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn decode_neural_vec_file(bytes: &[u8]) -> Option<NeuralProjectVectors> {
+    if bytes.len() < 20 || &bytes[..8] != NEURAL_VEC_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        let slice = bytes.get(*pos..*pos + 4)?;
+        *pos += 4;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let read_u64 = |pos: &mut usize| -> Option<u64> {
+        let slice = bytes.get(*pos..*pos + 8)?;
+        *pos += 8;
+        Some(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    };
+    let read_str = |pos: &mut usize| -> Option<String> {
+        let len = read_u32(pos)? as usize;
+        let slice = bytes.get(*pos..*pos + len)?;
+        *pos += len;
+        String::from_utf8(slice.to_vec()).ok()
+    };
+
+    let model_id = read_str(&mut pos)?;
+    let dims = read_u32(&mut pos)? as usize;
+    let count = read_u32(&mut pos)? as usize;
+    if dims == 0 || dims > 16384 || count > 500_000 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let doc_id = read_str(&mut pos)?;
+        let chunk_index = read_u64(&mut pos)? as usize;
+        let content_hash = read_str(&mut pos)?;
+        let vec_bytes = dims.checked_mul(4)?;
+        let raw_vec = bytes.get(pos..pos + vec_bytes)?;
+        pos += vec_bytes;
+        let mut vector = Vec::with_capacity(dims);
+        for ch in raw_vec.chunks_exact(4) {
+            vector.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        }
+        entries.push(NeuralChunkVector {
+            doc_id,
+            chunk_index,
+            content_hash,
+            vector,
+        });
+    }
+    Some(NeuralProjectVectors {
+        model_id,
+        dims,
+        entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Pure-Rust Zero-Dep Fallback Store (`LocalJsonProjectRagStore`)
 // ---------------------------------------------------------------------------
 
@@ -1353,14 +2351,24 @@ struct CachedJsonEMeans {
     index: EMeansIndex,
 }
 
-/// Zero-dependency pure-Rust Project Folder & Local RAG store persisted as JSON with BM25 +
-/// character-trigram hybrid scoring and **E-Means** IVF/topic clustering. Used by CLI `cipanion ui`
-/// and unit tests; `cipanion-desktop` plugs in the embedded TapirusDB `.tapir` backend instead.
+#[derive(Debug, Clone)]
+struct CachedJsonBm25Index {
+    chunk_count: usize,
+    chunk_indices: Vec<usize>,
+    doc_lens: Vec<f32>,
+    avg_dl: f32,
+    postings: HashMap<String, Vec<(usize, f32)>>,
+}
+
+/// Zero-dependency pure-Rust Project Folder & Local RAG store persisted as JSON with cached
+/// **BM25F** inverted index, bilingual stemmer, phrase proximity, MMR diversity reranking,
+/// bidirectional neighbor expansion, and **E-Means** IVF/topic clustering.
 pub struct LocalJsonProjectRagStore {
     path: PathBuf,
     path_str: String,
     state: Mutex<JsonRagState>,
     emeans_cache: Mutex<HashMap<String, CachedJsonEMeans>>,
+    bm25_cache: Mutex<HashMap<String, CachedJsonBm25Index>>,
 }
 
 impl LocalJsonProjectRagStore {
@@ -1391,6 +2399,7 @@ impl LocalJsonProjectRagStore {
             path_str,
             state: Mutex::new(state),
             emeans_cache: Mutex::new(HashMap::new()),
+            bm25_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1398,6 +2407,71 @@ impl LocalJsonProjectRagStore {
         if let Ok(mut cache) = self.emeans_cache.lock() {
             cache.remove(project_id);
         }
+        if let Ok(mut bcache) = self.bm25_cache.lock() {
+            bcache.remove(project_id);
+        }
+    }
+
+    fn get_or_build_bm25(&self, st: &JsonRagState, project_id: &str) -> CachedJsonBm25Index {
+        let matching: Vec<usize> = st
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.project_id == project_id)
+            .map(|(i, _)| i)
+            .collect();
+        if let Ok(cache) = self.bm25_cache.lock()
+            && let Some(hit) = cache.get(project_id)
+            && hit.chunk_count == matching.len()
+        {
+            return hit.clone();
+        }
+
+        let mut postings: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
+        let mut doc_lens: Vec<f32> = Vec::with_capacity(matching.len());
+        let mut total_len = 0.0f32;
+
+        for (local_idx, &global_idx) in matching.iter().enumerate() {
+            let c = &st.chunks[global_idx];
+            let mut weighted_tf: HashMap<String, f32> = HashMap::new();
+            let mut field_len = 0.0f32;
+
+            // BM25F field weighting: filename (3.0x), section heading (2.2x), body text (1.0x).
+            for t in tokenize_bm25_terms(&c.filename) {
+                *weighted_tf.entry(t).or_insert(0.0) += 3.0;
+                field_len += 1.5;
+            }
+            if !c.section_title.is_empty() {
+                for t in tokenize_bm25_terms(&c.section_title) {
+                    *weighted_tf.entry(t).or_insert(0.0) += 2.2;
+                    field_len += 1.2;
+                }
+            }
+            for t in tokenize_bm25_terms(&c.text) {
+                *weighted_tf.entry(t).or_insert(0.0) += 1.0;
+                field_len += 1.0;
+            }
+
+            let dl = field_len.max(1.0);
+            doc_lens.push(dl);
+            total_len += dl;
+            for (term, tf) in weighted_tf {
+                postings.entry(term).or_default().push((local_idx, tf));
+            }
+        }
+
+        let avg_dl = (total_len / matching.len().max(1) as f32).max(1.0);
+        let built = CachedJsonBm25Index {
+            chunk_count: matching.len(),
+            chunk_indices: matching,
+            doc_lens,
+            avg_dl,
+            postings,
+        };
+        if let Ok(mut cache) = self.bm25_cache.lock() {
+            cache.insert(project_id.to_owned(), built.clone());
+        }
+        built
     }
 
     fn get_or_build_emeans(
@@ -1754,6 +2828,179 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
         })
     }
 
+    fn ingest_documents_batch(
+        &self,
+        project_id: &str,
+        docs: &[BatchDocumentInput],
+        on_progress: RagProgressReporter<'_>,
+    ) -> Result<Vec<IngestReport>> {
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        struct PreparedDoc {
+            filename: String,
+            rel_path: String,
+            source_path: Option<String>,
+            hash: String,
+            size_bytes: u64,
+            char_count: usize,
+            chunks: Vec<RagChunkInput>,
+        }
+
+        let total = docs.len();
+        let mut prepared = Vec::with_capacity(total);
+        for (idx, item) in docs.iter().enumerate() {
+            let clean_name = item.filename.trim();
+            if clean_name.is_empty() {
+                return Err(RuntimeError::Http("filename cannot be empty".to_owned()));
+            }
+            let clean_rel = if item.rel_path.trim().is_empty() {
+                clean_name
+            } else {
+                item.rel_path.trim()
+            };
+            if !is_readable_grounding_text(&item.content) {
+                return Err(RuntimeError::Http(format!(
+                    "{clean_rel}: document appears to contain unreadable binary or corrupted text"
+                )));
+            }
+            let pct = 20 + (((idx + 1) * 55) / total.max(1)).min(55) as u8;
+            on_progress(
+                "chunking",
+                &format!("Chunking ({}/{total}) {clean_name}...", idx + 1),
+                idx + 1,
+                total,
+                pct,
+            );
+            let hash = chunked_content_hash(&item.content);
+            let chunks =
+                chunk_document(&item.content, DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS);
+            if chunks.is_empty() {
+                continue;
+            }
+            prepared.push(PreparedDoc {
+                filename: clean_name.to_owned(),
+                rel_path: clean_rel.to_owned(),
+                source_path: item.source_path.clone(),
+                hash,
+                size_bytes: item.content.len() as u64,
+                char_count: item.content.chars().count(),
+                chunks,
+            });
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        if !st.projects.iter().any(|p| p.id == project_id) {
+            return Err(RuntimeError::Http(format!("project not found: {project_id}")));
+        }
+
+        let mut reports = Vec::with_capacity(prepared.len());
+        let mut any_changed = false;
+        let now = unix_timestamp_secs();
+
+        for p in prepared {
+            if let Some(existing) = st
+                .documents
+                .iter()
+                .find(|d| {
+                    d.project_id == project_id && d.rel_path == p.rel_path && d.content_hash == p.hash
+                })
+                .cloned()
+            {
+                reports.push(IngestReport {
+                    document: existing,
+                    deduplicated: true,
+                });
+                continue;
+            }
+
+            let replaced_ids: HashSet<String> = st
+                .documents
+                .iter()
+                .filter(|d| d.project_id == project_id && d.rel_path == p.rel_path)
+                .map(|d| d.id.clone())
+                .collect();
+            if !replaced_ids.is_empty() {
+                st.documents.retain(|d| !replaced_ids.contains(&d.id));
+                st.chunks.retain(|c| !replaced_ids.contains(&c.doc_id));
+            }
+
+            let doc_id = generate_studio_id("doc");
+            let doc = StudioDocument {
+                id: doc_id.clone(),
+                project_id: project_id.to_owned(),
+                filename: p.filename.clone(),
+                rel_path: p.rel_path.clone(),
+                source_path: p.source_path,
+                size_bytes: p.size_bytes,
+                content_hash: p.hash,
+                chunk_count: p.chunks.len(),
+                char_count: p.char_count,
+                created_at: now,
+                updated_at: now,
+            };
+            for ch in p.chunks {
+                st.chunks.push(StoredChunk {
+                    doc_id: doc_id.clone(),
+                    project_id: project_id.to_owned(),
+                    filename: doc.filename.clone(),
+                    rel_path: doc.rel_path.clone(),
+                    section_title: ch.section_title,
+                    index: ch.index,
+                    text: ch.text,
+                });
+            }
+            st.documents.push(doc.clone());
+            any_changed = true;
+            reports.push(IngestReport {
+                document: doc,
+                deduplicated: false,
+            });
+        }
+
+        if any_changed {
+            Self::recompute_project_stats(&mut st, project_id);
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project_id) {
+                p.updated_at = now;
+            }
+            on_progress("indexing", "Persisting batch index...", total, total, 94);
+            self.persist_locked(&st)?;
+            self.invalidate_emeans(project_id);
+        }
+
+        on_progress(
+            "done",
+            &format!("Indexed {} documents", reports.len()),
+            reports.len(),
+            reports.len().max(1),
+            100,
+        );
+        Ok(reports)
+    }
+
+    fn list_project_chunks(&self, project_id: &str) -> Result<Vec<RagChunkRecord>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::Http("rag store lock poisoned".to_owned()))?;
+        let mut out = Vec::new();
+        for c in st.chunks.iter().filter(|c| c.project_id == project_id) {
+            out.push(RagChunkRecord {
+                doc_id: c.doc_id.clone(),
+                filename: c.filename.clone(),
+                rel_path: c.rel_path.clone(),
+                section_title: c.section_title.clone(),
+                chunk_index: c.index,
+                content: c.text.clone(),
+                content_hash: sha256_hex(c.text.as_bytes()),
+            });
+        }
+        Ok(out)
+    }
+
     fn delete_document(&self, project_id: &str, doc_id: &str) -> Result<bool> {
         let mut st = self
             .state
@@ -1833,11 +3080,15 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             }
         }
 
-        // Remove folder-sourced docs whose files were deleted from disk.
+        // Remove folder-sourced docs whose local files were deleted from disk (never prune http(s) URLs!).
         let existing_docs = self.list_documents(project_id)?;
         let mut removed_missing = 0usize;
         for doc in existing_docs {
-            if doc.source_path.is_some()
+            let is_local_folder_doc = doc.source_path.as_deref().is_some_and(|sp| {
+                let low = sp.trim().to_ascii_lowercase();
+                !low.starts_with("http://") && !low.starts_with("https://")
+            });
+            if is_local_folder_doc
                 && !seen_rel.contains(&doc.rel_path)
                 && self.delete_document(project_id, &doc.id)?
             {
@@ -1933,45 +3184,194 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             }
         }
 
-        // Large-corpus E-Means IVF candidate pruning: when a project grows beyond
-        // `EMEANS_IVF_THRESHOLD`, probe only the top nearest E-Means topic centroids before
-        // running BM25 + trigram reranking.
-        let mut hits = if pool.len() >= EMEANS_IVF_THRESHOLD && allowed_docs.is_none() {
-            let cached = self.get_or_build_emeans(&st, project_id, None);
-            let q_vec = hash_embed_text(q, DEFAULT_EMEANS_DIMS);
-            let nprobe = ((cached.index.k as f32).sqrt().ceil() as usize)
+        // Parallel Hybrid Retrieval: run cached BM25F Inverted Index across the entire project
+        // alongside E-Means IVF / vector search (so IVF never drops exact keyword matches), fuse via
+        // RRF + phrase proximity boost, then diversify with MMR and bidirectional neighbor merge.
+        let cached_bm25 = self.get_or_build_bm25(&st, project_id);
+        let q_bm25_terms = tokenize_bm25_terms(q);
+        let n_docs = cached_bm25.chunk_count.max(1) as f32;
+        let k1 = 1.5f32;
+        let b = 0.75f32;
+
+        let mut lex_scores: HashMap<usize, f32> = HashMap::new();
+        let mut unique_q_terms: Vec<String> = Vec::with_capacity(q_bm25_terms.len());
+        for qt in q_bm25_terms {
+            if !unique_q_terms.contains(&qt) {
+                unique_q_terms.push(qt);
+            }
+        }
+
+        for qt in &unique_q_terms {
+            if let Some(plist) = cached_bm25.postings.get(qt) {
+                let df = plist.len() as f32;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
+                for &(local_idx, tf) in plist {
+                    let Some(&global_idx) = cached_bm25.chunk_indices.get(local_idx) else {
+                        continue;
+                    };
+                    let ch = &st.chunks[global_idx];
+                    if let Some(ref allow) = allowed_docs
+                        && !allow.contains(ch.doc_id.as_str())
+                    {
+                        continue;
+                    }
+                    let dl = cached_bm25.doc_lens.get(local_idx).copied().unwrap_or(1.0);
+                    let score_part =
+                        idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / cached_bm25.avg_dl)));
+                    *lex_scores.entry(local_idx).or_insert(0.0) += score_part;
+                }
+            }
+        }
+
+        let mut lex_list: Vec<(usize, f32)> = lex_scores.into_iter().collect();
+        lex_list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        lex_list.truncate((k * 8).clamp(48, 256));
+        let lex_rank_map: HashMap<usize, (usize, f32)> = lex_list
+            .iter()
+            .enumerate()
+            .map(|(rank, &(li, sc))| (li, (rank, sc)))
+            .collect();
+
+        // Semantic signal in parallel (E-Means IVF for large corpora, direct cosine for small corpora).
+        let cached_emeans = self.get_or_build_emeans(&st, project_id, None);
+        let q_vec = hash_embed_text(q, DEFAULT_EMEANS_DIMS);
+        let vec_cand_cap = (k * 6).clamp(32, 192);
+        let mut vec_list: Vec<(usize, f32)> = if cached_emeans.chunk_count >= EMEANS_IVF_THRESHOLD
+            && allowed_docs.is_none()
+        {
+            let nprobe = ((cached_emeans.index.k as f32).sqrt().ceil() as usize)
                 .clamp(3, 12)
-                .min(cached.index.k.max(1));
-            let cand_cap = (k * 16).clamp(48, 256);
-            let ivf_hits = cached
+                .min(cached_emeans.index.k.max(1));
+            cached_emeans
                 .index
-                .search_ivf(&q_vec, &cached.vectors, nprobe, cand_cap);
-            let ivf_pool: Vec<&StoredChunk> = ivf_hits
+                .search_ivf(&q_vec, &cached_emeans.vectors, nprobe, vec_cand_cap)
+        } else {
+            let mut sims: Vec<(usize, f32)> = cached_emeans
+                .vectors
                 .iter()
-                .filter_map(|&(local_idx, _)| {
-                    cached
-                        .chunk_indices
-                        .get(local_idx)
-                        .and_then(|&gi| st.chunks.get(gi))
+                .enumerate()
+                .filter_map(|(li, v)| {
+                    let gi = *cached_emeans.chunk_indices.get(li)?;
+                    let ch = &st.chunks[gi];
+                    if let Some(ref allow) = allowed_docs
+                        && !allow.contains(ch.doc_id.as_str())
+                    {
+                        return None;
+                    }
+                    let dot_sim: f32 = q_vec.iter().zip(v.iter()).map(|(&a, &b)| a * b).sum();
+                    if dot_sim > 0.20 {
+                        Some((li, dot_sim))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
-            if ivf_pool.is_empty() {
-                rank_chunks_bm25_trigram(&pool, q, k)
-            } else {
-                rank_chunks_bm25_trigram(&ivf_pool, q, k)
-            }
-        } else {
-            rank_chunks_bm25_trigram(&pool, q, k)
+            sims.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sims.truncate(vec_cand_cap);
+            sims
         };
+        if allowed_docs.is_some() {
+            vec_list.retain(|&(li, _)| {
+                cached_emeans
+                    .chunk_indices
+                    .get(li)
+                    .and_then(|&gi| st.chunks.get(gi))
+                    .is_some_and(|ch| {
+                        allowed_docs
+                            .as_ref()
+                            .is_none_or(|allow| allow.contains(ch.doc_id.as_str()))
+                    })
+            });
+        }
+        let vec_rank_map: HashMap<usize, (usize, f32)> = vec_list
+            .iter()
+            .enumerate()
+            .map(|(rank, &(li, sim))| (li, (rank, sim)))
+            .collect();
 
-        // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
-        // following chunk (`index + 1`) belongs to the same document and same section (or the hit
-        // is short) and the merged passage stays within 1,550 chars, stitch them into one unbroken
-        // passage so multi-chunk conclusions are never severed.
+        // Candidate union across BM25F and Vector results (RRF + phrase/proximity boost).
+        let mut cand_indices: HashSet<usize> = HashSet::new();
+        for &(li, _) in &lex_list {
+            cand_indices.insert(li);
+        }
+        for &(li, _) in &vec_list {
+            cand_indices.insert(li);
+        }
+
+        let mut candidates: Vec<RagHit> = Vec::with_capacity(cand_indices.len());
+        for li in cand_indices {
+            let Some(&gi) = cached_bm25.chunk_indices.get(li) else {
+                continue;
+            };
+            let ch = &st.chunks[gi];
+            if !is_readable_grounding_text(&ch.text) {
+                continue;
+            }
+            let lex_entry = lex_rank_map.get(&li).copied();
+            let vec_entry = vec_rank_map.get(&li).copied();
+            let lex_score = lex_entry.map(|(_, s)| s).unwrap_or(0.0);
+            let sem_score = vec_entry.map(|(_, s)| s).unwrap_or(0.0);
+
+            if is_cross_script_hash_mismatch(q, &ch.text) && lex_score <= 0.0 {
+                continue;
+            }
+            if lex_score <= 0.0 && sem_score < 0.48 {
+                continue;
+            }
+
+            let lex_rrf = lex_entry
+                .map(|(r, _)| 0.58 / (20.0 + r as f32 + 1.0))
+                .unwrap_or(0.0);
+            let vec_rrf = vec_entry
+                .map(|(r, _)| 0.42 / (20.0 + r as f32 + 1.0))
+                .unwrap_or(0.0);
+            let prox = compute_phrase_proximity_boost(q, &ch.text);
+            let fused = lex_rrf
+                + vec_rrf
+                + (lex_score.min(12.0) * 0.012)
+                + (sem_score * 0.05)
+                + (prox * 0.04);
+
+            candidates.push(RagHit {
+                doc_id: ch.doc_id.clone(),
+                project_id: ch.project_id.clone(),
+                filename: ch.filename.clone(),
+                rel_path: ch.rel_path.clone(),
+                section_title: ch.section_title.clone(),
+                chunk_index: ch.index,
+                content: ch.text.clone(),
+                score: fused,
+                lexical_score: lex_score,
+                semantic_score: sem_score,
+            });
+        }
+
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        candidates.truncate((k * 3).clamp(k, 36));
+        let mut hits = rerank_rag_hits_mmr(candidates, k, 0.72);
+
+        // Bidirectional Small-to-Big Neighbor Expansion (`idx - 1` and `idx + 1`):
+        // for the top 2 hits under 1,300 chars, stitch preceding and/or following chunks from the
+        // same document/section cleanly (keeping merged passage <= 1,650 chars).
         let mut consumed_neighbors: HashSet<(String, usize)> = HashSet::new();
         for hit in hits.iter_mut().take(2) {
             if hit.content.chars().count() >= 1300 {
                 continue;
+            }
+            if let Some(prev_idx) = hit.chunk_index.checked_sub(1)
+                && let Some(prev_ch) = pool
+                    .iter()
+                    .find(|c| c.doc_id == hit.doc_id && c.index == prev_idx)
+            {
+                let same_sec = !hit.section_title.is_empty()
+                    && hit.section_title == prev_ch.section_title;
+                if same_sec {
+                    let merged = merge_adjacent_chunk_text(&prev_ch.text, &hit.content);
+                    if merged.chars().count() <= 1650 {
+                        hit.content = merged;
+                        consumed_neighbors.insert((hit.doc_id.clone(), prev_idx));
+                    }
+                }
             }
             let next_idx = hit.chunk_index + 1;
             if let Some(next_ch) = pool
@@ -1983,7 +3383,7 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
                 let short_tail = hit.content.chars().count() < 650;
                 if same_sec || short_tail {
                     let merged = merge_adjacent_chunk_text(&hit.content, &next_ch.text);
-                    if merged.chars().count() <= 1550 {
+                    if merged.chars().count() <= 1650 {
                         hit.content = merged;
                         consumed_neighbors.insert((hit.doc_id.clone(), next_idx));
                     }
@@ -2137,88 +3537,6 @@ fn char_trigrams(text: &str) -> HashSet<String> {
         }
     }
     set
-}
-
-fn rank_chunks_bm25_trigram(pool: &[&StoredChunk], query: &str, limit: usize) -> Vec<RagHit> {
-    let q_terms = tokenize_terms(query);
-    let q_trigrams = char_trigrams(query);
-    let n_docs = pool.len() as f32;
-
-    let mut doc_terms: Vec<HashMap<String, usize>> = Vec::with_capacity(pool.len());
-    let mut doc_lens: Vec<usize> = Vec::with_capacity(pool.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
-
-    for ch in pool {
-        let mut combined = String::with_capacity(ch.text.len() + ch.filename.len() + ch.section_title.len() + 4);
-        combined.push_str(&ch.filename);
-        combined.push(' ');
-        combined.push_str(&ch.section_title);
-        combined.push(' ');
-        combined.push_str(&ch.text);
-        let terms = tokenize_terms(&combined);
-        doc_lens.push(terms.len().max(1));
-        let mut tf: HashMap<String, usize> = HashMap::new();
-        for t in terms {
-            *tf.entry(t).or_insert(0) += 1;
-        }
-        for k in tf.keys() {
-            *df.entry(k.clone()).or_insert(0) += 1;
-        }
-        doc_terms.push(tf);
-    }
-
-    let avg_dl = (doc_lens.iter().sum::<usize>() as f32 / n_docs).max(1.0);
-    let k1 = 1.5f32;
-    let b = 0.75f32;
-
-    let mut scored: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(pool.len());
-    for (idx, ch) in pool.iter().enumerate() {
-        let tf_map = &doc_terms[idx];
-        let dl = doc_lens[idx] as f32;
-        let mut bm25 = 0.0f32;
-        for qt in &q_terms {
-            if let Some(&tf) = tf_map.get(qt) {
-                let d_freq = *df.get(qt).unwrap_or(&1) as f32;
-                let idf = ((n_docs - d_freq + 0.5) / (d_freq + 0.5) + 1.0).ln().max(0.05);
-                let tf_f = tf as f32;
-                bm25 += idf * (tf_f * (k1 + 1.0)) / (tf_f + k1 * (1.0 - b + b * (dl / avg_dl)));
-            }
-        }
-        let sem = if q_trigrams.is_empty() {
-            0.0
-        } else {
-            let d_tri = char_trigrams(&ch.text);
-            let overlap = q_trigrams.iter().filter(|g| d_tri.contains(*g)).count();
-            overlap as f32 / q_trigrams.len() as f32
-        };
-        let norm_bm25 = bm25 / (bm25 + 2.0);
-        let combined = 0.72 * norm_bm25 + 0.28 * sem;
-        if combined > 0.02 {
-            scored.push((idx, combined, bm25, sem));
-        }
-    }
-
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    scored.truncate(limit);
-
-    scored
-        .into_iter()
-        .map(|(idx, score, lexical, semantic)| {
-            let ch = pool[idx];
-            RagHit {
-                doc_id: ch.doc_id.clone(),
-                project_id: ch.project_id.clone(),
-                filename: ch.filename.clone(),
-                rel_path: ch.rel_path.clone(),
-                section_title: ch.section_title.clone(),
-                chunk_index: ch.index,
-                content: ch.text.clone(),
-                score,
-                lexical_score: lexical,
-                semantic_score: semantic,
-            }
-        })
-        .collect()
 }
 
 fn serialize_json_state(st: &JsonRagState) -> String {
@@ -2587,5 +3905,207 @@ Menurut Dr. Zulkifli Al-Bakri, landak termasuk dalam haiwan yang halal untuk dim
         );
         let valid_malay = "Pelan Strategik Pengajian Tinggi USIM 2026-2030 menumpukan kepada lima teras utama termasuk pembangunan akademik dan penyelidikan berimpak tinggi.";
         assert!(is_readable_grounding_text(valid_malay));
+    }
+
+    #[test]
+    fn global_i18n_readability_diacritics_cjk_arabic_and_stemming() {
+        // European, Vietnamese, Arabic & Chinese documents must all pass readability checks cleanly.
+        assert!(is_readable_grounding_text(
+            "L'architecture mémoire à trois niveaux réduit la latence d'inférence sur les GPU grand public."
+        ));
+        assert!(is_readable_grounding_text(
+            "Überprüfung der Speicherverwaltung und schnelle Verarbeitung für lokale Sprachmodelle."
+        ));
+        assert!(is_readable_grounding_text(
+            "Hệ thống lưu trữ vector cục bộ hỗ trợ tìm kiếm ngữ nghĩa nhanh chóng và chính xác."
+        ));
+        assert!(is_readable_grounding_text(
+            "تعمل قاعدة البيانات المدمجة على تسريع استرجاع النصوص والبحث الدلالي بالذكاء الاصطناعي."
+        ));
+        assert!(is_readable_grounding_text(
+            "本地大模型推理引擎支持三层内存流式传输和混合检索增强生成。"
+        ));
+
+        // Unicode normalization & multilingual stemming.
+        assert_eq!(normalize_unicode_term("Café"), "cafe");
+        assert_eq!(normalize_unicode_term("Tiếng"), "tieng");
+        assert_eq!(normalize_unicode_term("الإِسْلَام"), "الاسلام");
+        assert_eq!(stem_term_multilingual("العربية"), "عربيه");
+        assert_eq!(stem_term_multilingual("databases"), "database");
+        assert_eq!(stem_term_multilingual("pemasangan"), "pasang");
+        assert_eq!(stem_term_multilingual("memasang"), "pasang");
+        // Short English words must not be over-stemmed.
+        assert_eq!(stem_term_multilingual("server"), "server");
+        assert_eq!(stem_term_multilingual("class"), "class");
+
+        // CJK bigram tokenizer emits bigrams so unspaced queries match documents cleanly.
+        let cjk_toks = tokenize_bm25_terms("本地大模型推理");
+        assert!(cjk_toks.contains(&"本地".to_owned()));
+        assert!(cjk_toks.contains(&"推理".to_owned()));
+    }
+
+    #[test]
+    fn parallel_hybrid_bm25f_preserves_exact_keyword_at_ivf_scale_and_mmr_diversifies() {
+        let dir = std::env::temp_dir().join(format!("cip_rag_test_{}", generate_studio_id("t")));
+        let _ = fs::create_dir_all(&dir);
+        let store = LocalJsonProjectRagStore::open(dir.join("projects.json")).unwrap();
+        let proj = store.create_project("Global Test", "", "", None).unwrap();
+
+        // Build >= 260 chunks to trigger EMEANS_IVF_THRESHOLD plus distinct docs & sections.
+        let filler_para = "General distributed systems architecture discussion about disk pages, buffer pools, scheduling queues, and network sockets across clusters. ".repeat(8);
+        let mut batch = Vec::new();
+        for i in 0..25 {
+            batch.push(BatchDocumentInput {
+                filename: format!("chapter_{i:02}.md"),
+                rel_path: format!("docs/chapter_{i:02}.md"),
+                source_path: None,
+                content: [filler_para.as_str(); 12].join("\n\n"),
+            });
+        }
+        batch.push(BatchDocumentInput {
+            filename: "secret_architecture.md".to_owned(),
+            rel_path: "docs/secret_architecture.md".to_owned(),
+            source_path: Some("https://tapirusdb.com/docs/secret".to_owned()),
+            content: "# Secret Engine Intro\n\nEarlier background text explaining motivation.\n\n# Configuration\n\nConfigure xyzzy_nvme_ring_slots = 42 in cipanion.toml for zero-stall streaming.\n\nFollow up paragraph inside Configuration explaining warmup timing.".to_owned(),
+        });
+        batch.push(BatchDocumentInput {
+            filename: "cjk_guide.md".to_owned(),
+            rel_path: "docs/cjk_guide.md".to_owned(),
+            source_path: None,
+            content: "# 推理优化指南\n\n使用混合检索增强生成可以显著提升长文档问答准确率。".to_owned(),
+        });
+
+        let reps = store
+            .ingest_documents_batch(&proj.id, &batch, &|_, _, _, _, _| {})
+            .unwrap();
+        assert_eq!(reps.len(), 27);
+        assert!(store.list_project_chunks(&proj.id).unwrap().len() >= 256);
+
+        // Exact rare identifier must ALWAYS be retrieved at >= 256 chunks regardless of IVF centroids!
+        let hits = store
+            .query_project(&proj.id, "xyzzy_nvme_ring_slots", 4, None)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.content.contains("42")),
+            "Parallel BM25F must find rare keyword even above IVF threshold"
+        );
+
+        // Unspaced CJK query must retrieve CJK guide.
+        let cjk_hits = store
+            .query_project(&proj.id, "混合检索准确率", 3, None)
+            .unwrap();
+        assert!(
+            cjk_hits.iter().any(|h| h.filename == "cjk_guide.md"),
+            "CJK bigram BM25F must retrieve Chinese doc, got: {:?}",
+            cjk_hits.iter().map(|h| &h.filename).collect::<Vec<_>>()
+        );
+
+        // Folder sync pointing at empty/small local folder must NOT delete https:// URL docs!
+        let sync_dir = dir.join("local_sync");
+        let _ = fs::create_dir_all(&sync_dir);
+        fs::write(sync_dir.join("local.md"), "# Local File\nLocal workspace specification note.").unwrap();
+        store
+            .update_project(&proj.id, "Global Test", "", "", Some(&sync_dir.to_string_lossy()))
+            .unwrap();
+        let sync_rep = store.sync_project_folder(&proj.id).unwrap();
+        assert_eq!(sync_rep.removed_missing, 0);
+        let docs_after = store.list_documents(&proj.id).unwrap();
+        assert!(
+            docs_after.iter().any(|d| d.rel_path == "docs/secret_architecture.md"),
+            "Folder sync must preserve ingested https:// web URL docs"
+        );
+
+        // MMR diversity: distinct docs ranked ahead of near-duplicate passages.
+        let dup_hits = vec![
+            RagHit {
+                doc_id: "d1".to_owned(),
+                project_id: proj.id.clone(),
+                filename: "a.md".to_owned(),
+                rel_path: "a.md".to_owned(),
+                section_title: "S1".to_owned(),
+                chunk_index: 0,
+                content: "alpha beta gamma delta architecture streaming".to_owned(),
+                score: 0.90,
+                lexical_score: 5.0,
+                semantic_score: 0.5,
+            },
+            RagHit {
+                doc_id: "d1".to_owned(),
+                project_id: proj.id.clone(),
+                filename: "a.md".to_owned(),
+                rel_path: "a.md".to_owned(),
+                section_title: "S1".to_owned(),
+                chunk_index: 1,
+                content: "alpha beta gamma delta architecture streaming overview".to_owned(),
+                score: 0.89,
+                lexical_score: 4.9,
+                semantic_score: 0.5,
+            },
+            RagHit {
+                doc_id: "d2".to_owned(),
+                project_id: proj.id.clone(),
+                filename: "b.md".to_owned(),
+                rel_path: "b.md".to_owned(),
+                section_title: "S2".to_owned(),
+                chunk_index: 0,
+                content: "deployment systemd service tls proxy firewall rules".to_owned(),
+                score: 0.84,
+                lexical_score: 4.5,
+                semantic_score: 0.4,
+            },
+        ];
+        let diverse = rerank_rag_hits_mmr(dup_hits, 2, 0.60);
+        assert_eq!(diverse.len(), 2);
+        assert_eq!(diverse[1].doc_id, "d2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neural_vector_store_binary_roundtrip_and_search() {
+        let dir = std::env::temp_dir().join(format!("cip_nvec_{}", generate_studio_id("nv")));
+        let _ = fs::create_dir_all(&dir);
+        {
+            let store = NeuralRagVectorStore::open(dir.clone());
+            store
+                .upsert_vectors(
+                    "proj_1",
+                    "bge-m3.gguf",
+                    4,
+                    vec![
+                        NeuralChunkVector {
+                            doc_id: "d1".to_owned(),
+                            chunk_index: 0,
+                            content_hash: "h1".to_owned(),
+                            vector: vec![1.0, 0.0, 0.0, 0.0],
+                        },
+                        NeuralChunkVector {
+                            doc_id: "d2".to_owned(),
+                            chunk_index: 1,
+                            content_hash: "h2".to_owned(),
+                            vector: vec![0.0, 1.0, 0.0, 0.0],
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        // Re-open from disk and search.
+        let reopened = NeuralRagVectorStore::open(dir.clone());
+        let st = reopened.project_status("proj_1", 2);
+        assert!(st.ready);
+        assert_eq!(st.embedded_chunks, 2);
+        assert_eq!(st.dims, 4);
+        assert_eq!(st.model_id.as_deref(), Some("bge-m3.gguf"));
+
+        let res = reopened.search("proj_1", Some("bge-m3.gguf"), &[0.1, 0.99, 0.0, 0.0], 2, None);
+        assert_eq!(res[0].0, "d2");
+        assert_eq!(res[0].1, 1);
+
+        assert_eq!(
+            split_expanded_rag_queries("seni bina memori || memory architecture"),
+            vec!["seni bina memori".to_owned(), "memory architecture".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

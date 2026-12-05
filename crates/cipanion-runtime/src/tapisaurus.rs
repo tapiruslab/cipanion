@@ -34,11 +34,12 @@ use crate::memory_bank::{
 };
 use crate::rag::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderSyncReport, IngestReport,
-    RagClusterSummary, RagHit, RagProgressReporter, RagTopicCluster, StudioDocument,
+    RagChunkRecord, RagClusterSummary, RagHit, RagProgressReporter, RagTopicCluster, StudioDocument,
     StudioProject, StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
-    generate_studio_id, is_cross_script_hash_mismatch, is_global_corpus_overview_query,
-    is_overview_or_author_query, is_readable_grounding_text, merge_adjacent_chunk_text,
-    scan_folder_grounding_files, unix_timestamp_secs,
+    compute_phrase_proximity_boost, generate_studio_id, is_cross_script_hash_mismatch,
+    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
+    merge_adjacent_chunk_text, rerank_rag_hits_mmr, scan_folder_grounding_files, sha256_hex,
+    tokenize_bm25_terms, unix_timestamp_secs,
 };
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -1648,7 +1649,11 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
         let existing_docs = self.list_documents(project_id)?;
         let mut removed_missing = 0usize;
         for doc in existing_docs {
-            if doc.source_path.is_some()
+            let is_local_folder_doc = doc.source_path.as_deref().is_some_and(|sp| {
+                let low = sp.trim().to_ascii_lowercase();
+                !low.starts_with("http://") && !low.starts_with("https://")
+            });
+            if is_local_folder_doc
                 && !seen_rel.contains(&doc.rel_path)
                 && self.delete_document(project_id, &doc.id)?
             {
@@ -1746,22 +1751,37 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
             .map(|(rank, (id, score))| (id, (rank, score)))
             .collect();
 
-        // 2. BM25 lexical scoring + cosine fallback over project chunks.
-        let q_tokens = tokenize_lexical(q);
+        // 2. Field-weighted BM25F lexical scoring (global script-aware tokenization + stemming) + cosine fallback.
+        let q_tokens = tokenize_bm25_terms(q);
         let n_docs = chunks.len().max(1) as f32;
         let mut df: HashMap<String, usize> = HashMap::new();
-        let mut doc_tokens: Vec<Vec<String>> = Vec::with_capacity(chunks.len());
-        let mut total_len = 0usize;
+        let mut doc_tf_maps: Vec<(HashMap<String, f32>, f32)> = Vec::with_capacity(chunks.len());
+        let mut total_len = 0.0f32;
         for c in &chunks {
-            let toks = tokenize_lexical(&c.content);
-            total_len += toks.len();
-            let uniq: HashSet<&str> = toks.iter().map(String::as_str).collect();
-            for u in uniq {
-                *df.entry(u.to_owned()).or_insert(0) += 1;
+            let mut tf_map: HashMap<String, f32> = HashMap::new();
+            let mut dl = 0.0f32;
+            for t in tokenize_bm25_terms(&c.filename) {
+                *tf_map.entry(t).or_insert(0.0) += 3.0;
+                dl += 1.5;
             }
-            doc_tokens.push(toks);
+            if !c.section_title.is_empty() {
+                for t in tokenize_bm25_terms(&c.section_title) {
+                    *tf_map.entry(t).or_insert(0.0) += 2.2;
+                    dl += 1.2;
+                }
+            }
+            for t in tokenize_bm25_terms(&c.content) {
+                *tf_map.entry(t).or_insert(0.0) += 1.0;
+                dl += 1.0;
+            }
+            let dl_safe = dl.max(1.0);
+            total_len += dl_safe;
+            for key in tf_map.keys() {
+                *df.entry(key.clone()).or_insert(0) += 1;
+            }
+            doc_tf_maps.push((tf_map, dl_safe));
         }
-        let avgdl = (total_len as f32 / n_docs).max(1.0);
+        let avgdl = (total_len / n_docs).max(1.0);
 
         let mut lexical_ranked: Vec<(usize, f32)> = Vec::new();
         let mut semantic_scores: Vec<f32> = vec![0.0; chunks.len()];
@@ -1775,19 +1795,11 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
             if !is_readable_grounding_text(&c.content) {
                 continue;
             }
-            if is_cross_script_hash_mismatch(q, &c.content) {
-                let q_lower = q.to_ascii_lowercase();
-                let c_lower = c.content.to_ascii_lowercase();
-                let has_real_latin_word_match = q_lower
-                    .split(|ch: char| !ch.is_alphabetic())
-                    .filter(|w| w.chars().count() >= 3)
-                    .any(|w| c_lower.contains(w));
-                if !has_real_latin_word_match {
-                    continue;
-                }
-            }
 
-            let bm25 = compute_bm25(&q_tokens, &doc_tokens[idx], &df, n_docs, avgdl);
+            let bm25 = compute_bm25(&q_tokens, &doc_tf_maps[idx].0, doc_tf_maps[idx].1, &df, n_docs, avgdl);
+            if is_cross_script_hash_mismatch(q, &c.content) && bm25 <= 0.0 {
+                continue;
+            }
             if bm25 > 0.0 {
                 lexical_ranked.push((idx, bm25));
             }
@@ -1810,7 +1822,7 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
             .map(|(rank, (idx, score))| (idx, (rank, score)))
             .collect();
 
-        // 3. Reciprocal Rank Fusion (RRF) combining BM25 + TapisaurusDB Vector Search.
+        // 3. Reciprocal Rank Fusion (RRF) + phrase/proximity boost + MMR diversity reranking.
         let mut hits: Vec<RagHit> = Vec::new();
         for (idx, c) in chunks.iter().enumerate() {
             if let Some(ref allow) = allowed_docs
@@ -1829,13 +1841,14 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
             }
 
             let lex_rrf = lex
-                .map(|(r, _)| 0.55 / (20.0 + r as f32 + 1.0))
+                .map(|(r, _)| 0.58 / (20.0 + r as f32 + 1.0))
                 .unwrap_or(0.0);
             let vec_rrf = remote_vec_rank
                 .get(&c.chunk_id)
-                .map(|&(r, _)| 0.45 / (20.0 + r as f32 + 1.0))
+                .map(|&(r, _)| 0.42 / (20.0 + r as f32 + 1.0))
                 .unwrap_or_else(|| if sem_score >= 0.55 { sem_score * 0.02 } else { 0.0 });
-            let combined = lex_rrf + vec_rrf + (lex_score.min(10.0) * 0.01);
+            let prox = compute_phrase_proximity_boost(q, &c.content);
+            let combined = lex_rrf + vec_rrf + (lex_score.min(12.0) * 0.012) + (prox * 0.04);
 
             hits.push(RagHit {
                 doc_id: c.doc_id.clone(),
@@ -1856,13 +1869,28 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        hits.truncate(k);
+        hits.truncate((k * 3).clamp(k, 36));
+        let mut hits = rerank_rag_hits_mmr(hits, k, 0.72);
 
-        // Neighbor expansion (Small-to-Big) for top 2 hits.
+        // Bidirectional Neighbor expansion (`idx - 1` and `idx + 1`) for top 2 hits.
         let mut consumed: HashSet<(String, usize)> = HashSet::new();
         for hit in hits.iter_mut().take(2) {
             if hit.content.chars().count() >= 1300 {
                 continue;
+            }
+            if let Some(prev_idx) = hit.chunk_index.checked_sub(1)
+                && let Some(pe) = chunks
+                    .iter()
+                    .find(|c| c.doc_id == hit.doc_id && c.chunk_index == prev_idx)
+            {
+                let same_sec = !hit.section_title.is_empty() && hit.section_title == pe.section_title;
+                if same_sec {
+                    let merged = merge_adjacent_chunk_text(&pe.content, &hit.content);
+                    if merged.chars().count() <= 1650 {
+                        hit.content = merged;
+                        consumed.insert((hit.doc_id.clone(), prev_idx));
+                    }
+                }
             }
             let next_idx = hit.chunk_index + 1;
             if let Some(ne) = chunks
@@ -1872,7 +1900,7 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
                 let same_sec = !hit.section_title.is_empty() && hit.section_title == ne.section_title;
                 if same_sec || hit.content.chars().count() < 650 {
                     let merged = merge_adjacent_chunk_text(&hit.content, &ne.content);
-                    if merged.chars().count() <= 1550 {
+                    if merged.chars().count() <= 1650 {
                         hit.content = merged;
                         consumed.insert((hit.doc_id.clone(), next_idx));
                     }
@@ -1923,6 +1951,22 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
         }
 
         Ok(hits)
+    }
+
+    fn list_project_chunks(&self, project_id: &str) -> Result<Vec<RagChunkRecord>> {
+        let chunks = self.load_project_chunks(project_id)?;
+        Ok(chunks
+            .into_iter()
+            .map(|c| RagChunkRecord {
+                doc_id: c.doc_id,
+                filename: c.filename,
+                rel_path: c.rel_path,
+                section_title: c.section_title,
+                chunk_index: c.chunk_index,
+                content_hash: sha256_hex(c.content.as_bytes()),
+                content: c.content,
+            })
+            .collect())
     }
 
     fn cluster_project(
@@ -1996,40 +2040,27 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
     }
 }
 
-fn tokenize_lexical(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 2)
-        .map(str::to_owned)
-        .collect()
-}
-
 fn compute_bm25(
     query_tokens: &[String],
-    doc_tokens: &[String],
+    tf_map: &HashMap<String, f32>,
+    dl: f32,
     df: &HashMap<String, usize>,
     n_docs: f32,
     avgdl: f32,
 ) -> f32 {
-    if query_tokens.is_empty() || doc_tokens.is_empty() {
+    if query_tokens.is_empty() || tf_map.is_empty() {
         return 0.0;
     }
     let k1 = 1.5f32;
     let b = 0.75f32;
-    let dl = doc_tokens.len() as f32;
-    let mut tf_map: HashMap<&str, usize> = HashMap::new();
-    for t in doc_tokens {
-        *tf_map.entry(t.as_str()).or_insert(0) += 1;
-    }
     let mut score = 0.0f32;
     let seen_q: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
     for q in seen_q {
-        let Some(&tf) = tf_map.get(q) else {
+        let Some(&tf_f) = tf_map.get(q) else {
             continue;
         };
         let n_q = *df.get(q).unwrap_or(&0) as f32;
         let idf = ((n_docs - n_q + 0.5) / (n_q + 0.5) + 1.0).ln().max(0.01);
-        let tf_f = tf as f32;
         let denom = tf_f + k1 * (1.0 - b + b * (dl / avgdl));
         score += idf * (tf_f * (k1 + 1.0)) / denom.max(1e-6);
     }

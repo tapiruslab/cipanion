@@ -20,12 +20,13 @@ use std::sync::Mutex;
 
 use cipanion_runtime::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, EMEANS_IVF_THRESHOLD, EMeansConfig,
-    EMeansIndex, FolderSyncReport, IngestReport, RagClusterSummary, RagHit, RagProgressReporter,
-    RagTopicCluster, Result, RuntimeError, StudioDocument, StudioProject, StudioProjectRagBackend,
-    chunk_document, chunked_content_hash, clean_excerpt, extract_cluster_keywords,
-    extract_pdf_text, extract_pdf_text_with_progress, generate_studio_id,
-    is_cross_script_hash_mismatch, is_global_corpus_overview_query, is_overview_or_author_query,
-    is_readable_grounding_text, scan_folder_grounding_files_with_pdf_extractor,
+    EMeansIndex, FolderSyncReport, IngestReport, RagChunkRecord, RagClusterSummary, RagHit,
+    RagProgressReporter, RagTopicCluster, Result, RuntimeError, StudioDocument, StudioProject,
+    StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
+    compute_phrase_proximity_boost, extract_cluster_keywords, extract_pdf_text,
+    extract_pdf_text_with_progress, generate_studio_id, is_cross_script_hash_mismatch,
+    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
+    rerank_rag_hits_mmr, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
     unix_timestamp_secs,
 };
 use tapirus::vector::{DiskBackedIvfEmeansIndex, DistanceMetric, IvfConfig};
@@ -799,11 +800,15 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             }
         }
 
-        // Prune folder-sourced documents whose source file no longer exists on disk.
+        // Prune folder-sourced documents whose source file no longer exists on disk (never prune http(s) URLs!).
         let existing_docs = self.list_documents(project_id)?;
         let mut removed_missing = 0usize;
         for doc in existing_docs {
-            if doc.source_path.is_some()
+            let is_local_folder_doc = doc.source_path.as_deref().is_some_and(|sp| {
+                let low = sp.trim().to_ascii_lowercase();
+                !low.starts_with("http://") && !low.starts_with("https://")
+            });
+            if is_local_folder_doc
                 && !seen_rel.contains(&doc.rel_path)
                 && self.delete_document(project_id, &doc.id)?
             {
@@ -896,10 +901,11 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             .map(|ids| ids.iter().map(|id| format!("doc:{id}")).collect())
             .unwrap_or_default();
 
+        let search_limit = (k * 3).clamp(10, 36);
         let search = MemorySearch {
             query: Some(q.to_owned()),
             embedding: Some(q_vec),
-            limit: k,
+            limit: search_limit,
             namespace: Some(project_id.to_owned()),
             session_id: None,
             tags,
@@ -954,6 +960,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
             if r.lexical_score <= 0.0 && semantic_score < 0.55 {
                 continue;
             }
+            let prox = compute_phrase_proximity_boost(q, &r.entry.content);
             let mut doc_id = r.entry.session_id.clone().unwrap_or_default();
             let mut filename = String::new();
             let mut rel_path = String::new();
@@ -984,7 +991,7 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 section_title,
                 chunk_index,
                 content: r.entry.content,
-                score: r.combined_score + ivf_rrf_boost,
+                score: r.combined_score + ivf_rrf_boost + (prox * 0.04),
                 lexical_score: r.lexical_score,
                 semantic_score,
             });
@@ -1058,7 +1065,8 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        hits.truncate(k);
+        hits.truncate((k * 3).clamp(k, 36));
+        let mut hits = rerank_rag_hits_mmr(hits, k, 0.72);
 
         // Auto-Merge Neighbor Expansion (Small-to-Big): for the top 2 hits, if the immediately
         // following chunk (`chunk_index + 1`) in TapirusDB belongs to the same document and same
@@ -1086,6 +1094,51 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         }
 
         Ok(hits)
+    }
+
+    fn list_project_chunks(&self, project_id: &str) -> Result<Vec<RagChunkRecord>> {
+        let mem = self.db.memory_engine().read();
+        let mut out = Vec::new();
+        for e in mem.all_entries().values() {
+            if !e
+                .namespace
+                .as_deref()
+                .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+            {
+                continue;
+            }
+            let mut doc_id = e.session_id.clone().unwrap_or_default();
+            let mut filename = String::new();
+            let mut rel_path = String::new();
+            let mut section_title = String::new();
+            let mut chunk_index = 0usize;
+            for tag in &e.tags {
+                if let Some(v) = tag.strip_prefix("doc:") {
+                    doc_id = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("file:") {
+                    filename = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("rel:") {
+                    rel_path = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("sec:") {
+                    section_title = v.to_owned();
+                } else if let Some(v) = tag.strip_prefix("idx:") {
+                    chunk_index = v.parse::<usize>().unwrap_or(0);
+                }
+            }
+            if rel_path.is_empty() {
+                rel_path = filename.clone();
+            }
+            out.push(RagChunkRecord {
+                doc_id,
+                filename,
+                rel_path,
+                section_title,
+                chunk_index,
+                content_hash: sha256_hex(e.content.as_bytes()),
+                content: e.content.clone(),
+            });
+        }
+        Ok(out)
     }
 
     fn cluster_project(
@@ -1181,6 +1234,29 @@ impl TapirusProjectRagStore {
             if hit.content.chars().count() >= 1300 || hit.doc_id.is_empty() {
                 continue;
             }
+            if let Some(prev_idx) = hit.chunk_index.checked_sub(1) {
+                let expected_prev = format!("{}:{prev_idx}", hit.doc_id);
+                if let Some(pe) = all.values().find(|e| {
+                    e.namespace
+                        .as_deref()
+                        .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+                        && e.external_id.as_deref() == Some(expected_prev.as_str())
+                }) {
+                    let prev_sec = pe
+                        .tags
+                        .iter()
+                        .find_map(|t| t.strip_prefix("sec:"))
+                        .unwrap_or("");
+                    if !hit.section_title.is_empty() && hit.section_title == prev_sec {
+                        let merged =
+                            cipanion_runtime::rag::merge_adjacent_chunk_text(&pe.content, &hit.content);
+                        if merged.chars().count() <= 1650 {
+                            hit.content = merged;
+                            consumed.insert((hit.doc_id.clone(), prev_idx));
+                        }
+                    }
+                }
+            }
             let next_idx = hit.chunk_index + 1;
             let expected_ext = format!("{}:{next_idx}", hit.doc_id);
             let next_entry = all.values().find(|e| {
@@ -1200,7 +1276,7 @@ impl TapirusProjectRagStore {
                 if same_sec || short_tail {
                     let merged =
                         cipanion_runtime::rag::merge_adjacent_chunk_text(&hit.content, &ne.content);
-                    if merged.chars().count() <= 1550 {
+                    if merged.chars().count() <= 1650 {
                         hit.content = merged;
                         consumed.insert((hit.doc_id.clone(), next_idx));
                     }

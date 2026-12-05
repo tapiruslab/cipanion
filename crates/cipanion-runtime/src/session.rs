@@ -1332,31 +1332,33 @@ impl CipanionRuntime {
         let proj_hint = project_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|p| format!(" dalam ruang kerja \"{p}\""))
+            .map(|p| format!(" in workspace \"{p}\""))
             .unwrap_or_default();
         let scope_hint = project_scope
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
                 let clipped: String = s.chars().take(140).collect();
-                format!(" (Skop: {clipped})")
+                format!(" (Scope: {clipped})")
             })
             .unwrap_or_default();
         let is_qwen3 = self.layout.arch.architecture.eq_ignore_ascii_case("qwen3");
         let no_think_tag = if is_qwen3 { " /no_think" } else { "" };
 
         // Never risk evicting a nearly-full conversation KV-cache just for a query rewrite.
-        if saved_kv_len > 0 && saved_kv_len.saturating_add(140) >= self.max_seq_len {
+        if saved_kv_len > 0 && saved_kv_len.saturating_add(160) >= self.max_seq_len {
             return Ok(RagRewriteOutcome::Unchanged);
         }
+
+        let sys_instruction = format!(
+            "Task:\n1. If the user message is casual chitchat, greetings, emotions, thanks, or banter unrelated to searching project documents{proj_hint}{scope_hint}, reply with one word only: NONE\n2. Otherwise, rewrite it using prior context into a clear, formal standalone search query in the user's own language (resolving pronouns, typos, or shorthand). If the message is NOT in English and documents may also be in English or technical terms apply, append ` || <concise English search query>` on the same single line. Reply with one line only and no explanation."
+        );
 
         let branch_res: Result<String> = (|| {
             let mut pos = if saved_kv_len > 0 {
                 // In-place KV-preserving branch: the model sees the entire prior conversation
                 // already resident in GPU/CPU KV-cache with ZERO re-prefill of previous turns!
-                let user_msg = format!(
-                    "Tugas anda:\n1. Jika mesej pengguna ialah sembang santai, emosi, salam, terima kasih, atau soalan peribadi kepada AI (cth. \"dah makan?\", \"awak la\", \"sihat?\") yang tidak memerlukan carian dokumen{proj_hint}{scope_hint}, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna mencari fakta, maklumat dokumen, atau menyambung topik ilmu{proj_hint}, tulis semula menggunakan konteks perbualan terdahulu kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap tanpa slanga atau kata ganti samar. Jawab satu ayat sahaja tanpa penjelasan.\nMesej pengguna: {q}"
-                );
+                let user_msg = format!("{sys_instruction}\nUser message: {q}");
                 let suffix = self.tokenizer.format_branch_turn(
                     &self.layout.arch.architecture,
                     &user_msg,
@@ -1364,7 +1366,7 @@ impl CipanionRuntime {
                 );
                 let branch_tokens = self.tokenizer.encode(&suffix, Some(false));
                 if branch_tokens.is_empty()
-                    || saved_kv_len + branch_tokens.len() + 32 >= self.max_seq_len
+                    || saved_kv_len + branch_tokens.len() + 44 >= self.max_seq_len
                 {
                     return Ok(String::new());
                 }
@@ -1377,19 +1379,17 @@ impl CipanionRuntime {
                     .filter(|s| !s.is_empty())
                     .map(|c| {
                         let clipped: String = c.chars().take(480).collect();
-                        format!("Konteks terdahulu (rujuk hanya jika mesej ini menyambung topik; jika topik baharu, kekalkan topik baharu):\n{clipped}\n\n")
+                        format!("Previous context (use only if this is a follow-up; if the user switched topics, keep the new topic):\n{clipped}\n\n")
                     })
                     .unwrap_or_default();
                 let msgs = [
                     ChatMessage {
                         role: ChatRole::System,
-                        content: format!(
-                            "Tugas anda:\n1. Jika mesej pengguna ialah sembang santai, emosi, salam, terima kasih, atau soalan peribadi kepada AI (cth. \"dah makan?\", \"awak la\", \"sihat?\") yang tidak memerlukan carian dokumen{proj_hint}{scope_hint}, jawab tepat satu perkataan: NONE\n2. Jika mesej pengguna mencari fakta, maklumat dokumen, atau menyambung topik ilmu{proj_hint}, tulis semula menggunakan konteks perbualan terdahulu kepada satu ayat soalan Bahasa Melayu baku atau Inggeris formal yang lengkap tanpa slanga atau kata ganti samar. Jawab satu ayat sahaja tanpa penjelasan."
-                        ),
+                        content: sys_instruction,
                     },
                     ChatMessage {
                         role: ChatRole::User,
-                        content: format!("{ctx_block}Mesej pengguna: {q}{no_think_tag}"),
+                        content: format!("{ctx_block}User message: {q}{no_think_tag}"),
                     },
                 ];
                 let prompt = self
@@ -1399,7 +1399,7 @@ impl CipanionRuntime {
                 if prompt_tokens.is_empty() {
                     return Ok(String::new());
                 }
-                let max_p = self.max_seq_len.saturating_sub(32).max(1);
+                let max_p = self.max_seq_len.saturating_sub(44).max(1);
                 if prompt_tokens.len() > max_p {
                     prompt_tokens.truncate(max_p);
                 }
@@ -1417,9 +1417,9 @@ impl CipanionRuntime {
                 ..SamplingParams::default()
             });
             let mut decoder = Utf8StreamDecoder::new();
-            let mut history: Vec<u32> = Vec::with_capacity(28);
+            let mut history: Vec<u32> = Vec::with_capacity(40);
             let mut raw_out = String::new();
-            const MAX_REWRITE_TOKENS: usize = 24;
+            const MAX_REWRITE_TOKENS: usize = 36;
 
             for step in 0..MAX_REWRITE_TOKENS {
                 let tok = sampler.sample(&self.logits, &history);
@@ -4886,7 +4886,7 @@ fn classify_or_sanitize_rag_rewrite(raw: &str, original: &str) -> RagRewriteOutc
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '?' | '!' | '.'))
         .replace([',', ';', '"', '`'], " ");
 
-    let words: Vec<&str> = cleaned.split_whitespace().take(12).collect();
+    let words: Vec<&str> = cleaned.split_whitespace().take(18).collect();
     if words.is_empty() {
         return RagRewriteOutcome::Unchanged;
     }
@@ -4901,11 +4901,13 @@ fn classify_or_sanitize_rag_rewrite(raw: &str, original: &str) -> RagRewriteOutc
         return RagRewriteOutcome::SkipRag;
     }
     let joined = words.join(" ");
-    let clipped: String = joined.chars().take(140).collect();
+    let clipped: String = joined.chars().take(180).collect();
     let final_q = clipped.trim();
     let lower_q = final_q.to_ascii_lowercase();
     if final_q.chars().count() < 3
         || final_q.eq_ignore_ascii_case(original.trim())
+        || lower_q.starts_with("task:")
+        || lower_q.starts_with("user message:")
         || lower_q.starts_with("balas tepat")
         || lower_q.starts_with("jawab tepat")
         || lower_q.starts_with("tugas anda")

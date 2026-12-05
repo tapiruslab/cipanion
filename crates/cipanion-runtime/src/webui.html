@@ -3399,10 +3399,23 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
         <div id="projGroundingArea" style="display:none;flex-direction:column;gap:16px">
           <div class="card">
-            <div class="card-title">
+            <div class="card-title" style="flex-wrap:wrap;gap:8px">
               <span><span data-i18n="groundingFilesTitle">Grounding Files</span> (<span
                   id="projDocCount">0</span>)</span>
-              <span class="badge green" id="projChunkStats">0 chunks • 0 B</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <button type="button" class="btn btn-sm" id="btnResyncProjUrls" style="display:none" data-i18n="resyncUrlsBtn">↻ Re-sync Web URLs</button>
+                <span class="badge green" id="projChunkStats">0 chunks • 0 B</span>
+              </div>
+            </div>
+            <div id="projNeuralBar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--bg-subtle);margin-bottom:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+                <span style="font-size:12px;font-weight:600" data-i18n="neuralBarLabel">Semantic Engine</span>
+                <span class="badge" id="projNeuralBadge" style="font-size:11.5px">Hybrid BM25F + E-Means</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <select id="selNeuralModel" style="display:none;max-width:210px;padding:4px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px"></select>
+                <button type="button" class="btn btn-sm" id="btnIndexNeural" data-i18n="buildNeuralBtn">Build Neural Vectors</button>
+              </div>
             </div>
             <div class="rag-dropzone" id="projDropZone">
               <input type="file" id="projFileInput" multiple style="display:none"
@@ -3435,15 +3448,45 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 <summary style="cursor:pointer;font-size:12px;font-weight:500;color:var(--link)">+ <span
                     data-i18n="addWebUrlToggle">Add Grounding Web Page / Article URL</span></summary>
                 <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-                  <div style="display:flex;gap:8px">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
                     <input type="url" id="inWebUrl"
-                      style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px"
-                      placeholder="https://example.com/article-or-documentation">
+                      style="flex:1;min-width:220px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px"
+                      placeholder="https://example.com/docs/ or https://github.com/owner/repo">
                     <button type="button" class="btn btn-sm btn-primary" id="btnIngestUrl" data-i18n="ingestUrlBtn">+ Fetch &amp;
                       Index URL</button>
                   </div>
-                  <span style="font-size: 11.5px;color:var(--text-dim)">Fetches live HTML, strips boilerplate/scripts,
-                    extracts clean text, and indexes it into this project.</span>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;align-items:end">
+                    <div class="field" style="margin:0">
+                      <label style="font-size:11.5px" data-i18n="webDepthLabel">Crawl Depth</label>
+                      <select id="inWebDepth" style="width:100%;padding:5px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px">
+                        <option value="0" selected>This page only (Depth 0)</option>
+                        <option value="1">Linked pages (Depth 1)</option>
+                        <option value="2">Docs &amp; sub-pages (Depth 2)</option>
+                        <option value="3">Deep section (Depth 3)</option>
+                      </select>
+                    </div>
+                    <div class="field" style="margin:0">
+                      <label style="font-size:11.5px" data-i18n="webMaxPagesLabel">Max Pages</label>
+                      <select id="inWebMaxPages" disabled style="width:100%;padding:5px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px;opacity:0.55">
+                        <option value="5">Up to 5 pages</option>
+                        <option value="10">Up to 10 pages</option>
+                        <option value="15" selected>Up to 15 pages</option>
+                        <option value="25">Up to 25 pages</option>
+                        <option value="50">Up to 50 pages</option>
+                      </select>
+                    </div>
+                    <div class="field" style="margin:0">
+                      <label style="font-size:11.5px" data-i18n="webPrefixLabel">Path Prefix Filter</label>
+                      <input type="text" id="inWebPrefix"
+                        style="width:100%;padding:5px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:11.5px"
+                        placeholder="Auto (same path) e.g. /docs/">
+                    </div>
+                  </div>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
+                    <input type="checkbox" id="chkWebSitemap" checked>
+                    <span data-i18n="webSitemapLabel">Auto-discover pages from sitemap.xml &amp; llms.txt</span>
+                  </label>
+                  <span style="font-size: 11.5px;color:var(--text-dim)" data-i18n="webCrawlHint">Fetches clean Markdown from web pages, docs portals (same-domain crawl), and GitHub README/docs into this project.</span>
                 </div>
               </details>
               <details>
@@ -3944,6 +3987,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           addTextNoteToggle: "Add Quick Grounding Text / Note (No File Needed)",
           addWebUrlToggle: "Add Grounding Web Page / Article URL",
           ingestUrlBtn: "+ Fetch & Index URL",
+          resyncUrlsBtn: "↻ Re-sync Web URLs",
+          neuralBarLabel: "Semantic Engine",
+          buildNeuralBtn: "Build Neural Vectors",
+          webDepthLabel: "Crawl Depth",
+          webMaxPagesLabel: "Max Pages",
+          webPrefixLabel: "Path Prefix Filter",
+          webSitemapLabel: "Auto-discover pages from sitemap.xml & llms.txt",
+          webCrawlHint: "Fetches clean Markdown from web pages, docs portals (same-domain crawl), and GitHub README/docs into this project.",
           ingestNoteBtn: "+ Index Note", testRagTitle: "Test Local Hybrid RAG Retrieval (BM25 + Vector RRF)",
           searchBtn: "Search", sourcesLabel: "Sources"
         },
@@ -4008,6 +4059,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           addTextNoteToggle: "Tambah Nota / Teks Grounding Pantas (Tanpa Fail)",
           addWebUrlToggle: "Tambah URL / Pautan Laman Web Grounding",
           ingestUrlBtn: "+ Ambil & Indeks URL",
+          resyncUrlsBtn: "↻ Segerak Semula URL Web",
+          neuralBarLabel: "Enjin Semantik",
+          buildNeuralBtn: "Bina Vektor Neural",
+          webDepthLabel: "Kedalaman Crawl",
+          webMaxPagesLabel: "Had Halaman",
+          webPrefixLabel: "Penapis Laluan (Prefix)",
+          webSitemapLabel: "Kesan halaman automatik dari sitemap.xml & llms.txt",
+          webCrawlHint: "Menarik teks Markdown bersih daripada laman web, portal dokumentasi (domain sama), serta README & docs GitHub ke dalam projek ini.",
           ingestNoteBtn: "+ Indeks Nota", testRagTitle: "Uji Carian Hibrid RAG Tempatan (BM25 + Vector RRF)",
           searchBtn: "Cari", sourcesLabel: "Sumber"
         }
@@ -5836,7 +5895,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               body: JSON.stringify({
                 project_id: proj.id,
                 query: text,
-                limit: 3,
+                limit: 5,
                 smart_rewrite: true,
                 recent_context: recentTurns
               })
@@ -5906,16 +5965,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     ctxLines +
                     `\n</grounding_context>`
                   );
+                  const ragMode = ragData.neural_active ? "Neural + BM25F • " : "";
                   ragSavedNote = rwQuery
-                    ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
-                    : `Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
+                    ? `${ragMode}Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
+                    : `${ragMode}Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
                 } else if (keptHits.length) {
                   turnContextBlocks.push(
                     `<grounding_reminder project="${proj.name}">Answer this follow-up based on the earlier retrieved excerpts from "${proj.name}" above.</grounding_reminder>`
                   );
+                  const ragMode = ragData.neural_active ? "Neural + BM25F • " : "";
                   ragSavedNote = rwQuery
-                    ? `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
-                    : `Reused ${keptHits.length} cached source${keptHits.length === 1 ? "" : "s"} from KV-cache`;
+                    ? `${ragMode}Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
+                    : `${ragMode}Reused ${keptHits.length} cached source${keptHits.length === 1 ? "" : "s"} from KV-cache`;
                 }
               } else if (rwQuery) {
                 ragSavedNote = `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms)`;
@@ -7136,6 +7197,52 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
+      function isWebUrlDoc(doc) {
+        const src = String(doc?.source_path || doc?.rel_path || "").trim().toLowerCase();
+        return src.startsWith("http://") || src.startsWith("https://");
+      }
+
+      async function loadNeuralStatus(projectId) {
+        const badge = $("projNeuralBadge");
+        const sel = $("selNeuralModel");
+        const btn = $("btnIndexNeural");
+        if (!projectId || !badge || !btn) return;
+        try {
+          const res = await fetch(`/api/studio/rag/neural/status?project_id=${encodeURIComponent(projectId)}`, { cache: "no-store" });
+          if (!res.ok) return;
+          const d = await res.json();
+          const localModels = Array.isArray(d.local_embedding_models) ? d.local_embedding_models : [];
+          if (sel) {
+            if (localModels.length > 0) {
+              const curVal = sel.value;
+              sel.innerHTML = localModels.map(m => `<option value="${esc(m.filename)}">${esc(m.name || m.filename)}</option>`).join("");
+              if (curVal && localModels.some(m => m.filename === curVal)) sel.value = curVal;
+              sel.style.display = "inline-block";
+            } else {
+              sel.innerHTML = "";
+              sel.style.display = "none";
+            }
+          }
+          if (d.ready && d.embedded_chunks > 0) {
+            badge.className = "badge green";
+            badge.textContent = `Neural Active • ${d.embedded_chunks}/${d.total_chunks} chunks${d.dims ? ` • ${d.dims}d` : ""}`;
+            btn.textContent = state.lang === "bm" ? "Kemas Kini Vektor" : "Refresh Vectors";
+          } else if (d.embedded_chunks > 0) {
+            badge.className = "badge";
+            badge.textContent = `Neural Partial • ${d.embedded_chunks}/${d.total_chunks} chunks`;
+            btn.textContent = state.lang === "bm" ? "Lengkapkan Vektor" : "Finish Neural Vectors";
+          } else if (d.loaded_embedding_model || localModels.length > 0) {
+            badge.className = "badge";
+            badge.textContent = `BM25F + E-Means (Neural model ready)`;
+            btn.textContent = t("buildNeuralBtn");
+          } else {
+            badge.className = "badge";
+            badge.textContent = `Hybrid BM25F + E-Means`;
+            btn.textContent = t("buildNeuralBtn");
+          }
+        } catch (_) { }
+      }
+
       async function loadProjectDocs(projectId) {
         try {
           const res = await fetch(`/api/studio/rag/docs?project_id=${encodeURIComponent(projectId)}`, { cache: "no-store" });
@@ -7143,6 +7250,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const d = await res.json();
           editingProjectDocs = d.documents || [];
           renderProjectDocs();
+          loadNeuralStatus(projectId);
         } catch (_) { }
       }
 
@@ -7153,13 +7261,25 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const totalChunks = docs.reduce((a, x) => a + (x.chunk_count || 0), 0);
         const totalBytes = docs.reduce((a, x) => a + (x.size_bytes || 0), 0);
         $("projChunkStats").textContent = `${totalChunks} chunks • ${fmtBytes(totalBytes)}`;
+        const hasWebDocs = docs.some(isWebUrlDoc);
+        if ($("btnResyncProjUrls")) $("btnResyncProjUrls").style.display = hasWebDocs ? "inline-flex" : "none";
         if (!docs.length) {
-          listEl.innerHTML = `<div style="font-size:12px;color:var(--text-dim);padding:6px 2px">No grounding files yet. Drop PDF/MD/TXT/code files above, add a quick note, or link &amp; sync a local folder.</div>`;
+          listEl.innerHTML = `<div style="font-size:12px;color:var(--text-dim);padding:6px 2px">No grounding files yet. Drop PDF/MD/TXT/code files above, crawl a web/GitHub URL, add a quick note, or link &amp; sync a local folder.</div>`;
           return;
         }
         listEl.innerHTML = docs.map(doc => {
           const shortHash = (doc.content_hash || "").slice(0, 8);
-          const srcTag = doc.source_path ? `<span class="badge" style="font-size: 11.5px">Folder Sync</span>` : `<span class="badge green" style="font-size: 11.5px">Uploaded</span>`;
+          const rawSrc = String(doc.source_path || doc.rel_path || "").trim().toLowerCase();
+          let srcTag;
+          if (rawSrc.includes("github.com") || rawSrc.includes("raw.githubusercontent.com")) {
+            srcTag = `<span class="badge" style="font-size: 11.5px">GitHub</span>`;
+          } else if (rawSrc.startsWith("http://") || rawSrc.startsWith("https://")) {
+            srcTag = `<span class="badge" style="font-size: 11.5px">Web URL</span>`;
+          } else if (doc.source_path) {
+            srcTag = `<span class="badge" style="font-size: 11.5px">Folder Sync</span>`;
+          } else {
+            srcTag = `<span class="badge green" style="font-size: 11.5px">Uploaded</span>`;
+          }
           return `<div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px">
         <div style="min-width:0;flex:1">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -7652,53 +7772,93 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         e.target.value = "";
       });
 
+      $("inWebDepth")?.addEventListener("change", () => {
+        const depth = Number($("inWebDepth")?.value || 0);
+        const maxSel = $("inWebMaxPages");
+        if (maxSel) {
+          maxSel.disabled = depth === 0;
+          maxSel.style.opacity = depth === 0 ? "0.55" : "1";
+        }
+      });
+
       $("btnIngestUrl")?.addEventListener("click", async () => {
         if (!editingProjectId) return;
         const url = ($("inWebUrl")?.value || "").trim();
         if (!url) return;
+        const max_depth = Number($("inWebDepth")?.value || 0);
+        const max_pages = max_depth === 0 ? 1 : Number($("inWebMaxPages")?.value || 15);
+        const path_prefix = ($("inWebPrefix")?.value || "").trim() || null;
+        const use_sitemap = $("chkWebSitemap") ? $("chkWebSitemap").checked : true;
+        const jobId = makeRagJobId("url");
         const msg = $("projStatusMsg");
         const t0 = performance.now();
         msg.style.color = "var(--amber)";
-        msg.textContent = state.lang === "bm" ? `Mengambil kandungan ${url}...` : `Fetching content from ${url}...`;
+        msg.textContent = state.lang === "bm"
+          ? `Mengambil & merangkak kandungan dari ${url}...`
+          : `Crawling & indexing content from ${url}...`;
         setRagProgress({
           show: true,
-          percent: 25,
-          label: state.lang === "bm" ? "Mengambil & mengindeks laman web..." : "Fetching & indexing web page...",
+          percent: 10,
+          label: state.lang === "bm" ? "Merangkak & mengindeks laman web..." : "Crawling & indexing web pages...",
           detail: url,
           elapsedMs: 0,
           tone: "active"
         });
-        const timer = setInterval(() => {
-          const elapsedMs = performance.now() - t0;
-          const pct = Math.min(90, 25 + Math.round(elapsedMs / 120));
-          setRagProgress({ show: true, percent: pct, elapsedMs, tone: "active" });
-        }, 200);
+        const stopPoll = startRagJobPoller(jobId, snap => {
+          setRagProgress({
+            show: true,
+            percent: snap.percent || 15,
+            label: state.lang === "bm" ? "Merangkak & mengindeks laman web..." : "Crawling & indexing web pages...",
+            detail: snap.detail || snap.phase,
+            elapsedMs: performance.now() - t0,
+            tone: "active"
+          });
+        });
         try {
           const res = await fetch("/api/studio/rag/ingest-url", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ project_id: editingProjectId, url })
+            body: JSON.stringify({
+              project_id: editingProjectId,
+              url,
+              job_id: jobId,
+              max_depth,
+              max_pages,
+              path_prefix,
+              same_path_prefix: true,
+              use_sitemap
+            })
           });
           const d = await res.json();
-          clearInterval(timer);
+          stopPoll();
           const elapsedMs = performance.now() - t0;
           if (res.ok) {
             if ($("inWebUrl")) $("inWebUrl").value = "";
             msg.style.color = "var(--emerald)";
-            const titleStr = d.title ? ` "${d.title}"` : "";
-            msg.textContent = d.deduplicated
-              ? (state.lang === "bm" ? `Laman web${titleStr} sudah diindeks.` : `Web page${titleStr} already indexed.`)
-              : (state.lang === "bm"
-                ? `✓ Berjaya mengambil & mengindeks laman web${titleStr} (${d.document?.chunk_count || 1} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`
-                : `✓ Fetched & indexed web page${titleStr} (${d.document?.chunk_count || 1} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`);
+            const c = d.crawl || {};
+            const fetched = c.pages_fetched || 1;
+            const totalChunks = c.total_chunks || d.document?.chunk_count || 1;
+            const srcMode = c.github_mode ? "GitHub • " : (c.sitemap_urls_found > 0 ? `Sitemap (${c.sitemap_urls_found}) • ` : "");
+            if (fetched > 1) {
+              msg.textContent = state.lang === "bm"
+                ? `✓ ${srcMode}Berjaya indeks ${fetched} halaman (${c.pages_indexed || 0} baharu, ${c.pages_deduplicated || 0} sedia ada · ${totalChunks} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`
+                : `✓ ${srcMode}Crawled & indexed ${fetched} pages (${c.pages_indexed || 0} new, ${c.pages_deduplicated || 0} unchanged · ${totalChunks} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`;
+            } else {
+              const titleStr = d.title ? ` "${d.title}"` : "";
+              msg.textContent = d.deduplicated
+                ? (state.lang === "bm" ? `Laman web${titleStr} sudah diindeks.` : `Web page${titleStr} already indexed.`)
+                : (state.lang === "bm"
+                  ? `✓ ${srcMode}Berjaya mengambil & mengindeks${titleStr} (${totalChunks} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`
+                  : `✓ ${srcMode}Fetched & indexed${titleStr} (${totalChunks} chunks · ${(elapsedMs / 1000).toFixed(1)}s).`);
+            }
             setRagProgress({
               show: true,
               percent: 100,
-              label: state.lang === "bm" ? "Laman web berjaya diindeks" : "Web page indexed",
-              detail: `${d.document?.chunk_count || 1} chunks`,
+              label: state.lang === "bm" ? "Pengindeksan web selesai" : "Web indexing complete",
+              detail: `${fetched} page${fetched === 1 ? "" : "s"} • ${totalChunks} chunks`,
               elapsedMs,
               tone: "done",
-              autoHideMs: 2600
+              autoHideMs: 3200
             });
             await loadProjectDocs(editingProjectId);
             await fetchStudioProjects();
@@ -7716,7 +7876,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             msg.textContent = "Error: " + (d.error?.message || "Failed to fetch URL");
           }
         } catch (e) {
-          clearInterval(timer);
+          stopPoll();
           setRagProgress({
             show: true,
             percent: 100,
@@ -7725,6 +7885,130 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             elapsedMs: performance.now() - t0,
             tone: "err"
           });
+          msg.style.color = "var(--rose)";
+          msg.textContent = "Error: " + e.message;
+        }
+      });
+
+      $("btnResyncProjUrls")?.addEventListener("click", async () => {
+        if (!editingProjectId) return;
+        const jobId = makeRagJobId("resync");
+        const msg = $("projStatusMsg");
+        const t0 = performance.now();
+        msg.style.color = "var(--amber)";
+        msg.textContent = state.lang === "bm" ? "Menyegerak semula semua URL web..." : "Re-syncing all indexed web URLs...";
+        setRagProgress({
+          show: true,
+          percent: 8,
+          label: state.lang === "bm" ? "Menyemak kemas kini URL web..." : "Checking web URLs for updates...",
+          detail: "Starting...",
+          elapsedMs: 0,
+          tone: "active"
+        });
+        const stopPoll = startRagJobPoller(jobId, snap => {
+          setRagProgress({
+            show: true,
+            percent: snap.percent || 15,
+            label: state.lang === "bm" ? "Menyemak kemas kini URL web..." : "Checking web URLs for updates...",
+            detail: snap.detail || snap.phase,
+            elapsedMs: performance.now() - t0,
+            tone: "active"
+          });
+        });
+        try {
+          const res = await fetch("/api/studio/rag/resync-urls", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_id: editingProjectId, job_id: jobId })
+          });
+          const d = await res.json();
+          stopPoll();
+          const elapsedMs = performance.now() - t0;
+          if (res.ok) {
+            msg.style.color = "var(--emerald)";
+            msg.textContent = state.lang === "bm"
+              ? `✓ URL disemak: ${d.checked || 0} (${d.updated || 0} dikemas kini, ${d.unchanged || 0} tidak berubah · ${(elapsedMs / 1000).toFixed(1)}s).`
+              : `✓ Web URLs checked: ${d.checked || 0} (${d.updated || 0} updated, ${d.unchanged || 0} unchanged · ${(elapsedMs / 1000).toFixed(1)}s).`;
+            setRagProgress({
+              show: true,
+              percent: 100,
+              label: state.lang === "bm" ? "Segerak URL selesai" : "Web URL re-sync complete",
+              detail: `${d.updated || 0} updated, ${d.unchanged || 0} unchanged`,
+              elapsedMs,
+              tone: "done",
+              autoHideMs: 2800
+            });
+            await loadProjectDocs(editingProjectId);
+            await fetchStudioProjects();
+          } else {
+            msg.style.color = "var(--rose)";
+            const errTxt = d.error?.message || ("HTTP " + res.status);
+            setRagProgress({ show: true, percent: 100, label: "Re-sync failed", detail: errTxt, elapsedMs, tone: "err" });
+            msg.textContent = "Error: " + errTxt;
+          }
+        } catch (e) {
+          stopPoll();
+          msg.style.color = "var(--rose)";
+          msg.textContent = "Error: " + e.message;
+        }
+      });
+
+      $("btnIndexNeural")?.addEventListener("click", async () => {
+        if (!editingProjectId) return;
+        const jobId = makeRagJobId("neural");
+        const model = ($("selNeuralModel")?.value || "").trim() || null;
+        const msg = $("projStatusMsg");
+        const t0 = performance.now();
+        msg.style.color = "var(--amber)";
+        msg.textContent = state.lang === "bm" ? "Membina vektor semantik neural..." : "Building neural semantic vectors...";
+        setRagProgress({
+          show: true,
+          percent: 8,
+          label: state.lang === "bm" ? "Menjana vektor semantik neural..." : "Generating neural semantic vectors...",
+          detail: model || "Detecting local embedding model...",
+          elapsedMs: 0,
+          tone: "active"
+        });
+        const stopPoll = startRagJobPoller(jobId, snap => {
+          setRagProgress({
+            show: true,
+            percent: snap.percent || 15,
+            label: state.lang === "bm" ? "Menjana vektor semantik neural..." : "Generating neural semantic vectors...",
+            detail: snap.detail || snap.phase,
+            elapsedMs: performance.now() - t0,
+            tone: "active"
+          });
+        });
+        try {
+          const res = await fetch("/api/studio/rag/neural/index", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_id: editingProjectId, model, job_id: jobId })
+          });
+          const d = await res.json();
+          stopPoll();
+          const elapsedMs = performance.now() - t0;
+          if (res.ok) {
+            msg.style.color = "var(--emerald)";
+            msg.textContent = `✓ Neural vectors ready (${d.total_chunks || 0} chunks • ${d.dims || 0}d • ${d.model_id || ""} · ${(elapsedMs / 1000).toFixed(1)}s).`;
+            setRagProgress({
+              show: true,
+              percent: 100,
+              label: state.lang === "bm" ? "Vektor neural sedia" : "Neural vectors ready",
+              detail: `${d.embedded_new || 0} new, ${d.skipped_cached || 0} cached`,
+              elapsedMs,
+              tone: "done",
+              autoHideMs: 2800
+            });
+            await loadNeuralStatus(editingProjectId);
+          } else {
+            msg.style.color = "var(--rose)";
+            const errTxt = d.error?.message || ("HTTP " + res.status);
+            setRagProgress({ show: true, percent: 100, label: "Neural indexing unavailable", detail: errTxt, elapsedMs, tone: "err" });
+            msg.textContent = errTxt;
+          }
+        } catch (e) {
+          stopPoll();
           msg.style.color = "var(--rose)";
           msg.textContent = "Error: " + e.message;
         }

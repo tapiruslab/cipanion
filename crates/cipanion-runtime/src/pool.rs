@@ -336,6 +336,27 @@ impl MultiModelPool {
         list
     }
 
+    /// Returns the first resident embedding-only model in the pool (for neural RAG indexing/search).
+    pub fn acquire_embedding_model(&self) -> Option<(String, Arc<Mutex<CipanionRuntime>>)> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            let is_emb = crate::model_hub::is_embedding_only_model(&entry.model_id, "")
+                || entry
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .is_some_and(|p| crate::model_hub::is_embedding_only_model(p, ""))
+                || entry
+                    .runtime
+                    .try_lock()
+                    .is_ok_and(|rt| rt.is_embedding_only());
+            if is_emb {
+                return Some((entry.model_id.clone(), Arc::clone(&entry.runtime)));
+            }
+        }
+        None
+    }
+
     /// Acquires a concurrency slot guard (tracks live parallel requests).
     pub fn enter_slot(&self) -> ParallelSlotGuard<'_> {
         self.active_slots.fetch_add(1, Ordering::Relaxed);
