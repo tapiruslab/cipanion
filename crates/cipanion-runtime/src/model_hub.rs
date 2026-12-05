@@ -1748,7 +1748,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
         .collect::<Vec<_>>()
         .join(",");
 
-    let catalog_json = CURATED_MODELS
+    let mut catalog_entries: Vec<(i32, u64, String)> = CURATED_MODELS
         .iter()
         .map(|c| {
             let local_file = dir.join(c.filename);
@@ -1765,7 +1765,28 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
             let (fit_badge, fit_level, rec_prof, fit_warning) =
                 evaluate_hardware_fit(c.size_bytes, hw);
             let lang_badge = infer_language_capability(c.name, c.architecture, c.size_bytes);
-            format!(
+
+            let fit_tier = match fit_level {
+                "optimal" => 600,
+                "good" => 480,
+                "eco_stream" => 150,
+                _ => -200,
+            };
+            let size_gib = (c.size_bytes as f64) / (GIB as f64);
+            let power_bonus = if fit_level == "optimal" || fit_level == "good" {
+                ((size_gib.max(0.1).ln() * 75.0) + 180.0).clamp(0.0, 320.0) as i32
+            } else {
+                ((size_gib.max(0.1).ln() * 15.0) + 25.0).clamp(0.0, 60.0) as i32
+            };
+            let moe_bonus = if c.architecture.contains("moe") || c.name.to_ascii_lowercase().contains("moe") {
+                25
+            } else {
+                0
+            };
+            let embed_penalty = if c.category == "embedding" { -300 } else { 0 };
+            let rank_score = fit_tier + power_bonus + moe_bonus + embed_penalty;
+
+            let item_json = format!(
                 r#"{{"id":{},"name":{},"filename":{},"category":{},"architecture":{},"params":{},"quant":{},"size_bytes":{},"mmproj_size_bytes":{},"has_vision":{},"url":{},"tier_en":{},"tier_bm":{},"lang_badge":{},"installed":{},"main_installed":{},"mmproj_installed":{},"local_path":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{}}}"#,
                 json_string(c.id),
                 json_string(c.name),
@@ -1789,8 +1810,14 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 json_string(fit_level),
                 json_string(&fit_warning),
                 json_string(rec_prof),
-            )
+            );
+            (rank_score, c.size_bytes, item_json)
         })
+        .collect();
+    catalog_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let catalog_json = catalog_entries
+        .into_iter()
+        .map(|(_, _, j)| j)
         .collect::<Vec<_>>()
         .join(",");
 

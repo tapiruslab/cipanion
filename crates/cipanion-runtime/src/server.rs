@@ -1742,7 +1742,7 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             write_json_response(stream, 200, "OK", &body)?;
         }
         ("GET", "/api/models/local") => {
-            let live_hw = HardwareProfile::detect();
+            let live_hw = advisor_hardware_profile(shared);
             let body = format_models_hub_json(&live_hw, &shared.downloader);
             write_json_response(stream, 200, "OK", &body)?;
         }
@@ -5170,6 +5170,34 @@ fn handle_model_lora_attach(
     Ok(())
 }
 
+fn advisor_hardware_profile(shared: &ServerShared) -> HardwareProfile {
+    let mut live_hw = HardwareProfile::detect();
+    if shared.total_loaded_models() > 0 {
+        // When another model is currently resident in VRAM/RAM, switching/loading a discovered
+        // model unloads the previous model first — restore standby headroom so the Hardware Fit
+        // Advisor never reports bogus "0.8 GiB VRAM" starvation while browsing Model Hub.
+        for (idx, gpu) in live_hw.gpus.iter_mut().enumerate() {
+            if let Some(baseline) = shared
+                .host_hw
+                .gpus
+                .get(idx)
+                .filter(|b| b.name == gpu.name)
+                .or_else(|| shared.host_hw.gpus.iter().find(|b| b.name == gpu.name))
+            {
+                let max_usable = (gpu.vram_total_bytes as f64 * 0.92) as u64;
+                gpu.vram_free_bytes = gpu
+                    .vram_free_bytes
+                    .max(baseline.vram_free_bytes)
+                    .min(max_usable);
+            }
+        }
+        live_hw.ram_available_bytes = live_hw
+            .ram_available_bytes
+            .max(shared.host_hw.ram_available_bytes);
+    }
+    live_hw
+}
+
 fn handle_models_discover(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -5184,6 +5212,7 @@ fn handle_models_discover(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let force_refresh = query_param_from_path(raw_path, "refresh")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let advisor_hw = advisor_hardware_profile(shared);
 
     match discover_live_models_json(
         &shared.discovery_cache,
@@ -5192,6 +5221,7 @@ fn handle_models_discover(
         trusted_only,
         only_supported,
         force_refresh,
+        &advisor_hw,
     ) {
         Ok(body) => write_json_response(stream, 200, "OK", &body)?,
         Err(msg) => write_json_response(
@@ -5224,7 +5254,7 @@ fn handle_models_hf_repo(
     };
     let force_refresh = query_param_from_path(raw_path, "refresh")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let live_hw = HardwareProfile::detect();
+    let live_hw = advisor_hardware_profile(shared);
 
     match inspect_live_repo_json(&shared.discovery_cache, &repo, force_refresh, &live_hw) {
         Ok(body) => write_json_response(stream, 200, "OK", &body)?,

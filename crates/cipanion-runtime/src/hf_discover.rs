@@ -109,6 +109,14 @@ pub struct HfDiscoveredModel {
     pub support_reason_bm: &'static str,
     pub lang_badge: &'static str,
     pub hf_url: String,
+    pub est_size_bytes: u64,
+    pub fit_badge: &'static str,
+    pub fit_level: &'static str,
+    pub fit_warning: String,
+    pub recommended_profile: &'static str,
+    pub pc_rank_score: i32,
+    pub pc_rank: usize,
+    pub family_key: String,
 }
 
 /// Companion vision projector (`mmproj*.gguf`) found inside a HuggingFace GGUF repo.
@@ -462,6 +470,69 @@ fn fetch_https_json(url: &str, timeout_secs: u64) -> std::result::Result<String,
     String::from_utf8(output.stdout).map_err(|e| format!("invalid UTF-8 from HuggingFace API: {e}"))
 }
 
+/// Fallback parameter count inference from a HuggingFace repo ID when `gguf.total` is absent.
+///
+/// Parses tokens like `0.6B`, `4B`, `E4B`, `27B`, `30B`, `135M`, `500M` while explicitly skipping
+/// MoE active-parameter suffixes (`A3B`, `A4B`, `A22B`), expert counts (`16E`), and quant/bit tags.
+pub fn infer_params_from_repo_id(repo_id: &str) -> u64 {
+    let model_part = repo_id.split('/').nth(1).unwrap_or(repo_id);
+    for raw_tok in model_part.split(['-', '_', ' ', '+']) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() || tok.len() > 16 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        // Skip MoE active params (`a3b`), quant/precision (`q4`, `iq4`, `fp16`, `4bit`), and expert counts (`16e`).
+        if lower.starts_with('a')
+            || lower.starts_with('q')
+            || lower.starts_with('f')
+            || lower.starts_with('i')
+            || lower.starts_with('u')
+            || lower.contains("bit")
+            || lower.ends_with('e')
+        {
+            continue;
+        }
+        let core = lower.strip_prefix('e').unwrap_or(lower.as_str());
+        let (num_str, mult) = if let Some(s) = core.strip_suffix('b') {
+            (s, 1_000_000_000.0_f64)
+        } else if let Some(s) = core.strip_suffix('m') {
+            (s, 1_000_000.0_f64)
+        } else {
+            continue;
+        };
+        if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            continue;
+        }
+        if let Ok(val) = num_str.parse::<f64>()
+            && val > 0.0
+            && val <= 2000.0
+        {
+            return (val * mult).round() as u64;
+        }
+    }
+    0
+}
+
+fn normalize_family_key(repo_id: &str) -> String {
+    let clean = clean_display_name(repo_id).to_ascii_lowercase();
+    let mut out = String::with_capacity(clean.len());
+    let mut prev_dash = false;
+    for ch in clean.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 fn extract_arch_and_meta(obj: &JsonValue, repo_id: &str) -> (String, u64, u64, bool, bool, bool) {
     let gguf = obj.get("gguf");
     let mut arch = gguf
@@ -470,10 +541,13 @@ fn extract_arch_and_meta(obj: &JsonValue, repo_id: &str) -> (String, u64, u64, b
         .unwrap_or("")
         .trim()
         .to_owned();
-    let total_params = gguf
+    let mut total_params = gguf
         .and_then(|g| g.get("total"))
         .and_then(JsonValue::as_u64)
         .unwrap_or(0);
+    if total_params == 0 {
+        total_params = infer_params_from_repo_id(repo_id);
+    }
     let context_length = gguf
         .and_then(|g| g.get("context_length"))
         .and_then(JsonValue::as_u64)
@@ -588,13 +662,13 @@ pub fn parse_hf_discovery_list_json(
         }
 
         let name = clean_display_name(repo_id);
-        // Estimate typical Q4_K_M byte size (~0.55 bytes/param) for language badge heuristics.
-        let est_bytes = if total_params > 0 {
-            ((total_params as f64) * 0.55) as u64
+        let est_size_bytes = if total_params > 0 {
+            ((total_params as f64) * 0.58) as u64
         } else {
             2 * 1024 * 1024 * 1024
         };
-        let lang_badge = infer_language_capability(&name, &arch, est_bytes);
+        let lang_badge = infer_language_capability(&name, &arch, est_size_bytes);
+        let family_key = normalize_family_key(repo_id);
 
         out.push(HfDiscoveredModel {
             repo_id: repo_id.to_owned(),
@@ -620,6 +694,14 @@ pub fn parse_hf_discovery_list_json(
             support_reason_bm: support.reason_bm,
             lang_badge,
             hf_url: format!("https://huggingface.co/{repo_id}"),
+            est_size_bytes,
+            fit_badge: "Unknown",
+            fit_level: "good",
+            fit_warning: String::new(),
+            recommended_profile: "balanced",
+            pc_rank_score: 0,
+            pc_rank: 0,
+            family_key,
         });
     }
     Ok(out)
@@ -878,7 +960,7 @@ fn list_installed_gguf_filenames() -> Vec<String> {
 
 fn format_discovered_model_json(m: &HfDiscoveredModel) -> String {
     format!(
-        r#"{{"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{}}}"#,
+        r#"{{"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{},"est_size_bytes":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"pc_rank_score":{},"pc_rank":{}}}"#,
         json_string(&m.repo_id),
         json_string(&m.name),
         json_string(&m.author),
@@ -898,6 +980,13 @@ fn format_discovered_model_json(m: &HfDiscoveredModel) -> String {
         json_string(m.support_reason_bm),
         json_string(m.lang_badge),
         json_string(&m.hf_url),
+        m.est_size_bytes,
+        json_string(m.fit_badge),
+        json_string(m.fit_level),
+        json_string(&m.fit_warning),
+        json_string(m.recommended_profile),
+        m.pc_rank_score,
+        m.pc_rank,
     )
 }
 
@@ -961,8 +1050,86 @@ pub fn format_repo_inspection_json(rep: &HfRepoInspection) -> String {
     )
 }
 
-/// Queries HuggingFace Hub for trending, newest, or searched GGUF models with Engine Compatibility
-/// Guard and a 15-minute in-memory cache.
+/// Evaluates live hardware fit (`Full-VRAM`, `Hybrid-VRAM+RAM`, `3-Tier-NVMe-Eco`, etc.)
+/// and computes a composite "Most Powerful + Best Fit for Your PC" ranking score for each model.
+pub fn score_and_rank_models_for_pc(
+    models: &mut Vec<HfDiscoveredModel>,
+    hw: &HardwareProfile,
+    deduplicate_families: bool,
+) {
+    let vram_free = hw
+        .gpus
+        .iter()
+        .map(|g| g.vram_free_bytes)
+        .max()
+        .unwrap_or(0);
+    let usable_vram = (vram_free as f64 * 0.85) as u64;
+
+    for m in models.iter_mut() {
+        let (fit_badge, fit_level, rec_prof, fit_warning) =
+            evaluate_hardware_fit(m.est_size_bytes, hw);
+        m.fit_badge = fit_badge;
+        m.fit_level = fit_level;
+        m.fit_warning = fit_warning;
+        m.recommended_profile = rec_prof;
+
+        let compat_score = match m.support_status {
+            "supported" => 1000,
+            "experimental" => 400,
+            _ => -2000,
+        };
+        let embed_penalty = if m.is_embedding { -500 } else { 0 };
+        let fit_score = match fit_level {
+            "optimal" => 600,
+            "good" => {
+                let vram_ratio = (usable_vram as f64 / m.est_size_bytes.max(1) as f64).min(1.0);
+                460 + (vram_ratio * 110.0) as i32
+            }
+            "eco_stream" => 140 + if m.is_moe { 70 } else { 0 },
+            _ => -250,
+        };
+        let params_b = (m.total_params as f64) / 1e9;
+        let power_score = if (fit_level == "optimal" || fit_level == "good") && params_b > 0.0 {
+            ((params_b.max(0.1).ln() * 65.0) + 150.0).clamp(0.0, 340.0) as i32
+        } else if params_b > 0.0 {
+            ((params_b.max(0.1).ln() * 15.0) + 30.0).clamp(0.0, 60.0) as i32
+        } else {
+            0
+        };
+        let trust_bonus = if m.trusted { 45 } else { 0 };
+        let community_score = (((m.likes as f64 + 1.0).ln() * 12.0)
+            + ((m.downloads as f64 + 1.0).ln() * 4.0))
+            .min(75.0) as i32;
+        let vision_bonus = if m.has_vision { 15 } else { 0 };
+
+        m.pc_rank_score =
+            compat_score + embed_penalty + fit_score + power_score + trust_bonus + community_score + vision_bonus;
+    }
+
+    if deduplicate_families {
+        models.sort_by(|a, b| {
+            b.pc_rank_score
+                .cmp(&a.pc_rank_score)
+                .then_with(|| b.downloads.cmp(&a.downloads))
+                .then_with(|| b.likes.cmp(&a.likes))
+        });
+        let mut seen_families = HashSet::new();
+        models.retain(|m| {
+            if m.family_key.is_empty() {
+                true
+            } else {
+                seen_families.insert(m.family_key.clone())
+            }
+        });
+    }
+
+    for (idx, m) in models.iter_mut().enumerate() {
+        m.pc_rank = idx + 1;
+    }
+}
+
+/// Queries HuggingFace Hub for trending, newest, best-for-PC, or searched GGUF models with
+/// live hardware fit scoring, Engine Compatibility Guard, and a 15-minute in-memory cache.
 pub fn discover_live_models_json(
     cache: &DiscoveryCache,
     query: &str,
@@ -970,21 +1137,39 @@ pub fn discover_live_models_json(
     trusted_only: bool,
     only_supported: bool,
     force_refresh: bool,
+    hw: &HardwareProfile,
 ) -> std::result::Result<String, String> {
     let q_trimmed = query.trim();
-    let hf_sort = match sort.trim().to_ascii_lowercase().as_str() {
-        "newest" | "lastmodified" | "recent" => "lastModified",
-        "downloads" | "popular" => "downloads",
-        _ => "trendingScore",
+    let sort_lower = sort.trim().to_ascii_lowercase();
+    let is_best_fit = matches!(
+        sort_lower.as_str(),
+        "best_fit" | "best" | "recommended" | "pc_fit"
+    );
+    let (canonical_sort, hf_sort) = match sort_lower.as_str() {
+        "best_fit" | "best" | "recommended" | "pc_fit" => ("best_fit", "trendingScore"),
+        "newest" | "lastmodified" | "recent" => ("lastModified", "lastModified"),
+        "downloads" | "popular" => ("downloads", "downloads"),
+        _ => ("trendingScore", "trendingScore"),
     };
+
+    let vram_bucket = hw
+        .gpus
+        .iter()
+        .map(|g| g.vram_free_bytes)
+        .max()
+        .unwrap_or(0)
+        / (256 * 1024 * 1024);
+    let ram_bucket = hw.ram_available_bytes / (512 * 1024 * 1024);
 
     let direct_repo = normalize_hf_repo_id(q_trimmed);
     let cache_key = format!(
-        "discover|q={}|sort={}|trusted={}|sup={}",
+        "discover|q={}|sort={}|trusted={}|sup={}|vb={}|rb={}",
         q_trimmed.to_ascii_lowercase(),
-        hf_sort,
+        canonical_sort,
         trusted_only,
-        only_supported
+        only_supported,
+        vram_bucket,
+        ram_bucket,
     );
     if !force_refresh && let Some(cached) = cache.get(&cache_key) {
         return Ok(cached);
@@ -995,19 +1180,29 @@ pub fn discover_live_models_json(
     let mut seen: HashSet<String> = HashSet::new();
     let mut trusted_fallback = false;
 
-    if q_trimmed.is_empty() && trusted_only {
-        // Fetch trending/newest from Unsloth + global GGUF pool filtered to TRUSTED_HF_PUBLISHERS.
-        let unsloth_url = format!(
-            "https://huggingface.co/api/models?author=unsloth&filter=gguf&sort={hf_sort}&direction=-1&limit=16&{expand_params}"
-        );
-        let global_url = format!(
+    if q_trimmed.is_empty() && (trusted_only || is_best_fit) {
+        // Fetch live trending + newest pool from HuggingFace GGUF ecosystem so new releases
+        // appear automatically without any hardcoded model list.
+        let mut urls: Vec<String> = Vec::with_capacity(3);
+        urls.push(format!(
+            "https://huggingface.co/api/models?author=unsloth&filter=gguf&sort=trendingScore&direction=-1&limit=20&{expand_params}"
+        ));
+        if is_best_fit {
+            urls.push(format!(
+                "https://huggingface.co/api/models?author=unsloth&filter=gguf&sort=lastModified&direction=-1&limit=20&{expand_params}"
+            ));
+        }
+        urls.push(format!(
             "https://huggingface.co/api/models?filter=gguf&sort={hf_sort}&direction=-1&limit=50&{expand_params}"
-        );
+        ));
+
         let mut first_err: Option<String> = None;
-        for url in [&unsloth_url, &global_url] {
+        for url in &urls {
             match fetch_https_json(url, 12) {
                 Ok(raw) => {
-                    if let Ok(parsed) = parse_hf_discovery_list_json(&raw, true, only_supported) {
+                    if let Ok(parsed) =
+                        parse_hf_discovery_list_json(&raw, trusted_only, only_supported)
+                    {
                         for m in parsed {
                             if seen.insert(m.repo_id.to_ascii_lowercase()) {
                                 models.push(m);
@@ -1027,15 +1222,26 @@ pub fn discover_live_models_json(
         {
             return Err(err);
         }
-        // Sort merged trusted results cleanly according to requested sort mode.
-        match hf_sort {
-            "lastModified" => models.sort_by(|a, b| b.last_modified.cmp(&a.last_modified)),
-            "downloads" => models.sort_by_key(|a| std::cmp::Reverse(a.downloads)),
-            _ => models.sort_by(|a, b| {
-                // Prioritize supported models with high downloads + likes on trending view.
-                let score = |m: &HfDiscoveredModel| (m.likes.saturating_mul(250)).saturating_add(m.downloads / 100);
-                score(b).cmp(&score(a))
-            }),
+        if is_best_fit {
+            // Embedding-only models have a dedicated Hub tab and should not crowd chat top picks.
+            models.retain(|m| !m.is_embedding);
+        }
+        score_and_rank_models_for_pc(&mut models, hw, is_best_fit);
+
+        if !is_best_fit {
+            match hf_sort {
+                "lastModified" => models.sort_by(|a, b| b.last_modified.cmp(&a.last_modified)),
+                "downloads" => models.sort_by_key(|a| std::cmp::Reverse(a.downloads)),
+                _ => models.sort_by(|a, b| {
+                    let score = |m: &HfDiscoveredModel| {
+                        (m.likes.saturating_mul(250)).saturating_add(m.downloads / 100)
+                    };
+                    score(b).cmp(&score(a))
+                }),
+            }
+            for (idx, m) in models.iter_mut().enumerate() {
+                m.pc_rank = idx + 1;
+            }
         }
     } else {
         let search_term = direct_repo.as_deref().unwrap_or(q_trimmed);
@@ -1057,6 +1263,17 @@ pub fn discover_live_models_json(
             models = parse_hf_discovery_list_json(&raw, false, only_supported)?;
             trusted_fallback = !models.is_empty();
         }
+        score_and_rank_models_for_pc(&mut models, hw, is_best_fit);
+        if is_best_fit {
+            models.sort_by(|a, b| {
+                b.pc_rank_score
+                    .cmp(&a.pc_rank_score)
+                    .then_with(|| b.downloads.cmp(&a.downloads))
+            });
+            for (idx, m) in models.iter_mut().enumerate() {
+                m.pc_rank = idx + 1;
+            }
+        }
         for m in &models {
             seen.insert(m.repo_id.to_ascii_lowercase());
         }
@@ -1075,7 +1292,7 @@ pub fn discover_live_models_json(
 
     let response = format!(
         r#"{{"ok":true,"source":"huggingface","sort":{},"trusted_only":{},"trusted_fallback":{},"only_supported":{},"direct_repo":{direct_json},"count":{},"models":[{models_json}]}}"#,
-        json_string(hf_sort),
+        json_string(canonical_sort),
         trusted_only,
         trusted_fallback,
         only_supported,
@@ -1268,6 +1485,83 @@ mod tests {
         let split = rep.quants.iter().find(|q| q.is_split).unwrap();
         assert_eq!(split.shard_count, 2);
         assert_eq!(split.size_bytes, 8_400_000_000);
+    }
+
+    #[test]
+    fn infers_param_counts_from_repo_names_ignoring_moe_active_and_quant_tags() {
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/gemma-4-E4B-it-GGUF"),
+            4_000_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/gemma-4-E2B-it-GGUF"),
+            2_000_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/Qwen3-0.6B-GGUF"),
+            600_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/Qwen3-8B-GGUF"),
+            8_000_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/Qwen3-30B-A3B-GGUF"),
+            30_000_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("unsloth/Qwen3.5-27B-GGUF"),
+            27_000_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("bartowski/SmolLM2-135M-Instruct-GGUF"),
+            135_000_000
+        );
+        assert_eq!(
+            infer_params_from_repo_id("meta-llama/Llama-4-Scout-17B-16E-Instruct-GGUF"),
+            17_000_000_000
+        );
+    }
+
+    #[test]
+    fn ranks_most_powerful_pc_fitting_models_first_and_demotes_heavy_or_unsupported() {
+        let raw = r#"[
+            {"id":"unsloth/Qwen3-0.6B-GGUF","author":"unsloth","downloads":500000,"likes":400,"tags":["gguf"],"gguf":{"total":600000000,"architecture":"qwen3"}},
+            {"id":"unsloth/Qwen3.5-4B-GGUF","author":"unsloth","downloads":1200000,"likes":900,"tags":["gguf"],"gguf":{"total":4200000000,"architecture":"qwen35"}},
+            {"id":"bartowski/Qwen3.5-4B-GGUF","author":"bartowski","downloads":100000,"likes":120,"tags":["gguf"],"gguf":{"total":4200000000,"architecture":"qwen35"}},
+            {"id":"unsloth/Qwen3-8B-GGUF","author":"unsloth","downloads":950000,"likes":850,"tags":["gguf"],"gguf":{"total":8200000000,"architecture":"qwen3"}},
+            {"id":"unsloth/Qwen3.5-27B-GGUF","author":"unsloth","downloads":1500000,"likes":1400,"tags":["gguf"],"gguf":{"total":27300000000,"architecture":"qwen35"}},
+            {"id":"unsloth/Llama-3.3-70B-Instruct-GGUF","author":"unsloth","downloads":2000000,"likes":2100,"tags":["gguf"],"gguf":{"total":70500000000,"architecture":"llama"}},
+            {"id":"unsloth/Qwen3-Embedding-0.6B-GGUF","author":"unsloth","downloads":300000,"likes":200,"pipeline_tag":"feature-extraction","tags":["gguf"],"gguf":{"total":600000000,"architecture":"qwen3"}},
+            {"id":"unsloth/Qwen3.8-Flash-Next-GGUF","author":"unsloth","downloads":3000000,"likes":2500,"tags":["gguf"],"gguf":{"total":8000000000,"architecture":"qwen4exp"}}
+        ]"#;
+
+        // 1. On RTX 3050 6 GB / 16 GB RAM PC: 8B/4B optimal/good chat models must outrank tiny 0.6B,
+        //    heavy 70B, embedding models, and unsupported models; duplicate 4B mirror is deduplicated.
+        let laptop_hw = sample_hw(6, 16);
+        let mut laptop_models = parse_hf_discovery_list_json(raw, true, false).unwrap();
+        score_and_rank_models_for_pc(&mut laptop_models, &laptop_hw, true);
+
+        let pos = |repo: &str| laptop_models.iter().position(|m| m.repo_id == repo);
+        assert!(pos("bartowski/Qwen3.5-4B-GGUF").is_none(), "duplicate family should deduplicate");
+        let p4b = pos("unsloth/Qwen3.5-4B-GGUF").unwrap();
+        let p8b = pos("unsloth/Qwen3-8B-GGUF").unwrap();
+        let p06b = pos("unsloth/Qwen3-0.6B-GGUF").unwrap();
+        let p70b = pos("unsloth/Llama-3.3-70B-Instruct-GGUF").unwrap();
+        let pemb = pos("unsloth/Qwen3-Embedding-0.6B-GGUF").unwrap();
+        let punsup = pos("unsloth/Qwen3.8-Flash-Next-GGUF").unwrap();
+        assert!(p4b < p06b, "4B Full-VRAM must beat tiny 0.6B");
+        assert!(p8b < p06b, "8B good Hybrid must beat tiny 0.6B");
+        assert!(p06b < p70b, "0.6B playable must beat heavy 70B on 16GB PC");
+        assert!(p4b < pemb && pemb < punsup, "embedding and unsupported demoted cleanly");
+
+        // 2. On 24 GB VRAM / 64 GB RAM workstation: 27B fits Full-VRAM and outranks 4B!
+        let ws_hw = sample_hw(24, 64);
+        let mut ws_models = parse_hf_discovery_list_json(raw, true, false).unwrap();
+        score_and_rank_models_for_pc(&mut ws_models, &ws_hw, true);
+        let ws27b = ws_models.iter().position(|m| m.repo_id == "unsloth/Qwen3.5-27B-GGUF").unwrap();
+        let ws4b = ws_models.iter().position(|m| m.repo_id == "unsloth/Qwen3.5-4B-GGUF").unwrap();
+        assert!(ws27b < ws4b, "27B Full-VRAM must outrank 4B on a 24 GB GPU");
     }
 
     #[test]

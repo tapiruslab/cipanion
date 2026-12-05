@@ -3510,7 +3510,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 style="border-color:var(--accent);color:var(--accent-bright)">✦ Live Discover (HF)</button>
               <button class="pill" data-cat="vision">Vision (Multimodal)</button>
               <button class="pill" data-cat="edge">Edge &amp; Lite</button>
-              <button class="pill" data-cat="latest">Latest (Qwen3.5 / Gemma 4 / R1)</button>
+              <button class="pill" data-cat="latest" id="tabCatLatest">✦ Latest (Auto · Best for PC)</button>
               <button class="pill" data-cat="embedding">Embeddings</button>
               <button class="pill" data-cat="frontier">MoE &amp; Frontier (Kimi / 30B+)</button>
             </div>
@@ -3525,6 +3525,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                   placeholder="Search live GGUFs (e.g. Qwen3.8, Gemma 4) or paste owner/repo (unsloth/Inkling-2-Mini-GGUF)...">
                 <select id="selHfSort"
                   style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                  <option value="best_fit" selected>Best for My PC (Most Powerful)</option>
                   <option value="trending">Trending</option>
                   <option value="newest">Newest</option>
                   <option value="downloads">Most Downloaded</option>
@@ -4710,13 +4711,34 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
         const discPanel = $("hfDiscoverPanel");
         const catEl = $("catalogModelsGrid");
-        if (hubCategory === "discover") {
+        if (hubCategory === "discover" || hubCategory === "latest") {
           if (discPanel) discPanel.style.display = "flex";
           if (catEl) catEl.style.display = "none";
-          if (!hfDiscoverData && !hfDiscoverLoading) {
-            fetchHfDiscovery(false);
+          if (hubCategory === "latest") {
+            const sortEl = $("selHfSort");
+            const trustEl = $("chkHfTrusted");
+            const supEl = $("chkHfSupportedOnly");
+            const qEl = $("inHfQuery");
+            const needsLatestReload = !hfDiscoverData
+              || hfDiscoverData.sort !== "best_fit"
+              || (qEl && qEl.value.trim() !== "")
+              || (supEl && !supEl.checked)
+              || (trustEl && !trustEl.checked);
+            if (sortEl) sortEl.value = "best_fit";
+            if (trustEl) trustEl.checked = true;
+            if (supEl) supEl.checked = true;
+            if (qEl) qEl.value = "";
+            if (needsLatestReload && !hfDiscoverLoading) {
+              fetchHfDiscovery(false);
+            } else if (hfDiscoverData) {
+              renderHfDiscovery();
+            }
           } else {
-            renderHfDiscovery();
+            if (!hfDiscoverData && !hfDiscoverLoading) {
+              fetchHfDiscovery(false);
+            } else {
+              renderHfDiscovery();
+            }
           }
           return;
         }
@@ -4729,7 +4751,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (hubCategory === "latest") return c.category === "latest" || c.id === "gemma3-4b";
           return c.category === hubCategory;
         });
-        catEl.innerHTML = filteredCat.map(c => {
+        catEl.innerHTML = renderCatalogCardsHtml(filteredCat);
+        wireCatalogCardActions(catEl);
+      }
+
+      function renderCatalogCardsHtml(list) {
+        return list.map(c => {
           const badgeCls = c.fit_level === "optimal" ? "green" : (c.fit_level === "heavy_warning" ? "rose" : (c.fit_level === "eco_stream" ? "amber" : ""));
           const desc = state.lang === "bm" ? c.tier_bm : c.tier_en;
           const warnHtml = c.fit_warning
@@ -4756,7 +4783,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         </div>
       </div>`;
         }).join("");
+      }
 
+      function wireCatalogCardActions(catEl) {
         catEl.querySelectorAll("[data-cat-load]").forEach(btn => {
           btn.addEventListener("click", () => {
             if (btn.dataset.warn && !window.confirm(`Hardware Capability Warning:\n\n${btn.dataset.warn}\n\nProceed to load this model?`)) return;
@@ -4799,10 +4828,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       async function fetchHfDiscovery(forceRefresh) {
         const grid = $("hfDiscoverGrid");
         const statusEl = $("hfDiscoverStatus");
+        const discPanel = $("hfDiscoverPanel");
+        const catEl = $("catalogModelsGrid");
         if (!grid) return;
         hfDiscoverLoading = true;
         const q = ($("inHfQuery")?.value || "").trim();
-        const sort = $("selHfSort")?.value || "trending";
+        const sort = $("selHfSort")?.value || "best_fit";
         const trusted = $("chkHfTrusted") ? ($("chkHfTrusted").checked ? "1" : "0") : "1";
         const supported = $("chkHfSupportedOnly")?.checked ? "1" : "0";
         if (statusEl) statusEl.textContent = t("hfLoading");
@@ -4825,6 +4856,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             inspectHfRepo(d.direct_repo, !!forceRefresh);
           }
         } catch (e) {
+          if (hubCategory === "latest" && catEl && hubData?.catalog) {
+            if (discPanel) discPanel.style.display = "none";
+            catEl.style.display = "";
+            const offlineNotice = state.lang === "bm"
+              ? `Luar talian (${e.message}) — memaparkan model pilihan paling sesuai untuk PC anda dari cache tempatan.`
+              : `Offline (${e.message}) — showing locally cached top picks ranked for your PC.`;
+            const fallbackCat = (hubData.catalog || []).filter(c => c.category === "latest" || c.id === "gemma3-4b");
+            catEl.innerHTML = `<div class="warn-box" style="grid-column:1/-1;font-size:12px">${esc(offlineNotice)}</div>` + renderCatalogCardsHtml(fallbackCat);
+            wireCatalogCardActions(catEl);
+            return;
+          }
           if (statusEl) statusEl.textContent = "Offline / HF error";
           grid.innerHTML = `<div class="card danger-box" style="grid-column:1/-1">HuggingFace discovery unavailable: ${esc(e.message)}</div>`;
         } finally {
@@ -4837,43 +4879,62 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const statusEl = $("hfDiscoverStatus");
         if (!grid || !hfDiscoverData) return;
         const models = hfDiscoverData.models || [];
+        const isBestFit = hfDiscoverData.sort === "best_fit";
         if (statusEl) {
           const fb = hfDiscoverData.trusted_fallback ? " • community fallback" : "";
-          statusEl.textContent = `${models.length} live GGUF repos (${hfDiscoverData.sort || "trending"}${fb})`;
+          const sortLabel = isBestFit
+            ? (state.lang === "bm" ? "terbaik untuk PC anda" : "best for your PC")
+            : (hfDiscoverData.sort || "trending");
+          statusEl.textContent = `${models.length} live GGUF repos (${sortLabel}${fb})`;
         }
         if (!models.length) {
           grid.innerHTML = `<div class="card" style="grid-column:1/-1;color:var(--text-muted)">${esc(t("hfNoResults"))}</div>`;
           return;
         }
-        grid.innerHTML = models.map(m => {
+        grid.innerHTML = models.map((m, idx) => {
           const sup = supportBadgeMeta(m.support_status);
           const reason = state.lang === "bm" ? m.support_reason_bm : m.support_reason_en;
+          const fitCls = m.fit_level === "optimal" ? "green" : (m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : ""));
+          const rankNum = m.pc_rank || (idx + 1);
+          const rankPill = isBestFit
+            ? `<span class="badge ${rankNum <= 3 && (m.fit_level === "optimal" || m.fit_level === "good") ? "green" : ""}" style="margin-right:4px">#${rankNum}${rankNum === 1 && (m.fit_level === "optimal" || m.fit_level === "good") ? (state.lang === "bm" ? " Terbaik PC" : " Best for PC") : ""}</span>`
+            : "";
+          const fitPill = m.fit_badge
+            ? `<span class="badge ${fitCls}">${esc(m.fit_badge)}</span>`
+            : `<span class="badge ${sup.cls}">${esc(sup.label)}</span>`;
           const metaParts = [
             m.author,
             m.architecture || "gguf",
             m.params_label || "",
+            m.est_size_bytes ? `~${fmtBytes(m.est_size_bytes)} Q4` : "",
             fmtCtxLen(m.context_length),
             m.downloads ? `↓${fmtCompactNum(m.downloads)}` : "",
             m.likes ? `♥${fmtCompactNum(m.likes)}` : ""
           ].filter(Boolean).join(" • ");
-          const warnBox = m.support_status === "unsupported"
+          const compatWarning = m.support_status === "unsupported"
             ? `<div class="danger-box" style="margin-top:6px;font-size:11.5px">${esc(reason)}</div>`
             : (m.support_status === "experimental"
               ? `<div class="warn-box" style="margin-top:6px;font-size:11.5px">${esc(reason)}</div>`
               : "");
+          const fitWarnBox = m.fit_warning
+            ? `<div class="${m.fit_level === "heavy_warning" ? "danger-box" : "warn-box"}" style="margin-top:6px;font-size:11.5px">${esc(m.fit_warning)}</div>`
+            : "";
           return `<div class="hub-card">
         <div>
           <div class="hub-card-top">
-            <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_moe ? ` <span class="badge" style="margin-left:4px">MoE</span>` : ""}</strong>
-            <span class="badge ${sup.cls}">${esc(sup.label)}</span>
+            <strong>${rankPill}${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_moe ? ` <span class="badge" style="margin-left:4px">MoE</span>` : ""}</strong>
+            ${fitPill}
           </div>
           <div class="hub-meta">${esc(metaParts)}</div>
           ${m.lang_badge ? `<div class="hub-desc" style="margin-top:5px;color:var(--text-muted);font-size:11.5px">${esc(m.lang_badge)}</div>` : ""}
-          ${warnBox}
+          ${compatWarning}${fitWarnBox}
         </div>
         <div class="hub-actions">
-          <span class="badge ${m.trusted ? "green" : ""}">${m.trusted ? "✓ Trusted" : "Community"}</span>
-          <button class="btn btn-sm ${m.support_status === "unsupported" ? "" : "btn-primary"}" data-hf-inspect="${esc(m.repo_id)}">${esc(t("hfInspectBtn"))}</button>
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
+            <span class="badge ${sup.cls}">${esc(sup.label)}</span>
+            ${m.recommended_profile ? `<span class="badge">Rec: ${esc(m.recommended_profile)}</span>` : ""}
+          </div>
+          <button class="btn btn-sm ${m.support_status === "unsupported" ? "" : (m.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary")}" data-hf-inspect="${esc(m.repo_id)}">${esc(t("hfInspectBtn"))}</button>
         </div>
       </div>`;
         }).join("");
