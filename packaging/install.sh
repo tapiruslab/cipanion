@@ -5,7 +5,7 @@
 
 set -eu
 
-VERSION="${CIPANION_VERSION:-0.3.12}"
+VERSION="${CIPANION_VERSION:-0.3.13}"
 BASE_URL="${CIPANION_BASE_URL:-https://tapirusdb.com/downloads/cipanion/v${VERSION}}"
 INSTALL_DIR="${CIPANION_INSTALL_DIR:-$HOME/.local/bin}"
 

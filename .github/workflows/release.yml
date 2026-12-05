@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           APP_VER="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/' | tr -d '\r')"
-          echo "APP_VERSION=${APP_VER:-0.3.12}" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${APP_VER:-0.3.13}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
