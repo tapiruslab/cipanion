@@ -9,6 +9,7 @@
 //!   (`install.ps1` on Windows, `install.sh` on macOS/Linux) with strict semver validation.
 
 use std::cmp::Ordering;
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -364,6 +365,119 @@ pub fn format_update_info_json(info: &UpdateInfo) -> String {
     )
 }
 
+/// Controls how Cipanion relaunches after a detached self-update finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateRestartMode {
+    /// Do not relaunch anything automatically after updating.
+    None,
+    /// Restart only the background local engine (`cipanion serve`), letting open Web/PWA tabs reconnect smoothly.
+    EngineOnly,
+    /// Relaunch the native desktop window (`cipanion-studio`), falling back to `cipanion serve`.
+    DesktopApp,
+    /// Explicitly launch a standalone Chromium `--app` window (`cipanion ui --app`).
+    AppWindow,
+}
+
+/// Returns `true` when the current process binary is the native desktop studio (`cipanion-studio`).
+pub fn is_running_desktop_studio_binary() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|stem| stem == "cipanion-studio" || stem.starts_with("cipanion-studio"))
+}
+
+/// Resolves the post-update restart behavior for HTTP `POST /api/system/update`.
+///
+/// Even when older cached Web/PWA clients send only `restart_ui: true`, non-desktop servers
+/// default to `UpdateRestartMode::EngineOnly` so a mismatched browser `--app` window is never
+/// spawned on top of the user's open Studio or installed PWA window.
+pub fn resolve_http_restart_mode(
+    restart_mode: Option<&str>,
+    restart_ui: bool,
+    running_desktop_binary: bool,
+) -> UpdateRestartMode {
+    if let Some(raw) = restart_mode {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => return UpdateRestartMode::None,
+            "engine" | "engine_only" | "serve" | "background" => {
+                return UpdateRestartMode::EngineOnly;
+            }
+            "desktop" | "desktop_app" | "studio" => return UpdateRestartMode::DesktopApp,
+            "app_window" | "ui" => return UpdateRestartMode::AppWindow,
+            _ => {}
+        }
+    }
+    if restart_ui && running_desktop_binary {
+        UpdateRestartMode::DesktopApp
+    } else {
+        UpdateRestartMode::EngineOnly
+    }
+}
+
+fn sanitize_bind_host(host: Option<&str>) -> String {
+    let trimmed = host.unwrap_or("").trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return "127.0.0.1".to_owned();
+    }
+    if !trimmed.is_empty() && trimmed.parse::<IpAddr>().is_ok() {
+        return trimmed.to_owned();
+    }
+    "127.0.0.1".to_owned()
+}
+
+#[allow(dead_code)]
+fn build_windows_relaunch_snippet(mode: UpdateRestartMode, host: &str, port: u16) -> String {
+    match mode {
+        UpdateRestartMode::None => String::new(),
+        UpdateRestartMode::EngineOnly => format!(
+            r#"
+$cipExe = Join-Path $installDir "cipanion.exe"
+if (Test-Path -LiteralPath $cipExe) {{
+    Start-Process -FilePath $cipExe -ArgumentList "serve","--host","{host}","--port","{port}" -WindowStyle Hidden
+}}
+"#
+        ),
+        UpdateRestartMode::DesktopApp => format!(
+            r#"
+$studioExe = Join-Path $installDir "cipanion-studio.exe"
+$cipExe = Join-Path $installDir "cipanion.exe"
+if (Test-Path -LiteralPath $studioExe) {{
+    Start-Process -FilePath $studioExe
+}} elseif (Test-Path -LiteralPath $cipExe) {{
+    Start-Process -FilePath $cipExe -ArgumentList "serve","--host","{host}","--port","{port}" -WindowStyle Hidden
+}}
+"#
+        ),
+        UpdateRestartMode::AppWindow => format!(
+            r#"
+$cipExe = Join-Path $installDir "cipanion.exe"
+if (Test-Path -LiteralPath $cipExe) {{
+    Start-Process -FilePath $cipExe -ArgumentList "ui","--app","--host","{host}","--port","{port}" -WindowStyle Hidden
+}}
+"#
+        ),
+    }
+}
+
+#[allow(dead_code)]
+fn build_unix_relaunch_snippet(mode: UpdateRestartMode, host: &str, port: u16, pid: u32) -> String {
+    let body = match mode {
+        UpdateRestartMode::None => return String::new(),
+        UpdateRestartMode::EngineOnly => {
+            format!(r#"nohup "$BIN" serve --host '{host}' --port '{port}' >/dev/null 2>&1 &"#)
+        }
+        UpdateRestartMode::DesktopApp => format!(
+            r#"STUDIO="${{CIPANION_INSTALL_DIR:-$HOME/.local/bin}}/cipanion-studio"; if [ -x "$STUDIO" ]; then nohup "$STUDIO" >/dev/null 2>&1 & else nohup "$BIN" serve --host '{host}' --port '{port}' >/dev/null 2>&1 & fi"#
+        ),
+        UpdateRestartMode::AppWindow => {
+            format!(r#"nohup "$BIN" ui --app --host '{host}' --port '{port}' >/dev/null 2>&1 &"#)
+        }
+    };
+    format!(
+        r#" && (kill {pid} >/dev/null 2>&1 || true; sleep 1; BIN="${{CIPANION_INSTALL_DIR:-$HOME/.local/bin}}/cipanion"; [ -x "$BIN" ] || BIN=cipanion; {body})"#
+    )
+}
+
 /// Launches the official SHA-256-verified self-updater.
 ///
 /// - When `detached` is `true` (used by HTTP `POST /api/system/update`), spawns a background
@@ -376,6 +490,23 @@ pub fn trigger_self_update(
     target_version: Option<&str>,
     restart_ui: bool,
     detached: bool,
+) -> Result<SelfUpdateReport> {
+    let restart_mode = if !detached {
+        UpdateRestartMode::None
+    } else {
+        resolve_http_restart_mode(None, restart_ui, is_running_desktop_studio_binary())
+    };
+    trigger_self_update_with_options(target_version, restart_mode, detached, None, None)
+}
+
+/// Launches the official SHA-256-verified self-updater with explicit restart mode and server bind
+/// target.
+pub fn trigger_self_update_with_options(
+    target_version: Option<&str>,
+    restart_mode: UpdateRestartMode,
+    detached: bool,
+    bind_host: Option<&str>,
+    bind_port: Option<u16>,
 ) -> Result<SelfUpdateReport> {
     let version = match target_version {
         Some(raw) => sanitize_strict_version(raw).ok_or_else(|| {
@@ -391,17 +522,31 @@ pub fn trigger_self_update(
         }
     };
 
+    let host = sanitize_bind_host(bind_host);
+    let port = bind_port.filter(|&p| p > 0).unwrap_or(11434);
+    let detached_message = match restart_mode {
+        UpdateRestartMode::EngineOnly => format!(
+            "Updating Cipanion from v{CURRENT_VERSION} to v{version} (SHA-256 verified). Engine will restart in the background and Studio will reconnect automatically."
+        ),
+        UpdateRestartMode::DesktopApp | UpdateRestartMode::AppWindow => format!(
+            "Updating Cipanion from v{CURRENT_VERSION} to v{version} (SHA-256 verified). Cipanion Studio will restart automatically."
+        ),
+        UpdateRestartMode::None => {
+            format!("Updating Cipanion from v{CURRENT_VERSION} to v{version} (SHA-256 verified).")
+        }
+    };
+
     #[cfg(target_os = "windows")]
     {
         let pid = std::process::id();
         let script_path = std::env::temp_dir().join(format!("cipanion-self-update-{pid}.ps1"));
-        let relaunch_line = if restart_ui {
-            r#"
-$cipExe = Join-Path $installDir "cipanion.exe"
-if (Test-Path -LiteralPath $cipExe) {
-    Start-Process -FilePath $cipExe -ArgumentList "ui","--app" -WindowStyle Hidden
-}
-"#
+        let relaunch_line = if detached {
+            build_windows_relaunch_snippet(restart_mode, &host, port)
+        } else {
+            String::new()
+        };
+        let no_restart_line = if detached {
+            "$env:CIPANION_NO_RESTART = \"1\"\n"
         } else {
             ""
         };
@@ -420,7 +565,7 @@ Start-Sleep -Milliseconds 500
             r#"$ErrorActionPreference = "Stop"
 {wait_and_stop}$installDir = if ($env:CIPANION_INSTALL_DIR) {{ $env:CIPANION_INSTALL_DIR }} else {{ Join-Path $env:LOCALAPPDATA "Cipanion" }}
 $env:CIPANION_VERSION = "{version}"
-$installerPath = Join-Path $env:TEMP "cipanion-install-{pid}.ps1"
+{no_restart_line}$installerPath = Join-Path $env:TEMP "cipanion-install-{pid}.ps1"
 try {{
     & curl.exe -fsSL --retry 3 "{OFFICIAL_INSTALL_PS1}" -o $installerPath
     if ($LASTEXITCODE -ne 0) {{ throw "Failed to download install.ps1" }}
@@ -457,11 +602,9 @@ try {{
             Ok(SelfUpdateReport {
                 started: true,
                 from_version: CURRENT_VERSION.to_owned(),
-                to_version: version.clone(),
+                to_version: version,
                 detached: true,
-                message: format!(
-                    "Updating Cipanion from v{CURRENT_VERSION} to v{version} (SHA-256 verified). Studio will restart automatically."
-                ),
+                message: detached_message,
             })
         } else {
             // Check if the currently running binary is inside %LOCALAPPDATA%\Cipanion (locked on Windows).
@@ -533,14 +676,20 @@ try {{
 
     #[cfg(not(target_os = "windows"))]
     {
-        let restart_cmd = if restart_ui {
-            " && (cipanion ui --app >/dev/null 2>&1 &)"
+        let pid = std::process::id();
+        let restart_cmd = if detached {
+            build_unix_relaunch_snippet(restart_mode, &host, port, pid)
         } else {
-            ""
+            String::new()
         };
         let sleep_prefix = if detached { "sleep 1 && " } else { "" };
+        let env_prefix = if detached {
+            format!("CIPANION_VERSION='{version}' CIPANION_NO_RESTART=1")
+        } else {
+            format!("CIPANION_VERSION='{version}'")
+        };
         let shell_cmd = format!(
-            "{sleep_prefix}curl -fsSL '{OFFICIAL_INSTALL_SH}' | CIPANION_VERSION='{version}' sh{restart_cmd}"
+            "{sleep_prefix}curl -fsSL '{OFFICIAL_INSTALL_SH}' | {env_prefix} sh{restart_cmd}"
         );
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &shell_cmd]);
@@ -553,11 +702,9 @@ try {{
             Ok(SelfUpdateReport {
                 started: true,
                 from_version: CURRENT_VERSION.to_owned(),
-                to_version: version.clone(),
+                to_version: version,
                 detached: true,
-                message: format!(
-                    "Updating Cipanion from v{CURRENT_VERSION} to v{version} (SHA-256 verified)."
-                ),
+                message: detached_message,
             })
         } else {
             let status = cmd
@@ -642,5 +789,63 @@ mod tests {
         assert_eq!(info.latest_version, "0.4.0");
         assert_eq!(info.released_at, "2026-12-10");
         assert_eq!(info.source, "github");
+    }
+
+    #[test]
+    fn resolves_http_restart_mode_without_spawning_browser_window_for_web_pwa() {
+        assert_eq!(
+            resolve_http_restart_mode(Some("engine"), true, false),
+            UpdateRestartMode::EngineOnly
+        );
+        // Legacy cached Web/PWA clients send restart_ui=true without restart_mode:
+        assert_eq!(
+            resolve_http_restart_mode(None, true, false),
+            UpdateRestartMode::EngineOnly
+        );
+        assert_eq!(
+            resolve_http_restart_mode(Some("desktop"), true, true),
+            UpdateRestartMode::DesktopApp
+        );
+        assert_eq!(
+            resolve_http_restart_mode(None, true, true),
+            UpdateRestartMode::DesktopApp
+        );
+        assert_eq!(
+            resolve_http_restart_mode(Some("none"), true, true),
+            UpdateRestartMode::None
+        );
+        assert_eq!(
+            resolve_http_restart_mode(Some("app_window"), true, false),
+            UpdateRestartMode::AppWindow
+        );
+    }
+
+    #[test]
+    fn sanitizes_bind_host_for_restart_commands() {
+        assert_eq!(sanitize_bind_host(None), "127.0.0.1");
+        assert_eq!(sanitize_bind_host(Some("localhost")), "127.0.0.1");
+        assert_eq!(sanitize_bind_host(Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(sanitize_bind_host(Some("::1")), "::1");
+        assert_eq!(sanitize_bind_host(Some("127.0.0.1; calc.exe")), "127.0.0.1");
+        assert_eq!(sanitize_bind_host(Some("bad\" && rm -rf /")), "127.0.0.1");
+    }
+
+    #[test]
+    fn relaunch_snippets_never_spawn_browser_app_for_engine_or_desktop_modes() {
+        let win_engine = build_windows_relaunch_snippet(UpdateRestartMode::EngineOnly, "0.0.0.0", 11434);
+        assert!(win_engine.contains(r#""serve","--host","0.0.0.0","--port","11434""#));
+        assert!(!win_engine.contains(r#""ui","--app""#));
+
+        let win_desktop = build_windows_relaunch_snippet(UpdateRestartMode::DesktopApp, "127.0.0.1", 11434);
+        assert!(win_desktop.contains("cipanion-studio.exe"));
+        assert!(!win_desktop.contains(r#""ui","--app""#));
+
+        let unix_engine = build_unix_relaunch_snippet(UpdateRestartMode::EngineOnly, "127.0.0.1", 11434, 4242);
+        assert!(unix_engine.contains("serve --host '127.0.0.1' --port '11434'"));
+        assert!(!unix_engine.contains("ui --app"));
+
+        let unix_desktop = build_unix_relaunch_snippet(UpdateRestartMode::DesktopApp, "127.0.0.1", 11434, 4242);
+        assert!(unix_desktop.contains("cipanion-studio"));
+        assert!(!unix_desktop.contains("ui --app"));
     }
 }

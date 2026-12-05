@@ -106,9 +106,11 @@ pub use tools::{
     inject_tools_into_messages, parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
 };
 pub use updater::{
-    CURRENT_VERSION, SelfUpdateReport, UpdateCheckCache, UpdateInfo, check_for_updates_live,
-    compare_semver, format_update_info_json, is_newer_version, is_update_check_disabled,
-    sanitize_strict_version, trigger_self_update,
+    CURRENT_VERSION, SelfUpdateReport, UpdateCheckCache, UpdateInfo, UpdateRestartMode,
+    check_for_updates_live, compare_semver, format_update_info_json,
+    is_running_desktop_studio_binary, is_newer_version, is_update_check_disabled,
+    resolve_http_restart_mode, sanitize_strict_version, trigger_self_update,
+    trigger_self_update_with_options,
 };
 pub use vision::{
     ImageCacheStats, RgbImage, VisionProjector, VisionProjectorKind, VisionProjectorMeta,

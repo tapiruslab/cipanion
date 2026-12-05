@@ -4697,6 +4697,32 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             if (typeof syncEngineModalOnlineState === "function") syncEngineModalOnlineState(d);
             if (typeof checkForEngineUpdates === "function") checkForEngineUpdates(false);
           }
+          if (
+            pendingSelfUpdateToVer &&
+            d.version &&
+            (d.version === pendingSelfUpdateToVer ||
+              (pendingSelfUpdateFromVer && isSemverNewer(pendingSelfUpdateFromVer, d.version)))
+          ) {
+            pendingSelfUpdateFromVer = "";
+            pendingSelfUpdateToVer = "";
+            const bBtn = $("btnBannerUpdateNow");
+            const mBtn = $("btnModalUpdateNow");
+            if (bBtn) { bBtn.disabled = false; }
+            if (mBtn) { mBtn.disabled = false; }
+            const mStatus = $("updModalStatus");
+            if (mStatus) {
+              mStatus.textContent = state.lang === "bm"
+                ? `Berjaya dikemas kini ke v${d.version}!`
+                : `Updated to v${d.version}!`;
+              mStatus.style.color = "var(--emerald)";
+            }
+            if (typeof checkForEngineUpdates === "function") checkForEngineUpdates(true);
+            if ((location.hostname === "127.0.0.1" || location.hostname === "localhost") && !isDesktopApp) {
+              setTimeout(() => location.reload(), 900);
+            } else {
+              navigator.serviceWorker?.getRegistration?.().then(r => r?.update?.()).catch(() => {});
+            }
+          }
           $("versionTag").textContent = `v${d.version || "0.3.15"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           $("strategyBadge").textContent = d.plan?.strategy || "Standby";
@@ -9146,6 +9172,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       const UPDATE_DISMISS_KEY = "cipanion_dismissed_update_ver_v1";
       const OFFICIAL_VERSION_FEED = "https://tapirusdb.com/cipanion/version.json";
       let latestUpdateInfo = null;
+      let pendingSelfUpdateFromVer = "";
+      let pendingSelfUpdateToVer = "";
 
       function parseSemverParts(v) {
         const clean = String(v || "").trim().replace(/^v/i, "").split(/[-+]/)[0];
@@ -9343,6 +9371,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
       async function triggerStudioSelfUpdate() {
         const targetVer = latestUpdateInfo?.latest_version || "";
+        pendingSelfUpdateFromVer = statusData?.version || latestUpdateInfo?.current_version || "";
+        pendingSelfUpdateToVer = targetVer || "";
         const mStatus = $("updModalStatus");
         const bBtn = $("btnBannerUpdateNow");
         const mBtn = $("btnModalUpdateNow");
@@ -9358,7 +9388,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const res = await fetch("/api/system/update", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ version: targetVer || undefined, restart_ui: true })
+            body: JSON.stringify({
+              version: targetVer || undefined,
+              restart_ui: isDesktopApp,
+              restart_mode: isDesktopApp ? "desktop" : "engine"
+            })
           });
           const d = await res.json();
           if (!res.ok) throw new Error(d.error?.message || ("HTTP " + res.status));
@@ -9372,6 +9406,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               : "Installing (SHA-256 verified)... Studio will reconnect automatically.";
           }
         } catch (e) {
+          pendingSelfUpdateFromVer = "";
+          pendingSelfUpdateToVer = "";
           if (bBtn) { bBtn.disabled = false; bBtn.textContent = state.lang === "bm" ? "Kemas Kini Sekarang" : "Update Now"; }
           if (mBtn) { mBtn.disabled = false; mBtn.textContent = state.lang === "bm" ? "Kemas Kini Enjin" : "Update Engine Now"; }
           if (mStatus) {

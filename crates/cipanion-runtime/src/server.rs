@@ -65,7 +65,8 @@ use crate::tools::{
     parse_anthropic_tools, parse_openai_tools, split_reasoning_text,
 };
 use crate::updater::{
-    UpdateCheckCache, format_update_info_json, trigger_self_update,
+    UpdateCheckCache, format_update_info_json, is_running_desktop_studio_binary,
+    resolve_http_restart_mode, trigger_self_update_with_options,
 };
 use crate::web_crawler::{WebCrawlConfig, crawl_website_with_progress, fetch_url_resource};
 use crate::webui::{ICON_192_PNG, ICON_512_PNG, INDEX_HTML, MANIFEST_JSON, SERVICE_WORKER_JS};
@@ -1648,6 +1649,10 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 .and_then(|v| v.get("restart_ui"))
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true);
+            let restart_mode_str = parsed
+                .as_ref()
+                .and_then(|v| v.get("restart_mode"))
+                .and_then(JsonValue::as_str);
             let force = parsed
                 .as_ref()
                 .and_then(|v| v.get("force"))
@@ -1668,7 +1673,23 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 write_json_response(stream, 200, "OK", &body)?;
             } else {
                 let target_ver = requested_version.unwrap_or(info.latest_version.as_str());
-                match trigger_self_update(Some(target_ver), restart_ui, true) {
+                let restart_mode = resolve_http_restart_mode(
+                    restart_mode_str,
+                    restart_ui,
+                    is_running_desktop_studio_binary(),
+                );
+                let effective_host = if shared.dynamic_lan_ip().is_some() {
+                    "0.0.0.0"
+                } else {
+                    shared.bind_host.as_str()
+                };
+                match trigger_self_update_with_options(
+                    Some(target_ver),
+                    restart_mode,
+                    true,
+                    Some(effective_host),
+                    Some(shared.bind_port),
+                ) {
                     Ok(rep) => {
                         let body = format!(
                             r#"{{"started":{},"from_version":{},"to_version":{},"detached":{},"message":{}}}"#,
