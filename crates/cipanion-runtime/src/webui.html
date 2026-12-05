@@ -8,6 +8,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Cipanion Studio">
+  <meta name="description" content="Cipanion Studio — Private local and remote AI workspace with live hardware telemetry, Model Hub, Hybrid RAG, and persistent TapirusDB memory.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Cipanion Studio">
+  <meta property="og:description" content="Private local AI workspace with live 3-tier hardware telemetry, Model Hub, Hybrid RAG, and persistent memory.">
   <title>Cipanion Studio</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icons/icon-192.png">
@@ -25,8 +29,8 @@
       --border: #f0f0f3;
       --border-strong: #dcdee0;
       --text: #171717;
-      --text-muted: #60646c;
-      --text-dim: #8b8f97;
+      --text-muted: #525760;
+      --text-dim: #5c616a;
       --accent: #000000;
       --accent-hover: #1a1a1a;
       --accent-fg: #ffffff;
@@ -50,7 +54,7 @@
       --radius-sm: 6px;
       --radius: 8px;
       --radius-lg: 12px;
-      --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-sans: 'Geist', Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
     }
 
@@ -65,7 +69,7 @@
       --border-strong: #323236;
       --text: #f5f5f5;
       --text-muted: #a1a1aa;
-      --text-dim: #71717a;
+      --text-dim: #9696a0;
       --accent: #ffffff;
       --accent-hover: #e4e4e7;
       --accent-fg: #0a0a0a;
@@ -257,7 +261,7 @@
     }
 
     .brand-sub {
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-dim);
       font-weight: 500;
       display: block;
@@ -375,7 +379,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 0 4px 2px;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: .08em;
@@ -496,7 +500,7 @@
 
     .update-banner code {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 11.5px;
       padding: 2px 6px;
       border-radius: var(--radius-xs);
       background: var(--bg-card);
@@ -505,7 +509,7 @@
 
     .engine-banner code {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 11.5px;
       padding: 2px 6px;
       border-radius: var(--radius-xs);
       background: var(--bg-card);
@@ -622,7 +626,7 @@
     }
 
     .rag-progress-sub {
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-dim);
       display: flex;
       justify-content: space-between;
@@ -653,7 +657,7 @@
       gap: 5px;
       padding: 3px 8px;
       border-radius: var(--radius-sm);
-      font-size: 11px;
+      font-size: 11.5px;
       font-family: var(--font-mono);
       background: var(--bg-elev);
       color: var(--text-muted);
@@ -868,7 +872,7 @@
       gap: 4px;
       padding: 2px 7px;
       border-radius: 9999px;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 500;
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
@@ -1118,7 +1122,7 @@
       border-radius: var(--radius);
       display: grid;
       place-items: center;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       font-family: var(--font-mono);
       flex-shrink: 0;
@@ -1191,13 +1195,118 @@
       margin-bottom: 4px
     }
 
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0
+    }
+
     .bubble h1,
     .bubble h2,
-    .bubble h3 {
+    .bubble h3,
+    .bubble h4 {
       margin: 12px 0 6px;
       font-size: 15px;
       font-weight: 600;
       letter-spacing: -.015em
+    }
+
+    .bubble a {
+      color: var(--link);
+      text-decoration: underline;
+      text-underline-offset: 2px
+    }
+
+    .bubble blockquote {
+      margin: 8px 0;
+      padding: 6px 12px;
+      border-left: 3px solid var(--border-strong);
+      color: var(--text-muted);
+      background: var(--bg-elev);
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0
+    }
+
+    .bubble hr {
+      border: 0;
+      border-top: 1px solid var(--border-strong);
+      margin: 12px 0
+    }
+
+    .md-table-wrap {
+      margin: 10px 0;
+      overflow-x: auto;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius)
+    }
+
+    .bubble table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      text-align: left
+    }
+
+    .bubble th,
+    .bubble td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top
+    }
+
+    .bubble th {
+      background: var(--bg-strong);
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text)
+    }
+
+    .bubble tr:last-child td {
+      border-bottom: 0
+    }
+
+    .math-inline {
+      font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+      font-style: italic;
+      padding: 0 2px;
+      color: var(--text)
+    }
+
+    .math-block {
+      margin: 10px 0;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+      font-size: 15px;
+      line-height: 1.7;
+      text-align: center;
+      overflow-x: auto
+    }
+
+    .math-frac {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      vertical-align: middle;
+      margin: 0 3px;
+      font-size: 0.9em;
+      line-height: 1.15
+    }
+
+    .math-frac .math-num {
+      border-bottom: 1px solid currentColor;
+      padding: 0 4px 2px
+    }
+
+    .math-frac .math-den {
+      padding: 2px 4px 0
     }
 
     .bubble code {
@@ -1237,7 +1346,7 @@
     .code-copy {
       padding: 2px 8px;
       border-radius: var(--radius-xs);
-      font-size: 11px;
+      font-size: 11.5px;
       background: rgba(255, 255, 255, .08);
       color: #e4e4e7;
       transition: background .12s, color .12s
@@ -1292,7 +1401,7 @@
       flex-wrap: wrap;
       align-items: center;
       gap: 7px;
-      font-size: 11px;
+      font-size: 12px;
       color: var(--text-dim);
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
@@ -1300,7 +1409,7 @@
     }
 
     .msg-meta button {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--text-muted);
       padding: 2px 6px;
       border-radius: var(--radius-xs);
@@ -1405,7 +1514,7 @@
     }
 
     .composer-hint {
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-dim);
       display: flex;
       justify-content: space-between;
@@ -1457,7 +1566,7 @@
     }
 
     .attach-chip .att-meta {
-      font-size: 10.5px;
+      font-size: 11.5px;
       color: var(--text-dim);
       font-family: var(--font-mono)
     }
@@ -1734,7 +1843,7 @@
     }
 
     .card-title {
-      font-size: 11px;
+      font-size: 11.5px;
       text-transform: uppercase;
       letter-spacing: .08em;
       color: var(--text-dim);
@@ -1794,7 +1903,7 @@
       display: flex;
       gap: 10px;
       flex-wrap: wrap;
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-muted);
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums
@@ -2241,7 +2350,7 @@
       .avatar {
         width: 26px;
         height: 26px;
-        font-size: 11px
+        font-size: 11.5px
       }
 
       .bubble-wrap {
@@ -2311,7 +2420,7 @@
       }
 
       .composer-hint {
-        font-size: 10.5px
+        font-size: 11.5px
       }
 
       #hintLeft {
@@ -2446,7 +2555,7 @@
     }
 
     .qr-lock-pill {
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 600;
       color: #92400e;
       background: #fef3c7;
@@ -2456,7 +2565,7 @@
     }
 
     .qr-lock-sub {
-      font-size: 10.5px;
+      font-size: 11.5px;
       line-height: 1.35;
       color: #374151;
       max-width: 138px
@@ -2496,9 +2605,9 @@
     </div>
     <div class="dt-drag" id="desktopDragBar" title="Drag to move • Double-click to maximize"></div>
     <div class="win-ctrls" aria-label="Window controls">
-      <button class="win-btn" id="winMin" title="Minimize">─</button>
-      <button class="win-btn" id="winMax" title="Maximize / Restore">□</button>
-      <button class="win-btn close" id="winClose" title="Close">✕</button>
+      <button type="button" class="win-btn" id="winMin" title="Minimize" aria-label="Minimize window">─</button>
+      <button type="button" class="win-btn" id="winMax" title="Maximize / Restore" aria-label="Maximize or restore window">□</button>
+      <button type="button" class="win-btn close" id="winClose" title="Close" aria-label="Close window">✕</button>
     </div>
   </div>
   <div id="app" class="app">
@@ -2510,21 +2619,21 @@
           <div class="brand-mark"><img class="cipanion-brand-img" alt="C"></div>
           <div>
             <span>Cipanion</span>
-            <span class="brand-sub" id="versionTag">Studio • Zero-Dep</span>
+            <span class="brand-sub" id="versionTag">Studio • Local AI</span>
           </div>
         </div>
-        <button class="btn btn-icon" id="btnCloseLeft" title="Toggle sidebar">✕</button>
+        <button type="button" class="btn btn-icon" id="btnCloseLeft" title="Toggle sidebar" aria-label="Close sidebar">✕</button>
       </div>
       <div class="new-chat-wrap">
-        <button class="btn btn-primary btn-full" id="btnNewChat"><svg class="ico" viewBox="0 0 24 24">
+        <button type="button" class="btn btn-primary btn-full" id="btnNewChat"><svg class="ico" viewBox="0 0 24 24">
             <path d="M12 5v14M5 12h14" />
           </svg><span data-i18n="newChat">New Chat</span></button>
-        <button class="btn btn-full" id="btnOpenHubSide"><svg class="ico" viewBox="0 0 24 24">
+        <button type="button" class="btn btn-full" id="btnOpenHubSide"><svg class="ico" viewBox="0 0 24 24">
             <path
               d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
             <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
           </svg><span data-i18n="modelHubBtn">Model Hub &amp; Switcher</span></button>
-        <button class="btn btn-full" id="btnOpenMemory" style="display:none;justify-content:space-between">
+        <button type="button" class="btn btn-full" id="btnOpenMemory" style="display:none;justify-content:space-between">
           <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
               <ellipse cx="12" cy="5" rx="9" ry="3" />
               <path d="M3 5v14a9 3 0 0 0 18 0V5" />
@@ -2532,13 +2641,13 @@
             </svg><span data-i18n="memoryBtn">Memory (TapirusDB)</span></span>
           <span class="badge green" id="memCountBadge">0</span>
         </button>
-        <button class="btn btn-full" id="btnOpenTap" style="justify-content:space-between">
+        <button type="button" class="btn btn-full" id="btnOpenTap" style="justify-content:space-between">
           <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
             </svg><span>TAP System-1 Studio</span></span>
           <span class="badge green">&lt;1ms</span>
         </button>
-        <button class="btn btn-full" id="btnOpenConnect" style="justify-content:space-between">
+        <button type="button" class="btn btn-full" id="btnOpenConnect" style="justify-content:space-between">
           <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
               <polyline points="16 18 22 12 16 6" />
               <polyline points="8 6 2 12 8 18" />
@@ -2552,7 +2661,7 @@
               <path
                 d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
             </svg><span data-i18n="projectsTitle">Projects &amp; RAG</span></span>
-          <button class="btn btn-sm" id="btnNewProject" style="padding:2px 7px;font-size:11px">+ <span
+          <button type="button" class="btn btn-sm" id="btnNewProject" style="padding:2px 7px;font-size: 11.5px">+ <span
               data-i18n="newProjectShort">New</span></button>
         </div>
         <div class="proj-list" id="projectList"></div>
@@ -2572,17 +2681,17 @@
           </svg>
         </button>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm" style="flex:1" id="btnExport" data-i18n="exportMd">Export MD</button>
-          <button class="btn btn-sm" style="flex:1" id="btnClearKv" data-i18n="clearKv">Clear KV</button>
-          <button class="btn btn-sm" id="btnPairPhoneSide" title="Pair your iPhone or Android via QR Code" style="display:none">📱 QR</button>
+          <button type="button" class="btn btn-sm" style="flex:1" id="btnExport" data-i18n="exportMd">Export MD</button>
+          <button type="button" class="btn btn-sm" style="flex:1" id="btnClearKv" data-i18n="clearKv">Clear KV</button>
+          <button type="button" class="btn btn-sm" id="btnPairPhoneSide" title="Pair your iPhone or Android via QR Code" style="display:none">📱 QR</button>
         </div>
         <div
-          style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text-dim);padding:2px 2px 0">
+          style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text-dim);padding:2px 2px 0">
           <span>UI Language</span>
           <span style="display:inline-flex;gap:6px">
-            <button id="langEn" style="font-size:11px;font-weight:700;color:var(--text)">EN</button>
+            <button type="button" id="langEn" style="font-size:12px;font-weight:700;color:var(--text)">EN</button>
             <span>·</span>
-            <button id="langBm" style="font-size:11px;color:var(--text-dim)">BM</button>
+            <button type="button" id="langBm" style="font-size:12px;color:var(--text-dim)">BM</button>
           </span>
         </div>
       </div>
@@ -2590,6 +2699,7 @@
 
     <!-- Main Chat Stage -->
     <main class="main" id="mainStage">
+      <h1 class="sr-only">Cipanion Studio — Private AI Workspace</h1>
       <div class="drop-overlay" id="dropOverlay">
         <svg class="ico ico-lg" style="width:28px;height:28px" viewBox="0 0 24 24">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -2600,12 +2710,12 @@
       </div>
       <header class="topbar">
         <div class="top-left">
-          <button class="btn btn-icon" id="btnToggleLeft" title="History"><svg class="ico" viewBox="0 0 24 24">
+          <button type="button" class="btn btn-icon" id="btnToggleLeft" title="History" aria-label="Toggle history sidebar"><svg class="ico" viewBox="0 0 24 24">
               <line x1="4" y1="6" x2="20" y2="6" />
               <line x1="4" y1="12" x2="20" y2="12" />
               <line x1="4" y1="18" x2="20" y2="18" />
             </svg></button>
-          <button class="model-pill" id="btnOpenHubTop" title="Click to switch or download GGUF models">
+          <button type="button" class="model-pill" id="btnOpenHubTop" title="Click to switch or download GGUF models">
             <span class="dot" id="modelDot"></span>
             <span class="model-name" id="modelName">Connecting...</span>
             <span class="badge" id="strategyBadge">--</span>
@@ -2617,13 +2727,13 @@
               title="Dedicated vector embedding model — not a Chat LLM">Embedding Only</span>
           </button>
           <div class="seg" id="profileSeg" title="Hardware Edition Profile">
-            <button data-prof="eco" title="Low-RAM 4-8 GB PCs (Q8_0 KV + 2-slot NVMe ring)">Eco</button>
-            <button data-prof="balanced" class="active" title="Universal Default">Balanced</button>
-            <button data-prof="hpc" title="Workstation &amp; Data Center Max Performance">HPC</button>
+            <button type="button" data-prof="eco" title="Low-RAM 4-8 GB PCs (Q8_0 KV + 2-slot NVMe ring)">Eco</button>
+            <button type="button" data-prof="balanced" class="active" title="Universal Default">Balanced</button>
+            <button type="button" data-prof="hpc" title="Workstation &amp; Data Center Max Performance">HPC</button>
           </div>
         </div>
         <div class="top-right">
-          <button class="btn btn-sm btn-emerald" id="btnUpdatePill" style="display:none"
+          <button type="button" class="btn btn-sm btn-emerald" id="btnUpdatePill" style="display:none"
             title="New Cipanion engine update available">
             <svg class="ico ico-sm" viewBox="0 0 24 24">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -2633,7 +2743,7 @@
             </svg>
             <span id="updatePillText">Update</span>
           </button>
-          <button class="btn btn-sm" id="btnInstallPwa" style="display:none"
+          <button type="button" class="btn btn-sm" id="btnInstallPwa" style="display:none"
             title="Install Cipanion Studio as a standalone desktop app">
             <svg class="ico ico-sm" viewBox="0 0 24 24">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -2643,14 +2753,14 @@
             <span data-i18n="installAppBtn">Install App</span>
           </button>
           <div class="seg" title="UI Mode">
-            <button id="modeSimple" data-i18n="simple">Simple</button>
-            <button id="modePro" class="active" data-i18n="pro">Pro</button>
+            <button type="button" id="modeSimple" data-i18n="simple">Simple</button>
+            <button type="button" id="modePro" class="active" data-i18n="pro">Pro</button>
           </div>
-          <button class="btn btn-icon" id="btnTheme" title="Dark / Light"><svg class="ico" viewBox="0 0 24 24">
+          <button type="button" class="btn btn-icon" id="btnTheme" title="Dark / Light" aria-label="Toggle dark or light theme"><svg class="ico" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="9" />
               <path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor" stroke="none" />
             </svg></button>
-          <button class="btn btn-icon" id="btnToggleRight" title="Telemetry &amp; Settings"><svg class="ico"
+          <button type="button" class="btn btn-icon" id="btnToggleRight" title="Telemetry &amp; Settings" aria-label="Toggle telemetry and settings panel"><svg class="ico"
               viewBox="0 0 24 24">
               <line x1="4" y1="21" x2="4" y2="14" />
               <line x1="4" y1="10" x2="4" y2="3" />
@@ -2670,7 +2780,7 @@
           <span class="dot off"></span>
           <strong id="engineBannerTitle">Local engine isn't running</strong>
           <span id="engineBannerHint" style="color:var(--text-muted)">Start Cipanion on this computer — Studio will connect automatically.</span>
-          <code id="engineBannerTarget" style="font-size:11px;opacity:.8">http://127.0.0.1:11434</code>
+          <code id="engineBannerTarget" style="font-size: 11.5px;opacity:.8">http://127.0.0.1:11434</code>
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
           <button class="btn btn-sm btn-primary" id="btnBannerLaunchLocal" type="button">Launch Engine</button>
@@ -2688,10 +2798,10 @@
           <span id="updateBannerNotes" style="color:var(--text-muted)"></span>
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap">
-          <button class="btn btn-sm btn-emerald" id="btnBannerUpdateNow">Update Now</button>
-          <button class="btn btn-sm" id="btnBannerCopyUpdate" title="Copy SHA-256 verified update command">Copy Cmd</button>
+          <button type="button" class="btn btn-sm btn-emerald" id="btnBannerUpdateNow">Update Now</button>
+          <button type="button" class="btn btn-sm" id="btnBannerCopyUpdate" title="Copy SHA-256 verified update command">Copy Cmd</button>
           <a class="btn btn-sm" id="lnkBannerRelease" href="https://tapirusdb.com/cipanion/releases/" target="_blank" rel="noopener">Notes ↗</a>
-          <button class="btn btn-sm" id="btnBannerDismissUpdate" title="Dismiss until next version">✕</button>
+          <button type="button" class="btn btn-sm" id="btnBannerDismissUpdate" title="Dismiss until next version">✕</button>
         </div>
       </div>
 
@@ -2706,18 +2816,18 @@
           <span class="badge" id="projBannerRagBadge">RAG ON</span>
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
-          <button class="btn btn-sm" id="btnBannerSync" style="display:none"
+          <button type="button" class="btn btn-sm" id="btnBannerSync" style="display:none"
             title="Re-scan &amp; sync linked local folder"><svg class="ico ico-sm" viewBox="0 0 24 24">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
               <path d="M3 3v5h5" />
               <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
               <path d="M16 16h5v5" />
             </svg><span data-i18n="syncFolderBtn">Sync Folder</span></button>
-          <button class="btn btn-sm" id="btnBannerManage"><svg class="ico ico-sm" viewBox="0 0 24 24">
+          <button type="button" class="btn btn-sm" id="btnBannerManage"><svg class="ico ico-sm" viewBox="0 0 24 24">
               <path
                 d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
             </svg><span data-i18n="manageFilesBtn">Manage Files</span></button>
-          <button class="btn btn-sm" id="btnBannerExit" title="Switch back to All Chats (no project)">✕</button>
+          <button type="button" class="btn btn-sm" id="btnBannerExit" title="Switch back to All Chats (no project)">✕</button>
         </div>
       </div>
 
@@ -2729,18 +2839,18 @@
         <div class="composer-inner">
           <div class="preset-bar">
             <div class="presets">
-              <button class="pill" data-preset="precise" data-i18n="presetPrecise">Precise</button>
-              <button class="pill active" data-preset="balanced" data-i18n="presetBalanced">Balanced</button>
-              <button class="pill" data-preset="creative" data-i18n="presetCreative">Creative</button>
-              <button class="pill" data-preset="json">JSON Mode</button>
-              <button class="pill" data-preset="think"
+              <button type="button" class="pill" data-preset="precise" data-i18n="presetPrecise">Precise</button>
+              <button type="button" class="pill active" data-preset="balanced" data-i18n="presetBalanced">Balanced</button>
+              <button type="button" class="pill" data-preset="creative" data-i18n="presetCreative">Creative</button>
+              <button type="button" class="pill" data-preset="json">JSON Mode</button>
+              <button type="button" class="pill" data-preset="think"
                 title="Enable step-by-step reasoning on Qwen3 / DeepSeek-R1 (Off = fast direct replies)"><svg
                   class="ico ico-sm" viewBox="0 0 24 24">
                   <circle cx="12" cy="12" r="9" />
                   <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
                   <line x1="12" y1="17" x2="12.01" y2="17" />
                 </svg>Think</button>
-              <button class="pill" data-preset="rag" id="btnRagPill"
+              <button type="button" class="pill" data-preset="rag" id="btnRagPill"
                 title="Ground answers with Active Project files via local Hybrid RAG">RAG</button>
             </div>
             <span id="liveSpeed" class="badge green" style="display:none">0.0 tok/s</span>
@@ -2751,19 +2861,19 @@
           <div class="composer-box">
             <input type="file" id="fileInput" multiple style="display:none"
               accept="image/*,.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.pdf,.rs,.py,.js,.ts,.tsx,.jsx,.html,.css,.sql,.log,.c,.cpp,.h,.go,.java,.sh,.ps1">
-            <button class="btn btn-icon" id="btnAttach"
-              title="Attach document (PDF, TXT, CSV, code) or image (PNG, JPG, WebP)"><svg class="ico"
+            <button type="button" class="btn btn-icon" id="btnAttach"
+              title="Attach document (PDF, TXT, CSV, code) or image (PNG, JPG, WebP)" aria-label="Attach document or image"><svg class="ico"
                 viewBox="0 0 24 24">
                 <path
                   d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
               </svg></button>
             <textarea id="promptInput" rows="1"
               placeholder="Ask anything, drop a file, or paste an image... (Enter to send)"></textarea>
-            <button class="btn btn-primary" id="btnSend" data-i18n="send">Send</button>
-            <button class="btn btn-danger" id="btnStop" style="display:none" data-i18n="stop">Stop</button>
+            <button type="button" class="btn btn-primary" id="btnSend" data-i18n="send">Send</button>
+            <button type="button" class="btn btn-danger" id="btnStop" style="display:none" data-i18n="stop">Stop</button>
           </div>
           <div class="composer-hint">
-            <span id="hintLeft" data-i18n="hintLocal">Running locally on your device via Cipanion zero-dependency
+            <span id="hintLeft" data-i18n="hintLocal">Running locally on your device via Cipanion self-contained
               engine</span>
             <span id="kvMini">KV: 0 / 0</span>
           </div>
@@ -2777,13 +2887,13 @@
         <strong style="font-size:13.5px;font-weight:600;letter-spacing:-.01em" data-i18n="telemetryTitle">Engine &amp;
           Telemetry</strong>
         <div style="display:inline-flex;gap:6px;align-items:center">
-          <button class="btn btn-icon" id="btnRefresh" title="Refresh status"><svg class="ico" viewBox="0 0 24 24">
+          <button type="button" class="btn btn-icon" id="btnRefresh" title="Refresh status" aria-label="Refresh engine status"><svg class="ico" viewBox="0 0 24 24">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
               <path d="M3 3v5h5" />
               <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
               <path d="M16 16h5v5" />
             </svg></button>
-          <button class="btn btn-icon mobile-only-btn" id="btnCloseRight" title="Close panel">✕</button>
+          <button type="button" class="btn btn-icon mobile-only-btn" id="btnCloseRight" title="Close panel">✕</button>
         </div>
       </div>
       <div class="insp-body">
@@ -2833,7 +2943,7 @@
           <div class="card-title" data-i18n="controlsTitle">Generation Controls</div>
           <div class="switch-row">
             <span data-i18n="jsonOutput">Structured JSON Output</span>
-            <button class="switch" id="swJson" role="switch" aria-checked="false"></button>
+            <button type="button" class="switch" id="swJson" role="switch" aria-checked="false"></button>
           </div>
           <div class="field">
             <label><span data-i18n="temperature">Temperature</span><strong id="valTemp">0.70</strong></label>
@@ -2883,7 +2993,7 @@
           <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)" id="engineModeSubtitle">
             Studio App • Local or Remote Cipanion Engine</div>
         </div>
-        <button class="btn btn-icon" id="btnCloseEngine">✕</button>
+        <button type="button" class="btn btn-icon" id="btnCloseEngine" title="Close dialog" aria-label="Close engine modal">✕</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
         <div class="card">
@@ -2893,7 +3003,7 @@
           </div>
           <div class="field">
             <label><span data-i18n="engineUrlLabel">Engine Base URL</span><span
-                style="font-size:11px;color:var(--text-dim)">Leave blank for Same-Origin Local</span></label>
+                style="font-size: 11.5px;color:var(--text-dim)">Leave blank for Same-Origin Local</span></label>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <input type="url" id="inEngineUrl"
                 style="flex:1;min-width:220px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-family:var(--font-mono);font-size:12px"
@@ -2926,7 +3036,7 @@
               <button class="btn btn-sm" id="btnModalCopyStartCmd" type="button">Copy "cipanion ui"</button>
               <a class="btn btn-sm" id="lnkModalDownloadApp" href="https://tapirusdb.com/cipanion#download" target="_blank" rel="noopener">Download Cipanion ↗</a>
             </div>
-            <div id="engineAutoReconnectNote" style="margin-top:8px;font-size:11px;color:var(--text-dim)"></div>
+            <div id="engineAutoReconnectNote" style="margin-top:8px;font-size: 11.5px;color:var(--text-dim)"></div>
           </div>
           <div id="engineLnaTip" style="display:none;margin-top:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber-border);font-size:11.5px;line-height:1.55;color:var(--text)"></div>
         </div>
@@ -3032,43 +3142,43 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">Universal Gateway: OpenAI
             (/v1/*) · Anthropic (/v1/messages) · Ollama (/api/*) · TAP System-1 (/v1/systemone)</div>
         </div>
-        <button class="btn btn-icon" id="btnCloseConnect">✕</button>
+        <button type="button" class="btn btn-icon" id="btnCloseConnect" title="Close dialog" aria-label="Close API and IDE connection modal">✕</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
         <div class="card">
-          <div class="card-title"><span>1. 1-Command Agent Launcher (<code>cipanion launch</code>)</span><button
+          <div class="card-title"><span>1. 1-Command Agent Launcher (<code>cipanion launch</code>)</span><button type="button"
               class="btn btn-sm" data-copy-el="cfgQuickLaunch">Copy</button></div>
           <pre id="cfgQuickLaunch"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
         </div>
         <div class="card">
           <div class="card-title"><span>2. Claude Code Manual Env (Anthropic Messages API ·
-              <code>POST /v1/messages</code>)</span><button class="btn btn-sm"
+              <code>POST /v1/messages</code>)</span><button type="button" class="btn btn-sm"
               data-copy-el="cfgClaudeCode">Copy</button></div>
           <pre id="cfgClaudeCode"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
         </div>
         <div class="card">
           <div class="card-title"><span>3. OpenCode (<code>opencode.json</code> · OpenAI Compatible + Tool
-              Calling)</span><button class="btn btn-sm" data-copy-el="cfgOpenCode">Copy</button></div>
+              Calling)</span><button type="button" class="btn btn-sm" data-copy-el="cfgOpenCode">Copy</button></div>
           <pre id="cfgOpenCode"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
         </div>
         <div class="card">
           <div class="card-title"><span>4. VS Code (Continue / Cline / Roo Code / Copilot BYOK) &amp; Ollama
-              Clients</span><button class="btn btn-sm" data-copy-el="cfgVsCode">Copy</button></div>
+              Clients</span><button type="button" class="btn btn-sm" data-copy-el="cfgVsCode">Copy</button></div>
           <pre id="cfgVsCode"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
         </div>
         <div class="card">
           <div class="card-title"><span>5. Secure Self-Hosted Team Gateway (Bearer / <code>x-api-key</code>
-              Auth)</span><button class="btn btn-sm" data-copy-el="cfgGateway">Copy</button></div>
+              Auth)</span><button type="button" class="btn btn-sm" data-copy-el="cfgGateway">Copy</button></div>
           <pre id="cfgGateway"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
         </div>
         <div class="card">
           <div class="card-title"><span>6. TAP System-1 Decision API (JEV &amp; Laya Wire-Compatible ·
-              <code>POST /v1/systemone</code>)</span><button class="btn btn-sm"
+              <code>POST /v1/systemone</code>)</span><button type="button" class="btn btn-sm"
               data-copy-el="cfgSystemOne">Copy</button></div>
           <pre id="cfgSystemOne"
             style="margin:0;padding:11px 12px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow-x:auto"></pre>
@@ -3088,16 +3198,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
           <span class="badge green" id="tapLatencyBadge">Ready · &lt;1ms</span>
-          <button class="btn btn-icon" id="btnCloseTap">✕</button>
+          <button type="button" class="btn btn-icon" id="btnCloseTap" title="Close dialog" aria-label="Close TAP Studio modal">✕</button>
         </div>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
           <span style="font-size:11.5px;color:var(--text-muted);font-weight:600">Presets:</span>
-          <button class="btn btn-sm" id="tapPresetEn">EN Ticket Triage</button>
-          <button class="btn btn-sm" id="tapPresetBm">BM Insiden Kritikal</button>
-          <button class="btn btn-sm" id="tapPresetDual">Dual-System Router</button>
-          <button class="btn btn-sm" id="tapPresetGround">Memory-Grounded Check</button>
+          <button type="button" class="btn btn-sm" id="tapPresetEn">EN Ticket Triage</button>
+          <button type="button" class="btn btn-sm" id="tapPresetBm">BM Insiden Kritikal</button>
+          <button type="button" class="btn btn-sm" id="tapPresetDual">Dual-System Router</button>
+          <button type="button" class="btn btn-sm" id="tapPresetGround">Memory-Grounded Check</button>
           <div style="margin-left:auto;display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap">
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted)">
               <span>Engine:</span>
@@ -3129,14 +3239,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
           <div style="font-size:11.5px;color:var(--text-muted)" id="tapMetaLine">Non-autoregressive single forward pass
             • Zero hallucination • Calibrated probabilities</div>
-          <button class="btn btn-primary" id="btnRunTap"><svg class="ico" viewBox="0 0 24 24">
+          <button type="button" class="btn btn-primary" id="btnRunTap"><svg class="ico" viewBox="0 0 24 24">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
             </svg><span>Evaluate TAP System-1</span></button>
         </div>
         <div id="tapVisualResults"
           style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px"></div>
         <div class="card">
-          <div class="card-title"><span>Wire Response JSON (<code>POST /v1/systemone</code>)</span><button
+          <div class="card-title"><span>Wire Response JSON (<code>POST /v1/systemone</code>)</span><button type="button"
               class="btn btn-sm" data-copy-el="tapRawJson">Copy</button></div>
           <pre id="tapRawJson"
             style="margin:0;padding:10px 12px;max-height:200px;border-radius:var(--radius);background:var(--code-bg);color:#f5f5f5;border:1px solid var(--code-border);font-family:var(--font-mono);font-size:11.5px;overflow:auto">Click "Evaluate TAP System-1" to run a sub-millisecond decision pass.</pre>
@@ -3158,19 +3268,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)"
             title="Asynchronously extract, deduplicate, and resolve conflicting facts in background">
             <span>Auto-Consolidate</span>
-            <button class="switch on" id="swAutoLearn" role="switch" aria-checked="true"></button>
+            <button type="button" class="switch on" id="swAutoLearn" role="switch" aria-checked="true"></button>
           </label>
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)">
             <span>Active</span>
-            <button class="switch on" id="swMemory" role="switch" aria-checked="true"></button>
+            <button type="button" class="switch on" id="swMemory" role="switch" aria-checked="true"></button>
           </label>
-          <button class="btn btn-icon" id="btnCloseMem">✕</button>
+          <button type="button" class="btn btn-icon" id="btnCloseMem" title="Close dialog" aria-label="Close memory modal">✕</button>
         </div>
       </div>
       <div class="modal-body">
         <div style="font-size:12px;color:var(--text-muted);line-height:1.55">
           <strong>Stateful Scoped Memory Bank</strong> (asynchronous extraction, automatic de-duplication &amp; conflict
-          resolution with revision audit trail). Works locally via <strong>TapirusDB v1.3</strong> (Desktop) or zero-dep
+          resolution with revision audit trail). Works locally via <strong>TapirusDB v1.3</strong> (Desktop) or built-in
           JSON store (CLI), and exposes <code>/v1/memory/generate</code> &amp; <code>/v1/memory/retrieve</code> for
           agents.
         </div>
@@ -3191,7 +3301,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <input type="text" id="inMemContent"
               style="flex:1;min-width:200px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
               placeholder="e.g. I upgraded to RTX 4090; prefer concise Bahasa Melayu replies.">
-            <button class="btn btn-primary" id="btnAddMem">+ Save</button>
+            <button type="button" class="btn btn-primary" id="btnAddMem">+ Save</button>
           </div>
         </div>
         <div class="card">
@@ -3200,7 +3310,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <input type="text" id="inMemSearch"
               style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
               placeholder="Search memories semantically...">
-            <button class="btn" id="btnTestRecall"><svg class="ico ico-sm" viewBox="0 0 24 24">
+            <button type="button" class="btn" id="btnTestRecall"><svg class="ico ico-sm" viewBox="0 0 24 24">
                 <circle cx="11" cy="11" r="8" />
                 <path d="m21 21-4.3-4.3" />
               </svg>Recall</button>
@@ -3221,7 +3331,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
                 <input type="checkbox" id="chkMemHistory"> History
               </label>
-              <button class="btn btn-sm" id="btnRefreshMem">Refresh</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshMem">Refresh</button>
             </div>
           </div>
           <div id="memList" style="display:flex;flex-direction:column;gap:8px"></div>
@@ -3241,9 +3351,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             TapirusDB Local Hybrid RAG</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
-          <button class="btn btn-sm btn-danger" id="btnDeleteProject" style="display:none"
+          <button type="button" class="btn btn-sm btn-danger" id="btnDeleteProject" style="display:none"
             data-i18n="deleteProjBtn">Delete Project</button>
-          <button class="btn btn-icon" id="btnCloseProject">✕</button>
+          <button type="button" class="btn btn-icon" id="btnCloseProject" title="Close dialog" aria-label="Close project settings modal">✕</button>
         </div>
       </div>
       <div class="modal-body">
@@ -3273,8 +3383,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <div style="display:flex;gap:8px">
               <input type="text" id="inProjFolder" style="flex:1"
                 placeholder="e.g. C:\Users\you\Documents\MyProjectDocs">
-              <button class="btn desktop-only" id="btnBrowseProjFolder" title="Pick local OS folder">Browse</button>
-              <button class="btn" id="btnSyncProjFolder" style="display:none"
+              <button type="button" class="btn desktop-only" id="btnBrowseProjFolder" title="Pick local OS folder">Browse</button>
+              <button type="button" class="btn" id="btnSyncProjFolder" style="display:none"
                 title="Scan folder, hash-deduplicate, and index new/updated files"><span data-i18n="syncFolderBtn">Sync
                   Folder</span></button>
             </div>
@@ -3282,7 +3392,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <div id="projStatusMsg" style="font-size:12px;color:var(--emerald)"></div>
             <div style="display:inline-flex;gap:8px">
-              <button class="btn btn-primary" id="btnSaveProject" data-i18n="saveProjBtn">Save Project</button>
+              <button type="button" class="btn btn-primary" id="btnSaveProject" data-i18n="saveProjBtn">Save Project</button>
             </div>
           </div>
         </div>
@@ -3329,10 +3439,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     <input type="url" id="inWebUrl"
                       style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px"
                       placeholder="https://example.com/article-or-documentation">
-                    <button class="btn btn-sm btn-primary" id="btnIngestUrl" data-i18n="ingestUrlBtn">+ Fetch &amp;
+                    <button type="button" class="btn btn-sm btn-primary" id="btnIngestUrl" data-i18n="ingestUrlBtn">+ Fetch &amp;
                       Index URL</button>
                   </div>
-                  <span style="font-size:11px;color:var(--text-dim)">Fetches live HTML, strips boilerplate/scripts,
+                  <span style="font-size: 11.5px;color:var(--text-dim)">Fetches live HTML, strips boilerplate/scripts,
                     extracts clean text, and indexes it into this project.</span>
                 </div>
               </details>
@@ -3347,7 +3457,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     style="min-height:80px;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);font-size:12.5px;resize:vertical"
                     placeholder="Paste policies, facts, SOPs, or project notes here..."></textarea>
                   <div style="display:flex;justify-content:flex-end">
-                    <button class="btn btn-sm btn-primary" id="btnIngestNote" data-i18n="ingestNoteBtn">+ Index
+                    <button type="button" class="btn btn-sm btn-primary" id="btnIngestNote" data-i18n="ingestNoteBtn">+ Index
                       Note</button>
                   </div>
                 </div>
@@ -3363,7 +3473,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <input type="text" id="inProjRagQuery"
                 style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
                 placeholder="Test a question against this project's grounding files...">
-              <button class="btn" id="btnTestProjRag"><svg class="ico ico-sm" viewBox="0 0 24 24">
+              <button type="button" class="btn" id="btnTestProjRag"><svg class="ico ico-sm" viewBox="0 0 24 24">
                   <circle cx="11" cy="11" r="8" />
                   <path d="m21 21-4.3-4.3" />
                 </svg><span data-i18n="searchBtn">Search</span></button>
@@ -3376,7 +3486,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <span>Research Topic Clusters (E-Means)</span>
               <div style="display:inline-flex;align-items:center;gap:6px">
                 <span class="badge" id="projClusterMeta">Ready</span>
-                <button class="btn btn-sm" id="btnClusterProj">Analyze Topics</button>
+                <button type="button" class="btn btn-sm" id="btnClusterProj">Analyze Topics</button>
               </div>
             </div>
             <div style="font-size:11.5px;color:var(--text-dim)">Auto-groups large research corpora into semantic themes
@@ -3399,8 +3509,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             ~/.cipanion/models</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
-          <button class="btn btn-sm btn-danger" id="btnUnloadModel" data-i18n="unloadBtn">Unload Active Model</button>
-          <button class="btn btn-icon" id="btnCloseHub">✕</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btnUnloadModel" data-i18n="unloadBtn">Unload Active Model</button>
+          <button type="button" class="btn btn-icon" id="btnCloseHub" title="Close dialog" aria-label="Close Model Hub modal">✕</button>
         </div>
       </div>
       <div class="modal-body">
@@ -3411,7 +3521,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span id="dlTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Downloading...</span>
             <div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
               <span id="dlStats">0 / 0 MiB (0%)</span>
-              <button class="btn btn-sm btn-danger" id="btnCancelDownload" style="padding:2px 8px;font-size:11px"
+              <button type="button" class="btn btn-sm btn-danger" id="btnCancelDownload" style="padding:2px 8px;font-size: 11.5px"
                 data-i18n="cancelDlBtn">✕ Cancel</button>
             </div>
           </div>
@@ -3428,8 +3538,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <input type="text" id="inCustomPath"
               style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
               placeholder="e.g. C:\models\Llama-3.3-70B-Q4_K_M-00001-of-00002.gguf">
-            <button class="btn desktop-only" id="btnBrowseGguf" title="Open native OS file picker">Browse</button>
-            <button class="btn btn-primary" id="btnLoadPath" data-i18n="loadBtn">Load Model</button>
+            <button type="button" class="btn desktop-only" id="btnBrowseGguf" title="Open native OS file picker">Browse</button>
+            <button type="button" class="btn btn-primary" id="btnLoadPath" data-i18n="loadBtn">Load Model</button>
           </div>
           <div
             style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
@@ -3481,8 +3591,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <input type="number" id="inLoraScale" step="0.1" min="0" max="4" value="1.0"
                 style="width:58px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
             </label>
-            <button class="btn btn-sm btn-primary" id="btnAttachLora">Attach LoRA</button>
-            <button class="btn btn-sm" id="btnClearLora">Clear LoRAs</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnAttachLora">Attach LoRA</button>
+            <button type="button" class="btn btn-sm" id="btnClearLora">Clear LoRAs</button>
           </div>
           <div id="hubLoraList" style="font-size:11.5px;color:var(--text-dim);font-family:var(--font-mono)">Active
             LoRAs: none</div>
@@ -3495,7 +3605,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <span data-i18n="localModelsTitle">Installed Local Models</span>
               <span class="badge" id="hubDiskUsage">0 B on SSD</span>
             </div>
-            <button class="btn btn-sm" id="btnRescanHub"><span data-i18n="rescan">Rescan</span></button>
+            <button type="button" class="btn btn-sm" id="btnRescanHub"><span data-i18n="rescan">Rescan</span></button>
           </div>
           <div class="hub-grid" id="localModelsGrid"></div>
         </div>
@@ -3505,14 +3615,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <div class="card-title" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
             <span data-i18n="curatedHubTitle">1-Click Model Hub (Smart Hardware Fit Advisor)</span>
             <div class="presets" id="hubCatTabs">
-              <button class="pill active" data-cat="all" id="tabCatAll">All</button>
-              <button class="pill" data-cat="discover" id="tabDiscoverLive"
+              <button type="button" class="pill active" data-cat="all" id="tabCatAll">All</button>
+              <button type="button" class="pill" data-cat="discover" id="tabDiscoverLive"
                 style="border-color:var(--accent);color:var(--accent-bright)">✦ Live Discover (HF)</button>
-              <button class="pill" data-cat="vision">Vision (Multimodal)</button>
-              <button class="pill" data-cat="edge">Edge &amp; Lite</button>
-              <button class="pill" data-cat="latest" id="tabCatLatest">✦ Latest (Auto · Best for PC)</button>
-              <button class="pill" data-cat="embedding">Embeddings</button>
-              <button class="pill" data-cat="frontier">MoE &amp; Frontier (Kimi / 30B+)</button>
+              <button type="button" class="pill" data-cat="vision">Vision (Multimodal)</button>
+              <button type="button" class="pill" data-cat="edge">Edge &amp; Lite</button>
+              <button type="button" class="pill" data-cat="latest" id="tabCatLatest">✦ Latest (Auto · Best for PC)</button>
+              <button type="button" class="pill" data-cat="embedding">Embeddings</button>
+              <button type="button" class="pill" data-cat="frontier">MoE &amp; Frontier (Kimi / 30B+)</button>
             </div>
           </div>
 
@@ -3530,8 +3640,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                   <option value="newest">Newest</option>
                   <option value="downloads">Most Downloaded</option>
                 </select>
-                <button class="btn btn-sm btn-primary" id="btnHfSearch" data-i18n="hfSearchBtn">Search HF</button>
-                <button class="btn btn-sm" id="btnHfRefresh"
+                <button type="button" class="btn btn-sm btn-primary" id="btnHfSearch" data-i18n="hfSearchBtn">Search HF</button>
+                <button type="button" class="btn btn-sm" id="btnHfRefresh"
                   title="Bypass 15m cache and fetch fresh list from HuggingFace">↻</button>
               </div>
               <div
@@ -3547,7 +3657,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     Only</span>
                 </label>
                 <span id="hfDiscoverStatus"
-                  style="margin-left:auto;font-family:var(--font-mono);font-size:11px;color:var(--text-dim)"></span>
+                  style="margin-left:auto;font-family:var(--font-mono);font-size: 11.5px;color:var(--text-dim)"></span>
               </div>
             </div>
 
@@ -3782,7 +3892,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           quickEngineStart: "Quick Start (CLI)",
           exportMd: "Export MD", clearKv: "Clear KV", simple: "Simple", pro: "Pro", send: "Send", stop: "Stop",
           presetPrecise: "Precise", presetBalanced: "Balanced", presetCreative: "Creative",
-          hintLocal: "Running locally on your device via Cipanion zero-dependency engine",
+          hintLocal: "Running locally on your device via Cipanion self-contained engine",
           telemetryTitle: "Engine & Telemetry", memoryTiers: "3-Tier Memory Plan",
           kvUsage: "Prefix KV-Cache", kvMem: "KV Memory", nvmeRead: "NVMe Streamed",
           hardwareTitle: "Hardware Accelerators", controlsTitle: "Generation Controls",
@@ -3792,7 +3902,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           placeholder: "Ask anything, attach a document (PDF/TXT/CSV/code), or paste an image... (Enter to send)",
           dropTitle: "Drop documents (PDF, TXT, CSV, code) or images here",
           emptyTitle: "Welcome to Cipanion Studio",
-          emptySub: "Zero-dependency local AI designed for everyday PCs, workstations, and data centers.",
+          emptySub: "Private local AI built for everyday laptops, workstations, and data centers.",
           standbyTitle: "No Model Loaded Yet — Choose or Download in 1 Click",
           standbySub: "Select a local .gguf file or download a recommended model tailored to your PC's RAM & GPU.",
           openHubCta: "Open Model Hub & Select Model",
@@ -3846,7 +3956,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           quickEngineStart: "Mula Pantas (CLI)",
           exportMd: "Eksport MD", clearKv: "Kosongkan KV", simple: "Mudah", pro: "Pro", send: "Hantar", stop: "Henti",
           presetPrecise: "Tepat", presetBalanced: "Seimbang", presetCreative: "Kreatif",
-          hintLocal: "Berjalan terus pada peranti anda melalui enjin Cipanion tanpa kebergantungan luar",
+          hintLocal: "Berjalan secara tempatan pada peranti anda melalui enjin kendiri Cipanion",
           telemetryTitle: "Enjin & Telemetri", memoryTiers: "Pelan Memori 3-Tier",
           kvUsage: "Prefix KV-Cache", kvMem: "Memori KV", nvmeRead: "Aliran NVMe",
           hardwareTitle: "Pemecut Perkakasan", controlsTitle: "Kawalan Penjanaan",
@@ -3856,7 +3966,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           placeholder: "Tanya apa sahaja, lampirkan dokumen (PDF/TXT/CSV/kod), atau tampal gambar... (Enter hantar)",
           dropTitle: "Lepaskan dokumen (PDF, TXT, CSV, kod) atau gambar di sini",
           emptyTitle: "Selamat Datang ke Cipanion Studio",
-          emptySub: "AI tempatan tanpa kebergantungan — ringan untuk PC biasa, berkuasa untuk pusat data.",
+          emptySub: "AI tempatan berprivasi — ringan untuk komputer riba biasa, berkuasa untuk pusat data.",
           standbyTitle: "Tiada Model Dimuatkan Lagi — Pilih atau Muat Turun 1-Klik",
           standbySub: "Pilih fail .gguf tempatan atau muat turun model yang disyorkan mengikut saiz RAM & GPU PC anda.",
           openHubCta: "Buka Hab Model & Pilih Model",
@@ -4001,6 +4111,30 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
       }
 
+      function formatMathExpr(tex, isBlock) {
+        const symMap = {
+          "\\\\alpha": "α", "\\\\beta": "β", "\\\\gamma": "γ", "\\\\delta": "δ", "\\\\epsilon": "ε",
+          "\\\\theta": "θ", "\\\\lambda": "λ", "\\\\mu": "μ", "\\\\sigma": "σ", "\\\\phi": "φ",
+          "\\\\omega": "ω", "\\\\pi": "π", "\\\\Delta": "Δ", "\\\\Sigma": "Σ", "\\\\Omega": "Ω",
+          "\\\\times": "×", "\\\\cdot": "·", "\\\\div": "÷", "\\\\pm": "±", "\\\\mp": "∓",
+          "\\\\leq": "≤", "\\\\le": "≤", "\\\\geq": "≥", "\\\\ge": "≥", "\\\\neq": "≠", "\\\\ne": "≠",
+          "\\\\approx": "≈", "\\\\equiv": "≡", "\\\\infty": "∞", "\\\\to": "→", "\\\\rightarrow": "→",
+          "\\\\Rightarrow": "⇒", "\\\\leftarrow": "←", "\\\\sum": "∑", "\\\\prod": "∏", "\\\\int": "∫",
+          "\\\\partial": "∂", "\\\\nabla": "∇", "\\\\in": "∈", "\\\\notin": "∉", "\\\\subset": "⊂",
+          "\\\\forall": "∀", "\\\\exists": "∃"
+        };
+        let s = esc(String(tex || "").trim());
+        s = s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '<span class="math-frac"><span class="math-num">$1</span><span class="math-den">$2</span></span>');
+        s = s.replace(/\\sqrt\{([^{}]+)\}/g, "√($1)");
+        for (const [pat, rep] of Object.entries(symMap)) {
+          s = s.replace(new RegExp(pat + "(?![a-zA-Z])", "g"), rep);
+        }
+        s = s.replace(/\^\{([^{}]+)\}/g, "<sup>$1</sup>").replace(/\^([a-zA-Z0-9+-]+)/g, "<sup>$1</sup>");
+        s = s.replace(/_\{([^{}]+)\}/g, "<sub>$1</sub>").replace(/_([a-zA-Z0-9+-]+)/g, "<sub>$1</sub>");
+        s = s.replace(/\\(?:text|mathrm|mathbf)\{([^{}]+)\}/g, "$1");
+        return isBlock ? `<div class="math-block">${s}</div>` : `<span class="math-inline">${s}</span>`;
+      }
+
       function renderMarkdown(raw) {
         let input = String(raw || "");
         const thinks = [];
@@ -4015,42 +4149,97 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           blocks.push({ lang: lang || "code", code: code.replace(/\n$/, "") });
           return `\u0000CODE${idx}\u0000`;
         });
+        const maths = [];
+        text = text.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => {
+          const idx = maths.length;
+          maths.push({ tex: a ?? b, block: true });
+          return `\n\u0000MATH${idx}\u0000\n`;
+        });
+        text = text.replace(/\\\((.+?)\\\)|(?<!\$)\$(?!\s)([^$\n]{1,160}?)(?<!\s)\$(?!\$)/g, (full, a, b) => {
+          const tex = a ?? b;
+          // Avoid false positives on currency spans like "$10 or $20"
+          if (!a && (/^\d+(?:[.,]\d+)?(?:\s+[a-zA-Z]|$)/.test(tex) || !/[=+\-*/^_{}\\]|^[a-zA-Z]$/.test(tex))) {
+            return full;
+          }
+          const idx = maths.length;
+          maths.push({ tex, block: false });
+          return `\u0000MATH${idx}\u0000`;
+        });
+
+        const links = [];
+        text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label, url) => {
+          const idx = links.length;
+          links.push({ label, url });
+          return `\u0000LINK${idx}\u0000`;
+        });
+
         text = esc(text);
         text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
         text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         text = text.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
 
+        const splitTableRow = row => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+        const isTableSep = row => /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(row.trim() + (row.trim().endsWith("|") ? "" : "|"));
+
         const lines = text.split("\n");
-        let out = "", inUl = false, inOl = false;
+        let out = "", inUl = false, inOl = false, inBq = false;
         const closeLists = () => {
           if (inUl) { out += "</ul>"; inUl = false; }
           if (inOl) { out += "</ol>"; inOl = false; }
         };
-        for (const line of lines) {
-          if (/^\u0000CODE\d+\u0000$/.test(line.trim())) {
+        const closeAll = () => {
+          closeLists();
+          if (inBq) { out += "</blockquote>"; inBq = false; }
+        };
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const tr = line.trim();
+          if (/^\u0000(?:CODE|MATH)\d+\u0000$/.test(tr)) {
+            closeAll();
+            out += tr;
+          } else if (tr.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+            closeAll();
+            const headers = splitTableRow(line);
+            i += 2;
+            const rows = [];
+            while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+              rows.push(splitTableRow(lines[i]));
+              i++;
+            }
+            i--;
+            out += `<div class="md-table-wrap"><table><thead><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${headers.map((_, ci) => `<td>${r[ci] ?? ""}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+          } else if (/^([-*_]){3,}$/.test(tr)) {
+            closeAll(); out += "<hr>";
+          } else if (/^&gt;\s?(.*)/.test(line)) {
             closeLists();
-            out += line.trim();
+            if (!inBq) { out += "<blockquote>"; inBq = true; }
+            out += `<p>${line.replace(/^&gt;\s?/, "")}</p>`;
+          } else if (/^####\s+(.+)/.test(line)) {
+            closeAll(); out += `<h4>${line.replace(/^####\s+/, "")}</h4>`;
           } else if (/^###\s+(.+)/.test(line)) {
-            closeLists(); out += `<h3>${line.replace(/^###\s+/, "")}</h3>`;
+            closeAll(); out += `<h3>${line.replace(/^###\s+/, "")}</h3>`;
           } else if (/^##\s+(.+)/.test(line)) {
-            closeLists(); out += `<h2>${line.replace(/^##\s+/, "")}</h2>`;
+            closeAll(); out += `<h2>${line.replace(/^##\s+/, "")}</h2>`;
           } else if (/^#\s+(.+)/.test(line)) {
-            closeLists(); out += `<h1>${line.replace(/^#\s+/, "")}</h1>`;
+            closeAll(); out += `<h1>${line.replace(/^#\s+/, "")}</h1>`;
           } else if (/^[-*]\s+(.+)/.test(line)) {
+            if (inBq) { out += "</blockquote>"; inBq = false; }
             if (inOl) { out += "</ol>"; inOl = false; }
             if (!inUl) { out += "<ul>"; inUl = true; }
             out += `<li>${line.replace(/^[-*]\s+/, "")}</li>`;
           } else if (/^\d+\.\s+(.+)/.test(line)) {
+            if (inBq) { out += "</blockquote>"; inBq = false; }
             if (inUl) { out += "</ul>"; inUl = false; }
             if (!inOl) { out += "<ol>"; inOl = true; }
             out += `<li>${line.replace(/^\d+\.\s+/, "")}</li>`;
-          } else if (line.trim() === "") {
-            closeLists();
+          } else if (tr === "") {
+            closeAll();
           } else {
+            if (inBq) { out += "</blockquote>"; inBq = false; }
             closeLists(); out += `<p>${line}</p>`;
           }
         }
-        closeLists();
+        closeAll();
 
         const hasNonThinkText = out.replace(/<p>\u0000THINK\d+\u0000<\/p>|\u0000THINK\d+\u0000/g, "").replace(/<[^>]+>/g, "").trim().length > 0;
         out = out.replace(/<p>\u0000THINK(\d+)\u0000<\/p>|\u0000THINK(\d+)\u0000/g, (_, a, b) => {
@@ -4059,9 +4248,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const openAttr = hasNonThinkText ? "" : " open";
           return `<details class="think-box"${openAttr}><summary>${ICO.think}<span>Reasoning (${body.length} chars)</span></summary><div class="think-body">${esc(body)}</div></details>`;
         });
+        out = out.replace(/\u0000MATH(\d+)\u0000/g, (_, idx) => {
+          const m = maths[Number(idx)];
+          return m ? formatMathExpr(m.tex, m.block) : "";
+        });
+        out = out.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => {
+          const l = links[Number(idx)];
+          return l ? `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label)}</a>` : "";
+        });
         out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => {
           const b = blocks[Number(idx)];
-          return `<div class="code-block"><div class="code-head"><span>${esc(b.lang)}</span><button class="code-copy" data-code="${esc(b.code)}">${t("copy")}</button></div><pre><code>${esc(b.code)}</code></pre></div>`;
+          return `<div class="code-block"><div class="code-head"><span>${esc(b.lang)}</span><button type="button" class="code-copy" data-code="${esc(b.code)}">${t("copy")}</button></div><pre><code>${esc(b.code)}</code></pre></div>`;
         });
         return out || "<p></p>";
       }
@@ -4146,10 +4343,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const pTag = !state.activeProjectId && c.projectId
             ? (() => {
               const p = (projectsState.projects || []).find(x => x.id === c.projectId);
-              return p ? `<span class="badge" style="font-size:9.5px;padding:1px 5px">${ICO.folder}</span>` : "";
+              return p ? `<span class="badge" style="font-size: 11.5px;padding:1px 5px">${ICO.folder}</span>` : "";
             })()
             : "";
-          btn.innerHTML = `${pTag}<span class="chat-title">${esc(c.title || t("newChat"))}</span><button class="chat-del" title="Delete">✕</button>`;
+          btn.innerHTML = `${pTag}<span class="chat-title">${esc(c.title || t("newChat"))}</span><button type="button" class="chat-del" title="Delete" aria-label="Delete chat">✕</button>`;
           btn.addEventListener("click", e => {
             if (e.target.classList.contains("chat-del")) {
               e.stopPropagation();
@@ -4233,12 +4430,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <h1>${esc(loaded ? t("emptyTitle") : t("standbyTitle"))}</h1>
           <p>${esc(loaded ? t("emptySub") : t("standbySub"))}</p>
           <div class="hw-summary">${chips.map(c => `<span class="hw-chip">${esc(c)}</span>`).join("")}</div>
-          ${!loaded ? `<div style="margin-bottom:22px"><button class="btn btn-primary" id="btnHeroHub" style="padding:9px 16px;font-size:13.5px">${ICO.box}<span>${esc(t("openHubCta"))}</span></button></div>` : ""}
+          ${!loaded ? `<div style="margin-bottom:22px"><button type="button" class="btn btn-primary" id="btnHeroHub" style="padding:9px 16px;font-size:13.5px">${ICO.box}<span>${esc(t("openHubCta"))}</span></button></div>` : ""}
           <div class="quick-grid">
-            <button class="quick-card" data-q="q1p"><strong>${esc(t("q1t"))}</strong><span>${esc(t("q1d"))}</span></button>
-            <button class="quick-card" data-q="q2p"><strong>${esc(t("q2t"))}</strong><span>${esc(t("q2d"))}</span></button>
-            <button class="quick-card" data-q="q3p" data-json="1"><strong>${esc(t("q3t"))}</strong><span>${esc(t("q3d"))}</span></button>
-            <button class="quick-card" data-q="q4p"><strong>${esc(t("q4t"))}</strong><span>${esc(t("q4d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q1p"><strong>${esc(t("q1t"))}</strong><span>${esc(t("q1d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q2p"><strong>${esc(t("q2t"))}</strong><span>${esc(t("q2d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q3p" data-json="1"><strong>${esc(t("q3t"))}</strong><span>${esc(t("q3d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q4p"><strong>${esc(t("q4t"))}</strong><span>${esc(t("q4d"))}</span></button>
           </div>
         </div>`;
           const heroBtn = $("btnHeroHub");
@@ -4251,7 +4448,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               }
               if (card.dataset.json) {
                 state.params.json_mode = true;
-                syncControlsFromState();
+                // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
+      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
+        const fs = document.createElement("style");
+        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
+        document.head.appendChild(fs);
+      }
+      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
+
+      syncControlsFromState();
               }
               $("promptInput").value = t(card.dataset.q);
               sendMessage();
@@ -4285,9 +4490,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             const chips = m.citations.map((c, idx) => {
               const sec = c.section_title ? ` § ${c.section_title}` : "";
               const label = `[${idx + 1}] ${c.rel_path || c.filename}${sec}`;
-              return `<button class="rag-cite-chip" data-cite-idx="${idx}" title="Score ${(c.score || 0).toFixed(2)} • Click to inspect source excerpt">${ICO.file}<span>${esc(label)}</span></button>`;
+              return `<button type="button" class="rag-cite-chip" data-cite-idx="${idx}" title="Score ${(c.score || 0).toFixed(2)} • Click to inspect source excerpt">${ICO.file}<span>${esc(label)}</span></button>`;
             }).join("");
-            citeHtml = `<div class="rag-citations"><span style="font-size:11px;color:var(--text-dim);font-weight:600;display:inline-flex;align-items:center;gap:4px">${ICO.book}<span>${esc(t("sourcesLabel"))}:</span></span>${chips}</div><div class="rag-cite-drawer"></div>`;
+            citeHtml = `<div class="rag-citations"><span style="font-size: 11.5px;color:var(--text-dim);font-weight:600;display:inline-flex;align-items:center;gap:4px">${ICO.book}<span>${esc(t("sourcesLabel"))}:</span></span>${chips}</div><div class="rag-cite-drawer"></div>`;
           }
           if (m.role === "assistant" && !m.streaming) {
             const parts = [];
@@ -4299,7 +4504,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               if (m.stats.nvme_bytes_read > 0) parts.push(`NVMe ${fmtBytes(m.stats.nvme_bytes_read)}`);
               if (m.finishReason === "length") parts.push(state.lang === "bm" ? "Had konteks/token dicapai" : "Context/max_tokens reached");
             }
-            meta = `<div class="msg-meta">${parts.map(p => `<span>${esc(p)}</span>`).join("<span>•</span>")}<button class="copy-msg">${t("copy")}</button></div>`;
+            meta = `<div class="msg-meta">${parts.map(p => `<span>${esc(p)}</span>`).join("<span>•</span>")}<button type="button" class="copy-msg">${t("copy")}</button></div>`;
           }
           const avatarHtml = m.role === "user"
             ? "U"
@@ -4669,7 +4874,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               ? `<div class="${m.fit_level === "heavy_warning" ? "danger-box" : "warn-box"}" style="margin-top:6px">${esc(m.fit_warning)}</div>`
               : "";
             const offloadBtnHtml = m.managed !== false
-              ? `<button class="btn btn-sm btn-danger" data-offload-idx="${idx}" title="Remove local GGUF file(s) from SSD to free ${fmtBytes(totalSize)} (re-downloadable anytime)">${ICO.trash}<span>${esc(t("offloadBtn"))}</span></button>`
+              ? `<button type="button" class="btn btn-sm btn-danger" data-offload-idx="${idx}" title="Remove local GGUF file(s) from SSD to free ${fmtBytes(totalSize)} (re-downloadable anytime)">${ICO.trash}<span>${esc(t("offloadBtn"))}</span></button>`
               : `<span class="badge" title="Loaded from external folder outside ~/.cipanion/models">${esc(t("externalFile"))}</span>`;
             return `<div class="hub-card">
           <div>
@@ -4685,7 +4890,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
             <div style="display:inline-flex;gap:6px;align-items:center">
               ${offloadBtnHtml}
-              <button class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
+              <button type="button" class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
             </div>
           </div>
         </div>`;
@@ -4764,8 +4969,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             : "";
           const dlLabel = c.has_vision && c.main_installed && !c.mmproj_installed ? "Download Vision mmproj" : t("downloadBtn");
           const actionBtn = c.installed
-            ? `<button class="btn btn-sm btn-emerald" data-cat-load="${esc(c.local_path)}" data-warn="${esc(c.fit_warning || "")}">✓ ${esc(t("loadBtn"))}</button>`
-            : `<button class="btn btn-sm ${c.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary"}" data-cat-dl="${esc(c.id)}" data-warn="${esc(c.fit_warning || "")}">${esc(dlLabel)}</button>`;
+            ? `<button type="button" class="btn btn-sm btn-emerald" data-cat-load="${esc(c.local_path)}" data-warn="${esc(c.fit_warning || "")}">✓ ${esc(t("loadBtn"))}</button>`
+            : `<button type="button" class="btn btn-sm ${c.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary"}" data-cat-dl="${esc(c.id)}" data-warn="${esc(c.fit_warning || "")}">${esc(dlLabel)}</button>`;
           return `<div class="hub-card">
         <div>
           <div class="hub-card-top">
@@ -4934,7 +5139,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span class="badge ${sup.cls}">${esc(sup.label)}</span>
             ${m.recommended_profile ? `<span class="badge">Rec: ${esc(m.recommended_profile)}</span>` : ""}
           </div>
-          <button class="btn btn-sm ${m.support_status === "unsupported" ? "" : (m.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary")}" data-hf-inspect="${esc(m.repo_id)}">${esc(t("hfInspectBtn"))}</button>
+          <button type="button" class="btn btn-sm ${m.support_status === "unsupported" ? "" : (m.fit_level === "heavy_warning" ? "btn-danger" : "btn-primary")}" data-hf-inspect="${esc(m.repo_id)}">${esc(t("hfInspectBtn"))}</button>
         </div>
       </div>`;
         }).join("");
@@ -4979,14 +5184,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             const bestBadge = q.recommended ? ` <span class="badge green">${esc(t("hfBestFitBadge"))}</span>` : "";
             const btnHtml = q.installed
               ? `<span class="badge green">✓ Installed</span>`
-              : `<button class="btn btn-sm ${rep.support_status === "unsupported" ? "" : (q.recommended ? "btn-emerald" : "btn-primary")}" data-hf-dl-idx="${idx}">${esc(t("downloadBtn"))}</button>`;
+              : `<button type="button" class="btn btn-sm ${rep.support_status === "unsupported" ? "" : (q.recommended ? "btn-emerald" : "btn-primary")}" data-hf-dl-idx="${idx}">${esc(t("downloadBtn"))}</button>`;
             return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 9px;border:1px solid ${q.recommended ? "var(--emerald)" : "var(--border)"};border-radius:var(--radius);background:var(--bg-elevated);flex-wrap:wrap">
             <div style="display:flex;flex-direction:column;gap:2px;min-width:190px;flex:1">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <strong style="font-size:12.5px;font-family:var(--font-mono)">${esc(q.quant)}</strong>${bestBadge}${splitBadge}
                 <span class="badge ${fitCls}">${esc(q.fit_badge)}</span>
               </div>
-              <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono)">${esc(q.filename)} • ${fmtBytes(q.size_bytes)} • Rec: ${esc(q.recommended_profile)}</div>
+              <div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono)">${esc(q.filename)} • ${fmtBytes(q.size_bytes)} • Rec: ${esc(q.recommended_profile)}</div>
             </div>
             <div>${btnHtml}</div>
           </div>`;
@@ -5005,7 +5210,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <code>${esc(rep.repo_id)}</code> • arch: <strong>${esc(rep.architecture)}</strong>${rep.params_label ? " • " + esc(rep.params_label) : ""}${rep.context_length ? " • " + esc(fmtCtxLen(rep.context_length)) : ""} • <a href="${esc(rep.hf_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">HuggingFace ↗</a>
           </div>
         </div>
-        <button class="btn btn-sm" id="btnCloseHfInspector">✕</button>
+        <button type="button" class="btn btn-sm" id="btnCloseHfInspector">✕</button>
       </div>
       ${bannerCls ? `<div class="${bannerCls}" style="font-size:12px">${esc(reason)}</div>` : `<div style="font-size:11.5px;color:var(--emerald)">${esc(reason)}</div>`}
       ${mmNote}
@@ -5234,7 +5439,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 chip.innerHTML = `<span>${escHtml(m.name || m.model || "model")}</span><span class="badge">${tag}</span>`;
                 const btn = document.createElement("button");
                 btn.className = "btn btn-sm";
-                btn.style.cssText = "padding:1px 6px;font-size:10.5px";
+                btn.style.cssText = "padding:1px 6px;font-size: 11.5px";
                 btn.textContent = "×";
                 btn.title = "Unload this model";
                 btn.addEventListener("click", async () => {
@@ -5428,7 +5633,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const visionReady = !!(statusData?.loaded && statusData?.model?.vision_ready);
         if (hasImages && !visionReady) {
           tip.style.display = "flex";
-          tip.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px">${ICO.eye}<span>Image attached, but the active model is text-only. Switch to a <strong>Vision</strong> model (e.g. SmolVLM 256M/500M or Gemma 3 4B Vision) to analyze images.</span></span><button class="btn btn-sm btn-primary" id="btnPickVision">Vision Models</button>`;
+          tip.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px">${ICO.eye}<span>Image attached, but the active model is text-only. Switch to a <strong>Vision</strong> model (e.g. SmolVLM 256M/500M or Gemma 3 4B Vision) to analyze images.</span></span><button type="button" class="btn btn-sm btn-primary" id="btnPickVision">Vision Models</button>`;
           $("btnPickVision")?.addEventListener("click", () => openHubModal("vision"));
         } else {
           tip.style.display = "none";
@@ -5441,9 +5646,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         strip.classList.toggle("has-items", pendingAttachments.length > 0);
         strip.innerHTML = pendingAttachments.map((a, idx) => {
           if (a.kind === "image") {
-            return `<div class="attach-chip"><img src="${esc(a.dataUrl)}" alt="${esc(a.name)}"><div><div class="att-name">${esc(a.name)}</div><div class="att-meta">${a.width}×${a.height} PNG</div></div><button class="att-rm" data-att-rm="${idx}" title="Remove">✕</button></div>`;
+            return `<div class="attach-chip"><img src="${esc(a.dataUrl)}" alt="${esc(a.name)}"><div><div class="att-name">${esc(a.name)}</div><div class="att-meta">${a.width}×${a.height} PNG</div></div><button type="button" class="att-rm" data-att-rm="${idx}" title="Remove">✕</button></div>`;
           }
-          return `<div class="attach-chip">${ICO.file}<div><div class="att-name">${esc(a.name)}</div><div class="att-meta">${fmtBytes(a.size)}${a.truncated ? " • trimmed" : ""}</div></div><button class="att-rm" data-att-rm="${idx}" title="Remove">✕</button></div>`;
+          return `<div class="attach-chip">${ICO.file}<div><div class="att-name">${esc(a.name)}</div><div class="att-meta">${fmtBytes(a.size)}${a.truncated ? " • trimmed" : ""}</div></div><button type="button" class="att-rm" data-att-rm="${idx}" title="Remove">✕</button></div>`;
         }).join("");
         strip.querySelectorAll("[data-att-rm]").forEach(btn => {
           btn.addEventListener("click", () => {
@@ -6199,7 +6404,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             state.params.max_tokens = 1024;
           }
           saveState();
-          syncControlsFromState();
+          // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
+      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
+        const fs = document.createElement("style");
+        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
+        document.head.appendChild(fs);
+      }
+      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
+
+      syncControlsFromState();
         });
       });
       $("inSystem").addEventListener("input", e => { state.params.system = e.target.value; saveState(); });
@@ -6416,19 +6629,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
         listEl.innerHTML = memoryState.memories.map(m => {
           const isActive = m.active !== false;
-          const scopeBadge = `<span class="badge" style="font-size:10px">${esc(m.scope || "global")}</span>`;
-          const topicBadge = `<span class="badge" style="font-size:10px">${esc(m.topic || "fact")}</span>`;
+          const scopeBadge = `<span class="badge" style="font-size: 11.5px">${esc(m.scope || "global")}</span>`;
+          const topicBadge = `<span class="badge" style="font-size: 11.5px">${esc(m.topic || "fact")}</span>`;
           const keyBadge = m.entity && m.attribute
-            ? `<span class="badge green" style="font-size:10px">${esc(m.entity)}.${esc(m.attribute)}</span>`
+            ? `<span class="badge green" style="font-size: 11.5px">${esc(m.entity)}.${esc(m.attribute)}</span>`
             : "";
           const revBadge = (m.revision || 1) > 1
-            ? `<span class="badge amber" style="font-size:10px">rev v${m.revision}</span>`
+            ? `<span class="badge amber" style="font-size: 11.5px">rev v${m.revision}</span>`
             : "";
           const statusBadge = !isActive
-            ? `<span class="badge" style="font-size:10px;opacity:.75">superseded${m.superseded_by ? " → #" + m.superseded_by : ""}</span>`
+            ? `<span class="badge" style="font-size: 11.5px;opacity:.75">superseded${m.superseded_by ? " → #" + m.superseded_by : ""}</span>`
             : "";
           const prevLine = m.previous_content
-            ? `<div style="font-size:11px;color:var(--text-dim);margin-top:4px;text-decoration:line-through;opacity:.78">Prev: ${esc(m.previous_content)}</div>`
+            ? `<div style="font-size: 11.5px;color:var(--text-dim);margin-top:4px;text-decoration:line-through;opacity:.78">Prev: ${esc(m.previous_content)}</div>`
             : "";
           return `
       <div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;${isActive ? "" : "opacity:.62;border-style:dashed"}">
@@ -6436,9 +6649,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px">${scopeBadge}${topicBadge}${keyBadge}${revBadge}${statusBadge}</div>
           <div style="font-size:13px;word-wrap:break-word">${esc(m.content)}</div>
           ${prevLine}
-          <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);margin-top:3px">#${m.id} • importance ${Number(m.importance || 0.5).toFixed(2)}${m.tags?.length ? " • " + esc(m.tags.join(", ")) : ""}</div>
+          <div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono);margin-top:3px">#${m.id} • importance ${Number(m.importance || 0.5).toFixed(2)}${m.tags?.length ? " • " + esc(m.tags.join(", ")) : ""}</div>
         </div>
-        <button class="btn btn-sm btn-danger" data-mem-del="${m.id}" title="Forget memory">✕</button>
+        <button type="button" class="btn btn-sm btn-danger" data-mem-del="${m.id}" title="Forget memory">✕</button>
       </div>`;
         }).join("");
         listEl.querySelectorAll("[data-mem-del]").forEach(btn => {
@@ -6692,17 +6905,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           const barsHtml = bars.map(([lbl, prob]) => {
             const w = Math.max(2, Math.round(Number(prob) * 100));
-            return `<div style="font-size:11px;display:flex;flex-direction:column;gap:2px">` +
+            return `<div style="font-size: 11.5px;display:flex;flex-direction:column;gap:2px">` +
               `<div style="display:flex;justify-content:space-between"><span>${esc(lbl)}</span><span style="font-family:var(--font-mono)">${w}%</span></div>` +
               `<div style="height:5px;border-radius:999px;background:var(--bg-strong);overflow:hidden"><div style="height:100%;width:${w}%;background:var(--accent)"></div></div>` +
               `</div>`;
           }).join("");
           const gBadge = ans.grounding ? `<span class="badge green">Grounded ${(ans.grounding.score * 100).toFixed(0)}%</span>` : "";
           card.innerHTML =
-            `<div class="card-title"><span>${esc(qid)} <code style="font-size:10px">${esc(ans.type)}</code></span>${gBadge}</div>` +
+            `<div class="card-title"><span>${esc(qid)} <code style="font-size: 11.5px">${esc(ans.type)}</code></span>${gBadge}</div>` +
             `<div style="font-size:13.5px;font-weight:700;color:var(--text)">${esc(headline)}</div>` +
             barsHtml +
-            `<div style="font-size:10.5px;color:var(--text-dim);font-family:var(--font-mono)">${ans.latency_us ?? 0} µs</div>`;
+            `<div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono)">${ans.latency_us ?? 0} µs</div>`;
           box.appendChild(card);
         });
       }
@@ -6801,7 +7014,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           renderProjectsSidebar();
           renderProjectBanner();
-          syncControlsFromState();
+          // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
+      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
+        const fs = document.createElement("style");
+        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
+        document.head.appendChild(fs);
+      }
+      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
+
+      syncControlsFromState();
           renderChats();
         } catch (_) { }
       }
@@ -6822,7 +7043,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         saveState();
         renderProjectsSidebar();
         renderProjectBanner();
-        syncControlsFromState();
+        // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
+      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
+        const fs = document.createElement("style");
+        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
+        document.head.appendChild(fs);
+      }
+      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
+
+      syncControlsFromState();
         renderChats();
         renderMessages();
       }
@@ -6840,8 +7069,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           html += `<div class="proj-item ${isActive ? "active" : ""}" data-proj-select="${esc(p.id)}" title="${esc(p.description || p.folder_path || p.name)}">
         ${ICO.folder}
         <span class="proj-name">${esc(p.name)}</span>
-        <span class="badge ${p.doc_count ? "green" : ""}" style="font-size:10px;padding:1px 6px">${countLabel}</span>
-        <button class="proj-cfg" data-proj-manage="${esc(p.id)}" title="Manage project &amp; grounding files">${ICO.sliders}</button>
+        <span class="badge ${p.doc_count ? "green" : ""}" style="font-size: 11.5px;padding:1px 6px">${countLabel}</span>
+        <button type="button" class="proj-cfg" data-proj-manage="${esc(p.id)}" title="Manage project &amp; grounding files">${ICO.sliders}</button>
       </div>`;
         }
         el.innerHTML = html;
@@ -6930,16 +7159,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
         listEl.innerHTML = docs.map(doc => {
           const shortHash = (doc.content_hash || "").slice(0, 8);
-          const srcTag = doc.source_path ? `<span class="badge" style="font-size:10px">Folder Sync</span>` : `<span class="badge green" style="font-size:10px">Uploaded</span>`;
+          const srcTag = doc.source_path ? `<span class="badge" style="font-size: 11.5px">Folder Sync</span>` : `<span class="badge green" style="font-size: 11.5px">Uploaded</span>`;
           return `<div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px">
         <div style="min-width:0;flex:1">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${ICO.file}<span>${esc(doc.rel_path || doc.filename)}</span></strong>
             ${srcTag}
           </div>
-          <div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);margin-top:2px">${fmtBytes(doc.size_bytes)} • ${doc.chunk_count} chunk${doc.chunk_count === 1 ? "" : "s"} • sha256:${esc(shortHash)}</div>
+          <div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono);margin-top:2px">${fmtBytes(doc.size_bytes)} • ${doc.chunk_count} chunk${doc.chunk_count === 1 ? "" : "s"} • sha256:${esc(shortHash)}</div>
         </div>
-        <button class="btn btn-sm btn-danger" data-doc-del="${esc(doc.id)}" title="Remove grounding file">✕</button>
+        <button type="button" class="btn btn-sm btn-danger" data-doc-del="${esc(doc.id)}" title="Remove grounding file">✕</button>
       </div>`;
         }).join("");
         listEl.querySelectorAll("[data-doc-del]").forEach(btn => {
@@ -7578,7 +7807,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             out.innerHTML = `<div style="font-size:12px;color:var(--text-dim)">No indexed chunks to cluster yet.</div>`;
           } else {
             out.innerHTML = d.clusters.map((c, idx) => {
-              const kwHtml = (c.keywords || []).map(k => `<span class="badge" style="font-size:10px">${esc(k)}</span>`).join(" ");
+              const kwHtml = (c.keywords || []).map(k => `<span class="badge" style="font-size: 11.5px">${esc(k)}</span>`).join(" ");
               const repSrc = c.representative_doc ? `${c.representative_doc}${c.representative_section ? " § " + c.representative_section : ""}` : "";
               return `<div style="padding:8px 10px;border-radius:var(--radius);background:var(--bg-input);border:1px solid var(--border);font-size:12px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap">
@@ -7586,7 +7815,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <span class="badge green">${c.size} chunk${c.size === 1 ? "" : "s"}</span>
             </div>
             ${kwHtml ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:5px">${kwHtml}</div>` : ""}
-            ${repSrc ? `<div style="font-size:11px;color:var(--text-dim);font-family:var(--font-mono);margin-bottom:3px">${esc(repSrc)}</div>` : ""}
+            ${repSrc ? `<div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono);margin-bottom:3px">${esc(repSrc)}</div>` : ""}
             <div style="color:var(--text-muted);font-size:11.5px;line-height:1.45">${esc(c.representative_excerpt || "")}${(c.representative_excerpt || "").length >= 180 ? "…" : ""}</div>
           </div>`;
             }).join("");
@@ -7661,7 +7890,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const [, blocks, dataPerBlock] = QR_VER_SPEC[v];
           if (bytes.length + 2 <= blocks * dataPerBlock) { ver = v; break; }
         }
-        if (!ver) return `<div style="font-size:11px;color:#dc2626;text-align:center;padding:8px">URL too long for QR (max 230 chars)</div>`;
+        if (!ver) return `<div style="font-size: 11.5px;color:#dc2626;text-align:center;padding:8px">URL too long for QR (max 230 chars)</div>`;
         const [n, blocks, dataPerBlock, ecLen, alignCoords] = QR_VER_SPEC[ver];
         const totalData = blocks * dataPerBlock;
 
@@ -7918,7 +8147,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const { qrUrl, mode } = computePhonePairingTarget(inp.value);
         if (!qrUrl) {
           if (toggleBtn) toggleBtn.style.display = "none";
-          box.innerHTML = `<div style="font-size:11px;color:#60646c;text-align:center;padding:8px">${isBm ? "Masukkan IP Wi-Fi PC atau URL Tunnel HTTPS" : "Enter PC Wi-Fi IP or HTTPS Tunnel URL"}</div>`;
+          box.innerHTML = `<div style="font-size: 11.5px;color:#60646c;text-align:center;padding:8px">${isBm ? "Masukkan IP Wi-Fi PC atau URL Tunnel HTTPS" : "Enter PC Wi-Fi IP or HTTPS Tunnel URL"}</div>`;
           if (badge) { badge.textContent = "Ready"; badge.className = "badge"; }
           if (hint) {
             hint.innerHTML = isBm
@@ -8890,6 +9119,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
         $("updateBanner")?.classList.remove("show");
       });
+
+      // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
+      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
+        const fs = document.createElement("style");
+        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
+        document.head.appendChild(fs);
+      }
+      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
 
       syncControlsFromState();
       applyThemeAndLang();
