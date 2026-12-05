@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-compute"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "cipanion-core",
  "cipanion-io-streamer",
@@ -484,11 +484,11 @@ dependencies = [
 
 [[package]]
 name = "cipanion-core"
-version = "0.3.11"
+version = "0.3.12"
 
 [[package]]
 name = "cipanion-desktop"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "cipanion-runtime",
  "lopdf",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-io-streamer"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "cipanion-core",
  "cipanion-scheduler",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-runtime"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "cipanion-compute",
  "cipanion-core",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "cipanion-scheduler"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "cipanion-core",
 ]

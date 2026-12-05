@@ -4,7 +4,7 @@
 
 #define MyAppName "Cipanion"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.11"
+  #define MyAppVersion "0.3.12"
 #endif
 #define MyAppPublisher "Tapirus Tech Lab"
 #define MyAppCopyright "Copyright (c) 2026 Tapirus Tech Lab · Created by Ahmad Faiz"
