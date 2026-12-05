@@ -62,7 +62,7 @@ pub use modelfile::{
     ModelAlias, Modelfile, aliases_dir, copy_model_alias, delete_model_alias, list_model_aliases,
     load_model_alias, resolve_local_model_spec, save_model_alias,
 };
-pub use pdf::{extract_pdf_text, extract_pdf_text_with_progress};
+pub use pdf::{extract_pdf_info_metadata, extract_pdf_text, extract_pdf_text_with_progress};
 pub use rag::{
     BatchDocumentInput, CHUNKER_SCHEMA_VERSION, DEFAULT_CHUNK_MAX_CHARS,
     DEFAULT_CHUNK_OVERLAP_CHARS, FolderScanOutcome, FolderSyncReport, IngestReport,
@@ -70,9 +70,10 @@ pub use rag::{
     RagChunkInput, RagChunkRecord, RagClusterSummary, RagHit, RagProgressReporter,
     RagProgressSnapshot, RagTopicCluster, ScannedGroundingFile, StudioDocument, StudioProject,
     StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
-    compute_phrase_proximity_boost, generate_studio_id, is_cross_script_hash_mismatch,
-    is_global_corpus_overview_query, is_overview_or_author_query, is_rag_stopword,
-    is_readable_grounding_text, is_supported_grounding_path, merge_adjacent_chunk_text,
+    compute_phrase_proximity_boost, generate_studio_id, is_attribution_metadata_chunk,
+    is_cross_script_hash_mismatch, is_global_corpus_overview_query, is_overview_or_author_query,
+    is_rag_stopword, is_readable_grounding_text, is_supported_grounding_path,
+    merge_adjacent_chunk_text,
     normalize_unicode_term, rerank_rag_hits_mmr, scan_folder_grounding_files,
     scan_folder_grounding_files_with_pdf_extractor, sha256_hex, split_expanded_rag_queries,
     stem_term_multilingual, tokenize_bm25_terms, unix_timestamp_secs,
@@ -119,8 +120,9 @@ pub use vision::{
 pub use web_crawler::{
     CrawledPage, FetchedResource, MAX_WEB_CRAWL_DEPTH, MAX_WEB_CRAWL_PAGES, ParsedUrl,
     WebCrawlConfig, WebCrawlReport, canonicalize_url, crawl_website_with_fetcher,
-    crawl_website_with_progress, html_to_clean_markdown, is_safe_public_web_url,
-    parse_github_repo_url, parse_llms_txt_links, parse_sitemap_xml, resolve_link,
+    crawl_website_with_progress, extract_html_attribution_metadata, html_to_clean_markdown,
+    is_safe_public_web_url, parse_github_repo_url, parse_llms_txt_links, parse_sitemap_xml,
+    resolve_link,
 };
 pub use webui::INDEX_HTML;
 

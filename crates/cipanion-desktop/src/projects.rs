@@ -23,11 +23,12 @@ use cipanion_runtime::{
     EMeansIndex, FolderSyncReport, IngestReport, RagChunkRecord, RagClusterSummary, RagHit,
     RagProgressReporter, RagTopicCluster, Result, RuntimeError, StudioDocument, StudioProject,
     StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
-    compute_phrase_proximity_boost, extract_cluster_keywords, extract_pdf_text,
-    extract_pdf_text_with_progress, generate_studio_id, is_cross_script_hash_mismatch,
+    compute_phrase_proximity_boost, extract_cluster_keywords, extract_pdf_info_metadata,
+    extract_pdf_text, extract_pdf_text_with_progress, generate_studio_id,
+    is_attribution_metadata_chunk, is_cross_script_hash_mismatch,
     is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
-    rerank_rag_hits_mmr, scan_folder_grounding_files_with_pdf_extractor, sha256_hex,
-    unix_timestamp_secs,
+    normalize_unicode_term, rerank_rag_hits_mmr, scan_folder_grounding_files_with_pdf_extractor,
+    sha256_hex, tokenize_bm25_terms, unix_timestamp_secs,
 };
 use tapirus::vector::{DiskBackedIvfEmeansIndex, DistanceMetric, IvfConfig};
 use tapirus::{
@@ -1074,12 +1075,34 @@ impl StudioProjectRagBackend for TapirusProjectRagStore {
         // cleanly so multi-chunk conclusions are never severed.
         self.expand_top_hits_with_neighbors(project_id, &mut hits);
 
-        // For cover/author/title/summary questions ("siapa tulis", "tajuk", "ringkasan", "author"),
-        // ensure chunk 0 (Page 1 / cover header) is included at the top if not already retrieved.
-        if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
-            let cover_hits = self.collect_cover_chunks(project_id, doc_ids, 2);
-            if !cover_hits.is_empty() {
-                let mut merged = cover_hits;
+        // For cover/author/title/summary/license questions, surface attribution metadata and
+        // cover chunks alongside hybrid BM25/Vector hits.
+        if is_overview_or_author_query(q) {
+            let q_terms = tokenize_bm25_terms(q);
+            let mut merged = Vec::new();
+            for h in self.collect_attribution_chunks(project_id, doc_ids, &q_terms, 2) {
+                if !hits
+                    .iter()
+                    .any(|x| x.doc_id == h.doc_id && x.chunk_index == h.chunk_index)
+                {
+                    merged.push(h);
+                }
+            }
+            if !hits.iter().any(|h| h.chunk_index == 0) && merged.len() < 2 {
+                let need = 2 - merged.len();
+                for h in self.collect_cover_chunks(project_id, doc_ids, need) {
+                    if !hits
+                        .iter()
+                        .any(|x| x.doc_id == h.doc_id && x.chunk_index == 0)
+                        && !merged
+                            .iter()
+                            .any(|x| x.doc_id == h.doc_id && x.chunk_index == 0)
+                    {
+                        merged.push(h);
+                    }
+                }
+            }
+            if !merged.is_empty() {
                 for h in hits {
                     if !merged
                         .iter()
@@ -1355,6 +1378,87 @@ impl TapirusProjectRagStore {
         covers.truncate(max_covers);
         covers
     }
+
+    fn collect_attribution_chunks(
+        &self,
+        project_id: &str,
+        doc_ids: Option<&[String]>,
+        q_terms: &[String],
+        max_items: usize,
+    ) -> Vec<RagHit> {
+        let allowed: Option<HashSet<&str>> =
+            doc_ids.map(|ids| ids.iter().map(String::as_str).collect());
+        let mem = self.db.memory_engine().read();
+        let mut attrs: Vec<(usize, RagHit)> = mem
+            .all_entries()
+            .values()
+            .filter(|e| {
+                e.namespace
+                    .as_deref()
+                    .is_some_and(|ns| ns.eq_ignore_ascii_case(project_id))
+            })
+            .filter_map(|e| {
+                let mut doc_id = e.session_id.clone().unwrap_or_default();
+                let mut filename = String::new();
+                let mut rel_path = String::new();
+                let mut section_title = String::new();
+                let mut chunk_index = 0usize;
+                for tag in &e.tags {
+                    if let Some(v) = tag.strip_prefix("doc:") {
+                        doc_id = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("file:") {
+                        filename = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("rel:") {
+                        rel_path = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("sec:") {
+                        section_title = v.to_owned();
+                    } else if let Some(v) = tag.strip_prefix("idx:") {
+                        chunk_index = v.parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if allowed
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(doc_id.as_str()))
+                    || !is_attribution_metadata_chunk(&filename, &section_title, &e.content)
+                {
+                    return None;
+                }
+                if rel_path.is_empty() {
+                    rel_path = filename.clone();
+                }
+                let hay = normalize_unicode_term(&format!(
+                    "{filename} {section_title} {}",
+                    e.content
+                ));
+                let ov = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                Some((
+                    ov,
+                    RagHit {
+                        doc_id,
+                        project_id: project_id.to_owned(),
+                        filename,
+                        rel_path,
+                        section_title: if section_title.is_empty() {
+                            "Metadata & Attribution".to_owned()
+                        } else {
+                            section_title
+                        },
+                        chunk_index,
+                        content: e.content.clone(),
+                        score: 0.98,
+                        lexical_score: 0.0,
+                        semantic_score: 0.98,
+                    },
+                ))
+            })
+            .collect();
+        attrs.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                .then_with(|| a.1.chunk_index.cmp(&b.1.chunk_index))
+        });
+        attrs.into_iter().map(|(_, h)| h).take(max_items).collect()
+    }
 }
 
 /// Extracts clean page-by-page UTF-8 text from any PDF (`/FlateDecode`, `/ObjStm`, `/ToUnicode`
@@ -1390,14 +1494,29 @@ fn extract_pdf_doc_lopdf_with_progress(
     }
 }
 
+fn prepend_pdf_info_meta(bytes: &[u8], txt: String) -> String {
+    if txt.starts_with("## Document Metadata") {
+        return txt;
+    }
+    let meta = extract_pdf_info_metadata(bytes);
+    if meta.is_empty() {
+        txt
+    } else {
+        format!("{meta}\n\n{txt}")
+    }
+}
+
 fn extract_pdf_path_lopdf(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok();
     if let Ok(doc) = lopdf::Document::load(path)
         && let Some(txt) = extract_pdf_doc_lopdf_with_progress(&doc, &|_, _| {})
     {
-        return Some(txt);
+        return Some(match bytes.as_deref() {
+            Some(b) => prepend_pdf_info_meta(b, txt),
+            None => txt,
+        });
     }
-    let bytes = fs::read(path).ok()?;
-    extract_pdf_text(&bytes).ok()
+    extract_pdf_text(bytes.as_deref()?).ok()
 }
 
 fn extract_pdf_bytes_lopdf_with_progress(
@@ -1406,6 +1525,7 @@ fn extract_pdf_bytes_lopdf_with_progress(
 ) -> Option<String> {
     let doc = lopdf::Document::load_mem(bytes).ok()?;
     extract_pdf_doc_lopdf_with_progress(&doc, on_progress)
+        .map(|txt| prepend_pdf_info_meta(bytes, txt))
 }
 
 fn normalize_pdf_page_text(raw: &str) -> String {

@@ -495,22 +495,359 @@ pub fn extract_html_title(html: &str) -> String {
         .join(" ")
 }
 
+/// Strips `<script>/<style>/<svg>` inner content and extracts compact lines from a `<footer>`
+/// block by turning structural boundaries into newlines.
+fn extract_footer_lines(footer_html: &str) -> Vec<String> {
+    let mut text = String::new();
+    let mut chars = footer_html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            if chars.peek() == Some(&'!') {
+                let mut probe = String::new();
+                while let Some(&nc) = chars.peek() {
+                    probe.push(nc);
+                    chars.next();
+                    if probe.ends_with("-->") || (!probe.starts_with("!--") && nc == '>') || probe.len() > 16384 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let mut tag = String::new();
+            while let Some(&nc) = chars.peek() {
+                chars.next();
+                if nc == '>' {
+                    break;
+                }
+                tag.push(nc);
+            }
+            let tag_lower = tag.trim().to_ascii_lowercase();
+            let is_closing = tag_lower.starts_with('/');
+            let name = tag_lower
+                .strip_prefix('/')
+                .unwrap_or(&tag_lower)
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or("");
+            if !is_closing && matches!(name, "script" | "style" | "svg" | "noscript") {
+                let closing = format!("</{name}");
+                let mut buf = String::new();
+                while let Some(sc) = chars.next() {
+                    buf.push(sc);
+                    if buf.len() > closing.len() + 16 {
+                        let drain_to = buf.len() - (closing.len() + 4);
+                        if let Some((cut, _)) = buf.char_indices().find(|&(i, _)| i >= drain_to) {
+                            buf.drain(..cut);
+                        }
+                    }
+                    if buf.to_ascii_lowercase().ends_with(&closing) {
+                        for cc in chars.by_ref() {
+                            if cc == '>' {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                name,
+                "p" | "div" | "li" | "br" | "tr" | "section" | "address" | "h1" | "h2" | "h3" | "h4"
+                    | "h5" | "h6"
+            ) || (is_closing && name == "span")
+            {
+                text.push('\n');
+            } else {
+                text.push(' ');
+            }
+        } else {
+            text.push(c);
+        }
+    }
+
+    let decoded = decode_html_entities(&text);
+    decoded
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn push_unique_ci(dest: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
+    let norm: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = norm.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let key = clean.to_ascii_lowercase();
+    if seen.insert(key) {
+        dest.push(clean.to_owned());
+    }
+}
+
+fn collect_jsonld_entity_names(
+    val: &JsonValue,
+    dest: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    match val {
+        JsonValue::String(s) => push_unique_ci(dest, seen, s),
+        JsonValue::Array(arr) => {
+            for item in arr.iter().take(8) {
+                collect_jsonld_entity_names(item, dest, seen, depth + 1);
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some(name) = map.get("name").and_then(JsonValue::as_str) {
+                push_unique_ci(dest, seen, name);
+            } else if let Some(legal) = map.get("legalName").and_then(JsonValue::as_str) {
+                push_unique_ci(dest, seen, legal);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct HtmlAttributionAcc {
+    authors: Vec<String>,
+    publishers: Vec<String>,
+    copyrights: Vec<String>,
+    seen_a: HashSet<String>,
+    seen_p: HashSet<String>,
+    seen_c: HashSet<String>,
+}
+
+fn inspect_jsonld_node(val: &JsonValue, acc: &mut HtmlAttributionAcc, depth: usize) {
+    if depth > 5 {
+        return;
+    }
+    match val {
+        JsonValue::Array(arr) => {
+            for item in arr.iter().take(16) {
+                inspect_jsonld_node(item, acc, depth + 1);
+            }
+        }
+        JsonValue::Object(map) => {
+            for k in ["author", "creator"] {
+                if let Some(v) = map.get(k) {
+                    collect_jsonld_entity_names(v, &mut acc.authors, &mut acc.seen_a, 0);
+                }
+            }
+            if let Some(v) = map.get("publisher") {
+                collect_jsonld_entity_names(v, &mut acc.publishers, &mut acc.seen_p, 0);
+            }
+            if let Some(v) = map.get("copyrightHolder") {
+                collect_jsonld_entity_names(v, &mut acc.copyrights, &mut acc.seen_c, 0);
+            }
+            if let Some(graph) = map.get("@graph") {
+                inspect_jsonld_node(graph, acc, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts structured page authorship, publisher, and copyright attribution metadata cleanly
+/// without importing navigation links or footer boilerplate.
+pub fn extract_html_attribution_metadata(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut acc = HtmlAttributionAcc::default();
+
+    // 1. Scan `<meta>` tags inside `<head>` (or document start).
+    let head_limit = lower.find("</head>").unwrap_or_else(|| lower.len().min(65536));
+    let mut meta_pos = 0usize;
+    while meta_pos < head_limit {
+        let Some(rel) = lower[meta_pos..head_limit].find("<meta") else {
+            break;
+        };
+        let tag_start = meta_pos + rel;
+        let after_tag = tag_start + 5;
+        let next_ws = lower
+            .as_bytes()
+            .get(after_tag)
+            .is_some_and(|b| b.is_ascii_whitespace());
+        let Some(gt_rel) = lower[after_tag..head_limit].find('>') else {
+            break;
+        };
+        if next_ws && html.is_char_boundary(after_tag) && html.is_char_boundary(after_tag + gt_rel) {
+            let tag_inner = &html[after_tag..after_tag + gt_rel];
+            let key = extract_html_attr(tag_inner, "name")
+                .or_else(|| extract_html_attr(tag_inner, "property"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if let Some(content) = extract_html_attr(tag_inner, "content") {
+                let decoded = decode_html_entities(&content);
+                match key.as_str() {
+                    "author" | "article:author" | "creator" | "dc.creator" | "dcterms.creator" => {
+                        push_unique_ci(&mut acc.authors, &mut acc.seen_a, &decoded);
+                    }
+                    "publisher" | "article:publisher" | "og:site_name" | "application-name" => {
+                        push_unique_ci(&mut acc.publishers, &mut acc.seen_p, &decoded);
+                    }
+                    "copyright" | "dcterms.rights" => {
+                        push_unique_ci(&mut acc.copyrights, &mut acc.seen_c, &decoded);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        meta_pos = after_tag + gt_rel + 1;
+    }
+
+    // 2. Scan `<script type="application/ld+json">...</script>` blocks.
+    let mut script_pos = 0usize;
+    while script_pos < lower.len() {
+        let Some(rel) = lower[script_pos..].find("<script") else {
+            break;
+        };
+        let s_start = script_pos + rel + 7;
+        let Some(gt_rel) = lower[s_start..].find('>') else {
+            break;
+        };
+        let open_end = s_start + gt_rel;
+        let Some(close_rel) = lower[open_end + 1..].find("</script>") else {
+            break;
+        };
+        let body_start = open_end + 1;
+        let body_end = body_start + close_rel;
+        if html.is_char_boundary(s_start)
+            && html.is_char_boundary(open_end)
+            && html.is_char_boundary(body_start)
+            && html.is_char_boundary(body_end)
+        {
+            let tag_inner = &html[s_start..open_end];
+            let is_ld_json = extract_html_attr(tag_inner, "type")
+                .is_some_and(|t| t.to_ascii_lowercase().contains("ld+json"));
+            if is_ld_json {
+                let raw_json = html[body_start..body_end].trim();
+                if let Ok(parsed) = parse_json(raw_json) {
+                    inspect_jsonld_node(&parsed, &mut acc, 0);
+                }
+            }
+        }
+        script_pos = body_end + "</script>".len();
+    }
+
+    // 3. Scan compact copyright / attribution lines inside `<footer>...</footer>`.
+    const STRONG_ATTR_SIGNALS: &[&str] = &[
+        "©",
+        "all rights reserved",
+        "created by",
+        "built by",
+        "developed by",
+        "maintained by",
+        "founded by",
+        "author:",
+        "licensor",
+        "licensed under",
+    ];
+    let mut footer_pos = 0usize;
+    while footer_pos < lower.len() && acc.copyrights.len() < 3 {
+        let Some(rel) = lower[footer_pos..].find("<footer") else {
+            break;
+        };
+        let f_start = footer_pos + rel + 7;
+        let after_ok = lower
+            .as_bytes()
+            .get(f_start)
+            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace());
+        let Some(gt_rel) = lower[f_start..].find('>') else {
+            break;
+        };
+        let body_start = f_start + gt_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</footer>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        if after_ok && html.is_char_boundary(body_start) && html.is_char_boundary(body_end) {
+            for line in extract_footer_lines(&html[body_start..body_end]) {
+                if acc.copyrights.len() >= 3 {
+                    break;
+                }
+                let char_len = line.chars().count();
+                if !(10..=180).contains(&char_len) {
+                    continue;
+                }
+                let low_line = line.to_lowercase();
+                let has_4digit_year = line
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| w.iter().all(|b| b.is_ascii_digit()));
+                let is_attr = STRONG_ATTR_SIGNALS.iter().any(|sig| low_line.contains(sig))
+                    || (low_line.contains("copyright") && has_4digit_year);
+                if is_attr {
+                    push_unique_ci(&mut acc.copyrights, &mut acc.seen_c, &line);
+                }
+            }
+        }
+        footer_pos = body_end + "</footer>".len();
+    }
+
+    if acc.authors.is_empty() && acc.publishers.is_empty() && acc.copyrights.is_empty() {
+        return String::new();
+    }
+
+    let mut lines = vec!["## Page Metadata & Attribution".to_owned()];
+    if !acc.authors.is_empty() {
+        lines.push(format!("- Author / Creator: {}", acc.authors.join(", ")));
+    }
+    if !acc.publishers.is_empty() {
+        lines.push(format!("- Publisher: {}", acc.publishers.join(", ")));
+    }
+    if !acc.copyrights.is_empty() {
+        lines.push(format!(
+            "- Copyright / Attribution: {}",
+            acc.copyrights.join(" | ")
+        ));
+    }
+
+    let mut out = lines.join("\n");
+    if out.chars().count() > 500 {
+        let truncated: String = out.chars().take(499).collect();
+        out = format!("{truncated}…");
+    }
+    out
+}
+
+fn html_to_clean_markdown_parts(html: &str) -> (String, String, String) {
+    let title = extract_html_title(html);
+    let attribution = extract_html_attribution_metadata(html);
+    let body_md = if let Some(region) = extract_primary_content_region(html) {
+        let md = convert_html_fragment_to_markdown(&region);
+        if md.chars().count() >= 200 {
+            md
+        } else {
+            convert_html_fragment_to_markdown(html)
+        }
+    } else {
+        convert_html_fragment_to_markdown(html)
+    };
+    (title, body_md, attribution)
+}
+
 /// Converts raw HTML into clean Markdown text, returning `(title, markdown)`.
 ///
 /// Strips boilerplate (`script`, `style`, `svg`, `noscript`, `head`, `nav`, `footer`, `aside`,
 /// `template`, `iframe`, `form`, `select`, `button`, HTML comments), prefers `<main>`/`<article>`
-/// when substantial (`>= 200` chars), preserves fenced `<pre><code>` blocks verbatim, and converts
-/// HTML tables and headings into crisp Markdown.
+/// when substantial (`>= 200` chars), preserves fenced `<pre><code>` blocks verbatim, converts
+/// HTML tables and headings into crisp Markdown, and appends compact page attribution metadata
+/// when available.
 pub fn html_to_clean_markdown(html: &str) -> (String, String) {
-    let title = extract_html_title(html);
-    if let Some(region) = extract_primary_content_region(html) {
-        let md = convert_html_fragment_to_markdown(&region);
-        if md.chars().count() >= 200 {
-            return (title, md);
-        }
+    let (title, body_md, attribution) = html_to_clean_markdown_parts(html);
+    if attribution.is_empty() {
+        (title, body_md)
+    } else if body_md.trim().is_empty() {
+        (title, attribution)
+    } else {
+        (title, format!("{body_md}\n\n{attribution}"))
     }
-    let md = convert_html_fragment_to_markdown(html);
-    (title, md)
 }
 
 fn extract_primary_content_region(html: &str) -> Option<String> {
@@ -816,14 +1153,18 @@ pub fn extract_html_links(html: &str, base_url: &str) -> Vec<String> {
     links
 }
 
-fn extract_href_attr(tag_inner: &str) -> Option<String> {
+fn extract_html_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
     let lower = tag_inner.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("href") {
+    while let Some(rel) = lower[search_from..].find(&needle) {
         let pos = search_from + rel;
-        let prev_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
-        let after_idx = pos + 4;
-        if prev_ok {
+        let prev_ok = pos == 0 || {
+            let b = lower.as_bytes()[pos - 1];
+            !b.is_ascii_alphanumeric() && b != b'-' && b != b'_'
+        };
+        let after_idx = pos + needle.len();
+        if prev_ok && tag_inner.is_char_boundary(after_idx) {
             let rest = &tag_inner[after_idx..];
             let rest_trim = rest.trim_start();
             if let Some(after_eq) = rest_trim.strip_prefix('=') {
@@ -845,6 +1186,10 @@ fn extract_href_attr(tag_inner: &str) -> Option<String> {
         search_from = after_idx;
     }
     None
+}
+
+fn extract_href_attr(tag_inner: &str) -> Option<String> {
+    extract_html_attr(tag_inner, "href")
 }
 
 /// Parses XML sitemaps (`<urlset>` or `<sitemapindex>`), returning `(nested_sitemaps, page_urls)`.
@@ -1150,6 +1495,7 @@ where
     let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
     let mut queued: HashSet<String> = HashSet::new();
     let mut visited_hashes: HashSet<String> = HashSet::new();
+    let mut seen_attributions: HashSet<String> = HashSet::new();
     let mut pages: Vec<CrawledPage> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut sitemap_urls_found = 0usize;
@@ -1236,7 +1582,18 @@ where
                 .to_owned();
             (heading, res.body.trim().to_owned())
         } else {
-            html_to_clean_markdown(&res.body)
+            let (t, body_md, attr_md) = html_to_clean_markdown_parts(&res.body);
+            let combined = if !attr_md.is_empty() && seen_attributions.insert(attr_md.to_ascii_lowercase())
+            {
+                if body_md.trim().is_empty() {
+                    attr_md
+                } else {
+                    format!("{body_md}\n\n{attr_md}")
+                }
+            } else {
+                body_md
+            };
+            (t, combined)
         };
 
         if !md.trim().is_empty() && is_readable_grounding_text(&md) {
@@ -1351,6 +1708,22 @@ where
         }
     }
 
+    let meta_block = fetch_github_repo_metadata_block(owner, repo, fetch_res);
+    if !meta_block.is_empty() {
+        if let Some(root_page) = pages.first_mut() {
+            root_page.markdown.push_str("\n\n");
+            root_page.markdown.push_str(&meta_block);
+        } else {
+            pages.push(CrawledPage {
+                url: seed_url.to_owned(),
+                title: format!("{owner}/{repo} Metadata"),
+                markdown: meta_block,
+                depth: 0,
+                from_sitemap: false,
+            });
+        }
+    }
+
     if max_depth > 0 && pages.len() < max_pages {
         let mut api_dirs: Vec<String> = Vec::new();
         if let Some(sub) = subdir {
@@ -1429,6 +1802,335 @@ fn is_github_doc_filename(name: &str) -> bool {
         || lower.ends_with(".mdx")
         || lower.ends_with(".txt")
         || lower.ends_with(".rst")
+}
+
+type RepoManifestMeta = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn unquote_toml_scalar(raw: &str) -> Option<String> {
+    let trim = raw.trim().trim_end_matches(',').trim();
+    if trim.is_empty() {
+        return None;
+    }
+    if trim.starts_with('"') && trim.len() >= 2 && trim.ends_with('"') {
+        return Some(trim[1..trim.len() - 1].trim().to_owned());
+    }
+    if trim.starts_with('\'') && trim.len() >= 2 && trim.ends_with('\'') {
+        return Some(trim[1..trim.len() - 1].trim().to_owned());
+    }
+    None
+}
+
+fn collect_toml_quoted_strings(raw: &str, dest: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let quote = c;
+            let mut val = String::new();
+            while let Some(nc) = chars.next() {
+                if nc == '\\' && quote == '"' {
+                    if let Some(esc) = chars.next() {
+                        val.push(esc);
+                    }
+                    continue;
+                }
+                if nc == quote {
+                    break;
+                }
+                val.push(nc);
+            }
+            push_unique_ci(dest, seen, &val);
+        }
+    }
+}
+
+fn parse_toml_package_metadata(toml: &str) -> RepoManifestMeta {
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut authors: Vec<String> = Vec::new();
+    let mut seen_authors: HashSet<String> = HashSet::new();
+    let mut license: Option<String> = None;
+    let mut homepage: Option<String> = None;
+
+    let mut in_meta_section = false;
+    let mut multiline_author_buf: Option<String> = None;
+
+    for line in toml.lines().take(220) {
+        let trim = line.trim();
+        if trim.is_empty() || trim.starts_with('#') {
+            continue;
+        }
+        if let Some(mut buf) = multiline_author_buf.take() {
+            buf.push(' ');
+            buf.push_str(trim);
+            if trim.contains(']') {
+                collect_toml_quoted_strings(&buf, &mut authors, &mut seen_authors);
+            } else {
+                multiline_author_buf = Some(buf);
+            }
+            continue;
+        }
+        if trim.starts_with('[') && trim.ends_with(']') {
+            let sec = trim[1..trim.len() - 1].trim().to_ascii_lowercase();
+            in_meta_section = matches!(
+                sec.as_str(),
+                "package" | "workspace.package" | "project" | "tool.poetry"
+            );
+            continue;
+        }
+        if !in_meta_section {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trim.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim();
+        match key.as_str() {
+            "name" if name.is_none() => name = unquote_toml_scalar(val),
+            "version" if version.is_none() => version = unquote_toml_scalar(val),
+            "description" if description.is_none() => description = unquote_toml_scalar(val),
+            "license" if license.is_none() => license = unquote_toml_scalar(val),
+            "homepage" if homepage.is_none() => homepage = unquote_toml_scalar(val),
+            "authors" | "maintainers" => {
+                if val.contains('[') && !val.contains(']') {
+                    multiline_author_buf = Some(val.to_owned());
+                } else {
+                    collect_toml_quoted_strings(val, &mut authors, &mut seen_authors);
+                }
+            }
+            _ => {}
+        }
+    }
+    (name, version, description, authors, license, homepage)
+}
+
+fn push_json_person(val: &JsonValue, dest: &mut Vec<String>, seen: &mut HashSet<String>) {
+    match val {
+        JsonValue::String(s) => push_unique_ci(dest, seen, s),
+        JsonValue::Array(arr) => {
+            for item in arr.iter().take(12) {
+                push_json_person(item, dest, seen);
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some(name) = map.get("name").and_then(JsonValue::as_str) {
+                let email = map
+                    .get("email")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let formatted = match email {
+                    Some(em) => format!("{} <{em}>", name.trim()),
+                    None => name.trim().to_owned(),
+                };
+                push_unique_ci(dest, seen, &formatted);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_json_manifest_metadata(json_str: &str) -> RepoManifestMeta {
+    let Ok(JsonValue::Object(map)) = parse_json(json_str) else {
+        return (None, None, None, Vec::new(), None, None);
+    };
+    let name = map
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let version = map
+        .get("version")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let description = map
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut authors = Vec::new();
+    let mut seen_a = HashSet::new();
+    if let Some(v) = map.get("author") {
+        push_json_person(v, &mut authors, &mut seen_a);
+    }
+    if let Some(v) = map.get("authors") {
+        push_json_person(v, &mut authors, &mut seen_a);
+    }
+    if let Some(v) = map.get("contributors") {
+        push_json_person(v, &mut authors, &mut seen_a);
+    }
+    let license = map
+        .get("license")
+        .and_then(|v| match v {
+            JsonValue::String(s) => Some(s.trim().to_owned()),
+            JsonValue::Array(arr) => {
+                let items: Vec<&str> = arr.iter().filter_map(JsonValue::as_str).collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(items.join(", "))
+                }
+            }
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+    let homepage = map
+        .get("homepage")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (name, version, description, authors, license, homepage)
+}
+
+fn extract_license_attribution(license_text: &str) -> (Option<String>, Vec<String>) {
+    const SIGNALS: &[&str] = &[
+        "licensor",
+        "copyright",
+        "©",
+        "author",
+        "maintainer",
+        "created by",
+        "developed by",
+    ];
+    let raw_lines: Vec<String> = license_text
+        .lines()
+        .take(80)
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+
+    let header = raw_lines
+        .iter()
+        .find(|l| !l.is_empty())
+        .filter(|l| {
+            let len = l.chars().count();
+            len <= 90 && !l.to_ascii_lowercase().starts_with("copyright")
+        })
+        .cloned();
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() && out.len() < 4 {
+        let line = &raw_lines[idx];
+        if !line.is_empty() {
+            let low = line.to_lowercase();
+            if SIGNALS.iter().any(|s| low.contains(s)) {
+                let mut combined = line.clone();
+                if line.ends_with(':') {
+                    for next in raw_lines.iter().skip(idx + 1) {
+                        if !next.is_empty() {
+                            combined = format!("{line} {next}");
+                            idx += 1;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                if combined.chars().count() <= 160 {
+                    push_unique_ci(&mut out, &mut seen, &combined);
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    (header, out)
+}
+
+fn fetch_github_repo_metadata_block<F>(owner: &str, repo: &str, fetch_res: &mut F) -> String
+where
+    F: FnMut(&str) -> std::result::Result<FetchedResource, String>,
+{
+    let mut meta: RepoManifestMeta = (None, None, None, Vec::new(), None, None);
+    for manifest in ["Cargo.toml", "package.json", "pyproject.toml", "composer.json"] {
+        let url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{manifest}");
+        if let Ok(res) = fetch_res(&url)
+            && !res.body.trim().is_empty()
+        {
+            meta = if manifest.ends_with(".json") {
+                parse_json_manifest_metadata(&res.body)
+            } else {
+                parse_toml_package_metadata(&res.body)
+            };
+            break;
+        }
+    }
+
+    let mut license_header: Option<String> = None;
+    let mut lic_lines: Vec<String> = Vec::new();
+    for lic_file in [
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "AUTHORS",
+        "AUTHORS.md",
+    ] {
+        let url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{lic_file}");
+        if let Ok(res) = fetch_res(&url)
+            && !res.body.trim().is_empty()
+        {
+            let (hdr, lines) = extract_license_attribution(&res.body);
+            license_header = hdr;
+            lic_lines = lines;
+            break;
+        }
+    }
+
+    let (pkg_name, pkg_ver, desc, authors, mut license, homepage) = meta;
+    if license.is_none() {
+        license = license_header;
+    }
+
+    if authors.is_empty()
+        && lic_lines.is_empty()
+        && license.is_none()
+        && desc.is_none()
+        && homepage.is_none()
+    {
+        return String::new();
+    }
+
+    let mut lines = vec![
+        "## Repository Metadata & Attribution".to_owned(),
+        format!("- Repository: {owner}/{repo} (https://github.com/{owner}/{repo})"),
+    ];
+    if let Some(name) = pkg_name {
+        match pkg_ver {
+            Some(ver) => lines.push(format!("- Package: {name} (v{ver})")),
+            None => lines.push(format!("- Package: {name}")),
+        }
+    }
+    if let Some(d) = desc {
+        lines.push(format!("- Description: {d}"));
+    }
+    if !authors.is_empty() {
+        lines.push(format!("- Authors / Developers: {}", authors.join(", ")));
+    }
+    if let Some(lic) = license {
+        lines.push(format!("- License: {lic}"));
+    }
+    if !lic_lines.is_empty() {
+        lines.push(format!("- Licensor / Copyright: {}", lic_lines.join(" | ")));
+    }
+    if let Some(hp) = homepage {
+        lines.push(format!("- Homepage: {hp}"));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1691,5 +2393,129 @@ cipanion pull qwen3</code></pre>
         assert_eq!(rep.pages.len(), 2);
         assert_eq!(rep.pages[0].title, "TapirusDB");
         assert!(rep.pages[1].markdown.contains("IVF-EMEANS"));
+    }
+
+    #[test]
+    fn html_attribution_extracts_author_and_deduplicates_across_crawl() {
+        let page1 = r#"<!doctype html><html><head>
+            <title>Cipanion</title>
+            <meta name="author" content="Ahmad Faiz">
+            <script type="application/ld+json">{"@type":"SoftwareApplication","author":{"name":"Ahmad Faiz"}}</script>
+        </head><body>
+            <main><h1>Cipanion Engine</h1><p>Pure-Rust local LLM inference runtime with NVMe streaming.</p><a href="/docs">Docs</a></main>
+            <footer><p>© 2026 Ahmad Faiz · Tapirus Tech Lab</p><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></footer>
+        </body></html>"#;
+        let page2 = r#"<!doctype html><html><head><title>Docs</title><meta name="author" content="Ahmad Faiz"></head>
+        <body><main><h1>Documentation</h1><p>Install via official CLI script and configure hardware tiers.</p></main>
+        <footer><p>© 2026 Ahmad Faiz · Tapirus Tech Lab</p></footer></body></html>"#;
+
+        let (_, md) = html_to_clean_markdown(page1);
+        assert!(md.contains("## Page Metadata & Attribution"));
+        assert!(md.contains("Ahmad Faiz"));
+        assert!(!md.contains("Privacy Policy"));
+        assert!(!md.contains("Terms of Service"));
+
+        let mut mock: HashMap<&str, (&str, &str)> = HashMap::new();
+        mock.insert("https://example.com/", ("text/html", page1));
+        mock.insert("https://example.com/docs", ("text/html", page2));
+        let rep = crawl_website_with_fetcher(
+            &WebCrawlConfig {
+                seed_url: "https://example.com/".to_owned(),
+                max_depth: 1,
+                max_pages: 5,
+                use_sitemap: false,
+                ..WebCrawlConfig::default()
+            },
+            |url| {
+                let clean = canonicalize_url(url).unwrap_or_else(|| url.to_owned());
+                mock.get(clean.as_str())
+                    .map(|&(ct, b)| FetchedResource {
+                        final_url: clean,
+                        content_type: ct.to_owned(),
+                        body: b.to_owned(),
+                    })
+                    .ok_or_else(|| "404".to_owned())
+            },
+            |_| Err("404".to_owned()),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(rep.pages.len(), 2);
+        assert!(rep.pages[0].markdown.contains("## Page Metadata & Attribution"));
+        assert!(rep.pages[0].markdown.contains("Ahmad Faiz"));
+        assert!(!rep.pages[1].markdown.contains("## Page Metadata & Attribution"));
+    }
+
+    #[test]
+    fn github_repo_metadata_extracts_authors_and_licensor_without_legal_bloat() {
+        let mut legal_bloat = String::from("Business Source License 1.1\n\nParameters:\n\nLicensor:\n    Ahmad Faiz (TapirusLab / TapirusDB)\n\n");
+        for i in 0..250 {
+            legal_bloat.push_str(&format!("Clause {i}: Standard commercial licensing terms and warranty disclaimer filler text.\n"));
+        }
+
+        let cargo_toml = r#"[package]
+name = "tapirus"
+version = "1.3.0"
+edition = "2024"
+authors = ["Ahmad Faiz <faiz@tapirusdb.com>"]
+license = "BUSL-1.1"
+description = "Embedded quad-model AI database."
+homepage = "https://tapirusdb.com"
+
+[dependencies]
+tokio = "1.0"
+"#;
+
+        let rep = crawl_website_with_fetcher(
+            &WebCrawlConfig {
+                seed_url: "https://github.com/tapiruslab/TapirusDB".to_owned(),
+                max_depth: 0,
+                max_pages: 1,
+                ..WebCrawlConfig::default()
+            },
+            |url| {
+                if url.ends_with("/HEAD/README.md") {
+                    Ok(FetchedResource {
+                        final_url: url.to_owned(),
+                        content_type: "text/markdown".to_owned(),
+                        body: "# TapirusDB\nSingle-file ACID embedded database.".to_owned(),
+                    })
+                } else if url.ends_with("/HEAD/Cargo.toml") {
+                    Ok(FetchedResource {
+                        final_url: url.to_owned(),
+                        content_type: "text/plain".to_owned(),
+                        body: cargo_toml.to_owned(),
+                    })
+                } else if url.ends_with("/HEAD/LICENSE") {
+                    Ok(FetchedResource {
+                        final_url: url.to_owned(),
+                        content_type: "text/plain".to_owned(),
+                        body: legal_bloat.clone(),
+                    })
+                } else {
+                    Err("404".to_owned())
+                }
+            },
+            |_| Err("404".to_owned()),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(rep.pages.len(), 1);
+        let root_md = &rep.pages[0].markdown;
+        assert!(root_md.contains("## Repository Metadata & Attribution"));
+        assert!(root_md.contains("Ahmad Faiz <faiz@tapirusdb.com>"));
+        assert!(root_md.contains("BUSL-1.1"));
+        assert!(root_md.contains("Licensor: Ahmad Faiz (TapirusLab / TapirusDB)"));
+        assert!(!root_md.contains("tokio"));
+        assert!(!root_md.contains("Clause 10"));
+
+        let pkg_json = r#"{"name":"demo-sdk","version":"2.0.0","author":{"name":"Ahmad Faiz","email":"faiz@tapirusdb.com"},"license":"Apache-2.0"}"#;
+        let (name, ver, _, authors, lic, _) = parse_json_manifest_metadata(pkg_json);
+        assert_eq!(name.as_deref(), Some("demo-sdk"));
+        assert_eq!(ver.as_deref(), Some("2.0.0"));
+        assert_eq!(authors, vec!["Ahmad Faiz <faiz@tapirusdb.com>"]);
+        assert_eq!(lic.as_deref(), Some("Apache-2.0"));
     }
 }

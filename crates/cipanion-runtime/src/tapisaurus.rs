@@ -36,10 +36,11 @@ use crate::rag::{
     DEFAULT_CHUNK_MAX_CHARS, DEFAULT_CHUNK_OVERLAP_CHARS, FolderSyncReport, IngestReport,
     RagChunkRecord, RagClusterSummary, RagHit, RagProgressReporter, RagTopicCluster, StudioDocument,
     StudioProject, StudioProjectRagBackend, chunk_document, chunked_content_hash, clean_excerpt,
-    compute_phrase_proximity_boost, generate_studio_id, is_cross_script_hash_mismatch,
-    is_global_corpus_overview_query, is_overview_or_author_query, is_readable_grounding_text,
-    merge_adjacent_chunk_text, rerank_rag_hits_mmr, scan_folder_grounding_files, sha256_hex,
-    tokenize_bm25_terms, unix_timestamp_secs,
+    compute_phrase_proximity_boost, generate_studio_id, is_attribution_metadata_chunk,
+    is_cross_script_hash_mismatch, is_global_corpus_overview_query, is_overview_or_author_query,
+    is_readable_grounding_text, merge_adjacent_chunk_text, normalize_unicode_term,
+    rerank_rag_hits_mmr, scan_folder_grounding_files, sha256_hex, tokenize_bm25_terms,
+    unix_timestamp_secs,
 };
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -1911,42 +1912,103 @@ impl StudioProjectRagBackend for TapisaurusRemoteProjectRagStore {
             hits.retain(|h| !consumed.contains(&(h.doc_id.clone(), h.chunk_index)));
         }
 
-        // Cover chunk injection for title/author/summary queries.
-        if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
-            let cover_hits: Vec<RagHit> = chunks
+        // Cover & attribution metadata injection for author/title/summary/license queries.
+        if is_overview_or_author_query(q) {
+            let q_terms = tokenize_bm25_terms(q);
+            let mut attr_cands: Vec<(usize, &_)> = chunks
                 .iter()
-                .filter(|c| c.chunk_index == 0)
                 .filter(|c| {
                     allowed_docs
                         .as_ref()
                         .is_none_or(|allow| allow.contains(c.doc_id.as_str()))
+                        && is_attribution_metadata_chunk(&c.filename, &c.section_title, &c.content)
                 })
-                .take(2)
-                .map(|c| RagHit {
-                    doc_id: c.doc_id.clone(),
-                    project_id: project_id.to_owned(),
-                    filename: c.filename.clone(),
-                    rel_path: c.rel_path.clone(),
-                    section_title: c.section_title.clone(),
-                    chunk_index: 0,
-                    content: c.content.clone(),
-                    score: 0.90,
-                    lexical_score: 0.0,
-                    semantic_score: 0.90,
+                .map(|c| {
+                    let hay = normalize_unicode_term(&format!(
+                        "{} {} {}",
+                        c.filename, c.section_title, c.content
+                    ));
+                    let ov = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                    (ov, c)
                 })
                 .collect();
-            if !cover_hits.is_empty() {
-                let mut merged = cover_hits;
+            attr_cands.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                    .then_with(|| a.1.chunk_index.cmp(&b.1.chunk_index))
+            });
+
+            let mut prioritized: Vec<RagHit> = Vec::new();
+            for (_, c) in attr_cands.into_iter().take(2) {
+                if !hits
+                    .iter()
+                    .any(|h| h.doc_id == c.doc_id && h.chunk_index == c.chunk_index)
+                {
+                    prioritized.push(RagHit {
+                        doc_id: c.doc_id.clone(),
+                        project_id: project_id.to_owned(),
+                        filename: c.filename.clone(),
+                        rel_path: c.rel_path.clone(),
+                        section_title: if c.section_title.is_empty() {
+                            "Metadata & Attribution".to_owned()
+                        } else {
+                            c.section_title.clone()
+                        },
+                        chunk_index: c.chunk_index,
+                        content: c.content.clone(),
+                        score: 0.94,
+                        lexical_score: 0.0,
+                        semantic_score: 0.94,
+                    });
+                }
+            }
+
+            if !hits.iter().any(|h| h.chunk_index == 0) && prioritized.len() < 2 {
+                let need = 2 - prioritized.len();
+                let cover_hits: Vec<RagHit> = chunks
+                    .iter()
+                    .filter(|c| c.chunk_index == 0)
+                    .filter(|c| {
+                        allowed_docs
+                            .as_ref()
+                            .is_none_or(|allow| allow.contains(c.doc_id.as_str()))
+                    })
+                    .take(need)
+                    .filter(|c| {
+                        !hits
+                            .iter()
+                            .any(|h| h.doc_id == c.doc_id && h.chunk_index == 0)
+                            && !prioritized
+                                .iter()
+                                .any(|p| p.doc_id == c.doc_id && p.chunk_index == 0)
+                    })
+                    .map(|c| RagHit {
+                        doc_id: c.doc_id.clone(),
+                        project_id: project_id.to_owned(),
+                        filename: c.filename.clone(),
+                        rel_path: c.rel_path.clone(),
+                        section_title: c.section_title.clone(),
+                        chunk_index: 0,
+                        content: c.content.clone(),
+                        score: 0.90,
+                        lexical_score: 0.0,
+                        semantic_score: 0.90,
+                    })
+                    .collect();
+                prioritized.extend(cover_hits);
+            }
+
+            if !prioritized.is_empty() {
                 for h in hits {
-                    if !merged
+                    if !prioritized
                         .iter()
-                        .any(|m| m.doc_id == h.doc_id && m.chunk_index == h.chunk_index)
+                        .any(|p| p.doc_id == h.doc_id && p.chunk_index == h.chunk_index)
                     {
-                        merged.push(h);
+                        prioritized.push(h);
                     }
                 }
-                merged.truncate(k);
-                return Ok(merged);
+                prioritized.truncate(k);
+                return Ok(prioritized);
             }
         }
 

@@ -1033,7 +1033,18 @@ pub fn is_supported_grounding_path(path: &Path) -> bool {
     }
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
-        return matches!(lower.as_str(), "readme" | "license" | "dockerfile" | "makefile");
+        return matches!(
+            lower.as_str(),
+            "readme"
+                | "license"
+                | "authors"
+                | "notice"
+                | "maintainers"
+                | "contributors"
+                | "copying"
+                | "dockerfile"
+                | "makefile"
+        );
     }
     false
 }
@@ -1135,10 +1146,13 @@ fn walk_grounding_dir<F>(
             .to_string_lossy()
             .replace('\\', "/");
 
-        let is_pdf = path
+        let ext_lower = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let is_pdf = ext_lower == "pdf";
+        let is_html = matches!(ext_lower.as_str(), "html" | "htm");
 
         let extracted = if is_pdf {
             match pdf_extractor(&path) {
@@ -1156,7 +1170,17 @@ fn walk_grounding_dir<F>(
                         out.skipped_unsupported += 1;
                         continue;
                     }
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    let raw = String::from_utf8_lossy(&bytes).into_owned();
+                    if is_html {
+                        let (title, md) = crate::web_crawler::html_to_clean_markdown(&raw);
+                        if !title.is_empty() && !md.trim_start().starts_with('#') {
+                            format!("# {title}\n\n{md}")
+                        } else {
+                            md
+                        }
+                    } else {
+                        raw
+                    }
                 }
                 Err(e) => {
                     out.errors.push(format!("{rel}: {e}"));
@@ -1355,45 +1379,147 @@ pub fn is_cross_script_hash_mismatch(query: &str, chunk: &str) -> bool {
     }
 }
 
-/// Detects document-level cover/author/title/summary questions (across global languages) where
-/// Page 1 / chunk 0 should always be considered alongside hybrid BM25/Vector hits.
+/// Detects document-level cover/author/title/summary/license questions (across global languages)
+/// where cover (`chunk_index == 0`) and attribution/metadata chunks should be surfaced alongside
+/// hybrid BM25/Vector hits.
 pub fn is_overview_or_author_query(query: &str) -> bool {
-    let q = query.to_ascii_lowercase();
+    let q = query.to_lowercase();
     const PATTERNS: &[&str] = &[
-        "siapa tulis",
-        "siapa penulis",
-        "siapa buat",
-        "siapa sedia",
-        "penulis",
-        "disediakan oleh",
-        "pengarang",
+        // English
         "author",
         "who wrote",
         "written by",
         "prepared by",
-        "tajuk",
+        "developer",
+        "founder",
+        "creator",
+        "maintainer",
+        "owner",
+        "who built",
+        "who created",
+        "who developed",
+        "who made",
+        "who founded",
+        "built by",
+        "created by",
+        "developed by",
+        "founded by",
+        "copyright",
+        "licensor",
+        "license",
         "title",
-        "ringkasan",
-        "rumusan",
         "summary",
         "summarize",
         "overview",
-        "resumen",
-        "resume",
-        "zusammenfassung",
-        "autor",
-        "auteur",
+        "what is this",
+        "what is the document",
+        "page 1",
+        // Malay / Indonesian
+        "siapa tulis",
+        "siapa penulis",
+        "siapa buat",
+        "siapa sedia",
+        "siapa bina",
+        "siapa cipta",
+        "siapa bangun",
+        "penulis",
+        "pembangun",
+        "pengasas",
+        "pencipta",
+        "pemilik",
+        "disediakan oleh",
+        "dibangunkan oleh",
+        "pengarang",
+        "tajuk",
+        "ringkasan",
+        "rumusan",
         "tentang apa",
         "pasal apa",
         "mengenai apa",
-        "what is this",
-        "what is the document",
-        "paperwork",
         "kertas kerja",
         "muka surat 1",
-        "page 1",
+        "hak cipta",
+        "lesen",
+        // European languages
+        "autor",
+        "auteur",
+        "creador",
+        "créateur",
+        "desarrollador",
+        "développeur",
+        "entwickler",
+        "fundador",
+        "fondateur",
+        "gründer",
+        "resumen",
+        "resume",
+        "zusammenfassung",
+        // CJK / Korean / Arabic
+        "作者",
+        "开发者",
+        "開發者",
+        "创始人",
+        "創始人",
+        "開発者",
+        "作成者",
+        "개발자",
+        "제작자",
+        "창립자",
+        "مطور",
+        "مؤسس",
+        "مؤلف",
     ];
     PATTERNS.iter().any(|p| q.contains(p))
+}
+
+/// Returns `true` when a chunk holds structured authorship, copyright, license, or document
+/// metadata (from HTML pages, GitHub repositories, PDF `/Info` headers, manifests, or LICENSE files).
+pub fn is_attribution_metadata_chunk(filename: &str, section_title: &str, content: &str) -> bool {
+    let sec_low = section_title.to_ascii_lowercase();
+    if sec_low.contains("metadata")
+        || sec_low.contains("attribution")
+        || sec_low.contains("author")
+        || sec_low.contains("copyright")
+        || sec_low.contains("licensor")
+    {
+        return true;
+    }
+
+    let file_base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    if matches!(
+        file_base.as_str(),
+        "license"
+            | "license.md"
+            | "license.txt"
+            | "license-apache"
+            | "license-mit"
+            | "authors"
+            | "authors.md"
+            | "authors.txt"
+            | "notice"
+            | "notice.md"
+            | "notice.txt"
+            | "maintainers"
+            | "maintainers.md"
+            | "contributors"
+            | "contributors.md"
+            | "copying"
+            | "cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "composer.json"
+    ) {
+        return true;
+    }
+
+    let body_low = content.to_ascii_lowercase();
+    body_low.contains("## page metadata & attribution")
+        || body_low.contains("## repository metadata & attribution")
+        || body_low.contains("## document metadata")
 }
 
 /// Detects cross-document / whole-corpus research synthesis queries where pulling one
@@ -3394,39 +3520,109 @@ impl StudioProjectRagBackend for LocalJsonProjectRagStore {
             hits.retain(|h| !consumed_neighbors.contains(&(h.doc_id.clone(), h.chunk_index)));
         }
 
-        if is_overview_or_author_query(q) && !hits.iter().any(|h| h.chunk_index == 0) {
-            let mut covers: Vec<RagHit> = pool
+        if is_overview_or_author_query(q) {
+            let q_terms = tokenize_bm25_terms(q);
+            let mut attr_cands: Vec<(usize, &StoredChunk)> = pool
                 .iter()
-                .filter(|c| c.index == 0)
-                .take(2)
-                .map(|c| RagHit {
-                    doc_id: c.doc_id.clone(),
-                    project_id: c.project_id.clone(),
-                    filename: c.filename.clone(),
-                    rel_path: c.rel_path.clone(),
-                    section_title: if c.section_title.is_empty() {
-                        "Page 1 / Cover".to_owned()
-                    } else {
-                        c.section_title.clone()
-                    },
-                    chunk_index: 0,
-                    content: c.text.clone(),
-                    score: 0.95,
-                    lexical_score: 0.0,
-                    semantic_score: 0.95,
+                .copied()
+                .filter(|c| is_attribution_metadata_chunk(&c.filename, &c.section_title, &c.text))
+                .map(|c| {
+                    let hay = normalize_unicode_term(&format!(
+                        "{} {} {}",
+                        c.filename, c.section_title, c.text
+                    ));
+                    let ov = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                    (ov, c)
                 })
                 .collect();
-            if !covers.is_empty() {
-                for h in hits {
-                    if !covers
+            attr_cands.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                    .then_with(|| a.1.index.cmp(&b.1.index))
+            });
+
+            let mut prioritized: Vec<RagHit> = Vec::new();
+            for (_, c) in attr_cands.into_iter().take(2) {
+                if !hits
+                    .iter()
+                    .any(|h| h.doc_id == c.doc_id && h.chunk_index == c.index)
+                {
+                    prioritized.push(RagHit {
+                        doc_id: c.doc_id.clone(),
+                        project_id: c.project_id.clone(),
+                        filename: c.filename.clone(),
+                        rel_path: c.rel_path.clone(),
+                        section_title: if c.section_title.is_empty() {
+                            "Metadata & Attribution".to_owned()
+                        } else {
+                            c.section_title.clone()
+                        },
+                        chunk_index: c.index,
+                        content: c.text.clone(),
+                        score: 0.98,
+                        lexical_score: 0.0,
+                        semantic_score: 0.98,
+                    });
+                }
+            }
+
+            if !hits.iter().any(|h| h.chunk_index == 0) && prioritized.len() < 2 {
+                let need = 2 - prioritized.len();
+                let mut cover_cands: Vec<(usize, &StoredChunk)> = pool
+                    .iter()
+                    .copied()
+                    .filter(|c| c.index == 0)
+                    .map(|c| {
+                        let hay = normalize_unicode_term(&format!(
+                            "{} {} {}",
+                            c.filename, c.section_title, c.text
+                        ));
+                        let ov = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                        (ov, c)
+                    })
+                    .collect();
+                cover_cands.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+                });
+                for (_, c) in cover_cands.into_iter().take(need) {
+                    if !hits
                         .iter()
-                        .any(|c| c.doc_id == h.doc_id && c.chunk_index == h.chunk_index)
+                        .any(|h| h.doc_id == c.doc_id && h.chunk_index == 0)
+                        && !prioritized
+                            .iter()
+                            .any(|p| p.doc_id == c.doc_id && p.chunk_index == 0)
                     {
-                        covers.push(h);
+                        prioritized.push(RagHit {
+                            doc_id: c.doc_id.clone(),
+                            project_id: c.project_id.clone(),
+                            filename: c.filename.clone(),
+                            rel_path: c.rel_path.clone(),
+                            section_title: if c.section_title.is_empty() {
+                                "Page 1 / Cover".to_owned()
+                            } else {
+                                c.section_title.clone()
+                            },
+                            chunk_index: 0,
+                            content: c.text.clone(),
+                            score: 0.95,
+                            lexical_score: 0.0,
+                            semantic_score: 0.95,
+                        });
                     }
                 }
-                covers.truncate(k);
-                hits = covers;
+            }
+
+            if !prioritized.is_empty() {
+                for h in hits {
+                    if !prioritized
+                        .iter()
+                        .any(|p| p.doc_id == h.doc_id && p.chunk_index == h.chunk_index)
+                    {
+                        prioritized.push(h);
+                    }
+                }
+                prioritized.truncate(k);
+                hits = prioritized;
             }
         }
         Ok(hits)
@@ -4105,6 +4301,46 @@ Menurut Dr. Zulkifli Al-Bakri, landak termasuk dalam haiwan yang halal untuk dim
             split_expanded_rag_queries("seni bina memori || memory architecture"),
             vec!["seni bina memori".to_owned(), "memory architecture".to_owned()]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multilingual_author_query_surfaces_attribution_metadata_chunk_across_sources() {
+        assert!(is_supported_grounding_path(Path::new("/tmp/repo/AUTHORS")));
+        assert!(is_supported_grounding_path(Path::new("/tmp/repo/NOTICE")));
+        assert!(is_supported_grounding_path(Path::new("/tmp/repo/LICENSE")));
+
+        let dir = std::env::temp_dir().join(format!("cip_attr_{}", generate_studio_id("at")));
+        let _ = fs::create_dir_all(&dir);
+        let store = LocalJsonProjectRagStore::open(dir.join("projects.json")).unwrap();
+        let proj = store
+            .create_project("Tapirus Docs", "Docs", "", None)
+            .unwrap();
+
+        let mut doc = String::from("# TapirusDB\nEmbedded quad-model database.\n\n");
+        for i in 0..8 {
+            doc.push_str(&format!(
+                "## Section {i}\nTapirusDB supports relational SQL, vectors, graph traversal, and full-text search with ACID durability.\n\n"
+            ));
+        }
+        doc.push_str("## Page Metadata & Attribution\n- Author / Creator: Ahmad Faiz\n- Copyright / Attribution: © 2026 Ahmad Faiz · Tapirus Tech Lab\n");
+
+        store
+            .ingest_document(&proj.id, "site.md", "site.md", None, &doc)
+            .unwrap();
+
+        for q in [
+            "siapa pembangun tapirusdb",
+            "who created tapirusdb",
+            "TapirusDBの開発者",
+        ] {
+            let hits = store.query_project(&proj.id, q, 4, None).unwrap();
+            assert!(
+                hits.iter().any(|h| h.content.contains("Ahmad Faiz")),
+                "query `{q}` must surface attribution metadata chunk even when chunk 0 matched"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -5939,6 +5939,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                   turnContextBlocks.push(
                     `<project_scope_note project="${proj.name}">0 matching passages found in uploaded files. Answer strictly according to your Project Workspace instructions and do not invent document citations.</project_scope_note>`
                   );
+                } else {
+                  turnContextBlocks.push(
+                    `<project_scope_note project="${proj.name}">0 matching passages were found in "${proj.name}" files for this query. If the user is asking for a specific fact about this project or its documents (such as authors, founders, developers, dates, versions, pricing, or internal details), state clearly that the uploaded project sources do not contain this information and NEVER invent names, organizations, or citations. If the user is asking a purely general knowledge or coding question unrelated to the project, answer normally.</project_scope_note>`
+                  );
                 }
                 ragSavedNote = `Off-topic (${ragData.rewrite_ms || 0} ms) — skipped "${proj.name}" excerpts`;
               } else if (Array.isArray(ragData.hits) && ragData.hits.length) {
@@ -5987,7 +5991,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     return `[${i + 1}] Source: ${h.rel_path || h.filename}${sec}\n${h.content}`;
                   }).join("\n\n");
                   turnContextBlocks.push(
-                    `<grounding_context project="${proj.name}" rule="Base your answer and verdict strictly on matching excerpts below and cite [1], [2]. Do not contradict retrieved excerpts; ignore them only if unrelated.">\n` +
+                    `<grounding_context project="${proj.name}" rule="Base your answer about this project strictly on the excerpts below and cite [1], [2]. CRITICAL: For specific facts (names of people, founders, authors, developers, organizations, dates, versions, pricing, or policies), state ONLY what is explicitly written in these excerpts — NEVER guess or invent names, universities, or facts from memory. If the requested fact is not stated in the excerpts, explicitly say it is not mentioned in the project sources. Only use general knowledge if the user asks a purely general question unrelated to the project.">\n` +
                     ctxLines +
                     `\n</grounding_context>`
                   );
@@ -5997,7 +6001,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     : `${ragMode}Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
                 } else if (keptHits.length) {
                   turnContextBlocks.push(
-                    `<grounding_reminder project="${proj.name}">Answer this follow-up based on the earlier retrieved excerpts from "${proj.name}" above.</grounding_reminder>`
+                    `<grounding_reminder project="${proj.name}">Answer this follow-up strictly from the earlier retrieved excerpts from "${proj.name}" above. If a specific fact (such as a person's name, author, founder, developer, or date) is not explicitly stated in those excerpts, clearly say the project sources do not mention it — never invent names or facts from memory.</grounding_reminder>`
                   );
                   const ragMode = ragData.neural_active ? "Neural + BM25F • " : "";
                   ragSavedNote = rwQuery

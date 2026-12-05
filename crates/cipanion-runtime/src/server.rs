@@ -52,7 +52,8 @@ use crate::modelfile::{
 use crate::rag::{
     BatchDocumentInput, FolderSyncReport, LocalJsonProjectRagStore, NeuralChunkVector,
     NeuralRagVectorStore, RagChunkRecord, RagHit, RagProgressSnapshot, StudioDocument,
-    StudioProject, StudioProjectRagBackend, normalize_unicode_term, rerank_rag_hits_mmr,
+    StudioProject, StudioProjectRagBackend, is_attribution_metadata_chunk,
+    is_overview_or_author_query, normalize_unicode_term, rerank_rag_hits_mmr,
     split_expanded_rag_queries, stem_term_multilingual,
 };
 use crate::sampler::SamplingParams;
@@ -7180,9 +7181,32 @@ fn handle_studio_rag_ingest(
             }
         }
     } else {
-        json.get("content")
+        let raw_content = json
+            .get("content")
             .and_then(JsonValue::as_str)
-            .unwrap_or("")
+            .unwrap_or("");
+        let lower_name = filename.to_ascii_lowercase();
+        let lower_head = raw_content
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let looks_like_html = (lower_name.ends_with(".html") || lower_name.ends_with(".htm"))
+            && (lower_head.contains("<!doctype")
+                || lower_head.contains("<html")
+                || lower_head.contains("<body")
+                || lower_head.contains("<div"));
+        if looks_like_html {
+            let (title, md) = crate::web_crawler::html_to_clean_markdown(raw_content);
+            content_owned = if !title.is_empty() && !md.trim_start().starts_with('#') {
+                format!("# {title}\n\n{md}")
+            } else {
+                md
+            };
+            &content_owned
+        } else {
+            raw_content
+        }
     };
 
     let ingest_progress = |phase: &str, detail: &str, cur: usize, tot: usize, pct: u8| {
@@ -8318,7 +8342,15 @@ fn verify_and_prune_rag_hits(
             .iter()
             .any(|t| t.chars().count() >= 5 && !hays.iter().any(|hay| term_matches_hay(hay, t)));
 
-    if best_sem < 0.48
+    let is_author_or_overview = is_overview_or_author_query(raw_query);
+    let has_author_or_cover_hit = hits.iter().any(|h| {
+        h.chunk_index == 0 || is_attribution_metadata_chunk(&h.filename, &h.section_title, &h.content)
+    });
+    let preserve_cross_lingual_author_hits =
+        is_author_or_overview && has_author_or_cover_hit && (best_cov > 0.0 || best_lex > 0.0);
+
+    if !preserve_cross_lingual_author_hits
+        && best_sem < 0.48
         && ((anchor_source.len() == 1 && best_lex <= 0.0 && best_cov <= 0.0)
             || (anchor_source.len() >= 2
                 && ((raw_missing_long && raw_best_cov < 0.55)
@@ -8338,7 +8370,10 @@ fn verify_and_prune_rag_hits(
         hits.retain(|h| {
             let cov = coverages[idx];
             idx += 1;
-            cov >= 0.40 || h.lexical_score >= 8.0 || h.semantic_score >= 0.40
+            let keep_attr = is_author_or_overview
+                && (h.chunk_index == 0
+                    || is_attribution_metadata_chunk(&h.filename, &h.section_title, &h.content));
+            keep_attr || cov >= 0.40 || h.lexical_score >= 8.0 || h.semantic_score >= 0.40
         });
     }
 

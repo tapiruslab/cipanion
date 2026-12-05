@@ -1034,6 +1034,133 @@ fn normalize_extracted_pdf_text(raw: &str) -> String {
     lines.join("\n")
 }
 
+fn clean_pdf_meta_value(raw: &str) -> Option<String> {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trim = collapsed.trim();
+    if trim.is_empty() || !is_readable_grounding_text(trim) {
+        return None;
+    }
+    if trim.chars().count() > 200 {
+        let trunc: String = trim.chars().take(199).collect();
+        Some(format!("{trunc}…"))
+    } else {
+        Some(trim.to_owned())
+    }
+}
+
+fn scan_slice_for_pdf_info_key(slice: &[u8], key: &[u8]) -> Option<String> {
+    let empty_cmap = ToUnicodeMap::default();
+    let mut pos = 0usize;
+    while let Some(found) = find_subslice(slice, key, pos) {
+        let after = found + key.len();
+        if let Some(&next_b) = slice.get(after)
+            && (next_b.is_ascii_whitespace() || next_b == b'(' || next_b == b'<')
+        {
+            let mut val_pos = after;
+            while val_pos < slice.len() && slice[val_pos].is_ascii_whitespace() {
+                val_pos += 1;
+            }
+            if val_pos < slice.len() {
+                if slice[val_pos] == b'(' {
+                    let (lit, _) = read_pdf_paren_string(slice, val_pos);
+                    let decoded = decode_pdf_literal_bytes(&lit, &empty_cmap);
+                    if let Some(clean) = clean_pdf_meta_value(&decoded) {
+                        return Some(clean);
+                    }
+                } else if slice[val_pos] == b'<'
+                    && slice.get(val_pos + 1).copied() != Some(b'<')
+                {
+                    let hex_start = val_pos + 1;
+                    let mut hex_end = hex_start;
+                    while hex_end < slice.len() && slice[hex_end] != b'>' {
+                        hex_end += 1;
+                    }
+                    let decoded = decode_pdf_hex_string(&slice[hex_start..hex_end], &empty_cmap);
+                    if let Some(clean) = clean_pdf_meta_value(&decoded) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+/// Extracts `/Title`, `/Author`, and `/Subject` from a PDF `/Info` dictionary outside compressed
+/// content streams and formats them as a compact `## Document Metadata` Markdown block.
+pub fn extract_pdf_info_metadata(bytes: &[u8]) -> String {
+    let mut title: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut subject: Option<String> = None;
+
+    let mut pos = 0usize;
+    while pos < bytes.len() && (title.is_none() || author.is_none() || subject.is_none()) {
+        // Locate the next `stream` keyword so binary stream payloads are skipped.
+        let mut scan_from = pos;
+        let mut stream_kw_pos = None;
+        while let Some(cand) = find_subslice(bytes, b"stream", scan_from) {
+            let not_endstream = cand < 3 || &bytes[cand - 3..cand] != b"end";
+            let prev_ok = cand == 0
+                || bytes[cand - 1].is_ascii_whitespace()
+                || bytes[cand - 1] == b'>';
+            let after_kw = cand + 6;
+            let next_ok = bytes
+                .get(after_kw)
+                .is_some_and(|&b| b == b'\r' || b == b'\n');
+            if not_endstream && prev_ok && next_ok {
+                stream_kw_pos = Some(cand);
+                break;
+            }
+            scan_from = after_kw;
+        }
+
+        let slice_end = stream_kw_pos.unwrap_or(bytes.len());
+        let slice = &bytes[pos..slice_end];
+        if title.is_none() {
+            title = scan_slice_for_pdf_info_key(slice, b"/Title");
+        }
+        if author.is_none() {
+            author = scan_slice_for_pdf_info_key(slice, b"/Author");
+        }
+        if subject.is_none() {
+            subject = scan_slice_for_pdf_info_key(slice, b"/Subject");
+        }
+
+        if let Some(kw) = stream_kw_pos {
+            if let Some(end_kw) = find_subslice(bytes, b"endstream", kw + 6) {
+                pos = end_kw + "endstream".len();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if title.is_none() && author.is_none() {
+        return String::new();
+    }
+
+    let mut lines = vec!["## Document Metadata".to_owned()];
+    if let Some(t) = title {
+        lines.push(format!("- Title: {t}"));
+    }
+    if let Some(a) = author {
+        lines.push(format!("- Author: {a}"));
+    }
+    if let Some(s) = subject {
+        lines.push(format!("- Subject: {s}"));
+    }
+    lines.join("\n")
+}
+
 /// Extracts UTF-8 text from raw PDF bytes using pure-Rust RFC 1950/1951 `/FlateDecode`
 /// decompression, `/ToUnicode` CMap resolution, and PDF text operator parsing, reporting live
 /// progress as `(current_stream, total_streams)`.
@@ -1136,6 +1263,11 @@ where
             "PDF contains no extractable Unicode text (it may use custom font glyph encoding or vector outlines). Try opening with Cipanion Studio Desktop or exporting as Markdown/TXT."
                 .to_owned(),
         ));
+    }
+
+    let info_meta = extract_pdf_info_metadata(bytes);
+    if !info_meta.is_empty() {
+        out = format!("{info_meta}\n\n{out}");
     }
 
     on_progress(total_streams * 2, total_streams * 2);
@@ -1273,5 +1405,25 @@ mod tests {
             endstream\nendobj\n%%EOF";
         let err = extract_pdf_text(fake_image_pdf).expect_err("accidental BT/ET inside image stream must fail");
         assert!(err.to_string().contains("scanned image"));
+    }
+
+    #[test]
+    fn extracts_pdf_info_title_and_author_metadata() {
+        let page_stream = b"BT /F1 12 Tf (Embedded quad-model database architecture overview.) Tj ET";
+        let page_z = zlib_stored(page_stream);
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&page_z);
+        pdf.extend_from_slice(
+            b"\nendstream\nendobj\n2 0 obj\n<< /Title (TapirusDB Whitepaper) /Author (Ahmad Faiz) /Subject (SQL & Vector Engine) >>\nendobj\n%%EOF",
+        );
+
+        let extracted = extract_pdf_text(&pdf).expect("PDF with /Info should extract");
+        assert!(extracted.starts_with("## Document Metadata\n"));
+        assert!(extracted.contains("- Title: TapirusDB Whitepaper"));
+        assert!(extracted.contains("- Author: Ahmad Faiz"));
+        assert!(extracted.contains("- Subject: SQL & Vector Engine"));
+        assert!(extracted.contains("Embedded quad-model database architecture overview."));
     }
 }
