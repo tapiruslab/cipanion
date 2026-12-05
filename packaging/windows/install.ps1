@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.14" }
+$Version = if ($env:CIPANION_VERSION) { $env:CIPANION_VERSION } else { "0.3.15" }
 $BaseUrl = if ($env:CIPANION_BASE_URL) { $env:CIPANION_BASE_URL.TrimEnd('/') } else { "https://tapirusdb.com/downloads/cipanion/v$Version" }
 $InstallDir = if ($env:CIPANION_INSTALL_DIR) { $env:CIPANION_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Cipanion" }
 $Asset = "Cipanion-Studio-$Version-Windows-x64.zip"
