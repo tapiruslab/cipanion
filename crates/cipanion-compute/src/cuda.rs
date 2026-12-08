@@ -8648,6 +8648,8 @@ pub struct CudaAccelerator {
     device: CUdevice,
     context: CUcontext,
     module: CUmodule,
+    module_lowbit: CUmodule,
+    d_iq_tables: CUdeviceptr,
     fn_matvec_f32: CUfunction,
     fn_matvec_f16: CUfunction,
     fn_matvec_bf16: CUfunction,
@@ -8660,6 +8662,19 @@ pub struct CudaAccelerator {
     fn_matvec_q6_k: CUfunction,
     fn_matvec_iq4_nl: CUfunction,
     fn_matvec_iq4_xs: CUfunction,
+    fn_matvec_q4_1: CUfunction,
+    fn_matvec_mxfp4: CUfunction,
+    fn_matvec_q2_k: CUfunction,
+    fn_matvec_q3_k: CUfunction,
+    fn_matvec_tq1_0: CUfunction,
+    fn_matvec_tq2_0: CUfunction,
+    fn_matvec_iq2_xxs: CUfunction,
+    fn_matvec_iq2_xs: CUfunction,
+    fn_matvec_iq2_s: CUfunction,
+    fn_matvec_iq3_xxs: CUfunction,
+    fn_matvec_iq3_s: CUfunction,
+    fn_matvec_iq1_s: CUfunction,
+    fn_matvec_iq1_m: CUfunction,
     fn_f32_to_f16: CUfunction,
     fn_quantize_f32_to_q8_1: CUfunction,
     fn_matvec_q4_k_dp4a: CUfunction,
@@ -8671,6 +8686,17 @@ pub struct CudaAccelerator {
     fn_dequant_q4_k_to_f16: CUfunction,
     fn_dequant_q6_k_to_f16: CUfunction,
     fn_dequant_q8_0_to_f16: CUfunction,
+    fn_dequant_q2_k_to_f16: CUfunction,
+    fn_dequant_q3_k_to_f16: CUfunction,
+    fn_dequant_iq4_xs_to_f16: CUfunction,
+    fn_dequant_mxfp4_to_f16: CUfunction,
+    fn_dequant_iq2_xxs_to_f16: CUfunction,
+    fn_dequant_iq2_xs_to_f16: CUfunction,
+    fn_dequant_iq2_s_to_f16: CUfunction,
+    fn_dequant_iq3_xxs_to_f16: CUfunction,
+    fn_dequant_iq3_s_to_f16: CUfunction,
+    fn_dequant_iq1_s_to_f16: CUfunction,
+    fn_dequant_iq1_m_to_f16: CUfunction,
     fn_matmul_q4_k_b8: CUfunction,
     fn_matmul_q4_k_b16: CUfunction,
     fn_matmul_q6_k_b8: CUfunction,
@@ -8945,6 +8971,31 @@ impl CudaAccelerator {
                     .unwrap_or(err_log.len());
                 let log_str = String::from_utf8_lossy(&err_log[..log_end]);
                 return Err(format!("cuModuleLoadDataEx failed: rc={rc}, log={log_str}"));
+            }
+
+            let mut module_lowbit: CUmodule = std::ptr::null_mut();
+            let mut lb_err_log = [0u8; 2048];
+            let mut lb_opts: [u32; 2] = [5, 6];
+            let mut lb_opt_vals: [*mut c_void; 2] = [
+                lb_err_log.as_mut_ptr() as *mut c_void,
+                2048usize as *mut c_void,
+            ];
+            let rc_lb = cu_module_load_data_ex(
+                &mut module_lowbit,
+                crate::cuda_lowbit_ptx::CIPANION_LOWBIT_CUDA_PTX.as_ptr(),
+                2,
+                lb_opts.as_mut_ptr(),
+                lb_opt_vals.as_mut_ptr(),
+            );
+            if rc_lb != CUDA_SUCCESS || module_lowbit.is_null() {
+                let log_end = lb_err_log
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(lb_err_log.len());
+                let log_str = String::from_utf8_lossy(&lb_err_log[..log_end]);
+                return Err(format!(
+                    "cuModuleLoadDataEx (lowbit) failed: rc={rc_lb}, log={log_str}"
+                ));
             }
 
             let mut fn_matvec_f32: CUfunction = std::ptr::null_mut();
@@ -9478,6 +9529,82 @@ impl CudaAccelerator {
                 stream = std::ptr::null_mut();
             }
 
+            let mut fn_matvec_q4_1: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_mxfp4: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_q2_k: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_q3_k: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_tq1_0: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_tq2_0: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq2_xxs: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq2_xs: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq2_s: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq3_xxs: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq3_s: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq1_s: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq1_m: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q2_k_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q3_k_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq4_xs_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_mxfp4_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq2_xxs_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq2_xs_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq2_s_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq3_xxs_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq3_s_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq1_s_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq1_m_to_f16: CUfunction = std::ptr::null_mut();
+
+            let lowbit_entries: [(&[u8], &mut CUfunction); 24] = [
+                (b"cipanion_matvec_q4_1\0", &mut fn_matvec_q4_1),
+                (b"cipanion_matvec_mxfp4\0", &mut fn_matvec_mxfp4),
+                (b"cipanion_matvec_q2_k\0", &mut fn_matvec_q2_k),
+                (b"cipanion_matvec_q3_k\0", &mut fn_matvec_q3_k),
+                (b"cipanion_matvec_tq1_0\0", &mut fn_matvec_tq1_0),
+                (b"cipanion_matvec_tq2_0\0", &mut fn_matvec_tq2_0),
+                (b"cipanion_matvec_iq2_xxs\0", &mut fn_matvec_iq2_xxs),
+                (b"cipanion_matvec_iq2_xs\0", &mut fn_matvec_iq2_xs),
+                (b"cipanion_matvec_iq2_s\0", &mut fn_matvec_iq2_s),
+                (b"cipanion_matvec_iq3_xxs\0", &mut fn_matvec_iq3_xxs),
+                (b"cipanion_matvec_iq3_s\0", &mut fn_matvec_iq3_s),
+                (b"cipanion_matvec_iq1_s\0", &mut fn_matvec_iq1_s),
+                (b"cipanion_matvec_iq1_m\0", &mut fn_matvec_iq1_m),
+                (b"cipanion_dequant_q2_k_to_f16\0", &mut fn_dequant_q2_k_to_f16),
+                (b"cipanion_dequant_q3_k_to_f16\0", &mut fn_dequant_q3_k_to_f16),
+                (b"cipanion_dequant_iq4_xs_to_f16\0", &mut fn_dequant_iq4_xs_to_f16),
+                (b"cipanion_dequant_mxfp4_to_f16\0", &mut fn_dequant_mxfp4_to_f16),
+                (b"cipanion_dequant_iq2_xxs_to_f16\0", &mut fn_dequant_iq2_xxs_to_f16),
+                (b"cipanion_dequant_iq2_xs_to_f16\0", &mut fn_dequant_iq2_xs_to_f16),
+                (b"cipanion_dequant_iq2_s_to_f16\0", &mut fn_dequant_iq2_s_to_f16),
+                (b"cipanion_dequant_iq3_xxs_to_f16\0", &mut fn_dequant_iq3_xxs_to_f16),
+                (b"cipanion_dequant_iq3_s_to_f16\0", &mut fn_dequant_iq3_s_to_f16),
+                (b"cipanion_dequant_iq1_s_to_f16\0", &mut fn_dequant_iq1_s_to_f16),
+                (b"cipanion_dequant_iq1_m_to_f16\0", &mut fn_dequant_iq1_m_to_f16),
+            ];
+            for (name_nul, dst_fn) in lowbit_entries {
+                let rc = cu_module_get_function(dst_fn, module_lowbit, name_nul.as_ptr());
+                if rc != CUDA_SUCCESS {
+                    let label = String::from_utf8_lossy(&name_nul[..name_nul.len() - 1]);
+                    return Err(format!("cuModuleGetFunction {label} failed: {rc}"));
+                }
+            }
+
+            let iq_blob = crate::cuda_lowbit_ptx::pack_iq_tables_blob();
+            let mut d_iq_tables: CUdeviceptr = 0;
+            let rc_iq = cu_mem_alloc(&mut d_iq_tables, iq_blob.len());
+            if rc_iq != CUDA_SUCCESS || d_iq_tables == 0 {
+                return Err(format!("cuMemAlloc d_iq_tables failed: {rc_iq}"));
+            }
+            let rc_cp = cu_memcpy_htod_async(
+                d_iq_tables,
+                iq_blob.as_ptr() as *const c_void,
+                iq_blob.len(),
+                stream,
+            );
+            if rc_cp != CUDA_SUCCESS {
+                return Err(format!("cuMemcpyHtoDAsync d_iq_tables failed: {rc_cp}"));
+            }
+            let _ = cu_stream_synchronize(stream);
+
             // Query live free VRAM via `cuMemGetInfo` so we NEVER spill over physical GDDR into
             // slow Windows WDDM shared system RAM (reserve >= 320 MiB headroom on >= 2 GiB GPUs).
             let mut free_mem = 0usize;
@@ -9504,6 +9631,8 @@ impl CudaAccelerator {
                 device: dev,
                 context,
                 module,
+                module_lowbit,
+                d_iq_tables,
                 fn_matvec_f32,
                 fn_matvec_f16,
                 fn_matvec_bf16,
@@ -9516,6 +9645,19 @@ impl CudaAccelerator {
                 fn_matvec_q6_k,
                 fn_matvec_iq4_nl,
                 fn_matvec_iq4_xs,
+                fn_matvec_q4_1,
+                fn_matvec_mxfp4,
+                fn_matvec_q2_k,
+                fn_matvec_q3_k,
+                fn_matvec_tq1_0,
+                fn_matvec_tq2_0,
+                fn_matvec_iq2_xxs,
+                fn_matvec_iq2_xs,
+                fn_matvec_iq2_s,
+                fn_matvec_iq3_xxs,
+                fn_matvec_iq3_s,
+                fn_matvec_iq1_s,
+                fn_matvec_iq1_m,
                 fn_f32_to_f16,
                 fn_quantize_f32_to_q8_1,
                 fn_matvec_q4_k_dp4a,
@@ -9527,6 +9669,17 @@ impl CudaAccelerator {
                 fn_dequant_q4_k_to_f16,
                 fn_dequant_q6_k_to_f16,
                 fn_dequant_q8_0_to_f16,
+                fn_dequant_q2_k_to_f16,
+                fn_dequant_q3_k_to_f16,
+                fn_dequant_iq4_xs_to_f16,
+                fn_dequant_mxfp4_to_f16,
+                fn_dequant_iq2_xxs_to_f16,
+                fn_dequant_iq2_xs_to_f16,
+                fn_dequant_iq2_s_to_f16,
+                fn_dequant_iq3_xxs_to_f16,
+                fn_dequant_iq3_s_to_f16,
+                fn_dequant_iq1_s_to_f16,
+                fn_dequant_iq1_m_to_f16,
                 fn_matmul_q4_k_b8,
                 fn_matmul_q4_k_b16,
                 fn_matmul_q6_k_b8,
@@ -9622,13 +9775,26 @@ impl CudaAccelerator {
                 | GgmlType::BF16
                 | GgmlType::Q8_0
                 | GgmlType::Q4_0
+                | GgmlType::Q4_1
                 | GgmlType::Q5_0
                 | GgmlType::Q5_1
+                | GgmlType::Q2_K
+                | GgmlType::Q3_K
                 | GgmlType::Q4_K
                 | GgmlType::Q5_K
                 | GgmlType::Q6_K
+                | GgmlType::IQ1_S
+                | GgmlType::IQ1_M
+                | GgmlType::IQ2_XXS
+                | GgmlType::IQ2_XS
+                | GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
                 | GgmlType::IQ4_NL
                 | GgmlType::IQ4_XS
+                | GgmlType::TQ1_0
+                | GgmlType::TQ2_0
+                | GgmlType::MXFP4
         )
     }
 
@@ -9995,7 +10161,7 @@ impl CudaAccelerator {
                 ws.y_cap = alloc_len;
             }
 
-            let tc_bufs = if batch_size >= 32 && n_cols % 16 == 0 {
+            let tc_bufs = if batch_size >= 16 && n_cols % 16 == 0 {
                 let tc_x_bytes = (batch_size & !15).saturating_mul(n_cols).saturating_mul(2);
                 const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
                 let stream = ws.stream;
@@ -10037,6 +10203,40 @@ impl CudaAccelerator {
             {
                 return Err(ComputeError::InvalidConfig("CUDA cuMemcpyHtoDAsync d_x failed"));
             }
+
+            let d_x_q8_1 = if batch_size == 1
+                && n_cols >= 1024
+                && n_cols % 256 == 0
+                && tasks.iter().any(|t| Self::supports_dp4a(t.weight_type))
+                && tasks
+                    .iter()
+                    .map(|t| t.n_rows.saturating_mul(n_cols))
+                    .sum::<usize>()
+                    >= 262_144
+            {
+                let xq8_bytes = (n_cols / 32).saturating_mul(36);
+                let stream = ws.stream;
+                let d_x = ws.d_x;
+                let res = &mut ws.resident;
+                if Self::ensure_device_buf(
+                    &self.fns,
+                    stream,
+                    &mut res.d_x_q8_1,
+                    &mut res.x_q8_1_cap,
+                    xq8_bytes,
+                    4096,
+                )
+                .is_ok()
+                {
+                    let d_x_q8 = res.d_x_q8_1;
+                    self.launch_quantize_q8_1(stream, d_x, d_x_q8, n_cols)?;
+                    Some(d_x_q8)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let mut y_offset_bytes = 0u64;
             let mut tc_x_converted = false;
@@ -10110,7 +10310,7 @@ impl CudaAccelerator {
                         batch_size,
                         tc_bufs,
                         tc_x_converted,
-                        None,
+                        d_x_q8_1,
                     )?;
                     if used_tc {
                         tc_x_converted = true;
@@ -14533,19 +14733,32 @@ impl CudaAccelerator {
             return Ok(false);
         }
 
-        let func = match weight_type {
-            GgmlType::F32 => self.fn_matvec_f32,
-            GgmlType::F16 => self.fn_matvec_f16,
-            GgmlType::BF16 => self.fn_matvec_bf16,
-            GgmlType::Q8_0 => self.fn_matvec_q8_0,
-            GgmlType::Q4_0 => self.fn_matvec_q4_0,
-            GgmlType::Q5_0 => self.fn_matvec_q5_0,
-            GgmlType::Q5_1 => self.fn_matvec_q5_1,
-            GgmlType::Q4_K => self.fn_matvec_q4_k,
-            GgmlType::Q5_K => self.fn_matvec_q5_k,
-            GgmlType::Q6_K => self.fn_matvec_q6_k,
-            GgmlType::IQ4_NL => self.fn_matvec_iq4_nl,
-            GgmlType::IQ4_XS => self.fn_matvec_iq4_xs,
+        let (func, needs_tables) = match weight_type {
+            GgmlType::F32 => (self.fn_matvec_f32, false),
+            GgmlType::F16 => (self.fn_matvec_f16, false),
+            GgmlType::BF16 => (self.fn_matvec_bf16, false),
+            GgmlType::Q8_0 => (self.fn_matvec_q8_0, false),
+            GgmlType::Q4_0 => (self.fn_matvec_q4_0, false),
+            GgmlType::Q4_1 => (self.fn_matvec_q4_1, false),
+            GgmlType::Q5_0 => (self.fn_matvec_q5_0, false),
+            GgmlType::Q5_1 => (self.fn_matvec_q5_1, false),
+            GgmlType::Q2_K => (self.fn_matvec_q2_k, false),
+            GgmlType::Q3_K => (self.fn_matvec_q3_k, false),
+            GgmlType::Q4_K => (self.fn_matvec_q4_k, false),
+            GgmlType::Q5_K => (self.fn_matvec_q5_k, false),
+            GgmlType::Q6_K => (self.fn_matvec_q6_k, false),
+            GgmlType::IQ4_NL => (self.fn_matvec_iq4_nl, false),
+            GgmlType::IQ4_XS => (self.fn_matvec_iq4_xs, false),
+            GgmlType::MXFP4 => (self.fn_matvec_mxfp4, false),
+            GgmlType::TQ1_0 => (self.fn_matvec_tq1_0, false),
+            GgmlType::TQ2_0 => (self.fn_matvec_tq2_0, false),
+            GgmlType::IQ2_XXS => (self.fn_matvec_iq2_xxs, true),
+            GgmlType::IQ2_XS => (self.fn_matvec_iq2_xs, true),
+            GgmlType::IQ2_S => (self.fn_matvec_iq2_s, true),
+            GgmlType::IQ3_XXS => (self.fn_matvec_iq3_xxs, true),
+            GgmlType::IQ3_S => (self.fn_matvec_iq3_s, true),
+            GgmlType::IQ1_S => (self.fn_matvec_iq1_s, true),
+            GgmlType::IQ1_M => (self.fn_matvec_iq1_m, true),
             other => return Err(ComputeError::UnsupportedQuantType(other)),
         };
         let fn_b16 = match weight_type {
@@ -14564,7 +14777,7 @@ impl CudaAccelerator {
 
         let mut b = 0usize;
         unsafe {
-            // Hardware Tensor Core WMMA m16n16k16 prefill fast-path for F16, Q4_K, Q6_K, Q8_0!
+            // Hardware Tensor Core WMMA m16n16k16 prefill fast-path for F16, K/IQ/MXFP4 quantizations!
             // Dequantizes compact row strips (<= 32 MiB) into FP16 VRAM and runs Tensor Core GEMM
             // (~5-10x faster prompt prefill than scalar FP32 matmul on Turing/Ampere/Ada/Blackwell).
             if let Some((d_tc_x_f16, d_tc_w_f16, tc_w_cap)) = tc_bufs
@@ -14574,20 +14787,53 @@ impl CudaAccelerator {
                 && n_cols >= 16
                 && n_cols % 16 == 0
             {
-                let dequant_spec: Option<(Option<CUfunction>, usize, usize)> = match weight_type {
-                    GgmlType::F16 => Some((None, 1, n_cols * 2)),
+                let dequant_spec: Option<(Option<CUfunction>, usize, usize, bool)> = match weight_type {
+                    GgmlType::F16 => Some((None, 1, n_cols * 2, false)),
                     GgmlType::Q4_K if batch_size >= 32 && n_cols % 256 == 0 => {
-                        Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144))
+                        Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144, false))
                     }
                     GgmlType::Q6_K if batch_size >= 32 && n_cols % 256 == 0 => {
-                        Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210))
+                        Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210, false))
                     }
                     GgmlType::Q8_0 if batch_size >= 32 && n_cols % 32 == 0 => {
-                        Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34))
+                        Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34, false))
+                    }
+                    GgmlType::Q2_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q2_k_to_f16), 256, (n_cols / 256) * 84, false))
+                    }
+                    GgmlType::Q3_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q3_k_to_f16), 256, (n_cols / 256) * 110, false))
+                    }
+                    GgmlType::IQ4_XS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq4_xs_to_f16), 256, (n_cols / 256) * 136, false))
+                    }
+                    GgmlType::MXFP4 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_mxfp4_to_f16), 32, (n_cols / 32) * 17, false))
+                    }
+                    GgmlType::IQ2_XXS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_xxs_to_f16), 256, (n_cols / 256) * 66, true))
+                    }
+                    GgmlType::IQ2_XS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_xs_to_f16), 256, (n_cols / 256) * 74, true))
+                    }
+                    GgmlType::IQ2_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_s_to_f16), 256, (n_cols / 256) * 82, true))
+                    }
+                    GgmlType::IQ3_XXS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq3_xxs_to_f16), 256, (n_cols / 256) * 98, true))
+                    }
+                    GgmlType::IQ3_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq3_s_to_f16), 256, (n_cols / 256) * 110, true))
+                    }
+                    GgmlType::IQ1_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq1_s_to_f16), 256, (n_cols / 256) * 50, true))
+                    }
+                    GgmlType::IQ1_M if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq1_m_to_f16), 256, (n_cols / 256) * 56, true))
                     }
                     _ => None,
                 };
-                if let Some((dequant_fn, blk_elems, src_row_bytes)) = dequant_spec {
+                if let Some((dequant_fn, blk_elems, src_row_bytes, dq_needs_tables)) = dequant_spec {
                     let m_aligned = batch_size & !15;
                     let f16_row_bytes = n_cols * 2;
                     let max_strip_rows = ((tc_w_cap / f16_row_bytes.max(1)) & !15).min(n_rows);
@@ -14633,11 +14879,23 @@ impl CudaAccelerator {
                                 let mut a_dq_src = d_w + (row_start * src_row_bytes) as u64;
                                 let mut a_dq_dst = d_tc_w_f16;
                                 let mut a_dq_blks = total_blks;
-                                let mut dq_params: [*mut c_void; 3] = [
+                                let mut a_dq_tbl = self.d_iq_tables;
+                                let mut dq_params_3: [*mut c_void; 3] = [
                                     (&mut a_dq_src as *mut CUdeviceptr) as *mut c_void,
                                     (&mut a_dq_dst as *mut CUdeviceptr) as *mut c_void,
                                     (&mut a_dq_blks as *mut u32) as *mut c_void,
                                 ];
+                                let mut dq_params_4: [*mut c_void; 4] = [
+                                    (&mut a_dq_src as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_dq_dst as *mut CUdeviceptr) as *mut c_void,
+                                    (&mut a_dq_blks as *mut u32) as *mut c_void,
+                                    (&mut a_dq_tbl as *mut CUdeviceptr) as *mut c_void,
+                                ];
+                                let dq_param_ptr = if dq_needs_tables {
+                                    dq_params_4.as_mut_ptr()
+                                } else {
+                                    dq_params_3.as_mut_ptr()
+                                };
                                 if (self.fns.cu_launch_kernel)(
                                     dq_fn,
                                     total_blks.div_ceil(4).max(1),
@@ -14648,7 +14906,7 @@ impl CudaAccelerator {
                                     1,
                                     0,
                                     stream,
-                                    dq_params.as_mut_ptr(),
+                                    dq_param_ptr,
                                     std::ptr::null_mut(),
                                 ) != CUDA_SUCCESS
                                 {
@@ -14838,13 +15096,27 @@ impl CudaAccelerator {
             while b < batch_size {
                 let mut arg_x = d_x + (b as u64) * x_one_bytes;
                 let mut arg_y = d_y + (b as u64) * y_one_bytes;
-                let mut params: [*mut c_void; 5] = [
+                let mut arg_tables = self.d_iq_tables;
+                let mut params5: [*mut c_void; 5] = [
                     (&mut arg_w as *mut CUdeviceptr) as *mut c_void,
                     (&mut arg_x as *mut CUdeviceptr) as *mut c_void,
                     (&mut arg_y as *mut CUdeviceptr) as *mut c_void,
                     (&mut arg_rows as *mut u32) as *mut c_void,
                     (&mut arg_cols as *mut u32) as *mut c_void,
                 ];
+                let mut params6: [*mut c_void; 6] = [
+                    (&mut arg_w as *mut CUdeviceptr) as *mut c_void,
+                    (&mut arg_x as *mut CUdeviceptr) as *mut c_void,
+                    (&mut arg_y as *mut CUdeviceptr) as *mut c_void,
+                    (&mut arg_rows as *mut u32) as *mut c_void,
+                    (&mut arg_cols as *mut u32) as *mut c_void,
+                    (&mut arg_tables as *mut CUdeviceptr) as *mut c_void,
+                ];
+                let param_ptr = if needs_tables {
+                    params6.as_mut_ptr()
+                } else {
+                    params5.as_mut_ptr()
+                };
                 if (self.fns.cu_launch_kernel)(
                     func,
                     grid_x,
@@ -14855,7 +15127,7 @@ impl CudaAccelerator {
                     1,
                     0,
                     stream,
-                    params.as_mut_ptr(),
+                    param_ptr,
                     std::ptr::null_mut(),
                 ) != CUDA_SUCCESS
                 {
@@ -15715,9 +15987,17 @@ impl Drop for CudaAccelerator {
                     let _ = (self.fns.cu_mem_free)(ws.d_kv_v);
                     ws.d_kv_v = 0;
                 }
+                if self.d_iq_tables != 0 {
+                    let _ = (self.fns.cu_mem_free)(self.d_iq_tables);
+                }
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
                     ws.stream = std::ptr::null_mut();
+                }
+                if !self.module_lowbit.is_null()
+                    && let Some(unload) = self.fns.cu_module_unload
+                {
+                    let _ = unload(self.module_lowbit);
                 }
                 if !self.module.is_null()
                     && let Some(unload) = self.fns.cu_module_unload

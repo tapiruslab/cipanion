@@ -970,10 +970,12 @@ impl ComputeEngine {
         }
         if self.use_gpu
             && let Some(cuda) = self.cuda_accelerator()
-            && tasks.iter().all(|t| {
-                t.n_rows.saturating_mul(n_cols) >= self.gpu_min_ops
-                    && cuda.supports_type(t.weight_type)
-            })
+            && tasks.iter().all(|t| cuda.supports_type(t.weight_type))
+            && tasks
+                .iter()
+                .map(|t| t.n_rows.saturating_mul(n_cols))
+                .sum::<usize>()
+                >= self.gpu_min_ops
         {
             let start = Instant::now();
             cuda.matmul_group(n_cols, x_batch, batch_size, tasks)?;

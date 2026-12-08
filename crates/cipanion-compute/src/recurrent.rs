@@ -169,18 +169,23 @@ pub fn step_gated_delta_net(
         let decay = gate_log_decay[hv].clamp(-40.0, 20.0).exp();
         let b_val = beta[hv];
 
-        // Single-pass row-fused decay + delta rank-1 update + query projection (0 heap allocs!).
+        // Two-pass L1-resident loop: (1) decay + key dot, (2) delta rank-1 update + query dot.
         for j in 0..head_dim {
             let row = &mut state_h[j * head_dim..(j + 1) * head_dim];
-            for s in row.iter_mut() {
-                *s *= decay;
-            }
-            let pred = dot_f32(row, k_h);
-            let d = (v_h[j] - pred) * b_val;
+            let mut pred = 0.0f32;
             for (s, &kv) in row.iter_mut().zip(k_h.iter()) {
-                *s += d * kv;
+                let sv = *s * decay;
+                *s = sv;
+                pred += sv * kv;
             }
-            out_h[j] = dot_f32(row, q_h) * scale;
+            let d = (v_h[j] - pred) * b_val;
+            let mut out_acc = 0.0f32;
+            for (s, (&kv, &qv)) in row.iter_mut().zip(k_h.iter().zip(q_h.iter())) {
+                let ns = *s + d * kv;
+                *s = ns;
+                out_acc += ns * qv;
+            }
+            out_h[j] = out_acc * scale;
         }
     }
 }

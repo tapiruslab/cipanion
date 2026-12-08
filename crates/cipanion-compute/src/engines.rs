@@ -323,121 +323,18 @@ pub(crate) fn forward_gated_deltanet_layer_batch(
         )?;
     }
 
-    // 1. Batched `(qkv_mixed, z)` GEMM (`aux_a = qkv_mixed [B, conv_dim]`, `aux_b = z [B, value_dim]`).
-    scratch.aux_a.resize(batch_size * conv_dim, 0.0);
-    scratch.aux_b.resize(batch_size * value_dim, 0.0);
-    if let Some(wqkv_z) = find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
-        .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn))
-    {
-        if conv_dim.saturating_add(value_dim) > wqkv_z.n_rows {
-            return Err(ComputeError::DimensionMismatch {
-                context: "DeltaNet batch fused qkv_z rows",
-                expected: conv_dim.saturating_add(value_dim),
-                actual: wqkv_z.n_rows,
-            });
-        }
-        scratch.ssm_buf.resize(batch_size * wqkv_z.n_rows, 0.0);
-        engine.matmul(
-            wqkv_z.bytes,
-            wqkv_z.ggml_type,
-            wqkv_z.n_rows,
-            wqkv_z.n_cols,
-            &scratch.normed,
-            batch_size,
-            &mut scratch.ssm_buf,
-        )?;
-        for b in 0..batch_size {
-            let row = &scratch.ssm_buf[b * wqkv_z.n_rows..(b + 1) * wqkv_z.n_rows];
-            scratch.aux_a[b * conv_dim..(b + 1) * conv_dim].copy_from_slice(&row[..conv_dim]);
-            scratch.aux_b[b * value_dim..(b + 1) * value_dim]
-                .copy_from_slice(&row[conv_dim..conv_dim + value_dim]);
-        }
-    } else {
-        let wqkv = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::AttnQkv,
-            },
-        )?;
-        let wgate = find_2d_tensor(index, layer, LayerTensorRole::AttnGate).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::AttnGate,
-            },
-        )?;
-        let mut tasks = [
-            CudaMatmulTask {
-                weight_bytes: wqkv.bytes,
-                weight_type: wqkv.ggml_type,
-                n_rows: wqkv.n_rows,
-                out_batch: &mut scratch.aux_a,
-            },
-            CudaMatmulTask {
-                weight_bytes: wgate.bytes,
-                weight_type: wgate.ggml_type,
-                n_rows: wgate.n_rows,
-                out_batch: &mut scratch.aux_b,
-            },
-        ];
-        engine.matmul_group(wqkv.n_cols, &scratch.normed, batch_size, &mut tasks)?;
-    }
-
-    // 2. Batched `(beta, alpha)` GEMM (`aux_c = beta [B, n_v]`, `aux_d = gate_log_decay [B, n_v]`).
-    scratch.aux_c.resize(batch_size * n_v_heads, 0.0);
-    scratch.aux_d.resize(batch_size * n_v_heads, 0.0);
-    if let Some(wba) = find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha) {
-        if 2 * n_v_heads > wba.n_rows {
-            return Err(ComputeError::DimensionMismatch {
-                context: "DeltaNet batch ssm_ba rows",
-                expected: 2 * n_v_heads,
-                actual: wba.n_rows,
-            });
-        }
-        scratch.aux_e.resize(batch_size * wba.n_rows, 0.0);
-        engine.matmul(
-            wba.bytes,
-            wba.ggml_type,
-            wba.n_rows,
-            wba.n_cols,
-            &scratch.normed,
-            batch_size,
-            &mut scratch.aux_e,
-        )?;
-        for b in 0..batch_size {
-            let row = &scratch.aux_e[b * wba.n_rows..(b + 1) * wba.n_rows];
-            scratch.aux_c[b * n_v_heads..(b + 1) * n_v_heads].copy_from_slice(&row[..n_v_heads]);
-            scratch.aux_d[b * n_v_heads..(b + 1) * n_v_heads]
-                .copy_from_slice(&row[n_v_heads..2 * n_v_heads]);
-        }
-    } else {
-        let wbeta = find_2d_tensor(index, layer, LayerTensorRole::SsmBeta).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::SsmBeta,
-            },
-        )?;
-        let walpha = find_2d_tensor(index, layer, LayerTensorRole::SsmAlpha).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::SsmAlpha,
-            },
-        )?;
-        let mut ba_tasks = [
-            CudaMatmulTask {
-                weight_bytes: wbeta.bytes,
-                weight_type: wbeta.ggml_type,
-                n_rows: wbeta.n_rows,
-                out_batch: &mut scratch.aux_c,
-            },
-            CudaMatmulTask {
-                weight_bytes: walpha.bytes,
-                weight_type: walpha.ggml_type,
-                n_rows: walpha.n_rows,
-                out_batch: &mut scratch.aux_d,
-            },
-        ];
-        engine.matmul_group(wbeta.n_cols, &scratch.normed, batch_size, &mut ba_tasks)?;
-    }
+    // 1+2. Fused `(qkv_mixed, z, beta, alpha)` projection sharing `scratch.normed` in one GPU group.
+    project_gated_deltanet_inputs(
+        engine,
+        index,
+        layer,
+        hidden_dim,
+        conv_dim,
+        value_dim,
+        n_v_heads,
+        batch_size,
+        scratch,
+    )?;
 
     for b_v in &mut scratch.aux_c {
         *b_v = sigmoid(*b_v);
@@ -2147,6 +2044,143 @@ pub(crate) fn forward_deepseek_mla_attention(
 
 /// Executes one autoregressive step of a Qwen 3.5 / Qwen3-Next Gated DeltaNet linear-attention
 /// sub-layer on `scratch.normed`, writing the output (`hidden_dim`) into `scratch.proj_out`.
+/// Fuses all Gated DeltaNet input projections (`qkv_mixed`, `z`, `beta`, `alpha`) that share
+/// `scratch.normed` into a single `engine.matmul_group` GPU transaction per layer.
+#[allow(clippy::too_many_arguments)]
+fn project_gated_deltanet_inputs(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    layer: &LoadedLayer,
+    hidden_dim: usize,
+    conv_dim: usize,
+    value_dim: usize,
+    n_v_heads: usize,
+    batch_size: usize,
+    scratch: &mut TransformerScratch,
+) -> Result<()> {
+    let layer_idx = layer.layer_index;
+    scratch.aux_a.resize(batch_size * conv_dim, 0.0);
+    scratch.aux_b.resize(batch_size * value_dim, 0.0);
+    scratch.aux_c.resize(batch_size * n_v_heads, 0.0);
+    scratch.aux_d.resize(batch_size * n_v_heads, 0.0);
+
+    let qkv_z_fused = find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
+        .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn));
+    let ba_fused = find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha);
+
+    let mut qkv_z_rows = 0usize;
+    let mut ba_rows = 0usize;
+
+    {
+        let mut tasks: Vec<CudaMatmulTask<'_>> = Vec::with_capacity(4);
+        if let Some(wqkv_z) = qkv_z_fused {
+            if conv_dim.saturating_add(value_dim) > wqkv_z.n_rows {
+                return Err(ComputeError::DimensionMismatch {
+                    context: "DeltaNet fused qkv_z rows",
+                    expected: conv_dim.saturating_add(value_dim),
+                    actual: wqkv_z.n_rows,
+                });
+            }
+            qkv_z_rows = wqkv_z.n_rows;
+            scratch.ssm_buf.resize(batch_size * qkv_z_rows, 0.0);
+            tasks.push(CudaMatmulTask {
+                weight_bytes: wqkv_z.bytes,
+                weight_type: wqkv_z.ggml_type,
+                n_rows: wqkv_z.n_rows,
+                out_batch: &mut scratch.ssm_buf,
+            });
+        } else {
+            let wqkv = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::AttnQkv,
+                },
+            )?;
+            let wgate = find_2d_tensor(index, layer, LayerTensorRole::AttnGate).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::AttnGate,
+                },
+            )?;
+            tasks.push(CudaMatmulTask {
+                weight_bytes: wqkv.bytes,
+                weight_type: wqkv.ggml_type,
+                n_rows: wqkv.n_rows,
+                out_batch: &mut scratch.aux_a,
+            });
+            tasks.push(CudaMatmulTask {
+                weight_bytes: wgate.bytes,
+                weight_type: wgate.ggml_type,
+                n_rows: wgate.n_rows,
+                out_batch: &mut scratch.aux_b,
+            });
+        }
+
+        if let Some(wba) = ba_fused {
+            if 2 * n_v_heads > wba.n_rows {
+                return Err(ComputeError::DimensionMismatch {
+                    context: "DeltaNet ssm_ba rows",
+                    expected: 2 * n_v_heads,
+                    actual: wba.n_rows,
+                });
+            }
+            ba_rows = wba.n_rows;
+            scratch.aux_e.resize(batch_size * ba_rows, 0.0);
+            tasks.push(CudaMatmulTask {
+                weight_bytes: wba.bytes,
+                weight_type: wba.ggml_type,
+                n_rows: wba.n_rows,
+                out_batch: &mut scratch.aux_e,
+            });
+        } else {
+            let wbeta = find_2d_tensor(index, layer, LayerTensorRole::SsmBeta).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::SsmBeta,
+                },
+            )?;
+            let walpha = find_2d_tensor(index, layer, LayerTensorRole::SsmAlpha).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::SsmAlpha,
+                },
+            )?;
+            tasks.push(CudaMatmulTask {
+                weight_bytes: wbeta.bytes,
+                weight_type: wbeta.ggml_type,
+                n_rows: wbeta.n_rows,
+                out_batch: &mut scratch.aux_c,
+            });
+            tasks.push(CudaMatmulTask {
+                weight_bytes: walpha.bytes,
+                weight_type: walpha.ggml_type,
+                n_rows: walpha.n_rows,
+                out_batch: &mut scratch.aux_d,
+            });
+        }
+
+        engine.matmul_group(hidden_dim, &scratch.normed, batch_size, &mut tasks)?;
+    }
+
+    if qkv_z_rows > 0 {
+        for b in 0..batch_size {
+            let row = &scratch.ssm_buf[b * qkv_z_rows..(b + 1) * qkv_z_rows];
+            scratch.aux_a[b * conv_dim..(b + 1) * conv_dim].copy_from_slice(&row[..conv_dim]);
+            scratch.aux_b[b * value_dim..(b + 1) * value_dim]
+                .copy_from_slice(&row[conv_dim..conv_dim + value_dim]);
+        }
+    }
+    if ba_rows > 0 {
+        for b in 0..batch_size {
+            let row = &scratch.aux_e[b * ba_rows..(b + 1) * ba_rows];
+            scratch.aux_c[b * n_v_heads..(b + 1) * n_v_heads].copy_from_slice(&row[..n_v_heads]);
+            scratch.aux_d[b * n_v_heads..(b + 1) * n_v_heads]
+                .copy_from_slice(&row[n_v_heads..2 * n_v_heads]);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_gated_delta_net_attention(
     engine: &ComputeEngine,
@@ -2181,118 +2215,19 @@ pub(crate) fn forward_gated_delta_net_attention(
         ));
     }
 
-    // 1. Project `(qkv_mixed, z)` via fused `attn_qkv_gate`, separate `(attn_qkv, attn_gate)`, or `ssm_in`.
+    // 1+2. Fused `(qkv_mixed, z, beta, alpha)` projections in one GPU group transaction.
     // Zero-alloc mapping: aux_a = qkv_mixed, aux_b = z, aux_c = beta, aux_d = alpha / gate_log_decay.
-    scratch.aux_a.resize(conv_dim, 0.0);
-    scratch.aux_b.resize(value_dim, 0.0);
-    if let Some(wqkv_z) = find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
-        .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn))
-    {
-        if conv_dim.saturating_add(value_dim) > wqkv_z.n_rows {
-            return Err(ComputeError::DimensionMismatch {
-                context: "DeltaNet fused qkv_z rows",
-                expected: conv_dim.saturating_add(value_dim),
-                actual: wqkv_z.n_rows,
-            });
-        }
-        scratch.ssm_buf.resize(wqkv_z.n_rows, 0.0);
-        engine.matvec(
-            wqkv_z.bytes,
-            wqkv_z.ggml_type,
-            wqkv_z.n_rows,
-            wqkv_z.n_cols,
-            &scratch.normed,
-            &mut scratch.ssm_buf,
-        )?;
-        scratch.aux_a.copy_from_slice(&scratch.ssm_buf[..conv_dim]);
-        scratch
-            .aux_b
-            .copy_from_slice(&scratch.ssm_buf[conv_dim..conv_dim + value_dim]);
-    } else {
-        let wqkv = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::AttnQkv,
-            },
-        )?;
-        let wgate = find_2d_tensor(index, layer, LayerTensorRole::AttnGate).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::AttnGate,
-            },
-        )?;
-        engine.matvec(
-            wqkv.bytes,
-            wqkv.ggml_type,
-            wqkv.n_rows,
-            wqkv.n_cols,
-            &scratch.normed,
-            &mut scratch.aux_a,
-        )?;
-        engine.matvec(
-            wgate.bytes,
-            wgate.ggml_type,
-            wgate.n_rows,
-            wgate.n_cols,
-            &scratch.normed,
-            &mut scratch.aux_b,
-        )?;
-    }
-
-    // 2. Project `(beta, alpha)` via fused `ssm_ba` / `ssm_beta_alpha` or separate `(ssm_beta, ssm_alpha)`.
-    scratch.aux_c.resize(n_v_heads, 0.0);
-    scratch.aux_d.resize(n_v_heads, 0.0);
-    if let Some(wba) = find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha) {
-        if 2 * n_v_heads > wba.n_rows {
-            return Err(ComputeError::DimensionMismatch {
-                context: "DeltaNet ssm_ba rows",
-                expected: 2 * n_v_heads,
-                actual: wba.n_rows,
-            });
-        }
-        scratch.aux_e.resize(wba.n_rows, 0.0);
-        engine.matvec(
-            wba.bytes,
-            wba.ggml_type,
-            wba.n_rows,
-            wba.n_cols,
-            &scratch.normed,
-            &mut scratch.aux_e,
-        )?;
-        scratch.aux_c.copy_from_slice(&scratch.aux_e[..n_v_heads]);
-        scratch
-            .aux_d
-            .copy_from_slice(&scratch.aux_e[n_v_heads..2 * n_v_heads]);
-    } else {
-        let wbeta = find_2d_tensor(index, layer, LayerTensorRole::SsmBeta).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::SsmBeta,
-            },
-        )?;
-        let walpha = find_2d_tensor(index, layer, LayerTensorRole::SsmAlpha).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::SsmAlpha,
-            },
-        )?;
-        engine.matvec(
-            wbeta.bytes,
-            wbeta.ggml_type,
-            wbeta.n_rows,
-            wbeta.n_cols,
-            &scratch.normed,
-            &mut scratch.aux_c,
-        )?;
-        engine.matvec(
-            walpha.bytes,
-            walpha.ggml_type,
-            walpha.n_rows,
-            walpha.n_cols,
-            &scratch.normed,
-            &mut scratch.aux_d,
-        )?;
-    }
+    project_gated_deltanet_inputs(
+        engine,
+        index,
+        layer,
+        hidden_dim,
+        conv_dim,
+        value_dim,
+        n_v_heads,
+        1,
+        scratch,
+    )?;
 
     for b in &mut scratch.aux_c {
         *b = sigmoid(*b);

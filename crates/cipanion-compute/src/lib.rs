@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod cuda;
+mod cuda_lowbit_ptx;
 pub mod distributed;
 pub mod engines;
 pub mod error;
@@ -3250,5 +3251,141 @@ mod tests {
             max_abs < 1e-3 && cosine > 0.9999,
             "Paged FlashAttention GPU mismatch: max_abs={max_abs:.6}, cosine={cosine:.6}"
         );
+    }
+
+    #[test]
+    fn cuda_lowbit_all_13_quants_and_tc_prefill_match_cpu() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+        let n_rows = 16usize;
+        let n_cols = 256usize;
+        let batch_prefill = 32usize;
+
+        let x1: Vec<f32> = (0..n_cols)
+            .map(|c| ((c as f32) * 0.043).sin() * 0.65)
+            .collect();
+        let x32: Vec<f32> = (0..batch_prefill * n_cols)
+            .map(|i| ((i as f32) * 0.029).cos() * 0.25)
+            .collect();
+
+        let types = [
+            GgmlType::Q4_1,
+            GgmlType::MXFP4,
+            GgmlType::Q2_K,
+            GgmlType::Q3_K,
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ4_XS,
+        ];
+
+        for ty in types {
+            assert!(
+                cuda.supports_type(ty),
+                "CudaAccelerator::supports_type({ty}) must be true"
+            );
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let blk_bytes = ty.type_size() as usize;
+            let mut weights = vec![0u8; n_rows * stride];
+            for (r, row) in weights.chunks_exact_mut(stride).enumerate() {
+                for (b, blk) in row.chunks_exact_mut(blk_bytes).enumerate() {
+                    let seed = (r * 37 + b * 19) as u8;
+                    for (i, byte) in blk.iter_mut().enumerate() {
+                        *byte = (((i * 73 + 19) ^ ((seed as usize) * 13)) & 0xFF) as u8;
+                    }
+                    match ty {
+                        GgmlType::Q4_1 => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.08 + r as f32 * 0.005).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(-0.15).to_le_bytes());
+                        }
+                        GgmlType::MXFP4 => {
+                            blk[0] = (120 + ((r + b) % 4)) as u8;
+                        }
+                        GgmlType::Q2_K => {
+                            blk[80..82].copy_from_slice(&f32_to_f16(0.006).to_le_bytes());
+                            blk[82..84].copy_from_slice(&f32_to_f16(0.0025).to_le_bytes());
+                        }
+                        GgmlType::Q3_K => {
+                            blk[108..110].copy_from_slice(&f32_to_f16(0.005).to_le_bytes());
+                        }
+                        GgmlType::TQ1_0 | GgmlType::TQ2_0 => {
+                            let tail = blk.len() - 2;
+                            blk[tail..].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+                        }
+                        GgmlType::IQ2_XXS
+                        | GgmlType::IQ2_XS
+                        | GgmlType::IQ2_S
+                        | GgmlType::IQ3_XXS
+                        | GgmlType::IQ3_S
+                        | GgmlType::IQ1_S => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                        }
+                        GgmlType::IQ1_M => {
+                            blk[48..56].copy_from_slice(&[73, 0x02, 90, 0x03, 107, 0xC4, 124, 0x15]);
+                        }
+                        GgmlType::IQ4_XS => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.0008).to_le_bytes());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            // 1. Decode MatVec (`batch_size = 1`).
+            let mut gpu_y1 = vec![0.0f32; n_rows];
+            cuda.matmul(&weights, ty, n_rows, n_cols, &x1, 1, &mut gpu_y1)
+                .unwrap_or_else(|e| panic!("CUDA matvec failed for {ty}: {e}"));
+            let mut max_rel1 = 0.0f32;
+            for (r, &gy) in gpu_y1.iter().enumerate() {
+                let row = &weights[r * stride..(r + 1) * stride];
+                let cy = vec_dot_row(row, ty, &x1).unwrap();
+                max_rel1 = max_rel1.max((cy - gy).abs() / cy.abs().max(gy.abs()).max(1.0));
+            }
+            assert!(
+                max_rel1 < 2e-3,
+                "CUDA low-bit matvec parity failed for {ty}: max_rel={max_rel1:.6}"
+            );
+
+            // 2. Tensor Core / Batched Prefill (`batch_size = 32`).
+            let mut gpu_y32 = vec![0.0f32; batch_prefill * n_rows];
+            cuda.matmul(
+                &weights,
+                ty,
+                n_rows,
+                n_cols,
+                &x32,
+                batch_prefill,
+                &mut gpu_y32,
+            )
+            .unwrap_or_else(|e| panic!("CUDA prefill failed for {ty}: {e}"));
+            let mut max_rel32 = 0.0f32;
+            let mut dot32 = 0.0f64;
+            let mut na32 = 0.0f64;
+            let mut nb32 = 0.0f64;
+            for bi in 0..batch_prefill {
+                let xb = &x32[bi * n_cols..(bi + 1) * n_cols];
+                for r in 0..n_rows {
+                    let row = &weights[r * stride..(r + 1) * stride];
+                    let cy = vec_dot_row(row, ty, xb).unwrap();
+                    let gy = gpu_y32[bi * n_rows + r];
+                    dot32 += (cy as f64) * (gy as f64);
+                    na32 += (cy as f64) * (cy as f64);
+                    nb32 += (gy as f64) * (gy as f64);
+                    max_rel32 = max_rel32.max((cy - gy).abs() / cy.abs().max(gy.abs()).max(1.0));
+                }
+            }
+            let cos32 = dot32 / (na32.sqrt() * nb32.sqrt()).max(1e-12);
+            assert!(
+                cos32 > 0.9998 && max_rel32 < 5e-3,
+                "CUDA low-bit TC prefill parity failed for {ty}: cos={cos32:.6}, max_rel={max_rel32:.6}"
+            );
+        }
     }
 }
