@@ -24,7 +24,7 @@ use crate::engines::{
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::lora::LoraAdapterStack;
-use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k_ex};
+use crate::moe::{ExpertGatingFunc, SelectedExpert, resolve_expert_ffn_weights, route_top_k_ex};
 use crate::ops::{
     RopeStyle, add_assign, apply_rope_yarn_inplace, geglu_inplace, rms_norm,
     rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, sigmoid, softcap_logits_inplace,
@@ -2675,23 +2675,64 @@ pub fn forward_layer_gpu_resident_moe(
         selected_last = sel_list;
     } else {
         let mut buckets: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_experts];
-        for b in 0..batch_size {
-            let logits_b = &scratch.router_logits[b * n_experts..(b + 1) * n_experts];
-            let sel_list = route_top_k_ex(
-                logits_b,
+        let use_gpu_topk = batch_size >= 16
+            && (32..=256).contains(&n_experts)
+            && top_k <= 16
+            && matches!(gating, ExpertGatingFunc::Softmax | ExpertGatingFunc::Sigmoid);
+        if use_gpu_topk
+            && let Ok((gpu_ids, gpu_weights)) = engine.gpu_route_moe_topk(
+                &scratch.router_logits[..batch_size * n_experts],
                 exp_probs_b,
+                batch_size,
+                n_experts,
                 top_k,
-                gating,
+                if gating == ExpertGatingFunc::Sigmoid {
+                    1
+                } else {
+                    0
+                },
                 normalize_w,
                 weight_scale,
-            );
-            for sel in &sel_list {
-                if let Some(bucket) = buckets.get_mut(sel.expert_id as usize) {
-                    bucket.push((b as u32, sel.weight));
+            )
+        {
+            for b in 0..batch_size {
+                let row_ids = &gpu_ids[b * top_k..(b + 1) * top_k];
+                let row_w = &gpu_weights[b * top_k..(b + 1) * top_k];
+                let mut sel_last = Vec::with_capacity(top_k);
+                for (&eid, &w) in row_ids.iter().zip(row_w.iter()) {
+                    if let Some(bucket) = buckets.get_mut(eid as usize) {
+                        bucket.push((b as u32, w));
+                    }
+                    if b + 1 == batch_size {
+                        sel_last.push(SelectedExpert {
+                            expert_id: eid,
+                            weight: w,
+                        });
+                    }
+                }
+                if b + 1 == batch_size {
+                    selected_last = sel_last;
                 }
             }
-            if b + 1 == batch_size {
-                selected_last = sel_list;
+        } else {
+            for b in 0..batch_size {
+                let logits_b = &scratch.router_logits[b * n_experts..(b + 1) * n_experts];
+                let sel_list = route_top_k_ex(
+                    logits_b,
+                    exp_probs_b,
+                    top_k,
+                    gating,
+                    normalize_w,
+                    weight_scale,
+                );
+                for sel in &sel_list {
+                    if let Some(bucket) = buckets.get_mut(sel.expert_id as usize) {
+                        bucket.push((b as u32, sel.weight));
+                    }
+                }
+                if b + 1 == batch_size {
+                    selected_last = sel_list;
+                }
             }
         }
         let unique_active_ids: Vec<u32> = buckets

@@ -1669,6 +1669,254 @@ L_fabe_finalize:
     st.global.f32 [%ptr], %o_tot;
     ret;
 }
+
+// ----------------------------------------------------------------------------
+// 16. GPU MoE Softmax/Sigmoid + Bias + Top-K Selection & Weight Normalization
+//     Grid=(batch_size, 1, 1), Block=(32, 1, 1). Supports n_experts <= 256, top_k <= 32.
+// ----------------------------------------------------------------------------
+.visible .entry cipanion_moe_topk_route_f32(
+    .param .u64 param_logits,
+    .param .u64 param_bias,
+    .param .u64 param_out_ids,
+    .param .u64 param_out_weights,
+    .param .u32 param_n_experts,
+    .param .u32 param_top_k,
+    .param .u32 param_gating_mode,
+    .param .u32 param_normalize_w,
+    .param .f32 param_weight_scale
+)
+{
+    .shared .align 4 .f32 smem_prob[256];
+    .shared .align 4 .f32 smem_sel[256];
+    .shared .align 4 .f32 smem_wout[32];
+
+    .reg .pred %p_oob, %p_sig, %p_bias, %p_e, %p_k, %p_l0, %p_norm, %p_lt, %p_gt, %p_eq, %p_idlt, %p_tie, %p_better;
+    .reg .u32 %b, %lane, %ne, %topk, %gmode, %norm_w, %e, %k, %row_off, %best_id, %oid;
+    .reg .b32 %vb, %shfl_b, %sb, %osb;
+    .reg .u64 %lg_base, %bias_base, %oi_base, %ow_base, %sp_base, %ss_base, %sw_base, %tmp64, %ptr;
+    .reg .f32 %wscale, %v, %mval, %shfl_v, %diff, %ex_v, %sum_v, %inv_s, %bv, %cur_s, %best_s, %os, %sum_w, %wval, %denom, %factor;
+
+    ld.param.u64 %lg_base, [param_logits];
+    ld.param.u64 %bias_base, [param_bias];
+    ld.param.u64 %oi_base, [param_out_ids];
+    ld.param.u64 %ow_base, [param_out_weights];
+    ld.param.u32 %ne, [param_n_experts];
+    ld.param.u32 %topk, [param_top_k];
+    ld.param.u32 %gmode, [param_gating_mode];
+    ld.param.u32 %norm_w, [param_normalize_w];
+    ld.param.f32 %wscale, [param_weight_scale];
+
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.gt.u32 %p_oob, %ne, 256;
+    @%p_oob ret;
+    setp.gt.u32 %p_oob, %topk, 32;
+    @%p_oob ret;
+
+    mov.u64 %sp_base, smem_prob;
+    mov.u64 %ss_base, smem_sel;
+    mov.u64 %sw_base, smem_wout;
+
+    mul.lo.u32 %row_off, %b, %ne;
+    cvt.u64.u32 %tmp64, %row_off;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %lg_base, %lg_base, %tmp64;
+
+    setp.eq.u32 %p_sig, %gmode, 1;
+    setp.ne.u64 %p_bias, %bias_base, 0;
+    @%p_sig bra L_rt_sigmoid;
+
+    // Gating 0: Softmax
+    mov.f32 %mval, 0ff1800000;
+    mov.u32 %e, %lane;
+L_rt_sm_max:
+    setp.lt.u32 %p_e, %e, %ne;
+    @!%p_e bra L_rt_sm_max_red;
+    cvt.u64.u32 %tmp64, %e; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %lg_base, %tmp64;
+    ld.global.f32 %v, [%ptr];
+    max.f32 %mval, %mval, %v;
+    add.u32 %e, %e, 32;
+    bra L_rt_sm_max;
+
+L_rt_sm_max_red:
+    mov.b32 %vb, %mval; shfl.sync.bfly.b32 %shfl_b, %vb, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %mval, %mval, %shfl_v;
+    mov.b32 %vb, %mval; shfl.sync.bfly.b32 %shfl_b, %vb, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %mval, %mval, %shfl_v;
+    mov.b32 %vb, %mval; shfl.sync.bfly.b32 %shfl_b, %vb, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %mval, %mval, %shfl_v;
+    mov.b32 %vb, %mval; shfl.sync.bfly.b32 %shfl_b, %vb, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %mval, %mval, %shfl_v;
+    mov.b32 %vb, %mval; shfl.sync.bfly.b32 %shfl_b, %vb, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %mval, %mval, %shfl_v;
+
+    mov.f32 %sum_v, 0f00000000;
+    mov.u32 %e, %lane;
+L_rt_sm_exp:
+    setp.lt.u32 %p_e, %e, %ne;
+    @!%p_e bra L_rt_sm_sum_red;
+    cvt.u64.u32 %tmp64, %e; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %lg_base, %tmp64;
+    ld.global.f32 %v, [%ptr];
+    sub.f32 %diff, %v, %mval;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %ex_v, %diff;
+    add.u64 %ptr, %sp_base, %tmp64;
+    st.shared.f32 [%ptr], %ex_v;
+    add.f32 %sum_v, %sum_v, %ex_v;
+    add.u32 %e, %e, 32;
+    bra L_rt_sm_exp;
+
+L_rt_sm_sum_red:
+    mov.b32 %vb, %sum_v; shfl.sync.bfly.b32 %shfl_b, %vb, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %sum_v, %sum_v, %shfl_v;
+    mov.b32 %vb, %sum_v; shfl.sync.bfly.b32 %shfl_b, %vb, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %sum_v, %sum_v, %shfl_v;
+    mov.b32 %vb, %sum_v; shfl.sync.bfly.b32 %shfl_b, %vb, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %sum_v, %sum_v, %shfl_v;
+    mov.b32 %vb, %sum_v; shfl.sync.bfly.b32 %shfl_b, %vb, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %sum_v, %sum_v, %shfl_v;
+    mov.b32 %vb, %sum_v; shfl.sync.bfly.b32 %shfl_b, %vb, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %sum_v, %sum_v, %shfl_v;
+
+    setp.gt.f32 %p_gt, %sum_v, 0f00000000;
+    mov.f32 %inv_s, 0f00000000;
+    @%p_gt div.rn.f32 %inv_s, 0f3f800000, %sum_v;
+
+    mov.u32 %e, %lane;
+L_rt_sm_norm:
+    setp.lt.u32 %p_e, %e, %ne;
+    @!%p_e bra L_rt_probs_ready;
+    cvt.u64.u32 %tmp64, %e; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sp_base, %tmp64;
+    ld.shared.f32 %v, [%ptr];
+    mul.f32 %v, %v, %inv_s;
+    st.shared.f32 [%ptr], %v;
+    mov.f32 %bv, 0f00000000;
+    @%p_bias add.u64 %ptr, %bias_base, %tmp64;
+    @%p_bias ld.global.f32 %bv, [%ptr];
+    add.f32 %cur_s, %v, %bv;
+    add.u64 %ptr, %ss_base, %tmp64;
+    st.shared.f32 [%ptr], %cur_s;
+    add.u32 %e, %e, 32;
+    bra L_rt_sm_norm;
+
+L_rt_sigmoid:
+    mov.u32 %e, %lane;
+L_rt_sig_loop:
+    setp.lt.u32 %p_e, %e, %ne;
+    @!%p_e bra L_rt_probs_ready;
+    cvt.u64.u32 %tmp64, %e; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %lg_base, %tmp64;
+    ld.global.f32 %v, [%ptr];
+    sub.f32 %diff, 0f00000000, %v;
+    max.f32 %diff, %diff, 0fc2200000;
+    min.f32 %diff, %diff, 0f42200000;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %ex_v, %diff;
+    add.f32 %ex_v, %ex_v, 0f3f800000;
+    div.rn.f32 %v, 0f3f800000, %ex_v;
+    add.u64 %ptr, %sp_base, %tmp64;
+    st.shared.f32 [%ptr], %v;
+    mov.f32 %bv, 0f00000000;
+    @%p_bias add.u64 %ptr, %bias_base, %tmp64;
+    @%p_bias ld.global.f32 %bv, [%ptr];
+    add.f32 %cur_s, %v, %bv;
+    add.u64 %ptr, %ss_base, %tmp64;
+    st.shared.f32 [%ptr], %cur_s;
+    add.u32 %e, %e, 32;
+    bra L_rt_sig_loop;
+
+L_rt_probs_ready:
+    bar.sync 0;
+
+    mul.lo.u32 %row_off, %b, %topk;
+    cvt.u64.u32 %tmp64, %row_off;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %oi_base, %oi_base, %tmp64;
+    add.u64 %ow_base, %ow_base, %tmp64;
+
+    setp.eq.u32 %p_l0, %lane, 0;
+    mov.f32 %sum_w, 0f00000000;
+    mov.u32 %k, 0;
+L_rt_k_loop:
+    setp.lt.u32 %p_k, %k, %topk;
+    @!%p_k bra L_rt_k_done;
+
+    mov.f32 %best_s, 0ff1800000;
+    mov.u32 %best_id, 0xffffffff;
+    mov.u32 %e, %lane;
+L_rt_scan:
+    setp.lt.u32 %p_e, %e, %ne;
+    @!%p_e bra L_rt_wred;
+    cvt.u64.u32 %tmp64, %e; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %ss_base, %tmp64;
+    ld.shared.f32 %cur_s, [%ptr];
+    setp.gt.f32 %p_gt, %cur_s, %best_s;
+    setp.eq.f32 %p_eq, %cur_s, %best_s;
+    setp.lt.u32 %p_idlt, %e, %best_id;
+    and.pred %p_tie, %p_eq, %p_idlt;
+    or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %cur_s;
+    @%p_better mov.u32 %best_id, %e;
+    add.u32 %e, %e, 32;
+    bra L_rt_scan;
+
+L_rt_wred:
+    mov.b32 %sb, %best_s; shfl.sync.bfly.b32 %osb, %sb, 16, 31, 0xffffffff; shfl.sync.bfly.b32 %oid, %best_id, 16, 31, 0xffffffff; mov.b32 %os, %osb;
+    setp.gt.f32 %p_gt, %os, %best_s; setp.eq.f32 %p_eq, %os, %best_s; setp.lt.u32 %p_idlt, %oid, %best_id; and.pred %p_tie, %p_eq, %p_idlt; or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %os; @%p_better mov.u32 %best_id, %oid;
+
+    mov.b32 %sb, %best_s; shfl.sync.bfly.b32 %osb, %sb, 8, 31, 0xffffffff; shfl.sync.bfly.b32 %oid, %best_id, 8, 31, 0xffffffff; mov.b32 %os, %osb;
+    setp.gt.f32 %p_gt, %os, %best_s; setp.eq.f32 %p_eq, %os, %best_s; setp.lt.u32 %p_idlt, %oid, %best_id; and.pred %p_tie, %p_eq, %p_idlt; or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %os; @%p_better mov.u32 %best_id, %oid;
+
+    mov.b32 %sb, %best_s; shfl.sync.bfly.b32 %osb, %sb, 4, 31, 0xffffffff; shfl.sync.bfly.b32 %oid, %best_id, 4, 31, 0xffffffff; mov.b32 %os, %osb;
+    setp.gt.f32 %p_gt, %os, %best_s; setp.eq.f32 %p_eq, %os, %best_s; setp.lt.u32 %p_idlt, %oid, %best_id; and.pred %p_tie, %p_eq, %p_idlt; or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %os; @%p_better mov.u32 %best_id, %oid;
+
+    mov.b32 %sb, %best_s; shfl.sync.bfly.b32 %osb, %sb, 2, 31, 0xffffffff; shfl.sync.bfly.b32 %oid, %best_id, 2, 31, 0xffffffff; mov.b32 %os, %osb;
+    setp.gt.f32 %p_gt, %os, %best_s; setp.eq.f32 %p_eq, %os, %best_s; setp.lt.u32 %p_idlt, %oid, %best_id; and.pred %p_tie, %p_eq, %p_idlt; or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %os; @%p_better mov.u32 %best_id, %oid;
+
+    mov.b32 %sb, %best_s; shfl.sync.bfly.b32 %osb, %sb, 1, 31, 0xffffffff; shfl.sync.bfly.b32 %oid, %best_id, 1, 31, 0xffffffff; mov.b32 %os, %osb;
+    setp.gt.f32 %p_gt, %os, %best_s; setp.eq.f32 %p_eq, %os, %best_s; setp.lt.u32 %p_idlt, %oid, %best_id; and.pred %p_tie, %p_eq, %p_idlt; or.pred %p_better, %p_gt, %p_tie;
+    @%p_better mov.f32 %best_s, %os; @%p_better mov.u32 %best_id, %oid;
+
+    @!%p_l0 bra L_rt_k_next;
+    cvt.u64.u32 %tmp64, %k; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %oi_base, %tmp64;
+    st.global.u32 [%ptr], %best_id;
+
+    cvt.u64.u32 %tmp64, %best_id; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sp_base, %tmp64;
+    ld.shared.f32 %wval, [%ptr];
+    add.u64 %ptr, %ss_base, %tmp64;
+    st.shared.f32 [%ptr], 0ff1800000;
+
+    cvt.u64.u32 %tmp64, %k; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sw_base, %tmp64;
+    st.shared.f32 [%ptr], %wval;
+    add.f32 %sum_w, %sum_w, %wval;
+
+L_rt_k_next:
+    bar.sync 0;
+    add.u32 %k, %k, 1;
+    bra L_rt_k_loop;
+
+L_rt_k_done:
+    mov.b32 %vb, %sum_w;
+    shfl.sync.idx.b32 %shfl_b, %vb, 0, 31, 0xffffffff;
+    mov.b32 %sum_w, %shfl_b;
+
+    setp.ne.u32 %p_norm, %norm_w, 0;
+    mov.f32 %factor, %wscale;
+    @!%p_norm bra L_rt_write_w;
+    max.f32 %denom, %sum_w, 0f38800000;
+    div.rn.f32 %factor, %wscale, %denom;
+
+L_rt_write_w:
+    setp.lt.u32 %p_lt, %lane, %topk;
+    @!%p_lt ret;
+    cvt.u64.u32 %tmp64, %lane; shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sw_base, %tmp64;
+    ld.shared.f32 %wval, [%ptr];
+    mul.f32 %wval, %wval, %factor;
+    add.u64 %ptr, %ow_base, %tmp64;
+    st.global.f32 [%ptr], %wval;
+    ret;
+}
 "#,
     "\0"
 );

@@ -1435,6 +1435,11 @@ impl CipanionRuntime {
         self.gpu_resident_status
     }
 
+    /// Returns `(graph_captures, graph_launches)` telemetry for full-model CUDA Graph decode.
+    pub fn cuda_graph_stats(&self) -> (u64, u64) {
+        self.engine.cuda_graph_stats()
+    }
+
     pub fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
@@ -1486,6 +1491,8 @@ impl CipanionRuntime {
         self.kv_cache.clear();
         self.recurrent.clear();
         self.engine.gpu_clear_recurrent_state();
+        self.gpu_full_graph_warmed = false;
+        self.engine.gpu_invalidate_decode_graph();
         self.cached_tokens.clear();
         if let Some(ref mut mtp) = self.mtp {
             mtp.clear_kv();
@@ -1796,17 +1803,13 @@ impl CipanionRuntime {
         if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
             let is_hybrid_or_moe = self.moe_store.is_some()
-                || arch.uses_geglu()
                 || arch.attn_logit_softcapping.is_some()
-                || arch.final_logit_softcapping.is_some()
                 || arch.attn_scale.is_some()
-                || matches!(
-                    arch.architecture.as_str(),
-                    "qwen35" | "qwen35moe" | "qwen3next"
-                )
-                || self.layer_ids.iter().any(|&l| {
-                    arch.is_recurrent_layer(l) || arch.layer_sliding_window(l).is_some()
-                });
+                || matches!(arch.architecture.as_str(), "qwen35moe")
+                || self
+                    .layer_ids
+                    .iter()
+                    .any(|&l| arch.layer_sliding_window(l).is_some());
             // Ultra-fast single-launch full-model CUDA Graph decode replay: skips ALL 28-layer
             // host prefetcher lookups, weight fingerprinting, and ~300 WDDM kernel submissions!
             let mut ran_full_graph = false;
@@ -2240,17 +2243,13 @@ impl CipanionRuntime {
                     Some(lm_head),
                 )?;
                 let is_hybrid_or_moe = self.moe_store.is_some()
-                    || arch.uses_geglu()
                     || arch.attn_logit_softcapping.is_some()
-                    || arch.final_logit_softcapping.is_some()
                     || arch.attn_scale.is_some()
-                    || matches!(
-                        arch.architecture.as_str(),
-                        "qwen35" | "qwen35moe" | "qwen3next"
-                    )
-                    || self.layer_ids.iter().any(|&l| {
-                        arch.is_recurrent_layer(l) || arch.layer_sliding_window(l).is_some()
-                    });
+                    || matches!(arch.architecture.as_str(), "qwen35moe")
+                    || self
+                        .layer_ids
+                        .iter()
+                        .any(|&l| arch.layer_sliding_window(l).is_some());
                 if !is_hybrid_or_moe {
                     self.gpu_full_graph_warmed = true;
                 }

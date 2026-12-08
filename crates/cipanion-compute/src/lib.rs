@@ -3735,4 +3735,69 @@ mod tests {
             assert!(cos > 0.999, "CPU Q8 batched prefill parity failed for {ty}: cos={cos:.6}");
         }
     }
+
+    #[test]
+    fn cuda_moe_topk_route_matches_cpu_reference() {
+        let engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: true,
+            ..ComputeConfig::default()
+        });
+        if !engine.has_cuda_gpu() {
+            return;
+        }
+        for (n_experts, top_k, batch, gating_mode, norm_w, use_bias, wscale) in [
+            (64usize, 8usize, 4usize, 0u32, true, false, 1.0f32),
+            (128usize, 8usize, 3usize, 1u32, true, true, 1.75f32),
+            (160usize, 6usize, 2usize, 0u32, false, false, 1.0f32),
+        ] {
+            let logits: Vec<f32> = (0..(batch * n_experts))
+                .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.08)
+                .collect();
+            let bias: Option<Vec<f32>> = use_bias.then(|| {
+                (0..n_experts)
+                    .map(|e| (((e * 17 + 5) % 23) as f32 - 11.0) * 0.03)
+                    .collect()
+            });
+            let (gpu_ids, gpu_weights) = engine
+                .gpu_route_moe_topk(
+                    &logits,
+                    bias.as_deref(),
+                    batch,
+                    n_experts,
+                    top_k,
+                    gating_mode,
+                    norm_w,
+                    wscale,
+                )
+                .unwrap();
+
+            let gating = if gating_mode == 1 {
+                ExpertGatingFunc::Sigmoid
+            } else {
+                ExpertGatingFunc::Softmax
+            };
+            for b in 0..batch {
+                let cpu_sel = route_top_k_ex(
+                    &logits[b * n_experts..(b + 1) * n_experts],
+                    bias.as_deref(),
+                    top_k,
+                    gating,
+                    norm_w,
+                    wscale,
+                );
+                for k in 0..top_k {
+                    assert_eq!(
+                        gpu_ids[b * top_k + k],
+                        cpu_sel[k].expert_id,
+                        "GPU Top-K id mismatch n_experts={n_experts} gm={gating_mode} b={b} k={k}"
+                    );
+                    let dw = (gpu_weights[b * top_k + k] - cpu_sel[k].weight).abs();
+                    assert!(
+                        dw < 1e-4,
+                        "GPU Top-K weight mismatch n_experts={n_experts} gm={gating_mode} b={b} k={k}: dw={dw}"
+                    );
+                }
+            }
+        }
+    }
 }

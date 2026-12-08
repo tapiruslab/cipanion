@@ -1552,6 +1552,40 @@ impl ComputeEngine {
         }
     }
 
+    /// Returns `(graph_captures, graph_launches)` telemetry for CUDA Graph accelerated decode.
+    pub fn cuda_graph_stats(&self) -> (u64, u64) {
+        self.cuda_accelerator()
+            .map_or((0, 0), |c| c.cuda_graph_stats())
+    }
+
+    /// Executes Softmax/Sigmoid + optional bias + Top-K expert routing on GPU (`n_experts <= 256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_route_moe_topk(
+        &self,
+        router_logits: &[f32],
+        exp_probs_bias: Option<&[f32]>,
+        batch_size: usize,
+        n_experts: usize,
+        top_k: usize,
+        gating_mode: u32,
+        normalize_weights: bool,
+        weight_scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "gpu_route_moe_topk requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_route_moe_topk(
+            router_logits,
+            exp_probs_bias,
+            batch_size,
+            n_experts,
+            top_k,
+            gating_mode,
+            normalize_weights,
+            weight_scale,
+        )
+    }
+
     /// Queues a full dense Transformer decoder layer directly in GPU VRAM with zero stream syncs.
     pub fn gpu_forward_dense_layer(&self, params: &GpuDenseLayerParams<'_>) -> Result<()> {
         self.gpu_forward_dense_layer_with_kv_offset(params, 0)

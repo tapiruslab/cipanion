@@ -2962,6 +2962,11 @@ mod tests {
             );
             run1_gpu.push(gpu_rt.last_logits().to_vec());
         }
+        let (graph_caps, graph_launches) = gpu_rt.cuda_graph_stats();
+        assert!(
+            graph_caps >= 1 && graph_launches >= 3,
+            "Expected Qwen 3.5 Dense DeltaNet+Attention full CUDA Graph capture & replay (caps={graph_caps}, launches={graph_launches})"
+        );
 
         // Clear cache + GPU recurrent state and verify deterministic reset replay
         gpu_rt.clear_kv_cache();

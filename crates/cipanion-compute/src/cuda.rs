@@ -8493,6 +8493,12 @@ struct GpuResidentState {
     moe_weights_cap: usize,
     d_shexp_dot: CUdeviceptr,
     shexp_dot_cap: usize,
+    d_moe_topk_ids: CUdeviceptr,
+    moe_topk_ids_cap: usize,
+    d_moe_topk_weights: CUdeviceptr,
+    moe_topk_weights_cap: usize,
+    d_moe_bias_tmp: CUdeviceptr,
+    moe_bias_tmp_cap: usize,
     /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
     ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
     /// Captured full-model decode CUDA Graph covering all Transformer layers + final RMSNorm + LM head.
@@ -8893,6 +8899,7 @@ pub struct CudaAccelerator {
     fn_geglu_inplace_f32: CUfunction,
     fn_softcap_inplace_f32: CUfunction,
     fn_flash_attn_f16_batch_ext: CUfunction,
+    fn_moe_topk_route_f32: CUfunction,
     fns: CudaDriverFns,
     workspace: Mutex<DeviceWorkspace>,
 }
@@ -9852,7 +9859,8 @@ impl CudaAccelerator {
             let mut fn_geglu_inplace_f32: CUfunction = std::ptr::null_mut();
             let mut fn_softcap_inplace_f32: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_f16_batch_ext: CUfunction = std::ptr::null_mut();
-            let quant_fast_entries: [(&[u8], &mut CUfunction); 15] = [
+            let mut fn_moe_topk_route_f32: CUfunction = std::ptr::null_mut();
+            let quant_fast_entries: [(&[u8], &mut CUfunction); 16] = [
                 (b"cipanion_matvec_q8_0_dp4a\0", &mut fn_matvec_q8_0_dp4a),
                 (b"cipanion_matvec_q4_0_dp4a\0", &mut fn_matvec_q4_0_dp4a),
                 (b"cipanion_matvec_q5_0_dp4a\0", &mut fn_matvec_q5_0_dp4a),
@@ -9868,6 +9876,7 @@ impl CudaAccelerator {
                 (b"cipanion_geglu_inplace_f32\0", &mut fn_geglu_inplace_f32),
                 (b"cipanion_softcap_inplace_f32\0", &mut fn_softcap_inplace_f32),
                 (b"cipanion_flash_attn_f16_batch_ext\0", &mut fn_flash_attn_f16_batch_ext),
+                (b"cipanion_moe_topk_route_f32\0", &mut fn_moe_topk_route_f32),
             ];
             for (name_nul, dst_fn) in quant_fast_entries {
                 let rc = cu_module_get_function(dst_fn, module_quant_fast, name_nul.as_ptr());
@@ -10029,6 +10038,7 @@ impl CudaAccelerator {
                 fn_geglu_inplace_f32,
                 fn_softcap_inplace_f32,
                 fn_flash_attn_f16_batch_ext,
+                fn_moe_topk_route_f32,
                 fns: CudaDriverFns {
                     cu_ctx_set_current,
                     cu_mem_get_info,
@@ -12158,8 +12168,14 @@ impl CudaAccelerator {
                     };
                 let max_k = h.max(q_dim).max(ffn_dim);
                 let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
+                let q_gate_ok = !p.has_q_gate
+                    || (ws.resident.d_q_gate != 0
+                        && ws.resident.q_gate_cap >= expected_wq_rows * 4
+                        && ws.resident.d_attn_gate != 0
+                        && ws.resident.attn_gate_cap >= q_dim * 4);
                 let bufs_ok = b == 1
                     && hd_ok
+                    && q_gate_ok
                     && ws.resident.d_pos != 0
                     && ws.resident.hidden_cap >= h * 4
                     && ws.resident.normed_cap >= h * 4
@@ -12172,10 +12188,6 @@ impl CudaAccelerator {
                     && ws.resident.up_cap >= ffn_dim * 4
                     && ws.resident.x_q8_1_cap >= q8_bytes;
                 if !bufs_ok
-                    || p.has_q_gate
-                    || p.use_geglu
-                    || p.attn_post_norm.is_some()
-                    || p.ffn_post_norm.is_some()
                     || p.attn_softcap.is_some()
                     || p.attn_scale.is_some()
                     || p.sliding_window.is_some()
@@ -12297,6 +12309,30 @@ impl CudaAccelerator {
                     },
                     None => None,
                 };
+                let d_apn = match p.attn_post_norm {
+                    Some(v) => match Self::lookup_cached_f32_vec_only(&mut ws, v) {
+                        Some(ptr) => Some(ptr),
+                        None => {
+                            ws.resident.full_graph_capture_aborted = true;
+                            ws.resident.full_graph_disabled = true;
+                            return Ok(());
+                        }
+                    },
+                    None => None,
+                };
+                let d_fpn = match p.ffn_post_norm {
+                    Some(v) => match Self::lookup_cached_f32_vec_only(&mut ws, v) {
+                        Some(ptr) => Some(ptr),
+                        None => {
+                            ws.resident.full_graph_capture_aborted = true;
+                            ws.resident.full_graph_disabled = true;
+                            return Ok(());
+                        }
+                    },
+                    None => None,
+                };
+                let d_q_gate = ws.resident.d_q_gate;
+                let d_attn_gate = ws.resident.d_attn_gate;
 
                 // Emit entire dense layer into the captured stream using dynamic `d_pos` kernels.
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, 1, h, p.eps)?;
@@ -12310,8 +12346,9 @@ impl CudaAccelerator {
                 } else {
                     None
                 };
+                let d_q_dst = if p.has_q_gate { d_q_gate } else { d_q };
                 self.launch_device_matmul_ex(
-                    stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, 1, None, false, qkv_dp4a,
+                    stream, d_wq, p.wq.ggml_type, d_normed, d_q_dst, expected_wq_rows, h, 1, None, false, qkv_dp4a,
                 )?;
                 self.launch_device_matmul_ex(
                     stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, 1, None, false, qkv_dp4a,
@@ -12320,7 +12357,10 @@ impl CudaAccelerator {
                     stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, 1, None, false, qkv_dp4a,
                 )?;
                 if let Some(ptr) = d_bq {
-                    self.launch_add_bias(stream, d_q, ptr, q_dim, q_dim)?;
+                    self.launch_add_bias(stream, d_q_dst, ptr, expected_wq_rows, expected_wq_rows)?;
+                }
+                if p.has_q_gate {
+                    self.launch_split_q_gate(stream, d_q_gate, d_q, d_attn_gate, 1, p.n_heads, p.head_dim)?;
                 }
                 if let Some(ptr) = d_bk {
                     self.launch_add_bias(stream, d_k, ptr, kv_dim, kv_dim)?;
@@ -12351,6 +12391,9 @@ impl CudaAccelerator {
                 self.launch_flash_attn_decode_dpos(
                     stream, kv_is_q8, d_q, kv_k, kv_ks, kv_v, kv_vs, d_attn_out, p.n_heads, p.n_kv_heads, p.head_dim, d_pos, d_fa_partial,
                 )?;
+                if p.has_q_gate {
+                    self.launch_mul_sigmoid_inplace(stream, d_attn_out, d_attn_gate, q_dim)?;
+                }
                 let wo_dp4a = if let Some(xq8) = d_x_q8
                     && Self::supports_dp4a_cols(p.wo.ggml_type, q_dim)
                 {
@@ -12365,7 +12408,12 @@ impl CudaAccelerator {
                 if let Some(ptr) = d_bo {
                     self.launch_add_bias(stream, d_proj_out, ptr, h, h)?;
                 }
-                self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                if let Some(apn_ptr) = d_apn {
+                    self.launch_rmsnorm(stream, d_normed, d_proj_out, apn_ptr, 1, h, p.eps)?;
+                    self.launch_add_inplace(stream, d_hidden, d_normed, h)?;
+                } else {
+                    self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                }
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, 1, h, p.eps)?;
                 let gu_dp4a = if let Some(xq8) = d_x_q8
                     && (Self::supports_dp4a_cols(p.w_gate.ggml_type, h) || Self::supports_dp4a_cols(p.w_up.ggml_type, h))
@@ -12390,8 +12438,13 @@ impl CudaAccelerator {
                         (&mut a_u as *mut CUdeviceptr) as *mut c_void,
                         (&mut a_n as *mut u32) as *mut c_void,
                     ];
+                    let act_fn = if p.use_geglu {
+                        self.fn_geglu_inplace_f32
+                    } else {
+                        self.fn_swiglu_inplace_f32
+                    };
                     if (self.fns.cu_launch_kernel)(
-                        self.fn_swiglu_inplace_f32,
+                        act_fn,
                         (ffn_dim as u32).div_ceil(256).max(1),
                         1,
                         1,
@@ -12405,7 +12458,7 @@ impl CudaAccelerator {
                     ) != CUDA_SUCCESS
                     {
                         return Err(ComputeError::InvalidConfig(
-                            "CUDA cuLaunchKernel swiglu_inplace_f32 failed in graph capture",
+                            "CUDA cuLaunchKernel swiglu/geglu failed in graph capture",
                         ));
                     }
                 }
@@ -12420,7 +12473,12 @@ impl CudaAccelerator {
                 self.launch_device_matmul_ex(
                     stream, d_wdown, p.w_down.ggml_type, d_gate, d_proj_out, h, ffn_dim, 1, None, false, down_dp4a,
                 )?;
-                self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                if let Some(fpn_ptr) = d_fpn {
+                    self.launch_rmsnorm(stream, d_normed, d_proj_out, fpn_ptr, 1, h, p.eps)?;
+                    self.launch_add_inplace(stream, d_hidden, d_normed, h)?;
+                } else {
+                    self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                }
                 return Ok(());
             }
 
@@ -13907,6 +13965,147 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_moe_topk_on_buf(
+        &self,
+        stream: CUstream,
+        d_lg: CUdeviceptr,
+        d_bias: CUdeviceptr,
+        d_ids: CUdeviceptr,
+        d_w: CUdeviceptr,
+        batch_size: usize,
+        n_experts: usize,
+        top_k: usize,
+        gating_mode: u32,
+        normalize_weights: bool,
+        weight_scale: f32,
+    ) -> Result<()> {
+        let mut a_lg = d_lg;
+        let mut a_bias = d_bias;
+        let mut a_ids = d_ids;
+        let mut a_w = d_w;
+        let mut a_ne = n_experts as u32;
+        let mut a_tk = top_k.min(n_experts) as u32;
+        let mut a_gm = gating_mode;
+        let mut a_nw = if normalize_weights { 1u32 } else { 0u32 };
+        let mut a_ws = weight_scale;
+        let mut params: [*mut c_void; 9] = [
+            (&mut a_lg as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_bias as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_ids as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_w as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_ne as *mut u32) as *mut c_void,
+            (&mut a_tk as *mut u32) as *mut c_void,
+            (&mut a_gm as *mut u32) as *mut c_void,
+            (&mut a_nw as *mut u32) as *mut c_void,
+            (&mut a_ws as *mut f32) as *mut c_void,
+        ];
+        unsafe {
+            if (self.fns.cu_launch_kernel)(
+                self.fn_moe_topk_route_f32,
+                batch_size as u32,
+                1,
+                1,
+                32,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel cipanion_moe_topk_route_f32 failed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes Softmax/Sigmoid + optional bias + Top-K selection + weight normalization directly
+    /// on GPU (`n_experts <= 256`, `top_k <= 32`) via `cipanion_moe_topk_route_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_route_moe_topk(
+        &self,
+        router_logits: &[f32],
+        exp_probs_bias: Option<&[f32]>,
+        batch_size: usize,
+        n_experts: usize,
+        top_k: usize,
+        gating_mode: u32,
+        normalize_weights: bool,
+        weight_scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        if batch_size == 0 || n_experts == 0 || top_k == 0 || n_experts > 256 || top_k > 32 {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::gpu_route_moe_topk dimensions out of range",
+            ));
+        }
+        if router_logits.len() < batch_size * n_experts
+            || exp_probs_bias.is_some_and(|b| b.len() < n_experts)
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::gpu_route_moe_topk slice too short",
+            ));
+        }
+        let mut out_ids = vec![0u32; batch_size * top_k];
+        let mut out_weights = vec![0.0f32; batch_size * top_k];
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_route_moe_topk",
+                ));
+            }
+            let stream = ws.stream;
+            let (d_lg, d_bias, d_ids, d_w) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_router, &mut res.moe_router_cap, batch_size * n_experts * 4, 1024)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_topk_ids, &mut res.moe_topk_ids_cap, batch_size * top_k * 4, 256)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_topk_weights, &mut res.moe_topk_weights_cap, batch_size * top_k * 4, 256)?;
+                let d_bias = if exp_probs_bias.is_some() {
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_bias_tmp, &mut res.moe_bias_tmp_cap, n_experts * 4, 256)?;
+                    res.d_moe_bias_tmp
+                } else {
+                    0
+                };
+                (res.d_moe_router, d_bias, res.d_moe_topk_ids, res.d_moe_topk_weights)
+            };
+            if (self.fns.cu_memcpy_htod_async)(d_lg, router_logits.as_ptr() as *const c_void, batch_size * n_experts * 4, stream) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("CUDA HtoD router_logits failed in gpu_route_moe_topk"));
+            }
+            if let Some(bias) = exp_probs_bias
+                && (self.fns.cu_memcpy_htod_async)(d_bias, bias.as_ptr() as *const c_void, n_experts * 4, stream) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig("CUDA HtoD bias failed in gpu_route_moe_topk"));
+            }
+            self.launch_moe_topk_on_buf(
+                stream,
+                d_lg,
+                d_bias,
+                d_ids,
+                d_w,
+                batch_size,
+                n_experts,
+                top_k,
+                gating_mode,
+                normalize_weights,
+                weight_scale,
+            )?;
+            if (self.fns.cu_memcpy_dtoh_async)(out_ids.as_mut_ptr() as *mut c_void, d_ids, batch_size * top_k * 4, stream) != CUDA_SUCCESS
+                || (self.fns.cu_memcpy_dtoh_async)(out_weights.as_mut_ptr() as *mut c_void, d_w, batch_size * top_k * 4, stream) != CUDA_SUCCESS
+                || (self.fns.cu_stream_synchronize)(stream) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig("CUDA DtoH sync failed in gpu_route_moe_topk"));
+            }
+        }
+        Ok((out_ids, out_weights))
+    }
+
     /// Zeroes all GPU-resident Gated DeltaNet recurrent buffers (`conv_hist` + `ssm_state`)
     /// so a new conversation turn or sequence reset starts cleanly without CPU allocation.
     pub fn gpu_clear_recurrent_state(&self) {
@@ -13996,6 +14195,225 @@ impl CudaAccelerator {
             let conv_hist_bytes = conv_hist_elems * 4;
             let ssm_state_elems = nv.saturating_mul(hd).saturating_mul(hd).max(1);
             let ssm_state_bytes = ssm_state_elems * 4;
+
+            if ws.resident.capturing_full_graph {
+                if ws.resident.full_graph_capture_aborted {
+                    return Ok(());
+                }
+                let tmp_elems = conv_dim.saturating_add(value_dim).max(nv.saturating_mul(2));
+                let max_dp4a_k = h.max(value_dim).max(ffn_dim);
+                let q8_bytes = max_dp4a_k.div_ceil(32).saturating_mul(36).max(36);
+                let conv_hist_entry = ws.resident.deltanet_conv_hist.get(&p.layer_idx).copied();
+                let ssm_state_entry = ws.resident.deltanet_ssm_state.get(&p.layer_idx).copied();
+                let bufs_ok = b == 1
+                    && conv_hist_entry.is_some_and(|(ptr, cap)| ptr != 0 && cap >= conv_hist_bytes)
+                    && ssm_state_entry.is_some_and(|(ptr, cap)| ptr != 0 && cap >= ssm_state_bytes)
+                    && ws.resident.normed_cap >= h * 4
+                    && ws.resident.attn_out_cap >= value_dim * 4
+                    && ws.resident.proj_out_cap >= h * 4
+                    && ws.resident.gate_cap >= ffn_dim * 4
+                    && ws.resident.up_cap >= ffn_dim * 4
+                    && ws.resident.dn_qkv_cap >= conv_dim * 4
+                    && ws.resident.dn_z_cap >= value_dim * 4
+                    && ws.resident.dn_beta_cap >= nv * 4
+                    && ws.resident.dn_alpha_cap >= nv * 4
+                    && ws.resident.dn_conv_out_cap >= conv_dim * 4
+                    && ws.resident.dn_tmp_cap >= tmp_elems * 4;
+                if !bufs_ok {
+                    ws.resident.full_graph_capture_aborted = true;
+                    ws.resident.full_graph_disabled = true;
+                    return Ok(());
+                }
+                let d_conv_hist = conv_hist_entry.unwrap().0;
+                let d_ssm_state = ssm_state_entry.unwrap().0;
+                let d_hidden = ws.resident.d_hidden;
+                let d_normed = ws.resident.d_normed;
+                let d_attn_out = ws.resident.d_attn_out;
+                let d_proj_out = ws.resident.d_proj_out;
+                let d_gate = ws.resident.d_gate;
+                let d_up = ws.resident.d_up;
+                let d_dn_qkv = ws.resident.d_dn_qkv;
+                let d_dn_z = ws.resident.d_dn_z;
+                let d_dn_beta = ws.resident.d_dn_beta;
+                let d_dn_alpha = ws.resident.d_dn_alpha;
+                let d_dn_conv_out = ws.resident.d_dn_conv_out;
+                let d_dn_tmp = ws.resident.d_dn_tmp;
+                let d_x_q8 = (ws.resident.d_x_q8_1 != 0 && ws.resident.x_q8_1_cap >= q8_bytes)
+                    .then_some(ws.resident.d_x_q8_1);
+
+                let (
+                    Some(d_attn_norm),
+                    Some(d_wqkv_or_fused),
+                    Some(d_wbeta_or_fused),
+                    Some(d_dt_bias),
+                    Some(d_ssm_a),
+                    Some(d_conv_w),
+                    Some(d_ssm_out),
+                    Some(d_ffn_norm),
+                    Some(d_wgate),
+                    Some(d_wup),
+                    Some(d_wdown),
+                ) = (
+                    Self::lookup_cached_f32_vec_only(&mut ws, p.attn_norm),
+                    Self::lookup_cached_weight_only(&mut ws, p.wqkv_or_fused),
+                    Self::lookup_cached_weight_only(&mut ws, p.w_beta_or_fused),
+                    Self::lookup_cached_f32_vec_only(&mut ws, p.dt_bias),
+                    Self::lookup_cached_f32_vec_only(&mut ws, p.ssm_a),
+                    Self::lookup_cached_f32_vec_only(&mut ws, p.conv_weight),
+                    Self::lookup_cached_weight_only(&mut ws, p.ssm_out),
+                    Self::lookup_cached_f32_vec_only(&mut ws, p.ffn_norm),
+                    Self::lookup_cached_weight_only(&mut ws, p.w_gate),
+                    Self::lookup_cached_weight_only(&mut ws, p.w_up),
+                    Self::lookup_cached_weight_only(&mut ws, p.w_down),
+                ) else {
+                    ws.resident.full_graph_capture_aborted = true;
+                    ws.resident.full_graph_disabled = true;
+                    return Ok(());
+                };
+                let d_wgz = if !p.has_fused_qkv_gate {
+                    let Some(m) = p.w_gate_z else {
+                        ws.resident.full_graph_capture_aborted = true;
+                        ws.resident.full_graph_disabled = true;
+                        return Ok(());
+                    };
+                    let Some(ptr) = Self::lookup_cached_weight_only(&mut ws, m) else {
+                        ws.resident.full_graph_capture_aborted = true;
+                        ws.resident.full_graph_disabled = true;
+                        return Ok(());
+                    };
+                    Some(ptr)
+                } else {
+                    None
+                };
+                let d_wa = if !p.has_fused_beta_alpha {
+                    let Some(m) = p.w_alpha else {
+                        ws.resident.full_graph_capture_aborted = true;
+                        ws.resident.full_graph_disabled = true;
+                        return Ok(());
+                    };
+                    let Some(ptr) = Self::lookup_cached_weight_only(&mut ws, m) else {
+                        ws.resident.full_graph_capture_aborted = true;
+                        ws.resident.full_graph_disabled = true;
+                        return Ok(());
+                    };
+                    Some(ptr)
+                } else {
+                    None
+                };
+                let (d_conv_b, has_conv_bias) = match p.conv_bias {
+                    Some(v) => match Self::lookup_cached_f32_vec_only(&mut ws, v) {
+                        Some(ptr) => (ptr, 1u32),
+                        None => {
+                            ws.resident.full_graph_capture_aborted = true;
+                            ws.resident.full_graph_disabled = true;
+                            return Ok(());
+                        }
+                    },
+                    None => (0u64, 0u32),
+                };
+                let (d_ssm_norm, has_head_norm) = match p.ssm_norm {
+                    Some(v) => match Self::lookup_cached_f32_vec_only(&mut ws, v) {
+                        Some(ptr) => (ptr, 1u32),
+                        None => {
+                            ws.resident.full_graph_capture_aborted = true;
+                            ws.resident.full_graph_disabled = true;
+                            return Ok(());
+                        }
+                    },
+                    None => (0u64, 0u32),
+                };
+
+                self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, 1, h, p.eps)?;
+                let qkv_dp4a = if let Some(xq8) = d_x_q8
+                    && (Self::supports_dp4a_cols(p.wqkv_or_fused.ggml_type, h)
+                        || Self::supports_dp4a_cols(p.w_beta_or_fused.ggml_type, h))
+                {
+                    self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
+                    Some(xq8)
+                } else {
+                    None
+                };
+                if p.has_fused_qkv_gate {
+                    let src_rows = conv_dim + value_dim;
+                    self.launch_device_matmul_ex(stream, d_wqkv_or_fused, p.wqkv_or_fused.ggml_type, d_normed, d_dn_tmp, src_rows, h, 1, None, false, qkv_dp4a)?;
+                    self.launch_split_2d_rows(stream, d_dn_tmp, d_dn_qkv, d_dn_z, 1, src_rows, conv_dim, value_dim)?;
+                } else {
+                    self.launch_device_matmul_ex(stream, d_wqkv_or_fused, p.wqkv_or_fused.ggml_type, d_normed, d_dn_qkv, conv_dim, h, 1, None, false, qkv_dp4a)?;
+                    let wgz = p.w_gate_z.unwrap();
+                    self.launch_device_matmul_ex(stream, d_wgz.unwrap(), wgz.ggml_type, d_normed, d_dn_z, value_dim, h, 1, None, false, qkv_dp4a)?;
+                }
+                if p.has_fused_beta_alpha {
+                    let src_rows = nv * 2;
+                    self.launch_device_matmul_ex(stream, d_wbeta_or_fused, p.w_beta_or_fused.ggml_type, d_normed, d_dn_tmp, src_rows, h, 1, None, false, qkv_dp4a)?;
+                    self.launch_split_2d_rows(stream, d_dn_tmp, d_dn_beta, d_dn_alpha, 1, src_rows, nv, nv)?;
+                } else {
+                    self.launch_device_matmul_ex(stream, d_wbeta_or_fused, p.w_beta_or_fused.ggml_type, d_normed, d_dn_beta, nv, h, 1, None, false, qkv_dp4a)?;
+                    let wa = p.w_alpha.unwrap();
+                    self.launch_device_matmul_ex(stream, d_wa.unwrap(), wa.ggml_type, d_normed, d_dn_alpha, nv, h, 1, None, false, qkv_dp4a)?;
+                }
+                {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (d_dn_beta, d_dn_alpha, d_dt_bias, d_ssm_a, 1u32, nv as u32);
+                    let mut params: [*mut c_void; 6] = [(&mut a1 as *mut CUdeviceptr) as _, (&mut a2 as *mut CUdeviceptr) as _, (&mut a3 as *mut CUdeviceptr) as _, (&mut a4 as *mut CUdeviceptr) as _, (&mut a5 as *mut u32) as _, (&mut a6 as *mut u32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_dn_beta_decay_f32, (nv as u32).div_ceil(256).max(1), 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA dn_beta_decay failed in graph capture"));
+                    }
+                }
+                {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) = (d_conv_hist, d_dn_qkv, d_conv_w, d_conv_b, d_dn_conv_out, conv_dim as u32, d_conv as u32, 1u32, has_conv_bias);
+                    let mut params: [*mut c_void; 9] = [(&mut a1 as *mut CUdeviceptr) as _, (&mut a2 as *mut CUdeviceptr) as _, (&mut a3 as *mut CUdeviceptr) as _, (&mut a4 as *mut CUdeviceptr) as _, (&mut a5 as *mut CUdeviceptr) as _, (&mut a6 as *mut u32) as _, (&mut a7 as *mut u32) as _, (&mut a8 as *mut u32) as _, (&mut a9 as *mut u32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_dn_conv1d_silu_f32, (conv_dim as u32).div_ceil(256).max(1), 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA dn_conv1d_silu failed in graph capture"));
+                    }
+                }
+                {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (d_dn_conv_out, 1u32, conv_dim as u32, nk as u32, hd as u32, p.eps);
+                    let mut params: [*mut c_void; 6] = [(&mut a1 as *mut CUdeviceptr) as _, (&mut a2 as *mut u32) as _, (&mut a3 as *mut u32) as _, (&mut a4 as *mut u32) as _, (&mut a5 as *mut u32) as _, (&mut a6 as *mut f32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_dn_l2_norm_qk_f32, (nk * 2) as u32, 1, 1, 32, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA dn_l2_norm_qk failed in graph capture"));
+                    }
+                }
+                {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10, mut a11, mut a12) = (d_ssm_state, d_dn_conv_out, d_dn_alpha, d_dn_beta, d_attn_out, 1u32, conv_dim as u32, key_dim as u32, value_dim as u32, nk as u32, nv as u32, hd as u32);
+                    let mut params: [*mut c_void; 12] = [(&mut a1 as *mut CUdeviceptr) as _, (&mut a2 as *mut CUdeviceptr) as _, (&mut a3 as *mut CUdeviceptr) as _, (&mut a4 as *mut CUdeviceptr) as _, (&mut a5 as *mut CUdeviceptr) as _, (&mut a6 as *mut u32) as _, (&mut a7 as *mut u32) as _, (&mut a8 as *mut u32) as _, (&mut a9 as *mut u32) as _, (&mut a10 as *mut u32) as _, (&mut a11 as *mut u32) as _, (&mut a12 as *mut u32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_dn_step_f32, nv as u32, hd as u32, 1, 32, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA dn_step failed in graph capture"));
+                    }
+                }
+                {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (d_attn_out, d_dn_z, d_ssm_norm, 1u32, nv as u32, hd as u32, has_head_norm, p.eps);
+                    let mut params: [*mut c_void; 8] = [(&mut a1 as *mut CUdeviceptr) as _, (&mut a2 as *mut CUdeviceptr) as _, (&mut a3 as *mut CUdeviceptr) as _, (&mut a4 as *mut u32) as _, (&mut a5 as *mut u32) as _, (&mut a6 as *mut u32) as _, (&mut a7 as *mut u32) as _, (&mut a8 as *mut f32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_dn_gated_rmsnorm_silu_f32, nv as u32, 1, 1, 32, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA dn_gated_rmsnorm_silu failed in graph capture"));
+                    }
+                }
+                let out_dp4a = if let Some(xq8) = d_x_q8 && Self::supports_dp4a_cols(p.ssm_out.ggml_type, value_dim) {
+                    self.launch_quantize_q8_1(stream, d_attn_out, xq8, value_dim)?;
+                    Some(xq8)
+                } else { None };
+                self.launch_device_matmul_ex(stream, d_ssm_out, p.ssm_out.ggml_type, d_attn_out, d_proj_out, h, value_dim, 1, None, false, out_dp4a)?;
+                self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, 1, h, p.eps)?;
+                let gu_dp4a = if let Some(xq8) = d_x_q8 && (Self::supports_dp4a_cols(p.w_gate.ggml_type, h) || Self::supports_dp4a_cols(p.w_up.ggml_type, h)) {
+                    self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
+                    Some(xq8)
+                } else { None };
+                self.launch_device_matmul_ex(stream, d_wgate, p.w_gate.ggml_type, d_normed, d_gate, ffn_dim, h, 1, None, false, gu_dp4a)?;
+                self.launch_device_matmul_ex(stream, d_wup, p.w_up.ggml_type, d_normed, d_up, ffn_dim, h, 1, None, false, gu_dp4a)?;
+                {
+                    let (mut a_g, mut a_u, mut a_n) = (d_gate, d_up, ffn_dim as u32);
+                    let mut params: [*mut c_void; 3] = [(&mut a_g as *mut CUdeviceptr) as _, (&mut a_u as *mut CUdeviceptr) as _, (&mut a_n as *mut u32) as _];
+                    if (self.fns.cu_launch_kernel)(self.fn_swiglu_inplace_f32, (ffn_dim as u32).div_ceil(256).max(1), 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA swiglu failed in deltanet graph capture"));
+                    }
+                }
+                let down_dp4a = if let Some(xq8) = d_x_q8 && Self::supports_dp4a_cols(p.w_down.ggml_type, ffn_dim) {
+                    self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
+                    Some(xq8)
+                } else { None };
+                self.launch_device_matmul_ex(stream, d_wdown, p.w_down.ggml_type, d_gate, d_proj_out, h, ffn_dim, 1, None, false, down_dp4a)?;
+                self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
+                return Ok(());
+            }
 
             let mut need_zero_conv = false;
             let d_conv_hist = {
@@ -16913,6 +17331,12 @@ impl CudaAccelerator {
             res.d_logits,
             res.d_x_q8_1,
             res.d_fa_partial,
+            res.d_q_gate,
+            res.d_attn_gate,
+            res.d_dn_qkv,
+            res.d_dn_conv_out,
+            res.deltanet_conv_hist.len() as u64,
+            res.deltanet_ssm_state.len() as u64,
             res.kv_n_layers as u64,
             res.kv_k_layers.first().copied().unwrap_or(0),
             res.kv_v_layers.first().copied().unwrap_or(0),
@@ -18842,6 +19266,9 @@ impl Drop for CudaAccelerator {
                         &mut res.d_moe_tok_ids,
                         &mut res.d_moe_weights,
                         &mut res.d_shexp_dot,
+                        &mut res.d_moe_topk_ids,
+                        &mut res.d_moe_topk_weights,
+                        &mut res.d_moe_bias_tmp,
                     ] {
                         if *ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(*ptr);
