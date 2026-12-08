@@ -10946,9 +10946,29 @@ impl CudaAccelerator {
         head_dim: usize,
         max_seq_len: usize,
     ) -> bool {
+        self.init_gpu_resident_kv_masked(n_layers, n_kv_heads, head_dim, max_seq_len, None)
+    }
+
+    pub fn init_gpu_resident_kv_masked(
+        &self,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        kv_layer_mask: Option<&[bool]>,
+    ) -> bool {
         if n_layers == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim > 256 || max_seq_len == 0 {
             return false;
         }
+        if let Some(mask) = kv_layer_mask
+            && mask.len() != n_layers
+        {
+            return false;
+        }
+        let active_kv_layers = match kv_layer_mask {
+            Some(mask) => mask.iter().filter(|&&enabled| enabled).count().max(1),
+            None => n_layers,
+        };
         // Automatically use compact GPU-resident Q8_0 KV-cache when `head_dim` is a multiple of 32
         // (64/128/256), cutting KV VRAM by ~47% (e.g. 1152 MiB -> 612 MiB on Qwen3-8B 8K ctx) so
         // 5-7 more full layers stay resident in GPU VRAM.
@@ -10975,7 +10995,7 @@ impl CudaAccelerator {
         let Some(total_kv_bytes) = layer_kv_bytes
             .checked_add(layer_scale_bytes)
             .and_then(|v| v.checked_mul(2))
-            .and_then(|v| v.checked_mul(n_layers))
+            .and_then(|v| v.checked_mul(active_kv_layers))
         else {
             return false;
         };
@@ -11034,7 +11054,16 @@ impl CudaAccelerator {
             let mut k_scales = Vec::with_capacity(if use_q8 { n_layers } else { 0 });
             let mut v_scales = Vec::with_capacity(if use_q8 { n_layers } else { 0 });
             let mut alloc_ok = true;
-            for _ in 0..n_layers {
+            for l in 0..n_layers {
+                if kv_layer_mask.is_some_and(|mask| !mask[l]) {
+                    k_layers.push(0);
+                    v_layers.push(0);
+                    if use_q8 {
+                        k_scales.push(0);
+                        v_scales.push(0);
+                    }
+                    continue;
+                }
                 let mut dk: CUdeviceptr = 0;
                 let mut dv: CUdeviceptr = 0;
                 let mut dks: CUdeviceptr = 0;
@@ -11131,9 +11160,8 @@ impl CudaAccelerator {
             .workspace
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let elems = ws
-            .resident
-            .kv_n_layers
+        let active_layers = ws.resident.kv_k_layers.iter().filter(|&&p| p != 0).count();
+        let elems = active_layers
             .saturating_mul(2)
             .saturating_mul(ws.resident.kv_max_seq_len)
             .saturating_mul(ws.resident.kv_n_kv_heads)
@@ -11215,6 +11243,9 @@ impl CudaAccelerator {
                 ));
             }
             for l in 0..cfg.n_layers {
+                if res.kv_k_layers[l] == 0 || res.kv_v_layers[l] == 0 {
+                    continue;
+                }
                 let mut ok = (self.fns.cu_memcpy_dtoh_async)(
                     raw_k.as_mut_ptr() as *mut c_void,
                     res.kv_k_layers[l],
@@ -11324,6 +11355,9 @@ impl CudaAccelerator {
                 ));
             }
             for l in 0..cfg.n_layers {
+                if res.kv_k_layers[l] == 0 || res.kv_v_layers[l] == 0 {
+                    continue;
+                }
                 let k_slab = kv_cache
                     .layer_k_bytes(l, seq_len)
                     .ok_or(ComputeError::InvalidConfig("missing host K slab"))?;
@@ -11882,6 +11916,8 @@ impl CudaAccelerator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if p.layer_idx >= ws.resident.kv_n_layers
+            || ws.resident.kv_k_layers[p.layer_idx] == 0
+            || ws.resident.kv_v_layers[p.layer_idx] == 0
             || p.n_kv_heads != ws.resident.kv_n_kv_heads
             || p.head_dim != ws.resident.kv_head_dim
             || kv_base_offset.saturating_add(p.start_pos).saturating_add(b) > ws.resident.kv_max_seq_len
@@ -13270,6 +13306,8 @@ impl CudaAccelerator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if p.layer_idx >= ws.resident.kv_n_layers
+            || ws.resident.kv_k_layers[p.layer_idx] == 0
+            || ws.resident.kv_v_layers[p.layer_idx] == 0
             || p.n_kv_heads != ws.resident.kv_n_kv_heads
             || p.head_dim != ws.resident.kv_head_dim
         {
@@ -14258,6 +14296,8 @@ impl CudaAccelerator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if p.layer_idx >= ws.resident.kv_n_layers
+            || ws.resident.kv_k_layers[p.layer_idx] == 0
+            || ws.resident.kv_v_layers[p.layer_idx] == 0
             || p.n_kv_heads != ws.resident.kv_n_kv_heads
             || p.head_dim != ws.resident.kv_head_dim
         {
@@ -14660,6 +14700,9 @@ impl CudaAccelerator {
             let src_off = (src_block as usize * data_bytes) as u64;
             let dst_off = (dst_block as usize * data_bytes) as u64;
             for l in 0..res.kv_n_layers {
+                if res.kv_k_layers[l] == 0 || res.kv_v_layers[l] == 0 {
+                    continue;
+                }
                 let _ = copy_dtod(res.kv_k_layers[l] + dst_off, res.kv_k_layers[l] + src_off, data_bytes, ws.stream);
                 let _ = copy_dtod(res.kv_v_layers[l] + dst_off, res.kv_v_layers[l] + src_off, data_bytes, ws.stream);
                 if res.kv_is_q8 {

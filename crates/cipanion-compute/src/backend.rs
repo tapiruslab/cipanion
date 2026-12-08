@@ -1307,7 +1307,7 @@ impl ComputeEngine {
         self.vulkan.as_ref().is_some_and(|v| v.supports_type(ty))
     }
 
-    /// Allocates GPU-resident FP16 KV-cache buffers in physical VRAM for zero-sync Transformer execution.
+    /// Allocates GPU-resident FP16/Q8 KV-cache buffers in physical VRAM for zero-sync Transformer execution.
     pub fn init_gpu_resident_kv(
         &self,
         n_layers: usize,
@@ -1315,11 +1315,25 @@ impl ComputeEngine {
         head_dim: usize,
         max_seq_len: usize,
     ) -> bool {
+        self.init_gpu_resident_kv_masked(n_layers, n_kv_heads, head_dim, max_seq_len, None)
+    }
+
+    /// Allocates GPU-resident FP16/Q8 KV-cache buffers only for attention layers where `kv_layer_mask[l]` is `true`
+    /// (avoiding wasted VRAM on linear-recurrent / DeltaNet layers).
+    pub fn init_gpu_resident_kv_masked(
+        &self,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        kv_layer_mask: Option<&[bool]>,
+    ) -> bool {
         if !self.use_gpu {
             return false;
         }
-        self.cuda_accelerator()
-            .is_some_and(|c| c.init_gpu_resident_kv(n_layers, n_kv_heads, head_dim, max_seq_len))
+        self.cuda_accelerator().is_some_and(|c| {
+            c.init_gpu_resident_kv_masked(n_layers, n_kv_heads, head_dim, max_seq_len, kv_layer_mask)
+        })
     }
 
     /// Returns `true` if GPU-resident FP16 KV-cache is active on this engine.

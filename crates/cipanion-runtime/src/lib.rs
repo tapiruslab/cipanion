@@ -2901,6 +2901,13 @@ mod tests {
             "active",
             "Dense Qwen 3.5 should activate zero-sync GPU-resident path on CUDA"
         );
+        assert!(
+            gpu_rt.prefers_direct_gpu_resident(),
+            "Qwen 3.5 GPU-resident runtime should route directly instead of continuous-batch fallback"
+        );
+        // Only Layer 1 (Full Attention) should allocate GPU KV-cache (`64 * 1 * 16 * 2 * 2 = 4096` B);
+        // Layer 0 (Gated DeltaNet) must allocate 0 KV bytes.
+        assert_eq!(gpu_rt.kv_cache_bytes(), 4096);
         let mut cpu_rt = CipanionRuntime::open(
             &path,
             RuntimeConfig {
@@ -2985,6 +2992,76 @@ mod tests {
                 "GPU recurrent state reset decode_{i} drift: {max_reset_dec}"
             );
         }
+
+        // Verify multi-turn recurrent prefix continuation + divergent prompt reset via generate_from_tokens
+        gpu_rt.clear_kv_cache();
+        cpu_rt.clear_kv_cache();
+        let gen_params = GenerationParams {
+            max_tokens: 2,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+        let mut turn1_gpu_toks = Vec::new();
+        let st1_gpu = gpu_rt
+            .generate_from_tokens(&prompt, &gen_params, |ev| {
+                turn1_gpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut turn1_cpu_toks = Vec::new();
+        let st1_cpu = cpu_rt
+            .generate_from_tokens(&prompt, &gen_params, |ev| {
+                turn1_cpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        assert_eq!(st1_gpu.prefix_cache_tokens, 0);
+        assert_eq!(st1_cpu.prefix_cache_tokens, 0);
+        assert_eq!(turn1_gpu_toks, turn1_cpu_toks);
+        assert_eq!(gpu_rt.cached_token_count(), prompt.len() + 1);
+
+        let mut turn2_prompt = prompt.to_vec();
+        turn2_prompt.push(turn1_gpu_toks[0]);
+        turn2_prompt.extend_from_slice(&[2, 6]);
+        let mut turn2_gpu_toks = Vec::new();
+        let st2_gpu = gpu_rt
+            .generate_from_tokens(&turn2_prompt, &gen_params, |ev| {
+                turn2_gpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut turn2_cpu_toks = Vec::new();
+        let st2_cpu = cpu_rt
+            .generate_from_tokens(&turn2_prompt, &gen_params, |ev| {
+                turn2_cpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        assert_eq!(st2_gpu.prefix_cache_tokens, prompt.len() + 1);
+        assert_eq!(st2_cpu.prefix_cache_tokens, prompt.len() + 1);
+        assert_eq!(turn2_gpu_toks, turn2_cpu_toks);
+        compare_logits("multiturn_reuse", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        // Divergent prompt (different prefix): must reset recurrent state instead of leaking history
+        let divergent = [9u32, 4, 2, 1];
+        let mut div_gpu_toks = Vec::new();
+        let st_div_gpu = gpu_rt
+            .generate_from_tokens(&divergent, &gen_params, |ev| {
+                div_gpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut div_cpu_toks = Vec::new();
+        let st_div_cpu = cpu_rt
+            .generate_from_tokens(&divergent, &gen_params, |ev| {
+                div_cpu_toks.push(ev.id);
+                true
+            })
+            .unwrap();
+        assert_eq!(st_div_gpu.prefix_cache_tokens, 0);
+        assert_eq!(st_div_cpu.prefix_cache_tokens, 0);
+        assert_eq!(div_gpu_toks, div_cpu_toks);
+        compare_logits("divergent_reset", gpu_rt.last_logits(), cpu_rt.last_logits());
 
         let _ = fs::remove_file(&path);
     }

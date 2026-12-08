@@ -946,10 +946,22 @@ impl CipanionRuntime {
             (false, "unsupported-lm-head-dtype")
         } else if !all_layers_gpu_eligible {
             (false, "layer-ineligible")
-        } else if engine.init_gpu_resident_kv(layer_ids.len(), n_kv_heads, head_dim, max_seq_len) {
-            (true, "active")
         } else {
-            (false, "kv-vram-alloc-failed")
+            let kv_layer_mask: Vec<bool> = layer_ids
+                .iter()
+                .map(|&l| !arch.is_recurrent_layer(l))
+                .collect();
+            if engine.init_gpu_resident_kv_masked(
+                layer_ids.len(),
+                n_kv_heads,
+                head_dim,
+                max_seq_len,
+                Some(&kv_layer_mask),
+            ) {
+                (true, "active")
+            } else {
+                (false, "kv-vram-alloc-failed")
+            }
         };
 
         let kv_layer_count = logical_steps.len().max(1);
@@ -1321,6 +1333,21 @@ impl CipanionRuntime {
     /// Returns `true` when the zero-sync single-stream GPU-resident CUDA pipeline is active.
     pub fn is_gpu_resident(&self) -> bool {
         self.gpu_resident_active
+    }
+
+    /// Returns `true` when requests should run directly on this runtime's single-stream
+    /// GPU-resident pipeline rather than delegating to the continuous-batcher fallback
+    /// (e.g., hybrid DeltaNet / Qwen 3.5 models that cannot use PagedAttention batching).
+    pub fn prefers_direct_gpu_resident(&self) -> bool {
+        self.gpu_resident_active
+            && (self
+                .layer_ids
+                .iter()
+                .any(|&l| self.layout.arch.is_recurrent_layer(l))
+                || matches!(
+                    self.layout.arch.architecture.as_str(),
+                    "qwen35" | "qwen3next"
+                ))
     }
 
     /// Diagnostic reason string describing why GPU-resident mode is active or inactive.
@@ -2828,11 +2855,15 @@ impl CipanionRuntime {
         // Radix Prefix KV-Cache Tree + Linear Prefix matching:
         // 1. Before mutating the active KV-cache on a branch switch, snapshot completed 16-token pages
         //    of `cached_tokens` into the SGLang-style Radix Tree (pure-attention host KV only).
-        let can_use_radix = !self.gpu_resident_active
-            && !matches!(
+        let is_recurrent_model = self
+            .layer_ids
+            .iter()
+            .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            || matches!(
                 self.layout.arch.architecture.as_str(),
                 "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
             );
+        let can_use_radix = !self.gpu_resident_active && !is_recurrent_model;
         let mut common_prefix = self
             .cached_tokens
             .iter()
@@ -2858,7 +2889,22 @@ impl CipanionRuntime {
                 }
             }
         }
-        let prefix_reuse = common_prefix.min(max_reusable);
+        let prefix_reuse = if is_recurrent_model {
+            if !self.cached_tokens.is_empty()
+                && common_prefix == self.cached_tokens.len()
+                && common_prefix <= max_reusable
+            {
+                common_prefix
+            } else {
+                self.cached_tokens.clear();
+                self.kv_cache.clear();
+                self.recurrent.clear();
+                self.engine.gpu_clear_recurrent_state();
+                0
+            }
+        } else {
+            common_prefix.min(max_reusable)
+        };
         self.cached_tokens.truncate(prefix_reuse);
         self.kv_cache.truncate(prefix_reuse);
 

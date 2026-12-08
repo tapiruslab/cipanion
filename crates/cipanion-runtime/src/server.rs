@@ -1339,6 +1339,27 @@ impl ServerShared {
         Ok(Some((model_id, rx)))
     }
 
+    fn should_use_continuous_batch(&self, req_model: Option<&str>) -> bool {
+        if self.pool.num_parallel() <= 1 {
+            return false;
+        }
+        let model_key = req_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_ascii_lowercase();
+        {
+            let st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_models.contains(&model_key) {
+                return true;
+            }
+        }
+        !matches!(
+            self.with_target_model_mut(req_model, |rt| rt.prefers_direct_gpu_resident()),
+            Ok(Some(true))
+        )
+    }
+
     /// Executes a non-streaming completion or text-only chat request via the iteration-level
     /// continuous batcher when `num_parallel > 1`, or synchronously otherwise.
     fn run_text_completion_batched(
@@ -1348,7 +1369,7 @@ impl ServerShared {
         chat_messages: Option<Vec<ChatMessage>>,
         params: GenerationParams,
     ) -> Result<Option<BatchedCompletionResult>> {
-        if self.pool.num_parallel() > 1 {
+        if self.should_use_continuous_batch(req_model) {
             let cancel = Arc::new(AtomicBool::new(false));
             let Some((model_id, rx)) = self.submit_continuous_batch(
                 req_model,
@@ -2702,7 +2723,7 @@ fn handle_completions(
         return Ok(());
     }
 
-    if is_stream && shared.pool.num_parallel() > 1 {
+    if is_stream && shared.should_use_continuous_batch(req_model) {
         let slot_cancel = Arc::new(AtomicBool::new(false));
         match shared.submit_continuous_batch(
             req_model,
@@ -3094,7 +3115,7 @@ fn handle_chat_completions(
         return Ok(());
     }
 
-    if is_stream && !has_images && shared.pool.num_parallel() > 1 {
+    if is_stream && !has_images && shared.should_use_continuous_batch(req_model) {
         let text_msgs: Vec<ChatMessage> = messages
             .iter()
             .map(|m| ChatMessage {
