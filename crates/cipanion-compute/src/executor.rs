@@ -1878,7 +1878,7 @@ pub fn forward_layer_gpu_resident(
     start_pos: usize,
     batch_size: usize,
 ) -> Result<LayerForwardReport> {
-    forward_layer_gpu_resident_ext(engine, index, arch, layer, start_pos, batch_size, 0, None)
+    forward_layer_gpu_resident_ext(engine, index, arch, layer, start_pos, batch_size, 0, None, None)
 }
 
 /// GPU-resident layer forward writing into partitioned KV-cache offset `kv_base_offset`.
@@ -1899,6 +1899,7 @@ pub fn forward_layer_gpu_resident_at_kv_base(
         start_pos,
         batch_size,
         kv_base_offset,
+        None,
         None,
     )
 }
@@ -1921,8 +1922,35 @@ pub fn forward_layer_gpu_resident_multi_slot(
         slot_positions.len(),
         0,
         Some((slot_kv_bases, slot_positions)),
+        None,
     )
 }
+
+/// GPU-resident PagedAttention batched layer forward across mixed prefill/decode concurrent slots.
+pub fn forward_layer_gpu_resident_paged(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    slot_block_tables: &[&[u32]],
+    slot_start_positions: &[usize],
+    slot_token_counts: &[usize],
+) -> Result<LayerForwardReport> {
+    let total_tokens: usize = slot_token_counts.iter().sum();
+    forward_layer_gpu_resident_ext(
+        engine,
+        index,
+        arch,
+        layer,
+        0,
+        total_tokens,
+        0,
+        None,
+        Some((slot_block_tables, slot_start_positions, slot_token_counts)),
+    )
+}
+
+type PagedSlotSlices<'a> = (&'a [&'a [u32]], &'a [usize], &'a [usize]);
 
 #[allow(clippy::too_many_arguments)]
 fn forward_layer_gpu_resident_ext(
@@ -1934,6 +1962,7 @@ fn forward_layer_gpu_resident_ext(
     batch_size: usize,
     kv_base_offset: usize,
     multi_slot: Option<(&[usize], &[usize])>,
+    paged: Option<PagedSlotSlices<'_>>,
 ) -> Result<LayerForwardReport> {
     let hidden_dim = arch
         .embedding_length
@@ -2061,7 +2090,9 @@ fn forward_layer_gpu_resident_ext(
     };
 
     let t0 = Instant::now();
-    if let Some((kv_bases, positions)) = multi_slot {
+    if let Some((block_tables, start_positions, token_counts)) = paged {
+        engine.gpu_forward_dense_layer_paged(&params, block_tables, start_positions, token_counts)?;
+    } else if let Some((kv_bases, positions)) = multi_slot {
         engine.gpu_forward_dense_layer_multi_slot(&params, kv_bases, positions)?;
     } else if kv_base_offset > 0 {
         engine.gpu_forward_dense_layer_with_kv_offset(&params, kv_base_offset)?;

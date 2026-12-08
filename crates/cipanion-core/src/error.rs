@@ -42,6 +42,8 @@ pub enum CoreError {
     },
     /// Duplicate tensor name in tensor table.
     DuplicateTensorName(String),
+    /// Malformed or unsupported container/metadata format.
+    InvalidFormat(String),
 }
 
 impl fmt::Display for CoreError {
@@ -85,6 +87,7 @@ impl fmt::Display for CoreError {
             Self::DuplicateTensorName(name) => {
                 write!(f, "duplicate tensor name in GGUF table: '{name}'")
             }
+            Self::InvalidFormat(msg) => write!(f, "invalid format: {msg}"),
         }
     }
 }

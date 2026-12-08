@@ -54,6 +54,9 @@ use crate::vision::{VisionProjector, VisionProjectorMeta};
 /// NVMe streaming aggressiveness, and GPU offload thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RuntimeProfile {
+    /// **Cipanion Edge / Tiny** for robotics, Jetson, Raspberry Pi, and constrained memory:
+    /// `Q4_0` KV-cache, 1024 default context, 1-slot NVMe ring, 1 I/O worker, 35% OS RAM headroom.
+    Edge,
     /// **Cipanion Lite / Eco** for everyday 4–8 GB RAM PCs without discrete GPUs:
     /// `Q8_0` KV-cache (75% savings), 2048 default context, strict 2-slot NVMe ring, 30% OS RAM headroom.
     Eco,
@@ -61,7 +64,7 @@ pub enum RuntimeProfile {
     /// `F16` KV-cache, 4096 default context, auto 3-tier VRAM/RAM/NVMe + GPU offload.
     #[default]
     Balanced,
-    /// **Cipanion Enterprise / HPC** for workstations, servers, and data centers:
+    /// **Cipanion Enterprise / HPC / Server** for workstations, servers, and data centers:
     /// up to 8192 default context, 4 parallel NVMe I/O workers, warm OS cache, aggressive GPU offload.
     Hpc,
 }
@@ -69,15 +72,18 @@ pub enum RuntimeProfile {
 impl RuntimeProfile {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "edge" | "tiny" | "robot" | "embedded" => Some(Self::Edge),
             "eco" | "lite" | "low-ram" | "portable" => Some(Self::Eco),
             "balanced" | "universal" | "default" | "standard" => Some(Self::Balanced),
-            "hpc" | "enterprise" | "perf" | "datacenter" | "performance" => Some(Self::Hpc),
+            "hpc" | "enterprise" | "perf" | "datacenter" | "performance" | "server"
+            | "mega" | "workstation" | "vllm" => Some(Self::Hpc),
             _ => None,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Edge => "edge",
             Self::Eco => "eco",
             Self::Balanced => "balanced",
             Self::Hpc => "hpc",
@@ -139,6 +145,34 @@ impl RuntimeConfig {
     /// Builds a tuned [`RuntimeConfig`] for the selected [`RuntimeProfile`].
     pub fn for_profile(profile: RuntimeProfile) -> Self {
         match profile {
+            RuntimeProfile::Edge => {
+                let scheduler = SchedulerConfig {
+                    ram_headroom_ratio: 0.35,
+                    vram_headroom_ratio: 0.25,
+                    kv_cache_bytes_per_elem: 1,
+                    ring_buffer_slots: 1,
+                    ..SchedulerConfig::default()
+                };
+                Self {
+                    profile,
+                    context_len: Some(1024),
+                    kv_precision: KvCachePrecision::Q4_0,
+                    num_threads: 0,
+                    decode_threads: 0,
+                    use_gpu: true,
+                    gpu_min_ops: 32_768,
+                    ring_slots: Some(1),
+                    io_workers: 1,
+                    moe_cache_bytes: None,
+                    evict_os_page_cache: true,
+                    mmproj_path: None,
+                    draft_model_path: None,
+                    draft_tokens: 4,
+                    ngram_speculative: false,
+                    kv_shift_sinks: 4,
+                    scheduler,
+                }
+            }
             RuntimeProfile::Eco => {
                 let scheduler = SchedulerConfig {
                     ram_headroom_ratio: 0.30,
@@ -367,14 +401,14 @@ struct GlobalVector {
     len: usize,
 }
 
-struct GlobalWeights {
-    token_embd_bytes: Vec<u8>,
-    token_embd_type: GgmlType,
-    output_norm_bytes: Vec<u8>,
-    output_norm_type: GgmlType,
+pub(crate) struct GlobalWeights {
+    pub(crate) token_embd_bytes: Vec<u8>,
+    pub(crate) token_embd_type: GgmlType,
+    pub(crate) output_norm_bytes: Vec<u8>,
+    pub(crate) output_norm_type: GgmlType,
     /// `None` indicates weight tying (`output.weight` shares `token_embd.weight`).
     output_bytes: Option<Vec<u8>>,
-    output_type: GgmlType,
+    pub(crate) output_type: GgmlType,
     /// Optional non-vocab output embedding projection (e.g. `output.weight` `[512, 768]` in `gemma-embedding2`).
     output_embd_proj: Option<GlobalMatrix>,
     /// Optional SentenceTransformers dense projections (`dense_2.weight`, `dense_3.weight` in `gemma-embedding`).
@@ -386,13 +420,13 @@ struct GlobalWeights {
     per_layer_model_proj: Option<GlobalMatrix>,
     /// Optional Gemma 4 / EmbeddingGemma 2 Per-Layer Projection Norm (`per_layer_proj_norm.weight`).
     per_layer_proj_norm: Option<GlobalVector>,
-    vocab_size: usize,
-    hidden_dim: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) hidden_dim: usize,
     tied_embeddings: bool,
 }
 
 impl GlobalWeights {
-    fn lm_head_bytes(&self) -> &[u8] {
+    pub(crate) fn lm_head_bytes(&self) -> &[u8] {
         self.output_bytes
             .as_deref()
             .unwrap_or(self.token_embd_bytes.as_slice())
@@ -403,43 +437,43 @@ impl GlobalWeights {
 pub struct CipanionRuntime {
     profile: RuntimeProfile,
     model_path: PathBuf,
-    model_id: String,
-    index: Arc<GgufIndex>,
-    layout: Arc<ModelLayout>,
+    pub(crate) model_id: String,
+    pub(crate) index: Arc<GgufIndex>,
+    pub(crate) layout: Arc<ModelLayout>,
     hardware: HardwareProfile,
     plan: ExecutionPlan,
-    tokenizer: Tokenizer,
-    globals: GlobalWeights,
-    layer_ids: Vec<u32>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) globals: GlobalWeights,
+    pub(crate) layer_ids: Vec<u32>,
     /// Expanded logical execution steps `(physical_layer_id, loop_pass_idx)`.
     /// Equal to `layer_ids` 1:1 on standard models; expands Prelude -> Core × K -> Coda on `inkling2_loop`.
-    logical_steps: Vec<(u32, usize)>,
-    is_looped_arch: bool,
-    keep_layers_warm: bool,
-    pinned_resident_layers: usize,
-    prefetcher: LayerPrefetcher,
-    moe_store: Option<MoeExpertStore>,
+    pub(crate) logical_steps: Vec<(u32, usize)>,
+    pub(crate) is_looped_arch: bool,
+    pub(crate) keep_layers_warm: bool,
+    pub(crate) pinned_resident_layers: usize,
+    pub(crate) prefetcher: LayerPrefetcher,
+    pub(crate) moe_store: Option<MoeExpertStore>,
     hot_profile_path: Option<PathBuf>,
-    total_tokens_processed: u64,
+    pub(crate) total_tokens_processed: u64,
     mtp: Option<NativeMtpEngine>,
     vision: Option<VisionProjector>,
-    lora_adapters: LoraAdapterStack,
+    pub(crate) lora_adapters: LoraAdapterStack,
     draft_runtime: Option<Box<CipanionRuntime>>,
     draft_tokens: usize,
     ngram_speculative: bool,
     kv_shift_sinks: usize,
-    engine: ComputeEngine,
-    gpu_resident_active: bool,
+    pub(crate) engine: ComputeEngine,
+    pub(crate) gpu_resident_active: bool,
     gpu_resident_status: &'static str,
     gpu_full_graph_warmed: bool,
-    kv_cache: KvCache,
-    radix_kv: RadixPrefixKvCache,
+    pub(crate) kv_cache: KvCache,
+    pub(crate) radix_kv: RadixPrefixKvCache,
     recurrent: RecurrentStateCache,
     cached_tokens: Vec<u32>,
-    scratch: TransformerScratch,
+    pub(crate) scratch: TransformerScratch,
     hidden: Vec<f32>,
     logits: Vec<f32>,
-    max_seq_len: usize,
+    pub(crate) max_seq_len: usize,
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -894,7 +928,7 @@ impl CipanionRuntime {
     }
 
     #[inline]
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_flag
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -1720,7 +1754,7 @@ impl CipanionRuntime {
     }
 
     /// Computes Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding (PLE) inputs (`[n_layers][batch_size * ple_dim]`).
-    fn compute_ple_inputs(
+    pub(crate) fn compute_ple_inputs(
         &self,
         hidden_batch: &[f32],
         tokens: Option<&[u32]>,
@@ -2130,7 +2164,7 @@ impl CipanionRuntime {
         Ok(())
     }
 
-    fn embed_tokens_into(&self, tokens: &[u32], dst_batch: &mut [f32]) -> Result<()> {
+    pub(crate) fn embed_tokens_into(&self, tokens: &[u32], dst_batch: &mut [f32]) -> Result<()> {
         let hidden_dim = self.globals.hidden_dim;
         let embd_scale = if self.layout.arch.scales_embeddings() {
             (hidden_dim as f32).sqrt()

@@ -14,8 +14,9 @@ use cipanion_compute::{
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
-    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, GenerationParams,
-    LocalJsonMemoryBank, McpHostBridge, Modelfile, MultimodalMessage, RuntimeConfig, RuntimeProfile,
+    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, EDITION_NAME,
+    GenerationParams, LocalJsonMemoryBank, McpHostBridge, Modelfile, MultimodalMessage,
+    RuntimeConfig, RuntimeProfile,
     SamplingParams,
     ServerConfig, StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine,
     TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
@@ -206,6 +207,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("--version") | Some("-V") => {
+            if EDITION_NAME == "standard" {
+                println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("Cipanion v{} ({})", env!("CARGO_PKG_VERSION"), EDITION_NAME);
+            }
+        }
         None => {
             println!(
                 "Cipanion v{} — No CLI subcommand given; launching Cipanion Studio Web UI (run `cipanion --help` for CLI usage)...",
@@ -217,7 +225,11 @@ fn main() {
             }
         }
         Some(_) => {
-            println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
+            if EDITION_NAME == "standard" {
+                println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!("Cipanion v{} ({})", env!("CARGO_PKG_VERSION"), EDITION_NAME);
+            }
             println!("Usage:");
             println!("  cipanion                                          Launch zero-CLI Cipanion Studio Web UI in browser");
             println!("  cipanion hw                                       Auto-profile host CPU, RAM, and GPU/VRAM");
@@ -289,6 +301,51 @@ fn cmd_hw() {
 }
 
 fn cmd_inspect(path: &str) -> cipanion_core::Result<()> {
+    let p = std::path::Path::new(path);
+    let lower = path.to_ascii_lowercase();
+    let is_safetensors = lower.ends_with(".safetensors")
+        || lower.ends_with(".index.json")
+        || (p.is_dir()
+            && (p.join("model.safetensors.index.json").is_file()
+                || p.join("model.safetensors").is_file()
+                || std::fs::read_dir(p)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        e.path().extension().and_then(|s| s.to_str()) == Some("safetensors")
+                    })));
+    if is_safetensors {
+        let st = cipanion_core::SafetensorsIndex::from_path(p)?;
+        let summary = st.summarize_layout();
+        println!(
+            "Safetensors | shards={} | tensors={} | layers={} | Total weights: {:.2} GiB",
+            st.shard_count(),
+            st.tensors.len(),
+            summary.layer_count,
+            summary.total_weight_bytes as f64 / GIB
+        );
+        if let Some(ref arch) = st.arch {
+            println!(
+                "Architecture: {} | Name: {} | Context: {} | Hidden: {} | Heads: {}/{}",
+                arch.architecture,
+                arch.model_name.as_deref().unwrap_or("n/a"),
+                arch.context_length.unwrap_or(0),
+                arch.embedding_length.unwrap_or(0),
+                arch.head_count.unwrap_or(0),
+                arch.head_count_kv.unwrap_or(0),
+            );
+        }
+        let dtypes: Vec<String> = summary
+            .dtype_breakdown
+            .iter()
+            .map(|(dt, (cnt, bytes))| format!("{dt}={cnt} ({:.1} MiB)", *bytes as f64 / MIB))
+            .collect();
+        println!("Dtypes: {}", dtypes.join(" | "));
+        return Ok(());
+    }
+
     let index = GgufIndex::from_file(path, &ParseOptions::default())?;
     let layout = ModelLayout::from_gguf(&index);
 

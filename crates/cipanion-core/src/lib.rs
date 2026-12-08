@@ -2,6 +2,7 @@ pub mod error;
 pub mod ggml;
 pub mod gguf;
 pub mod layout;
+pub mod safetensors;
 
 pub use error::{CoreError, Result};
 pub use ggml::{GGML_MAX_DIMS, GgmlType};
@@ -13,6 +14,10 @@ pub use gguf::{
 pub use layout::{
     ArchSupportInfo, ArchSupportTier, LayerOffsetMap, LayerTensorRef, LayerTensorRole,
     ModelArchMeta, ModelLayout, classify_architecture_support,
+};
+pub use safetensors::{
+    SafetensorsDtype, SafetensorsIndex, SafetensorsLayoutSummary, SafetensorsTensorInfo,
+    classify_hf_tensor_role, parse_hf_config_json,
 };
 
 #[cfg(test)]

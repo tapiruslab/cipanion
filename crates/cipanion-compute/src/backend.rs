@@ -25,6 +25,7 @@ use cipanion_core::GgmlType;
 use crate::cuda::{
     CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
 };
+use crate::distributed::{CublasLtProbe, DistributedCapabilities, NcclProbe};
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::{KvCache, KvCachePrecision};
 use crate::metal::MetalAccelerator;
@@ -578,10 +579,24 @@ impl ComputeEngine {
         self.cuda_pool.as_ref()
     }
 
-    /// Returns `true` if a live NVIDIA CUDA GPU driver and PTX JIT context are active.
+    /// Returns a reference to the live NVIDIA CUDA GPU accelerator when available.
     #[inline]
     pub fn has_cuda_gpu(&self) -> bool {
         self.cuda_accelerator().is_some()
+    }
+
+    /// Reports single-node multi-GPU Tensor Parallelism and optional `cublasLt` / `NCCL` availability.
+    pub fn distributed_capabilities(&self) -> DistributedCapabilities {
+        let gpu_count = self
+            .cuda_pool
+            .as_ref()
+            .map_or(0, |pool| pool.device_count());
+        DistributedCapabilities {
+            gpu_count,
+            tp_supported: gpu_count >= 2,
+            cublaslt_available: CublasLtProbe::probe().is_some(),
+            nccl_available: NcclProbe::probe().is_some(),
+        }
     }
 
     /// Returns a reference to the live AMD ROCm/HIP GPU accelerator when available.
@@ -1458,6 +1473,33 @@ impl ComputeEngine {
             "GPU-resident multi-slot forward requires active CUDA accelerator",
         ))?;
         cuda.gpu_forward_dense_layer_multi_slot(params, slot_kv_bases, slot_positions)
+    }
+
+    /// Queues a GPU-resident PagedAttention batched Transformer layer across concurrent slots.
+    pub fn gpu_forward_dense_layer_paged(
+        &self,
+        params: &GpuDenseLayerParams<'_>,
+        slot_block_tables: &[&[u32]],
+        slot_start_positions: &[usize],
+        slot_token_counts: &[usize],
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident paged forward requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_forward_dense_layer_paged(
+            params,
+            slot_block_tables,
+            slot_start_positions,
+            slot_token_counts,
+        )
+    }
+
+    /// Copies a physical 16-token KV VRAM block (`src_block -> dst_block`) across all layers for CoW.
+    pub fn gpu_copy_kv_block(&self, src_block: u32, dst_block: u32) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU KV block copy requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_copy_kv_block(src_block, dst_block)
     }
 
     /// Finalizes a GPU-resident multi-slot decode step computing all slots' LM head logits in one pass.

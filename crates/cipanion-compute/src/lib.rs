@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod cuda;
+pub mod distributed;
 pub mod engines;
 pub mod error;
 pub mod executor;
@@ -19,6 +20,7 @@ pub mod lora;
 pub mod metal;
 pub mod moe;
 pub mod ops;
+pub mod paged_kv;
 pub mod quant;
 pub mod recurrent;
 pub mod rocm;
@@ -34,15 +36,21 @@ pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
     GpuMatrixRef, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
 };
+pub use distributed::{
+    CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
+    TensorParallelConfig, TpShardPlan, all_reduce_sum_f32, tp_column_parallel_matmul_f32,
+    tp_row_parallel_matmul_allreduce_f32, tp_swiglu_ffn_f32,
+};
 pub use engines::{forward_bidirectional_layer, rope_scaling_for_arch};
 pub use error::{ComputeError, Result};
 pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
     can_use_multi_slot_dense_batch, forward_layer, forward_layer_batch, forward_layer_batch_ex,
     forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
-    forward_layer_gpu_resident_multi_slot, forward_layer_multi_slot_batch, forward_lm_head,
-    forward_lm_head_with_softcap,
+    forward_layer_gpu_resident_multi_slot, forward_layer_gpu_resident_paged,
+    forward_layer_multi_slot_batch, forward_lm_head, forward_lm_head_with_softcap,
 };
+pub use paged_kv::{CowCopyOp, PagedKvBlockManager, PagedSequenceAlloc};
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{
     KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, KvShiftRopeParams,
@@ -3188,5 +3196,59 @@ mod tests {
                 "Vulkan SPIR-V matvec parity failed for {ty:?}: max_rel={max_rel:.6}"
             );
         }
+    }
+
+    #[test]
+    fn cuda_paged_flash_attn_matches_contiguous_reference_on_live_gpu() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let seq_len = 73usize;
+        let kv_dim = n_kv_heads * head_dim;
+        let q_dim = n_heads * head_dim;
+
+        let q: Vec<f32> = (0..seq_len * q_dim)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+            .collect();
+        let k: Vec<f32> = (0..seq_len * kv_dim)
+            .map(|i| ((i as f32) * 0.047).cos() * 0.4)
+            .collect();
+        let v: Vec<f32> = (0..seq_len * kv_dim)
+            .map(|i| ((i as f32) * 0.059).sin() * 0.4)
+            .collect();
+
+        // Scrambled non-contiguous physical block table across 5 pages (73 / 16 = 5).
+        let block_table = [5u32, 1, 7, 2, 0];
+        let (ref_out, paged_out) = cuda
+            .test_paged_flash_attn_parity(
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                &block_table,
+                &q,
+                &k,
+                &v,
+            )
+            .expect("live CUDA paged FlashAttention test failed");
+
+        let mut max_abs = 0.0f32;
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&a, &b) in ref_out.iter().zip(paged_out.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cosine = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(
+            max_abs < 1e-3 && cosine > 0.9999,
+            "Paged FlashAttention GPU mismatch: max_abs={max_abs:.6}, cosine={cosine:.6}"
+        );
     }
 }

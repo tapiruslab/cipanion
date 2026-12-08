@@ -1,7 +1,29 @@
-//! Zero-dependency embedded Web UI & Progressive Web App (PWA) assets for Cipanion Studio.
+//! Zero-dependency embedded Web UI & Progressive Web App assets for Cipanion Studio.
+
+/// Build-time edition label (`"standard"`, `"edge"`, or `"server"`).
+pub const EDITION_NAME: &str = if cfg!(all(feature = "edge", not(feature = "studio-ui"))) {
+    "edge"
+} else if cfg!(all(feature = "server-engine", not(feature = "studio-ui"))) {
+    "server"
+} else {
+    "standard"
+};
 
 /// Complete single-file HTML/CSS/JS application served at `GET /` and `GET /index.html`.
+#[cfg(feature = "studio-ui")]
 pub const INDEX_HTML: &str = include_str!("webui.html");
+
+/// Minimal headless status page when compiled without `studio-ui` (`edge` / `server` headless builds).
+#[cfg(not(feature = "studio-ui"))]
+pub const INDEX_HTML: &str = concat!(
+    "<!doctype html><html><head><meta charset='utf-8'><title>Cipanion Headless</title></head>",
+    "<body style='font-family:system-ui;background:#0a0a0a;color:#e5e7eb;padding:24px'>",
+    "<h2>Cipanion v",
+    env!("CARGO_PKG_VERSION"),
+    " (Headless)</h2>",
+    "<p>API active on OpenAI <code>/v1/*</code>, Anthropic <code>/v1/messages</code>, Ollama <code>/api/*</code>, <code>/health</code>, and <code>/metrics</code>.</p>",
+    "</body></html>"
+);
 
 /// Web App Manifest served at `GET /manifest.webmanifest` for standalone desktop/mobile PWA install.
 pub const MANIFEST_JSON: &str = r##"{
@@ -97,8 +119,14 @@ self.addEventListener("fetch", (event) => {
 );
 
 /// Official 192x192 PNG app icon served at `GET /icons/icon-192.png`.
+#[cfg(feature = "studio-ui")]
 pub const ICON_192_PNG: &[u8] = include_bytes!("assets/icon-192.png");
+#[cfg(not(feature = "studio-ui"))]
+pub const ICON_192_PNG: &[u8] = &[];
 
 /// Official 512x512 PNG app icon served at `GET /icons/icon-512.png`.
+#[cfg(feature = "studio-ui")]
 pub const ICON_512_PNG: &[u8] = include_bytes!("assets/icon-512.png");
+#[cfg(not(feature = "studio-ui"))]
+pub const ICON_512_PNG: &[u8] = &[];
 

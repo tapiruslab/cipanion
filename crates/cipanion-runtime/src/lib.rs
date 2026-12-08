@@ -1,5 +1,6 @@
 //! End-to-end inference runtime, GGUF tokenizer, token sampler, and OpenAI-compatible HTTP server (`Phase 5`).
 
+pub mod continuous_batch;
 pub mod emeans;
 pub mod error;
 pub mod governance;
@@ -26,6 +27,10 @@ pub mod vision;
 pub mod web_crawler;
 pub mod webui;
 
+pub use continuous_batch::{
+    BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
+    ContinuousBatchTelemetrySnapshot,
+};
 pub use emeans::{
     DEFAULT_EMEANS_DIMS, EMEANS_IVF_THRESHOLD, EMeansConfig, EMeansIndex,
     extract_cluster_keywords, hash_embed_text,
@@ -124,7 +129,7 @@ pub use web_crawler::{
     is_safe_public_web_url, parse_github_repo_url, parse_llms_txt_links, parse_sitemap_xml,
     resolve_link,
 };
-pub use webui::INDEX_HTML;
+pub use webui::{EDITION_NAME, INDEX_HTML};
 
 #[cfg(test)]
 mod tests {
@@ -4714,6 +4719,218 @@ mod tests {
         let cycle_hist = vec![1, 2, 3, 4, 5, 1, 2, 3];
         let cycle_logits = vec![0.0, 0.0, 0.0, 0.0, 9.0, 7.5];
         assert_eq!(s_dry.sample(&cycle_logits, &cycle_hist), 5);
+    }
+
+    #[test]
+    fn continuous_batch_streams_concurrent_sse_with_mid_decode_join() {
+        let model_path = temp_gguf_path("cbatch_sse_join");
+        write_synthetic_model(&model_path, false, true);
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let srv_cfg = ServerConfig {
+            num_parallel: 4,
+            ..ServerConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(Some(runtime))),
+                RuntimeProfile::Balanced,
+                srv_cfg,
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        // Client A starts immediately; Clients B and C stagger by a few ms to join mid-decode!
+        let mut workers = Vec::new();
+        for idx in 0..3usize {
+            workers.push(thread::spawn(move || {
+                if idx > 0 {
+                    thread::sleep(std::time::Duration::from_millis((idx as u64) * 8));
+                }
+                let body = r#"{"model":"cipanion","messages":[{"role":"user","content":"hello world"}],"max_tokens":10,"temperature":0.0,"stream":true}"#;
+                let req = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                http_exchange(addr, &req)
+            }));
+        }
+
+        for (idx, w) in workers.into_iter().enumerate() {
+            let resp = w.join().unwrap();
+            assert!(
+                resp.contains("text/event-stream")
+                    && resp.contains("chat.completion.chunk")
+                    && resp.contains("data: [DONE]"),
+                "SSE client {idx} missing streaming chunks or DONE: {resp}"
+            );
+        }
+
+        let gov = http_exchange(
+            addr,
+            "GET /v1/admin/governance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            gov.contains(r#""continuous_batch""#) && !gov.contains(r#""total_requests":0"#),
+            "governance must report continuous_batch activity: {gov}"
+        );
+
+        let metrics = http_exchange(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            metrics.contains("cipanion_continuous_batch_requests_total "),
+            "metrics missing continuous batch counter: {metrics}"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn continuous_batch_per_request_cancel_preserves_siblings() {
+        let model_path = temp_gguf_path("cbatch_cancel");
+        write_synthetic_model(&model_path, false, true);
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let srv_cfg = ServerConfig {
+            num_parallel: 4,
+            ..ServerConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(Some(runtime))),
+                RuntimeProfile::Balanced,
+                srv_cfg,
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        // Client A opens a streaming request and disconnects early mid-stream.
+        let mut s_a = TcpStream::connect(addr).unwrap();
+        let body_a = r#"{"prompt":"hello world","max_tokens":32,"temperature":0.0,"stream":true}"#;
+        let req_a = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_a.len(),
+            body_a
+        );
+        s_a.write_all(req_a.as_bytes()).unwrap();
+        s_a.flush().unwrap();
+
+        // Concurrently Client B runs a normal streaming request to completion.
+        let b_worker = thread::spawn(move || {
+            let body_b = r#"{"prompt":"hello world cipanion","max_tokens":8,"temperature":0.0,"stream":true}"#;
+            let req_b = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_b.len(),
+                body_b
+            );
+            http_exchange(addr, &req_b)
+        });
+
+        let mut tmp = [0u8; 256];
+        let _ = s_a.read(&mut tmp);
+        drop(s_a); // Disconnect Client A immediately!
+
+        let resp_b = b_worker.join().unwrap();
+        assert!(
+            resp_b.contains("data: [DONE]") && resp_b.contains("\"finish_reason\":\"length\""),
+            "Sibling client B must finish cleanly after client A dropped: {resp_b}"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_file(&model_path);
+    }
+
+    #[test]
+    fn http_connect_info_reports_edition_profile_and_lan_urls() {
+        let model_path = temp_gguf_path("connect_info");
+        write_synthetic_model(&model_path, false, true);
+        let runtime = CipanionRuntime::open(
+            &model_path,
+            RuntimeConfig {
+                use_gpu: false,
+                context_len: Some(64),
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_on_listener_optional_with_backends(
+                listener,
+                Arc::new(Mutex::new(Some(runtime))),
+                RuntimeProfile::Balanced,
+                ServerConfig::default(),
+                shutdown_srv,
+                None,
+                None,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        let resp = http_exchange(
+            addr,
+            "GET /api/system/connect-info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "unexpected status: {resp}");
+        assert!(
+            resp.contains(r#""local_url":"#)
+                && resp.contains(r#""edition":"#)
+                && resp.contains(r#""profile":"#)
+                && resp.contains(r#""lan_command":"#),
+            "connect-info JSON missing required fields: {resp}"
+        );
+
+        let health = http_exchange(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(health.contains(r#""edition":"#), "health missing edition: {health}");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        let _ = fs::remove_file(&model_path);
     }
 
     fn http_exchange(addr: std::net::SocketAddr, raw_request: &str) -> String {

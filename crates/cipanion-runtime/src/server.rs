@@ -12,18 +12,22 @@
 //!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
 //! - Optional Bearer / `x-api-key` authentication (`CIPANION_API_KEY` or `--api-key`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cipanion_compute::SimdIsa;
 use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
 use crate::ChatMessage;
+use crate::continuous_batch::{
+    BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
+    ContinuousBatchTelemetrySnapshot,
+};
 use crate::error::{Result, RuntimeError};
 use crate::governance::{
     AuditEvent, AuditLogger, AuthPrincipal, RbacAuthorizer, required_role_for_route,
@@ -233,6 +237,40 @@ fn format_network_info_json(shared: &ServerShared, message: Option<&str>) -> Str
     )
 }
 
+fn format_connect_info_json(shared: &ServerShared) -> String {
+    let dynamic_ip = shared.dynamic_lan_ip();
+    let lan_dynamic = dynamic_ip.is_some();
+    let lan_ip = dynamic_ip.or_else(detect_primary_lan_ipv4);
+    let bind_all_interfaces = is_lan_accessible_host(&shared.bind_host);
+    let lan_accessible = bind_all_interfaces || lan_dynamic;
+    let lan_url = lan_ip
+        .as_ref()
+        .map(|ip| format!("http://{ip}:{}/", shared.bind_port));
+    let local_url = format!("http://127.0.0.1:{}/", shared.bind_port);
+    let lan_command = format!("cipanion serve --host 0.0.0.0 --port {}", shared.bind_port);
+    let lan_ip_json = lan_ip
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    let lan_url_json = lan_url
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+    format!(
+        r#"{{"lan_ip":{},"port":{},"lan_url":{},"local_url":{},"bind_all_interfaces":{},"lan_accessible":{},"edition":{},"profile":{},"auth_required":{},"lan_command":{}}}"#,
+        lan_ip_json,
+        shared.bind_port,
+        lan_url_json,
+        json_string(&local_url),
+        bind_all_interfaces,
+        lan_accessible,
+        json_string(crate::webui::EDITION_NAME),
+        json_string(shared.current_profile().as_str()),
+        shared.auth_required,
+        json_string(&lan_command),
+    )
+}
+
 fn build_rbac_and_audit(config: &ServerConfig) -> (RbacAuthorizer, Option<AuditLogger>) {
     let rbac = if let Some(ref p) = config.rbac_file {
         match RbacAuthorizer::from_json_file(p) {
@@ -362,6 +400,7 @@ pub fn serve_on_listener(
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
+        active_generations: AtomicUsize::new(0),
         cancel_generation: Arc::new(AtomicBool::new(false)),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
         primary_keep_alive_ms: AtomicI64::new(-1),
@@ -480,6 +519,7 @@ pub fn serve_on_listener_optional_with_backends(
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
+        active_generations: AtomicUsize::new(0),
         cancel_generation: Arc::new(AtomicBool::new(false)),
         primary_last_used_ms: AtomicU64::new(unix_timestamp_ms()),
         primary_keep_alive_ms: AtomicI64::new(-1),
@@ -571,84 +611,68 @@ enum RuntimeSlot {
     Optional(Arc<Mutex<Option<CipanionRuntime>>>),
 }
 
-type BatchReply = Arc<(
-    Mutex<Option<std::result::Result<(String, crate::session::GenerationStats), String>>>,
-    Condvar,
-)>;
-
-struct BatchJob {
-    prompt_text: Option<String>,
-    chat_messages: Option<Vec<ChatMessage>>,
-    params: GenerationParams,
-    reply: BatchReply,
-}
-
 struct BatcherState {
-    busy_models: HashSet<String>,
-    queues: HashMap<String, VecDeque<BatchJob>>,
+    active_models: HashSet<String>,
+    active_model_ids: HashMap<String, String>,
+    queues: HashMap<String, Arc<ContinuousBatchQueue>>,
 }
 
-/// Zero-overhead HTTP continuous micro-batcher that runs single requests immediately with 0 ms
-/// wait and automatically drains concurrent arrivals for the same model into a lock-step
-/// [`CipanionRuntime::generate_batch_concurrent`] pass sharing KV layers and Radix prefixes.
+/// Iteration-level continuous batcher allowing concurrent HTTP & SSE requests for the same
+/// model to join mid-decode with 0 ms wait and zero lock contention on active inference.
 struct HttpMicroBatcher {
     state: Mutex<BatcherState>,
-    total_batched_runs: AtomicU64,
-    total_batched_requests: AtomicU64,
+    telemetry: Arc<ContinuousBatchTelemetry>,
 }
 
 impl HttpMicroBatcher {
     fn new() -> Self {
         Self {
             state: Mutex::new(BatcherState {
-                busy_models: HashSet::new(),
+                active_models: HashSet::new(),
+                active_model_ids: HashMap::new(),
                 queues: HashMap::new(),
             }),
-            total_batched_runs: AtomicU64::new(0),
-            total_batched_requests: AtomicU64::new(0),
+            telemetry: Arc::new(ContinuousBatchTelemetry::default()),
         }
     }
 
-    fn telemetry(&self) -> (u64, u64) {
-        (
-            self.total_batched_runs.load(Ordering::Relaxed),
-            self.total_batched_requests.load(Ordering::Relaxed),
-        )
+    fn telemetry_snapshot(&self) -> ContinuousBatchTelemetrySnapshot {
+        self.telemetry.snapshot()
     }
 }
 
-struct BatchLeaderGuard<'a> {
+struct ContinuousWorkerGuard<'a> {
     batcher: &'a HttpMicroBatcher,
     key: String,
+    queue: Arc<ContinuousBatchQueue>,
     disarmed: AtomicBool,
 }
 
-impl BatchLeaderGuard<'_> {
+impl ContinuousWorkerGuard<'_> {
     fn disarm(&self) {
         self.disarmed.store(true, Ordering::Relaxed);
     }
 }
 
-impl Drop for BatchLeaderGuard<'_> {
+impl Drop for ContinuousWorkerGuard<'_> {
     fn drop(&mut self) {
         if self.disarmed.load(Ordering::Relaxed) {
             return;
         }
-        let mut st = self
-            .batcher
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.busy_models.remove(&self.key);
-        if let Some(mut leftover) = st.queues.remove(&self.key) {
-            while let Some(job) = leftover.pop_front() {
-                let (mtx, cv) = &*job.reply;
-                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if r.is_none() {
-                    *r = Some(Err("micro-batch leader aborted unexpectedly".to_owned()));
-                    cv.notify_one();
-                }
-            }
+        {
+            let mut st = self
+                .batcher
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.active_models.remove(&self.key);
+            st.active_model_ids.remove(&self.key);
+            st.queues.remove(&self.key);
+        }
+        for req in self.queue.pop_up_to(usize::MAX) {
+            let _ = req.tx.send(BatchStreamEvent::Error(
+                "continuous batch worker exited unexpectedly".to_owned(),
+            ));
         }
     }
 }
@@ -681,6 +705,7 @@ struct ServerShared {
     neural_rag: Arc<NeuralRagVectorStore>,
     rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     generating: AtomicBool,
+    active_generations: AtomicUsize,
     cancel_generation: Arc<AtomicBool>,
     primary_last_used_ms: AtomicU64,
     primary_keep_alive_ms: AtomicI64,
@@ -1148,177 +1173,231 @@ impl ServerShared {
         primary_loaded + self.pool.telemetry().loaded_models
     }
 
-    /// Executes a non-streaming completion or text-only chat request, automatically coalescing
-    /// concurrent HTTP arrivals for the same model into lock-step
-    /// [`CipanionRuntime::generate_batch_concurrent`] batches when `num_parallel > 1`.
-    fn run_text_completion_batched(
-        &self,
+    /// Submits a text-only completion/chat request (streaming or non-streaming) into the
+    /// iteration-level continuous batcher when `num_parallel > 1`, returning a receiver for
+    /// real-time [`BatchStreamEvent`] items without blocking concurrent callers.
+    fn submit_continuous_batch(
+        self: &Arc<Self>,
         req_model: Option<&str>,
         prompt_text: Option<String>,
         chat_messages: Option<Vec<ChatMessage>>,
         params: GenerationParams,
-    ) -> Result<Option<BatchedCompletionResult>> {
-        let max_batch = self.pool.num_parallel();
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<(String, mpsc::Receiver<BatchStreamEvent>)>> {
         let model_key = req_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("__default__")
             .to_ascii_lowercase();
 
-        if max_batch > 1 {
-            let maybe_wait: Option<BatchReply> = {
-                let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.busy_models.contains(&model_key) {
-                    let reply: BatchReply = Arc::new((Mutex::new(None), Condvar::new()));
-                    st.queues
-                        .entry(model_key.clone())
-                        .or_default()
-                        .push_back(BatchJob {
-                            prompt_text: prompt_text.clone(),
-                            chat_messages: chat_messages.clone(),
-                            params: params.clone(),
-                            reply: Arc::clone(&reply),
-                        });
-                    Some(reply)
-                } else {
-                    st.busy_models.insert(model_key.clone());
-                    None
-                }
-            };
-
-            if let Some(reply) = maybe_wait {
-                let (mtx, cv) = &*reply;
-                let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.is_none() {
-                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-                return match guard.take() {
-                    Some(Ok((mid, stats))) => Ok(Some((mid, stats, None))),
-                    Some(Err(msg)) => Err(RuntimeError::Http(msg)),
-                    None => Err(RuntimeError::Http(
-                        "micro-batch worker returned empty reply".to_owned(),
-                    )),
-                };
+        // Fast path without touching the runtime mutex when a continuous batch worker is already running!
+        {
+            let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_models.contains(&model_key) {
+                let model_id = st
+                    .active_model_ids
+                    .get(&model_key)
+                    .cloned()
+                    .unwrap_or_else(|| "cipanion".to_owned());
+                let queue = st
+                    .queues
+                    .entry(model_key.clone())
+                    .or_insert_with(|| {
+                        Arc::new(ContinuousBatchQueue::with_telemetry(Arc::clone(
+                            &self.batcher.telemetry,
+                        )))
+                    })
+                    .clone();
+                let (tx, rx) = mpsc::channel();
+                queue.push(ContinuousBatchRequest {
+                    prompt_text,
+                    chat_messages,
+                    params,
+                    tx,
+                    cancel,
+                });
+                return Ok(Some((model_id, rx)));
             }
         }
 
-        let leader_guard = (max_batch > 1).then(|| BatchLeaderGuard {
-            batcher: &self.batcher,
-            key: model_key.clone(),
-            disarmed: AtomicBool::new(false),
-        });
-
-        let outcome = self.with_target_model_mut(req_model, |rt| -> Result<(String, crate::session::GenerationStats, String, String)> {
+        // No active worker yet: briefly resolve/ensure model ID via `with_target_model_mut`.
+        let preflight = self.with_target_model_mut(req_model, |rt| -> Result<String> {
             if chat_messages.is_some() && rt.is_embedding_only() {
                 return Err(RuntimeError::Http(format!(
                     "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
                     rt.model_id()
                 )));
             }
-            let model_id = rt.model_id().to_owned();
-            // 1. Run leader's own request immediately (0 ms wait).
-            let leader_stats = if let Some(ref msgs) = chat_messages {
-                rt.generate_chat(msgs, &params, |_| true)?
-            } else {
-                rt.generate(prompt_text.as_deref().unwrap_or(""), &params, |_| true)?
-            };
+            Ok(rt.model_id().to_owned())
+        })?;
+        let model_id = match preflight {
+            Some(Ok(id)) => id,
+            Some(Err(e)) => return Err(e),
+            None => return Ok(None),
+        };
 
-            // 2. Drain any concurrent HTTP requests that arrived while the leader ran and execute
-            //    them together in lock-step via `generate_batch_concurrent`!
-            if max_batch > 1 {
-                loop {
-                    let drained: Vec<BatchJob> = {
-                        let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut batch = Vec::new();
-                        if let Some(q) = st.queues.get_mut(&model_key) {
-                            while batch.len() < max_batch {
-                                if let Some(j) = q.pop_front() {
-                                    batch.push(j);
-                                } else {
-                                    break;
+        let (tx, rx) = mpsc::channel();
+        let batch_req = ContinuousBatchRequest {
+            prompt_text,
+            chat_messages,
+            params,
+            tx,
+            cancel,
+        };
+
+        let (queue, need_spawn) = {
+            let mut st = self.batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            let q = st
+                .queues
+                .entry(model_key.clone())
+                .or_insert_with(|| {
+                    Arc::new(ContinuousBatchQueue::with_telemetry(Arc::clone(
+                        &self.batcher.telemetry,
+                    )))
+                })
+                .clone();
+            q.push(batch_req);
+            let spawn = st.active_models.insert(model_key.clone());
+            st.active_model_ids.insert(model_key.clone(), model_id.clone());
+            (q, spawn)
+        };
+
+        if need_spawn {
+            let shared_bg = Arc::clone(self);
+            let req_model_owned = req_model.map(str::to_owned);
+            let key_bg = model_key;
+            let q_bg = queue;
+            std::thread::Builder::new()
+                .name("cipanion-cbatch".to_owned())
+                .spawn(move || {
+                    let guard = ContinuousWorkerGuard {
+                        batcher: &shared_bg.batcher,
+                        key: key_bg.clone(),
+                        queue: Arc::clone(&q_bg),
+                        disarmed: AtomicBool::new(false),
+                    };
+                    let max_batch = shared_bg.pool.num_parallel().max(1);
+                    loop {
+                        let res = shared_bg.with_target_model_mut(
+                            req_model_owned.as_deref(),
+                            |rt| -> Result<(String, String)> {
+                                rt.run_continuous_batch_queue(&q_bg, max_batch)?;
+                                Ok((
+                                    format_status_inner(rt),
+                                    format_prometheus_metrics(rt, false),
+                                ))
+                            },
+                        );
+                        match res {
+                            Ok(Some(Ok((fresh_st, fresh_m)))) => {
+                                if let Ok(mut slot) = shared_bg.cached_status_inner.lock() {
+                                    *slot = fresh_st;
+                                }
+                                if let Ok(mut slot) = shared_bg.cached_metrics.lock() {
+                                    *slot = fresh_m;
                                 }
                             }
-                            if q.is_empty() {
-                                st.queues.remove(&model_key);
+                            Ok(Some(Err(e))) => {
+                                let msg = e.to_string();
+                                for req in q_bg.pop_up_to(usize::MAX) {
+                                    let _ = req.tx.send(BatchStreamEvent::Error(msg.clone()));
+                                }
+                            }
+                            Ok(None) => {
+                                for req in q_bg.pop_up_to(usize::MAX) {
+                                    let _ = req.tx.send(BatchStreamEvent::Error(
+                                        "no model loaded".to_owned(),
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for req in q_bg.pop_up_to(usize::MAX) {
+                                    let _ = req.tx.send(BatchStreamEvent::Error(msg.clone()));
+                                }
                             }
                         }
-                        if batch.is_empty() {
-                            // Atomically release leadership while holding `batcher.state` so no
-                            // arriving thread can enqueue behind an exiting leader.
-                            st.busy_models.remove(&model_key);
-                            if let Some(ref g) = leader_guard {
-                                g.disarm();
-                            }
+
+                        // Atomically exit only if the queue is still empty while holding batcher.state.
+                        let mut st = shared_bg
+                            .batcher
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if q_bg.is_empty() {
+                            st.active_models.remove(&key_bg);
+                            st.active_model_ids.remove(&key_bg);
+                            st.queues.remove(&key_bg);
+                            guard.disarm();
+                            break;
                         }
-                        batch
-                    };
-                    if drained.is_empty() {
-                        break;
                     }
+                })
+                .map_err(RuntimeError::Io)?;
+        }
 
-                    let mut encoded_prompts: Vec<Vec<u32>> = Vec::with_capacity(drained.len());
-                    for job in &drained {
-                        let full_text = if let Some(ref msgs) = job.chat_messages {
-                            rt.tokenizer()
-                                .format_chat_prompt(&rt.arch().architecture, msgs)
-                        } else {
-                            job.prompt_text.clone().unwrap_or_default()
-                        };
-                        let mut toks = rt.tokenizer().encode(&full_text, None);
-                        if toks.is_empty() {
-                            toks.push(rt.tokenizer().bos_token_id().unwrap_or(1));
-                        }
-                        encoded_prompts.push(toks);
+        Ok(Some((model_id, rx)))
+    }
+
+    /// Executes a non-streaming completion or text-only chat request via the iteration-level
+    /// continuous batcher when `num_parallel > 1`, or synchronously otherwise.
+    fn run_text_completion_batched(
+        self: &Arc<Self>,
+        req_model: Option<&str>,
+        prompt_text: Option<String>,
+        chat_messages: Option<Vec<ChatMessage>>,
+        params: GenerationParams,
+    ) -> Result<Option<BatchedCompletionResult>> {
+        if self.pool.num_parallel() > 1 {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let Some((model_id, rx)) = self.submit_continuous_batch(
+                req_model,
+                prompt_text,
+                chat_messages,
+                params,
+                cancel,
+            )? else {
+                return Ok(None);
+            };
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    BatchStreamEvent::Token { .. } => {}
+                    BatchStreamEvent::Done(stats) => {
+                        return Ok(Some((model_id, stats, None)));
                     }
-
-                    let batch_res = if drained.len() >= 2 {
-                        let req_slices: Vec<(&[u32], GenerationParams)> = encoded_prompts
-                            .iter()
-                            .zip(drained.iter())
-                            .map(|(t, j)| (t.as_slice(), j.params.clone()))
-                            .collect();
-                        let res = rt.generate_batch_concurrent(&req_slices);
-                        if res.is_ok() {
-                            self.batcher.total_batched_runs.fetch_add(1, Ordering::Relaxed);
-                            self.batcher
-                                .total_batched_requests
-                                .fetch_add(drained.len() as u64, Ordering::Relaxed);
-                        }
-                        res
-                    } else {
-                        rt.generate_from_tokens(&encoded_prompts[0], &drained[0].params, |_| true)
-                            .map(|s| vec![s])
-                    };
-
-                    match batch_res {
-                        Ok(stats_vec) => {
-                            for (job, st_item) in drained.into_iter().zip(stats_vec) {
-                                let (mtx, cv) = &*job.reply;
-                                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                                *r = Some(Ok((model_id.clone(), st_item)));
-                                cv.notify_one();
-                            }
-                        }
-                        Err(e) => {
-                            let err_s = e.to_string();
-                            for job in drained {
-                                let (mtx, cv) = &*job.reply;
-                                let mut r = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                                *r = Some(Err(err_s.clone()));
-                                cv.notify_one();
-                            }
-                        }
+                    BatchStreamEvent::Error(msg) => {
+                        return Err(RuntimeError::Http(msg));
                     }
                 }
             }
+            return Err(RuntimeError::Http(
+                "continuous batch worker closed before completion".to_owned(),
+            ));
+        }
 
-            Ok((
-                model_id,
-                leader_stats,
-                format_status_inner(rt),
-                format_prometheus_metrics(rt, false),
-            ))
-        })?;
+        let outcome = self.with_target_model_mut(
+            req_model,
+            |rt| -> Result<(String, crate::session::GenerationStats, String, String)> {
+                if chat_messages.is_some() && rt.is_embedding_only() {
+                    return Err(RuntimeError::Http(format!(
+                        "Active model `{}` is an Embedding-Only model (for vector search / RAG via POST /v1/embeddings), not a Chat/Instruct LLM. Please switch to a Chat/Instruct model (e.g., Qwen2.5, Qwen3, Gemma 3/4, Llama 3) in Model Hub.",
+                        rt.model_id()
+                    )));
+                }
+                let model_id = rt.model_id().to_owned();
+                let stats = if let Some(ref msgs) = chat_messages {
+                    rt.generate_chat(msgs, &params, |_| true)?
+                } else {
+                    rt.generate(prompt_text.as_deref().unwrap_or(""), &params, |_| true)?
+                };
+                Ok((
+                    model_id,
+                    stats,
+                    format_status_inner(rt),
+                    format_prometheus_metrics(rt, false),
+                ))
+            },
+        )?;
 
         match outcome {
             Some(Ok((mid, stats, st, met))) => Ok(Some((mid, stats, Some((st, met))))),
@@ -1397,15 +1476,20 @@ impl ServerShared {
 
 struct BusyGuard<'a> {
     generating: &'a AtomicBool,
+    active_generations: &'a AtomicUsize,
     cancel: &'a AtomicBool,
 }
 
 impl<'a> BusyGuard<'a> {
     fn enter(shared: &'a ServerShared) -> Self {
-        shared.cancel_generation.store(false, Ordering::SeqCst);
+        let prev = shared.active_generations.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            shared.cancel_generation.store(false, Ordering::SeqCst);
+        }
         shared.generating.store(true, Ordering::SeqCst);
         Self {
             generating: &shared.generating,
+            active_generations: &shared.active_generations,
             cancel: &shared.cancel_generation,
         }
     }
@@ -1413,8 +1497,10 @@ impl<'a> BusyGuard<'a> {
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.cancel.store(false, Ordering::SeqCst);
-        self.generating.store(false, Ordering::SeqCst);
+        if self.active_generations.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.cancel.store(false, Ordering::SeqCst);
+            self.generating.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1527,15 +1613,24 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("GET", "/v1/admin/governance") => {
             let pool_t = shared.pool.telemetry();
             let total_loaded = shared.total_loaded_models();
-            let (batch_runs, batch_reqs) = shared.batcher.telemetry();
+            let cb_t = shared.batcher.telemetry_snapshot();
             let body = format!(
-                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{},"batcher_runs":{batch_runs},"batcher_requests":{batch_reqs}}},"audit_enabled":{}}}"#,
+                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{},"batcher_runs":{},"batcher_requests":{}}},"continuous_batch":{{"active_slots":{},"waiting_requests":{},"total_batches":{},"total_requests":{},"paged_kv_blocks_used":{},"paged_kv_blocks_total":{},"paged_kv_prefix_hits":{}}},"audit_enabled":{}}}"#,
                 shared.rbac.format_status_json(),
                 pool_t.max_loaded_models,
                 total_loaded,
                 pool_t.num_parallel,
                 pool_t.active_slots,
                 pool_t.total_evictions,
+                cb_t.total_batches,
+                cb_t.total_requests,
+                cb_t.active_slots,
+                cb_t.waiting_requests,
+                cb_t.total_batches,
+                cb_t.total_requests,
+                cb_t.paged_kv_blocks_used,
+                cb_t.paged_kv_blocks_total,
+                cb_t.paged_kv_prefix_hits,
                 shared.audit.is_some(),
             );
             write_json_response(stream, 200, "OK", &body)?;
@@ -1601,12 +1696,11 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             let _ = stream.flush();
         }
         ("GET", "/health") => {
-            write_json_response(
-                stream,
-                200,
-                "OK",
-                r#"{"status":"ok","engine":"cipanion"}"#,
-            )?;
+            let body = format!(
+                r#"{{"status":"ok","engine":"cipanion","edition":"{}"}}"#,
+                crate::webui::EDITION_NAME
+            );
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("POST", "/api/generation/stop") | ("POST", "/api/stop") => {
             let was_generating = shared.generating.load(Ordering::Relaxed);
@@ -1622,6 +1716,10 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("GET", "/api/system/network") => {
             let body = format_network_info_json(shared, None);
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        ("GET", "/api/system/connect-info") => {
+            let body = format_connect_info_json(shared);
             write_json_response(stream, 200, "OK", &body)?;
         }
         ("POST", "/api/system/network/lan") => {
@@ -1764,9 +1862,26 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                     .unwrap_or_else(|_| "cipanion_up 1\n".to_owned()),
             };
             let tap_tel = shared.tap_engine.telemetry();
+            let cb_t = shared.batcher.telemetry_snapshot();
             body.push_str(&format!(
-                "cipanion_tap_requests_total {}\ncipanion_tap_questions_total {}\ncipanion_tap_avg_latency_us {:.2}\n",
-                tap_tel.total_requests, tap_tel.total_questions, tap_tel.avg_latency_us
+                "cipanion_tap_requests_total {}\ncipanion_tap_questions_total {}\ncipanion_tap_avg_latency_us {:.2}\n\
+                 cipanion_continuous_batch_active_slots {}\n\
+                 cipanion_continuous_batch_waiting_requests {}\n\
+                 cipanion_continuous_batch_batches_total {}\n\
+                 cipanion_continuous_batch_requests_total {}\n\
+                 cipanion_paged_kv_blocks_used {}\n\
+                 cipanion_paged_kv_blocks_total {}\n\
+                 cipanion_paged_kv_prefix_hits_total {}\n",
+                tap_tel.total_requests,
+                tap_tel.total_questions,
+                tap_tel.avg_latency_us,
+                cb_t.active_slots,
+                cb_t.waiting_requests,
+                cb_t.total_batches,
+                cb_t.total_requests,
+                cb_t.paged_kv_blocks_used,
+                cb_t.paged_kv_blocks_total,
+                cb_t.paged_kv_prefix_hits,
             ));
             write_text_response(
                 stream,
@@ -2587,6 +2702,77 @@ fn handle_completions(
         return Ok(());
     }
 
+    if is_stream && shared.pool.num_parallel() > 1 {
+        let slot_cancel = Arc::new(AtomicBool::new(false));
+        match shared.submit_continuous_batch(
+            req_model,
+            Some(effective_prompt.clone()),
+            None,
+            gen_params.clone(),
+            Arc::clone(&slot_cancel),
+        ) {
+            Ok(Some((model_id, rx))) => {
+                write_sse_headers(stream)?;
+                let model_json = json_string(&model_id);
+                let id_json = json_string(&req_id);
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        BatchStreamEvent::Token { text, .. } => {
+                            let chunk = format!(
+                                "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":{},\"index\":0,\"finish_reason\":null}}]}}\n\n",
+                                json_string(&text)
+                            );
+                            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                                slot_cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        BatchStreamEvent::Done(stats) => {
+                            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
+                            let done_chunk = format!(
+                                "data: {{\"id\":{id_json},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
+                                json_string(stats.stop_reason.as_openai_reason())
+                            );
+                            let _ = stream.write_all(done_chunk.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
+                        BatchStreamEvent::Error(msg) => {
+                            let err_chunk = format!(
+                                "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
+                                json_string(&msg)
+                            );
+                            let _ = stream.write_all(err_chunk.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+                )?;
+            }
+            Err(RuntimeError::Http(msg)) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&msg)
+                    ),
+                )?;
+            }
+            Err(e) => return Err(e),
+        }
+        return Ok(());
+    }
+
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         let model_id = guard.model_id().to_owned();
         if is_stream {
@@ -2881,6 +3067,153 @@ fn handle_chat_completions(
                     }
                     if let Ok(mut slot) = shared.cached_metrics.lock() {
                         *slot = fresh_m;
+                    }
+                }
+            }
+            Ok(None) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
+                )?;
+            }
+            Err(RuntimeError::Http(msg)) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&msg)
+                    ),
+                )?;
+            }
+            Err(e) => return Err(e),
+        }
+        return Ok(());
+    }
+
+    if is_stream && !has_images && shared.pool.num_parallel() > 1 {
+        let text_msgs: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content.clone(),
+            })
+            .collect();
+        let slot_cancel = Arc::new(AtomicBool::new(false));
+        match shared.submit_continuous_batch(
+            req_model,
+            None,
+            Some(text_msgs),
+            gen_params.clone(),
+            Arc::clone(&slot_cancel),
+        ) {
+            Ok(Some((model_id, rx))) => {
+                write_sse_headers(stream)?;
+                let model_json = json_string(&model_id);
+                let id_json = json_string(&req_id);
+                let role_chunk = format!(
+                    "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
+                );
+                if stream.write_all(role_chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    slot_cancel.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+
+                let mut reason_splitter = ReasoningStreamSplitter::new();
+                let mut tool_parser = StreamingToolCallParser::new(&tools, "call_cipanion");
+
+                let emit_openai_events = |stream: &mut TcpStream,
+                                          reasoning: &str,
+                                          events: Vec<StreamToolEvent>|
+                 -> bool {
+                    if !reasoning.is_empty() {
+                        let chunk = format!(
+                            "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                            json_string(reasoning)
+                        );
+                        if stream.write_all(chunk.as_bytes()).is_err() {
+                            return false;
+                        }
+                    }
+                    for ev in events {
+                        let chunk = match ev {
+                            StreamToolEvent::TextDelta(t) if !t.is_empty() => format!(
+                                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                                json_string(&t)
+                            ),
+                            StreamToolEvent::ToolCallStart { index, id, name } => format!(
+                                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                json_string(&id),
+                                json_string(&name),
+                            ),
+                            StreamToolEvent::ToolCallArgsDelta { index, delta } if !delta.is_empty() => format!(
+                                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                                json_string(&delta),
+                            ),
+                            _ => continue,
+                        };
+                        if stream.write_all(chunk.as_bytes()).is_err() {
+                            return false;
+                        }
+                    }
+                    stream.flush().is_ok()
+                };
+
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        BatchStreamEvent::Token { text, .. } => {
+                            let rc = reason_splitter.push(&text);
+                            let events = tool_parser.push(&rc.content);
+                            if (!rc.reasoning.is_empty() || !events.is_empty())
+                                && !emit_openai_events(stream, &rc.reasoning, events)
+                            {
+                                slot_cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        BatchStreamEvent::Done(stats) => {
+                            let tail_rc = reason_splitter.finish();
+                            let mut tail_events = tool_parser.push(&tail_rc.content);
+                            tail_events.extend(tool_parser.finish());
+                            let _ = emit_openai_events(stream, &tail_rc.reasoning, tail_events);
+                            let finish_reason = if tool_parser.has_tool_calls() {
+                                "tool_calls".to_owned()
+                            } else {
+                                stats.stop_reason.as_openai_reason().to_owned()
+                            };
+                            let prefill_tps = safe_f64(stats.prefill_tok_per_sec());
+                            let decode_tps = safe_f64(stats.decode_tok_per_sec());
+                            let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
+                            record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
+                            let done_chunk = format!(
+                                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
+                                json_string(&finish_reason),
+                                stats.prompt_tokens,
+                                stats.generated_tokens,
+                                stats.prompt_tokens + stats.generated_tokens,
+                                stats.prompt_tokens,
+                                stats.prefix_cache_tokens,
+                                stats.generated_tokens,
+                                stats.nvme_bytes_read,
+                                stats.moe_cache_hits,
+                                stats.moe_cache_misses,
+                            );
+                            let _ = stream.write_all(done_chunk.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
+                        BatchStreamEvent::Error(msg) => {
+                            let err_chunk = format!(
+                                "data: {{\"error\":{{\"message\":{},\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
+                                json_string(&msg)
+                            );
+                            let _ = stream.write_all(err_chunk.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        }
                     }
                 }
             }

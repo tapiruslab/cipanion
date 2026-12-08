@@ -3508,6 +3508,185 @@ L_rope_apply:
     ret;
 }
 
+.visible .entry cipanion_kv_append_f16_paged(
+    .param .u64 param_k_cache,
+    .param .u64 param_v_cache,
+    .param .u64 param_k_in,
+    .param .u64 param_v_in,
+    .param .u64 param_block_table,
+    .param .u32 param_kv_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %total, %kv_dim, %start_pos, %batch_size, %b, %d, %log_pos, %l_blk, %b_off, %p_blk, %dst_pos;
+    .reg .b16 %kh, %vh;
+    .reg .u64 %kc, %vc, %ki, %vi, %bt, %in_off, %dst_off, %bt_off, %ptr;
+    .reg .f32 %kf, %vf;
+
+    ld.param.u64 %kc, [param_k_cache];
+    ld.param.u64 %vc, [param_v_cache];
+    ld.param.u64 %ki, [param_k_in];
+    ld.param.u64 %vi, [param_v_in];
+    ld.param.u64 %bt, [param_block_table];
+    ld.param.u32 %kv_dim, [param_kv_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+
+    mul.lo.u32 %total, %batch_size, %kv_dim;
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %total;
+    @%p_oob ret;
+
+    div.u32 %b, %idx, %kv_dim;
+    rem.u32 %d, %idx, %kv_dim;
+    add.u32 %log_pos, %start_pos, %b;
+    shr.u32 %l_blk, %log_pos, 4;
+    and.b32 %b_off, %log_pos, 15;
+    cvt.u64.u32 %bt_off, %l_blk;
+    shl.b64 %bt_off, %bt_off, 2;
+    add.u64 %ptr, %bt, %bt_off;
+    ld.global.u32 %p_blk, [%ptr];
+    shl.b32 %dst_pos, %p_blk, 4;
+    or.b32 %dst_pos, %dst_pos, %b_off;
+
+    cvt.u64.u32 %in_off, %idx;
+    shl.b64 %in_off, %in_off, 2;
+    add.u64 %ptr, %ki, %in_off;
+    ld.global.f32 %kf, [%ptr];
+    add.u64 %ptr, %vi, %in_off;
+    ld.global.f32 %vf, [%ptr];
+    cvt.rn.f16.f32 %kh, %kf;
+    cvt.rn.f16.f32 %vh, %vf;
+
+    cvt.u64.u32 %dst_off, %dst_pos;
+    cvt.u64.u32 %in_off, %kv_dim;
+    mul.lo.u64 %dst_off, %dst_off, %in_off;
+    cvt.u64.u32 %in_off, %d;
+    add.u64 %dst_off, %dst_off, %in_off;
+    shl.b64 %dst_off, %dst_off, 1;
+    add.u64 %ptr, %kc, %dst_off;
+    st.global.b16 [%ptr], %kh;
+    add.u64 %ptr, %vc, %dst_off;
+    st.global.b16 [%ptr], %vh;
+    ret;
+}
+
+.visible .entry cipanion_kv_append_q8_paged(
+    .param .u64 param_k_q,
+    .param .u64 param_k_s,
+    .param .u64 param_v_q,
+    .param .u64 param_v_s,
+    .param .u64 param_k_in,
+    .param .u64 param_v_in,
+    .param .u64 param_block_table,
+    .param .u32 param_kv_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size
+)
+{
+    .reg .pred %p_oob, %p_nz, %p_l0;
+    .reg .u32 %blk_idx, %lane, %kv_dim, %start_pos, %batch_size, %n_blks_pos, %total_blks;
+    .reg .u32 %b, %blk_in_pos, %log_pos, %l_blk, %b_off, %p_blk, %dst_pos, %in_elem, %dst_blk, %dst_elem;
+    .reg .s32 %qki, %qvi;
+    .reg .b16 %sh;
+    .reg .b32 %ab_b, %shfl_b;
+    .reg .u64 %kq, %ks, %vq, %vs, %ki, %vi, %bt, %bt_off, %off64, %ptr;
+    .reg .f32 %kf, %vf, %ak, %av, %shfl_v, %sk, %sv, %inv_sk, %inv_sv, %qf;
+
+    ld.param.u64 %kq, [param_k_q];
+    ld.param.u64 %ks, [param_k_s];
+    ld.param.u64 %vq, [param_v_q];
+    ld.param.u64 %vs, [param_v_s];
+    ld.param.u64 %ki, [param_k_in];
+    ld.param.u64 %vi, [param_v_in];
+    ld.param.u64 %bt, [param_block_table];
+    ld.param.u32 %kv_dim, [param_kv_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+
+    shr.u32 %n_blks_pos, %kv_dim, 5;
+    mul.lo.u32 %total_blks, %batch_size, %n_blks_pos;
+    mov.u32 %blk_idx, %ctaid.x;
+    mov.u32 %lane, %tid.x;
+    setp.ge.u32 %p_oob, %blk_idx, %total_blks;
+    @%p_oob ret;
+
+    div.u32 %b, %blk_idx, %n_blks_pos;
+    rem.u32 %blk_in_pos, %blk_idx, %n_blks_pos;
+    add.u32 %log_pos, %start_pos, %b;
+    shr.u32 %l_blk, %log_pos, 4;
+    and.b32 %b_off, %log_pos, 15;
+    cvt.u64.u32 %bt_off, %l_blk;
+    shl.b64 %bt_off, %bt_off, 2;
+    add.u64 %ptr, %bt, %bt_off;
+    ld.global.u32 %p_blk, [%ptr];
+    shl.b32 %dst_pos, %p_blk, 4;
+    or.b32 %dst_pos, %dst_pos, %b_off;
+
+    shl.b32 %in_elem, %blk_idx, 5;
+    add.u32 %in_elem, %in_elem, %lane;
+    cvt.u64.u32 %off64, %in_elem;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %ki, %off64; ld.global.f32 %kf, [%ptr];
+    add.u64 %ptr, %vi, %off64; ld.global.f32 %vf, [%ptr];
+
+    abs.f32 %ak, %kf;
+    abs.f32 %av, %vf;
+
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+    mov.b32 %ab_b, %ak; shfl.sync.bfly.b32 %shfl_b, %ab_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %ak, %ak, %shfl_v;
+
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+    mov.b32 %ab_b, %av; shfl.sync.bfly.b32 %shfl_b, %ab_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; max.f32 %av, %av, %shfl_v;
+
+    div.approx.f32 %sk, %ak, 0f42fe0000;
+    setp.gt.f32 %p_nz, %ak, 0f00000000;
+    mov.f32 %inv_sk, 0f00000000;
+    @%p_nz div.approx.f32 %inv_sk, 0f42fe0000, %ak;
+
+    div.approx.f32 %sv, %av, 0f42fe0000;
+    setp.gt.f32 %p_nz, %av, 0f00000000;
+    mov.f32 %inv_sv, 0f00000000;
+    @%p_nz div.approx.f32 %inv_sv, 0f42fe0000, %av;
+
+    mul.f32 %qf, %kf, %inv_sk;
+    cvt.rni.s32.f32 %qki, %qf;
+    min.s32 %qki, %qki, 127;
+    max.s32 %qki, %qki, -127;
+
+    mul.f32 %qf, %vf, %inv_sv;
+    cvt.rni.s32.f32 %qvi, %qf;
+    min.s32 %qvi, %qvi, 127;
+    max.s32 %qvi, %qvi, -127;
+
+    mad.lo.u32 %dst_blk, %dst_pos, %n_blks_pos, %blk_in_pos;
+    shl.b32 %dst_elem, %dst_blk, 5;
+    add.u32 %dst_elem, %dst_elem, %lane;
+    cvt.u64.u32 %off64, %dst_elem;
+    add.u64 %ptr, %kq, %off64; st.global.s8 [%ptr], %qki;
+    add.u64 %ptr, %vq, %off64; st.global.s8 [%ptr], %qvi;
+
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 ret;
+    cvt.u64.u32 %off64, %dst_blk;
+    shl.b64 %off64, %off64, 1;
+    cvt.rn.f16.f32 %sh, %sk;
+    add.u64 %ptr, %ks, %off64; st.global.b16 [%ptr], %sh;
+    cvt.rn.f16.f32 %sh, %sv;
+    add.u64 %ptr, %vs, %off64; st.global.b16 [%ptr], %sh;
+    ret;
+}
+
 .visible .entry cipanion_flash_attn_q8_batch(
     .param .u64 param_q,
     .param .u64 param_k_q,
@@ -3994,6 +4173,519 @@ L_fab_cnext:
     bra L_fab_cloop;
 
 L_fab_finalize:
+    setp.gt.f32 %p_lpos, %l_tot, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_tot;
+    mul.f32 %o_tot, %o_tot, %inv_l;
+    cvt.u64.u32 %tmp64, %r_tid;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %out_base, %tmp64;
+    st.global.f32 [%ptr], %o_tot;
+    ret;
+}
+
+.visible .entry cipanion_flash_attn_q8_paged(
+    .param .u64 param_q,
+    .param .u64 param_k_q,
+    .param .u64 param_k_s,
+    .param .u64 param_v_q,
+    .param .u64 param_v_s,
+    .param .u64 param_out,
+    .param .u64 param_block_table,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_head_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size,
+    .param .f32 param_scale
+)
+{
+    .shared .align 4 .f32 smem_m[8];
+    .shared .align 4 .f32 smem_l[8];
+    .shared .align 4 .f32 smem_o[2048];
+
+    .reg .pred %p_oob, %p_t, %p_hi, %p_l0, %p_lpos, %p_wloop, %p_wpos;
+    .reg .pred %p_d0, %p_d1, %p_d2, %p_d3, %p_d4, %p_d5, %p_d6, %p_d7;
+    .reg .u32 %h, %b, %r_tid, %warp, %lane, %n_heads, %n_kv_heads, %hd, %start_pos, %batch_size, %attend_len;
+    .reg .u32 %kv_group, %kv_h, %t, %l_blk, %b_off, %p_blk, %phys_t, %pos_stride, %kv_base_h, %kv_off, %kv_blk_off, %qh_idx, %d, %w, %wo_idx;
+    .reg .s32 %qi;
+    .reg .b16 %sh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %kq_base, %ks_base, %vq_base, %vs_base, %out_base, %bt_base, %bt_off, %bt_ptr, %sm_base, %sl_base, %so_base;
+    .reg .u64 %tmp64, %h_off, %kv_q_off, %kv_s_off, %kq_ptr, %ks_ptr, %vq_ptr, %vs_ptr, %ptr, %lane_b, %lane_fbytes;
+    .reg .f32 %scale, %sc, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %q0, %q1, %q2, %q3, %q4, %q5, %q6, %q7;
+    .reg .f32 %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7;
+    .reg .f32 %kv, %vv, %m_max, %l_tot, %o_tot, %mw, %lw, %sw, %ow, %inv_l;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %kq_base, [param_k_q];
+    ld.param.u64 %ks_base, [param_k_s];
+    ld.param.u64 %vq_base, [param_v_q];
+    ld.param.u64 %vs_base, [param_v_s];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u64 %bt_base, [param_block_table];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %hd, [param_head_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+    ld.param.f32 %scale, [param_scale];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %b, %ctaid.y;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+    setp.ge.u32 %p_oob, %b, %batch_size;
+    @%p_oob ret;
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    and.b32 %lane, %r_tid, 31;
+
+    add.u32 %attend_len, %start_pos, %b;
+    add.u32 %attend_len, %attend_len, 1;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+    mul.lo.u32 %pos_stride, %n_kv_heads, %hd;
+    mul.lo.u32 %kv_base_h, %kv_h, %hd;
+
+    mov.u64 %sm_base, smem_m;
+    mov.u64 %sl_base, smem_l;
+    mov.u64 %so_base, smem_o;
+
+    mad.lo.u32 %qh_idx, %b, %n_heads, %h;
+    cvt.u64.u32 %tmp64, %qh_idx;
+    cvt.u64.u32 %h_off, %hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+    add.u64 %out_base, %out_base, %h_off;
+
+    cvt.u64.u32 %lane_b, %lane;
+    shl.b64 %lane_fbytes, %lane_b, 2;
+    add.u64 %ptr, %q_base, %lane_fbytes;
+
+    setp.gt.u32 %p_hi, %hd, 128;
+    setp.lt.u32 %p_d0, %lane, %hd;
+    add.u32 %d, %lane, 32;  setp.lt.u32 %p_d1, %d, %hd;
+    add.u32 %d, %lane, 64;  setp.lt.u32 %p_d2, %d, %hd;
+    add.u32 %d, %lane, 96;  setp.lt.u32 %p_d3, %d, %hd;
+    add.u32 %d, %lane, 128; setp.lt.u32 %p_d4, %d, %hd;
+    add.u32 %d, %lane, 160; setp.lt.u32 %p_d5, %d, %hd;
+    add.u32 %d, %lane, 192; setp.lt.u32 %p_d6, %d, %hd;
+    add.u32 %d, %lane, 224; setp.lt.u32 %p_d7, %d, %hd;
+
+    mov.f32 %q0, 0f00000000; mov.f32 %q1, 0f00000000; mov.f32 %q2, 0f00000000; mov.f32 %q3, 0f00000000;
+    mov.f32 %q4, 0f00000000; mov.f32 %q5, 0f00000000; mov.f32 %q6, 0f00000000; mov.f32 %q7, 0f00000000;
+    @%p_d0 ld.global.f32 %q0, [%ptr];
+    @%p_d1 ld.global.f32 %q1, [%ptr + 128];
+    @%p_d2 ld.global.f32 %q2, [%ptr + 256];
+    @%p_d3 ld.global.f32 %q3, [%ptr + 384];
+    @%p_d4 ld.global.f32 %q4, [%ptr + 512];
+    @%p_d5 ld.global.f32 %q5, [%ptr + 640];
+    @%p_d6 ld.global.f32 %q6, [%ptr + 768];
+    @%p_d7 ld.global.f32 %q7, [%ptr + 896];
+
+    mov.f32 %o0, 0f00000000; mov.f32 %o1, 0f00000000; mov.f32 %o2, 0f00000000; mov.f32 %o3, 0f00000000;
+    mov.f32 %o4, 0f00000000; mov.f32 %o5, 0f00000000; mov.f32 %o6, 0f00000000; mov.f32 %o7, 0f00000000;
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    mov.u32 %t, %warp;
+
+L_fapq8_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_fapq8_merge_store;
+
+    shr.u32 %l_blk, %t, 4;
+    and.b32 %b_off, %t, 15;
+    cvt.u64.u32 %bt_off, %l_blk;
+    shl.b64 %bt_off, %bt_off, 2;
+    add.u64 %bt_ptr, %bt_base, %bt_off;
+    ld.global.u32 %p_blk, [%bt_ptr];
+    shl.b32 %phys_t, %p_blk, 4;
+    or.b32 %phys_t, %phys_t, %b_off;
+
+    mad.lo.u32 %kv_off, %phys_t, %pos_stride, %kv_base_h;
+    cvt.u64.u32 %kv_q_off, %kv_off;
+    shr.u32 %kv_blk_off, %kv_off, 5;
+    cvt.u64.u32 %kv_s_off, %kv_blk_off;
+    shl.b64 %kv_s_off, %kv_s_off, 1;
+
+    add.u64 %kq_ptr, %kq_base, %kv_q_off;
+    add.u64 %kq_ptr, %kq_ptr, %lane_b;
+    add.u64 %ks_ptr, %ks_base, %kv_s_off;
+
+    mov.f32 %dot, 0f00000000;
+    @%p_d0 ld.global.b16 %sh, [%ks_ptr];      @%p_d0 cvt.f32.f16 %sc, %sh; @%p_d0 ld.global.s8 %qi, [%kq_ptr];       @%p_d0 cvt.rn.f32.s32 %kv, %qi; @%p_d0 mul.f32 %kv, %kv, %sc; @%p_d0 fma.rn.f32 %dot, %q0, %kv, %dot;
+    @%p_d1 ld.global.b16 %sh, [%ks_ptr + 2];  @%p_d1 cvt.f32.f16 %sc, %sh; @%p_d1 ld.global.s8 %qi, [%kq_ptr + 32];  @%p_d1 cvt.rn.f32.s32 %kv, %qi; @%p_d1 mul.f32 %kv, %kv, %sc; @%p_d1 fma.rn.f32 %dot, %q1, %kv, %dot;
+    @%p_d2 ld.global.b16 %sh, [%ks_ptr + 4];  @%p_d2 cvt.f32.f16 %sc, %sh; @%p_d2 ld.global.s8 %qi, [%kq_ptr + 64];  @%p_d2 cvt.rn.f32.s32 %kv, %qi; @%p_d2 mul.f32 %kv, %kv, %sc; @%p_d2 fma.rn.f32 %dot, %q2, %kv, %dot;
+    @%p_d3 ld.global.b16 %sh, [%ks_ptr + 6];  @%p_d3 cvt.f32.f16 %sc, %sh; @%p_d3 ld.global.s8 %qi, [%kq_ptr + 96];  @%p_d3 cvt.rn.f32.s32 %kv, %qi; @%p_d3 mul.f32 %kv, %kv, %sc; @%p_d3 fma.rn.f32 %dot, %q3, %kv, %dot;
+    @!%p_hi bra L_fapq8_dot_reduce;
+    @%p_d4 ld.global.b16 %sh, [%ks_ptr + 8];  @%p_d4 cvt.f32.f16 %sc, %sh; @%p_d4 ld.global.s8 %qi, [%kq_ptr + 128]; @%p_d4 cvt.rn.f32.s32 %kv, %qi; @%p_d4 mul.f32 %kv, %kv, %sc; @%p_d4 fma.rn.f32 %dot, %q4, %kv, %dot;
+    @%p_d5 ld.global.b16 %sh, [%ks_ptr + 10]; @%p_d5 cvt.f32.f16 %sc, %sh; @%p_d5 ld.global.s8 %qi, [%kq_ptr + 160]; @%p_d5 cvt.rn.f32.s32 %kv, %qi; @%p_d5 mul.f32 %kv, %kv, %sc; @%p_d5 fma.rn.f32 %dot, %q5, %kv, %dot;
+    @%p_d6 ld.global.b16 %sh, [%ks_ptr + 12]; @%p_d6 cvt.f32.f16 %sc, %sh; @%p_d6 ld.global.s8 %qi, [%kq_ptr + 192]; @%p_d6 cvt.rn.f32.s32 %kv, %qi; @%p_d6 mul.f32 %kv, %kv, %sc; @%p_d6 fma.rn.f32 %dot, %q6, %kv, %dot;
+    @%p_d7 ld.global.b16 %sh, [%ks_ptr + 14]; @%p_d7 cvt.f32.f16 %sc, %sh; @%p_d7 ld.global.s8 %qi, [%kq_ptr + 224]; @%p_d7 cvt.rn.f32.s32 %kv, %qi; @%p_d7 mul.f32 %kv, %kv, %sc; @%p_d7 fma.rn.f32 %dot, %q7, %kv, %dot;
+
+L_fapq8_dot_reduce:
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    add.u64 %vq_ptr, %vq_base, %kv_q_off;
+    add.u64 %vq_ptr, %vq_ptr, %lane_b;
+    add.u64 %vs_ptr, %vs_base, %kv_s_off;
+
+    @%p_d0 mul.f32 %o0, %o0, %alpha; @%p_d0 ld.global.b16 %sh, [%vs_ptr];      @%p_d0 cvt.f32.f16 %sc, %sh; @%p_d0 ld.global.s8 %qi, [%vq_ptr];       @%p_d0 cvt.rn.f32.s32 %vv, %qi; @%p_d0 mul.f32 %vv, %vv, %sc; @%p_d0 fma.rn.f32 %o0, %p_val, %vv, %o0;
+    @%p_d1 mul.f32 %o1, %o1, %alpha; @%p_d1 ld.global.b16 %sh, [%vs_ptr + 2];  @%p_d1 cvt.f32.f16 %sc, %sh; @%p_d1 ld.global.s8 %qi, [%vq_ptr + 32];  @%p_d1 cvt.rn.f32.s32 %vv, %qi; @%p_d1 mul.f32 %vv, %vv, %sc; @%p_d1 fma.rn.f32 %o1, %p_val, %vv, %o1;
+    @%p_d2 mul.f32 %o2, %o2, %alpha; @%p_d2 ld.global.b16 %sh, [%vs_ptr + 4];  @%p_d2 cvt.f32.f16 %sc, %sh; @%p_d2 ld.global.s8 %qi, [%vq_ptr + 64];  @%p_d2 cvt.rn.f32.s32 %vv, %qi; @%p_d2 mul.f32 %vv, %vv, %sc; @%p_d2 fma.rn.f32 %o2, %p_val, %vv, %o2;
+    @%p_d3 mul.f32 %o3, %o3, %alpha; @%p_d3 ld.global.b16 %sh, [%vs_ptr + 6];  @%p_d3 cvt.f32.f16 %sc, %sh; @%p_d3 ld.global.s8 %qi, [%vq_ptr + 96];  @%p_d3 cvt.rn.f32.s32 %vv, %qi; @%p_d3 mul.f32 %vv, %vv, %sc; @%p_d3 fma.rn.f32 %o3, %p_val, %vv, %o3;
+    @!%p_hi bra L_fapq8_next_t;
+    @%p_d4 mul.f32 %o4, %o4, %alpha; @%p_d4 ld.global.b16 %sh, [%vs_ptr + 8];  @%p_d4 cvt.f32.f16 %sc, %sh; @%p_d4 ld.global.s8 %qi, [%vq_ptr + 128]; @%p_d4 cvt.rn.f32.s32 %vv, %qi; @%p_d4 mul.f32 %vv, %vv, %sc; @%p_d4 fma.rn.f32 %o4, %p_val, %vv, %o4;
+    @%p_d5 mul.f32 %o5, %o5, %alpha; @%p_d5 ld.global.b16 %sh, [%vs_ptr + 10]; @%p_d5 cvt.f32.f16 %sc, %sh; @%p_d5 ld.global.s8 %qi, [%vq_ptr + 160]; @%p_d5 cvt.rn.f32.s32 %vv, %qi; @%p_d5 mul.f32 %vv, %vv, %sc; @%p_d5 fma.rn.f32 %o5, %p_val, %vv, %o5;
+    @%p_d6 mul.f32 %o6, %o6, %alpha; @%p_d6 ld.global.b16 %sh, [%vs_ptr + 12]; @%p_d6 cvt.f32.f16 %sc, %sh; @%p_d6 ld.global.s8 %qi, [%vq_ptr + 192]; @%p_d6 cvt.rn.f32.s32 %vv, %qi; @%p_d6 mul.f32 %vv, %vv, %sc; @%p_d6 fma.rn.f32 %o6, %p_val, %vv, %o6;
+    @%p_d7 mul.f32 %o7, %o7, %alpha; @%p_d7 ld.global.b16 %sh, [%vs_ptr + 14]; @%p_d7 cvt.f32.f16 %sc, %sh; @%p_d7 ld.global.s8 %qi, [%vq_ptr + 224]; @%p_d7 cvt.rn.f32.s32 %vv, %qi; @%p_d7 mul.f32 %vv, %vv, %sc; @%p_d7 fma.rn.f32 %o7, %p_val, %vv, %o7;
+
+L_fapq8_next_t:
+    add.u32 %t, %t, 8;
+    bra L_fapq8_t_loop;
+
+L_fapq8_merge_store:
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 bra L_fapq8_store_o;
+    cvt.u64.u32 %tmp64, %warp;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sm_base, %tmp64; st.shared.f32 [%ptr], %m_i;
+    add.u64 %ptr, %sl_base, %tmp64; st.shared.f32 [%ptr], %l_i;
+
+L_fapq8_store_o:
+    shl.b32 %wo_idx, %warp, 8;
+    add.u32 %wo_idx, %wo_idx, %lane;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64;
+    @%p_d0 st.shared.f32 [%ptr], %o0;
+    @%p_d1 st.shared.f32 [%ptr + 128], %o1;
+    @%p_d2 st.shared.f32 [%ptr + 256], %o2;
+    @%p_d3 st.shared.f32 [%ptr + 384], %o3;
+    @%p_d4 st.shared.f32 [%ptr + 512], %o4;
+    @%p_d5 st.shared.f32 [%ptr + 640], %o5;
+    @%p_d6 st.shared.f32 [%ptr + 768], %o6;
+    @%p_d7 st.shared.f32 [%ptr + 896], %o7;
+
+    bar.sync 0;
+
+    setp.ge.u32 %p_oob, %r_tid, %hd;
+    @%p_oob ret;
+
+    mov.f32 %m_max, 0ff1800000;
+    mov.u32 %w, 0;
+L_fapq8_mmax:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fapq8_combine;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    @%p_wpos max.f32 %m_max, %m_max, %mw;
+    add.u32 %w, %w, 1;
+    bra L_fapq8_mmax;
+
+L_fapq8_combine:
+    mov.f32 %l_tot, 0f00000000;
+    mov.f32 %o_tot, 0f00000000;
+    mov.u32 %w, 0;
+L_fapq8_cloop:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fapq8_finalize;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    @!%p_wpos bra L_fapq8_cnext;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    sub.f32 %diff, %mw, %m_max;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %sw, %diff;
+    fma.rn.f32 %l_tot, %lw, %sw, %l_tot;
+    shl.b32 %wo_idx, %w, 8;
+    add.u32 %wo_idx, %wo_idx, %r_tid;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64; ld.shared.f32 %ow, [%ptr];
+    fma.rn.f32 %o_tot, %ow, %sw, %o_tot;
+L_fapq8_cnext:
+    add.u32 %w, %w, 1;
+    bra L_fapq8_cloop;
+
+L_fapq8_finalize:
+    setp.gt.f32 %p_lpos, %l_tot, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_tot;
+    mul.f32 %o_tot, %o_tot, %inv_l;
+    cvt.u64.u32 %tmp64, %r_tid;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %out_base, %tmp64;
+    st.global.f32 [%ptr], %o_tot;
+    ret;
+}
+
+.visible .entry cipanion_flash_attn_f16_paged(
+    .param .u64 param_q,
+    .param .u64 param_k,
+    .param .u64 param_v,
+    .param .u64 param_out,
+    .param .u64 param_block_table,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_head_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size,
+    .param .f32 param_scale
+)
+{
+    .shared .align 4 .f32 smem_m[8];
+    .shared .align 4 .f32 smem_l[8];
+    .shared .align 4 .f32 smem_o[2048];
+
+    .reg .pred %p_oob, %p_t, %p_hi, %p_l0, %p_lpos, %p_wloop, %p_wpos;
+    .reg .pred %p_d0, %p_d1, %p_d2, %p_d3, %p_d4, %p_d5, %p_d6, %p_d7;
+    .reg .u32 %h, %b, %r_tid, %warp, %lane, %n_heads, %n_kv_heads, %hd, %start_pos, %batch_size, %attend_len;
+    .reg .u32 %kv_group, %kv_h, %t, %l_blk, %b_off, %p_blk, %phys_t, %pos_stride, %kv_base_h, %kv_off, %qh_idx, %d, %w, %wo_idx;
+    .reg .b16 %kh, %vh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %k_base, %v_base, %out_base, %bt_base, %bt_off, %bt_ptr, %sm_base, %sl_base, %so_base;
+    .reg .u64 %tmp64, %h_off, %kv_bytes, %k_ptr, %v_ptr, %ptr, %lane_hbytes, %lane_fbytes;
+    .reg .f32 %scale, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %q0, %q1, %q2, %q3, %q4, %q5, %q6, %q7;
+    .reg .f32 %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7;
+    .reg .f32 %kv, %vv, %m_max, %l_tot, %o_tot, %mw, %lw, %sw, %ow, %inv_l;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %k_base, [param_k];
+    ld.param.u64 %v_base, [param_v];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u64 %bt_base, [param_block_table];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %hd, [param_head_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+    ld.param.f32 %scale, [param_scale];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %b, %ctaid.y;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+    setp.ge.u32 %p_oob, %b, %batch_size;
+    @%p_oob ret;
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    and.b32 %lane, %r_tid, 31;
+
+    add.u32 %attend_len, %start_pos, %b;
+    add.u32 %attend_len, %attend_len, 1;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+    mul.lo.u32 %pos_stride, %n_kv_heads, %hd;
+    mul.lo.u32 %kv_base_h, %kv_h, %hd;
+
+    mov.u64 %sm_base, smem_m;
+    mov.u64 %sl_base, smem_l;
+    mov.u64 %so_base, smem_o;
+
+    mad.lo.u32 %qh_idx, %b, %n_heads, %h;
+    cvt.u64.u32 %tmp64, %qh_idx;
+    cvt.u64.u32 %h_off, %hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+    add.u64 %out_base, %out_base, %h_off;
+
+    cvt.u64.u32 %lane_hbytes, %lane;
+    shl.b64 %lane_fbytes, %lane_hbytes, 2;
+    shl.b64 %lane_hbytes, %lane_hbytes, 1;
+    add.u64 %ptr, %q_base, %lane_fbytes;
+
+    setp.gt.u32 %p_hi, %hd, 128;
+    setp.lt.u32 %p_d0, %lane, %hd;
+    add.u32 %d, %lane, 32;  setp.lt.u32 %p_d1, %d, %hd;
+    add.u32 %d, %lane, 64;  setp.lt.u32 %p_d2, %d, %hd;
+    add.u32 %d, %lane, 96;  setp.lt.u32 %p_d3, %d, %hd;
+    add.u32 %d, %lane, 128; setp.lt.u32 %p_d4, %d, %hd;
+    add.u32 %d, %lane, 160; setp.lt.u32 %p_d5, %d, %hd;
+    add.u32 %d, %lane, 192; setp.lt.u32 %p_d6, %d, %hd;
+    add.u32 %d, %lane, 224; setp.lt.u32 %p_d7, %d, %hd;
+
+    mov.f32 %q0, 0f00000000; mov.f32 %q1, 0f00000000; mov.f32 %q2, 0f00000000; mov.f32 %q3, 0f00000000;
+    mov.f32 %q4, 0f00000000; mov.f32 %q5, 0f00000000; mov.f32 %q6, 0f00000000; mov.f32 %q7, 0f00000000;
+    @%p_d0 ld.global.f32 %q0, [%ptr];
+    @%p_d1 ld.global.f32 %q1, [%ptr + 128];
+    @%p_d2 ld.global.f32 %q2, [%ptr + 256];
+    @%p_d3 ld.global.f32 %q3, [%ptr + 384];
+    @%p_d4 ld.global.f32 %q4, [%ptr + 512];
+    @%p_d5 ld.global.f32 %q5, [%ptr + 640];
+    @%p_d6 ld.global.f32 %q6, [%ptr + 768];
+    @%p_d7 ld.global.f32 %q7, [%ptr + 896];
+
+    mov.f32 %o0, 0f00000000; mov.f32 %o1, 0f00000000; mov.f32 %o2, 0f00000000; mov.f32 %o3, 0f00000000;
+    mov.f32 %o4, 0f00000000; mov.f32 %o5, 0f00000000; mov.f32 %o6, 0f00000000; mov.f32 %o7, 0f00000000;
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    mov.u32 %t, %warp;
+
+L_fapf16_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_fapf16_merge_store;
+
+    shr.u32 %l_blk, %t, 4;
+    and.b32 %b_off, %t, 15;
+    cvt.u64.u32 %bt_off, %l_blk;
+    shl.b64 %bt_off, %bt_off, 2;
+    add.u64 %bt_ptr, %bt_base, %bt_off;
+    ld.global.u32 %p_blk, [%bt_ptr];
+    shl.b32 %phys_t, %p_blk, 4;
+    or.b32 %phys_t, %phys_t, %b_off;
+
+    mad.lo.u32 %kv_off, %phys_t, %pos_stride, %kv_base_h;
+    cvt.u64.u32 %kv_bytes, %kv_off;
+    shl.b64 %kv_bytes, %kv_bytes, 1;
+    add.u64 %k_ptr, %k_base, %kv_bytes;
+    add.u64 %k_ptr, %k_ptr, %lane_hbytes;
+
+    mov.f32 %dot, 0f00000000;
+    @%p_d0 ld.global.b16 %kh, [%k_ptr];       @%p_d0 cvt.f32.f16 %kv, %kh; @%p_d0 fma.rn.f32 %dot, %q0, %kv, %dot;
+    @%p_d1 ld.global.b16 %kh, [%k_ptr + 64];  @%p_d1 cvt.f32.f16 %kv, %kh; @%p_d1 fma.rn.f32 %dot, %q1, %kv, %dot;
+    @%p_d2 ld.global.b16 %kh, [%k_ptr + 128]; @%p_d2 cvt.f32.f16 %kv, %kh; @%p_d2 fma.rn.f32 %dot, %q2, %kv, %dot;
+    @%p_d3 ld.global.b16 %kh, [%k_ptr + 192]; @%p_d3 cvt.f32.f16 %kv, %kh; @%p_d3 fma.rn.f32 %dot, %q3, %kv, %dot;
+    @!%p_hi bra L_fapf16_dot_reduce;
+    @%p_d4 ld.global.b16 %kh, [%k_ptr + 256]; @%p_d4 cvt.f32.f16 %kv, %kh; @%p_d4 fma.rn.f32 %dot, %q4, %kv, %dot;
+    @%p_d5 ld.global.b16 %kh, [%k_ptr + 320]; @%p_d5 cvt.f32.f16 %kv, %kh; @%p_d5 fma.rn.f32 %dot, %q5, %kv, %dot;
+    @%p_d6 ld.global.b16 %kh, [%k_ptr + 384]; @%p_d6 cvt.f32.f16 %kv, %kh; @%p_d6 fma.rn.f32 %dot, %q6, %kv, %dot;
+    @%p_d7 ld.global.b16 %kh, [%k_ptr + 448]; @%p_d7 cvt.f32.f16 %kv, %kh; @%p_d7 fma.rn.f32 %dot, %q7, %kv, %dot;
+
+L_fapf16_dot_reduce:
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    add.u64 %v_ptr, %v_base, %kv_bytes;
+    add.u64 %v_ptr, %v_ptr, %lane_hbytes;
+
+    @%p_d0 mul.f32 %o0, %o0, %alpha; @%p_d0 ld.global.b16 %vh, [%v_ptr];       @%p_d0 cvt.f32.f16 %vv, %vh; @%p_d0 fma.rn.f32 %o0, %p_val, %vv, %o0;
+    @%p_d1 mul.f32 %o1, %o1, %alpha; @%p_d1 ld.global.b16 %vh, [%v_ptr + 64];  @%p_d1 cvt.f32.f16 %vv, %vh; @%p_d1 fma.rn.f32 %o1, %p_val, %vv, %o1;
+    @%p_d2 mul.f32 %o2, %o2, %alpha; @%p_d2 ld.global.b16 %vh, [%v_ptr + 128]; @%p_d2 cvt.f32.f16 %vv, %vh; @%p_d2 fma.rn.f32 %o2, %p_val, %vv, %o2;
+    @%p_d3 mul.f32 %o3, %o3, %alpha; @%p_d3 ld.global.b16 %vh, [%v_ptr + 192]; @%p_d3 cvt.f32.f16 %vv, %vh; @%p_d3 fma.rn.f32 %o3, %p_val, %vv, %o3;
+    @!%p_hi bra L_fapf16_next_t;
+    @%p_d4 mul.f32 %o4, %o4, %alpha; @%p_d4 ld.global.b16 %vh, [%v_ptr + 256]; @%p_d4 cvt.f32.f16 %vv, %vh; @%p_d4 fma.rn.f32 %o4, %p_val, %vv, %o4;
+    @%p_d5 mul.f32 %o5, %o5, %alpha; @%p_d5 ld.global.b16 %vh, [%v_ptr + 320]; @%p_d5 cvt.f32.f16 %vv, %vh; @%p_d5 fma.rn.f32 %o5, %p_val, %vv, %o5;
+    @%p_d6 mul.f32 %o6, %o6, %alpha; @%p_d6 ld.global.b16 %vh, [%v_ptr + 384]; @%p_d6 cvt.f32.f16 %vv, %vh; @%p_d6 fma.rn.f32 %o6, %p_val, %vv, %o6;
+    @%p_d7 mul.f32 %o7, %o7, %alpha; @%p_d7 ld.global.b16 %vh, [%v_ptr + 448]; @%p_d7 cvt.f32.f16 %vv, %vh; @%p_d7 fma.rn.f32 %o7, %p_val, %vv, %o7;
+
+L_fapf16_next_t:
+    add.u32 %t, %t, 8;
+    bra L_fapf16_t_loop;
+
+L_fapf16_merge_store:
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 bra L_fapf16_store_o;
+    cvt.u64.u32 %tmp64, %warp;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sm_base, %tmp64; st.shared.f32 [%ptr], %m_i;
+    add.u64 %ptr, %sl_base, %tmp64; st.shared.f32 [%ptr], %l_i;
+
+L_fapf16_store_o:
+    shl.b32 %wo_idx, %warp, 8;
+    add.u32 %wo_idx, %wo_idx, %lane;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64;
+    @%p_d0 st.shared.f32 [%ptr], %o0;
+    @%p_d1 st.shared.f32 [%ptr + 128], %o1;
+    @%p_d2 st.shared.f32 [%ptr + 256], %o2;
+    @%p_d3 st.shared.f32 [%ptr + 384], %o3;
+    @%p_d4 st.shared.f32 [%ptr + 512], %o4;
+    @%p_d5 st.shared.f32 [%ptr + 640], %o5;
+    @%p_d6 st.shared.f32 [%ptr + 768], %o6;
+    @%p_d7 st.shared.f32 [%ptr + 896], %o7;
+
+    bar.sync 0;
+
+    setp.ge.u32 %p_oob, %r_tid, %hd;
+    @%p_oob ret;
+
+    mov.f32 %m_max, 0ff1800000;
+    mov.u32 %w, 0;
+L_fapf16_mmax:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fapf16_combine;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    @%p_wpos max.f32 %m_max, %m_max, %mw;
+    add.u32 %w, %w, 1;
+    bra L_fapf16_mmax;
+
+L_fapf16_combine:
+    mov.f32 %l_tot, 0f00000000;
+    mov.f32 %o_tot, 0f00000000;
+    mov.u32 %w, 0;
+L_fapf16_cloop:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fapf16_finalize;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    @!%p_wpos bra L_fapf16_cnext;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    sub.f32 %diff, %mw, %m_max;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %sw, %diff;
+    fma.rn.f32 %l_tot, %lw, %sw, %l_tot;
+    shl.b32 %wo_idx, %w, 8;
+    add.u32 %wo_idx, %wo_idx, %r_tid;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64; ld.shared.f32 %ow, [%ptr];
+    fma.rn.f32 %o_tot, %ow, %sw, %o_tot;
+L_fapf16_cnext:
+    add.u32 %w, %w, 1;
+    bra L_fapf16_cloop;
+
+L_fapf16_finalize:
     setp.gt.f32 %p_lpos, %l_tot, 0f00000000;
     mov.f32 %inv_l, 0f00000000;
     @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_tot;
@@ -7655,6 +8347,8 @@ struct CudaDriverFns {
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     cu_memcpy_dtoh_async:
         unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
+    cu_memcpy_dtod_async:
+        Option<unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult>,
     cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     cu_launch_kernel: unsafe extern "C" fn(
@@ -7761,6 +8455,9 @@ struct GpuResidentState {
     /// Compact L2-resident Split-4 FlashDecoding partial `(O, m, l)` scratch buffer.
     d_fa_partial: CUdeviceptr,
     fa_partial_cap: usize,
+    /// Flat device array storing per-slot logical->physical KV block tables for PagedAttention.
+    d_block_tables: CUdeviceptr,
+    block_tables_cap: usize,
     /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
     ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
     /// Captured full-model decode CUDA Graph covering all Transformer layers + final RMSNorm + LM head.
@@ -7998,6 +8695,10 @@ pub struct CudaAccelerator {
     fn_flash_attn_q8_decode_split_dpos: CUfunction,
     fn_flash_attn_decode_reduce: CUfunction,
     fn_flash_attn_prefill_tc_q8: CUfunction,
+    fn_kv_append_f16_paged: CUfunction,
+    fn_kv_append_q8_paged: CUfunction,
+    fn_flash_attn_f16_paged: CUfunction,
+    fn_flash_attn_q8_paged: CUfunction,
     fn_add_inplace_f32: CUfunction,
     fn_add_bias_f32: CUfunction,
     fn_swiglu_inplace_f32: CUfunction,
@@ -8161,6 +8862,11 @@ impl CudaAccelerator {
                     .or_else(|| get_symbol(lib, b"cuMemcpyDtoHAsync\0"))
                     .ok_or("missing cuMemcpyDtoHAsync")?,
             );
+            let cu_memcpy_dtod_async: Option<
+                unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
+            > = get_symbol(lib, b"cuMemcpyDtoDAsync_v2\0")
+                .or_else(|| get_symbol(lib, b"cuMemcpyDtoDAsync\0"))
+                .map(|p| std::mem::transmute(p));
             let cu_launch_kernel: unsafe extern "C" fn(
                 CUfunction,
                 u32,
@@ -8287,6 +8993,10 @@ impl CudaAccelerator {
             let mut fn_flash_attn_q8_decode_split_dpos: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_decode_reduce: CUfunction = std::ptr::null_mut();
             let mut fn_flash_attn_prefill_tc_q8: CUfunction = std::ptr::null_mut();
+            let mut fn_kv_append_f16_paged: CUfunction = std::ptr::null_mut();
+            let mut fn_kv_append_q8_paged: CUfunction = std::ptr::null_mut();
+            let mut fn_flash_attn_f16_paged: CUfunction = std::ptr::null_mut();
+            let mut fn_flash_attn_q8_paged: CUfunction = std::ptr::null_mut();
             let mut fn_add_inplace_f32: CUfunction = std::ptr::null_mut();
             let mut fn_add_bias_f32: CUfunction = std::ptr::null_mut();
             let mut fn_swiglu_inplace_f32: CUfunction = std::ptr::null_mut();
@@ -8696,6 +9406,46 @@ impl CudaAccelerator {
                 ));
             }
             let rc = cu_module_get_function(
+                &mut fn_kv_append_f16_paged,
+                module,
+                b"cipanion_kv_append_f16_paged\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction kv_append_f16_paged failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_kv_append_q8_paged,
+                module,
+                b"cipanion_kv_append_q8_paged\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction kv_append_q8_paged failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_flash_attn_f16_paged,
+                module,
+                b"cipanion_flash_attn_f16_paged\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction flash_attn_f16_paged failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
+                &mut fn_flash_attn_q8_paged,
+                module,
+                b"cipanion_flash_attn_q8_paged\0".as_ptr(),
+            );
+            if rc != CUDA_SUCCESS {
+                return Err(format!(
+                    "cuModuleGetFunction flash_attn_q8_paged failed: {rc}"
+                ));
+            }
+            let rc = cu_module_get_function(
                 &mut fn_add_inplace_f32,
                 module,
                 b"cipanion_add_inplace_f32\0".as_ptr(),
@@ -8801,6 +9551,10 @@ impl CudaAccelerator {
                 fn_flash_attn_q8_decode_split_dpos,
                 fn_flash_attn_decode_reduce,
                 fn_flash_attn_prefill_tc_q8,
+                fn_kv_append_f16_paged,
+                fn_kv_append_q8_paged,
+                fn_flash_attn_f16_paged,
+                fn_flash_attn_q8_paged,
                 fn_add_inplace_f32,
                 fn_add_bias_f32,
                 fn_swiglu_inplace_f32,
@@ -8819,6 +9573,7 @@ impl CudaAccelerator {
                     cu_event_destroy,
                     cu_memcpy_htod_async,
                     cu_memcpy_dtoh_async,
+                    cu_memcpy_dtod_async,
                     cu_stream_synchronize,
                     cu_stream_destroy,
                     cu_launch_kernel,
@@ -12470,6 +13225,458 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    /// Unified PagedAttention multi-slot layer forward supporting mixed chunked prefill and decode
+    /// across `slot_block_tables.len()` active sequences in a single shared GEMM weight pass.
+    pub fn gpu_forward_dense_layer_paged(
+        &self,
+        p: &GpuDenseLayerParams<'_>,
+        slot_block_tables: &[&[u32]],
+        slot_start_positions: &[usize],
+        slot_token_counts: &[usize],
+    ) -> Result<()> {
+        let n_slots = slot_block_tables.len();
+        if n_slots == 0
+            || slot_start_positions.len() != n_slots
+            || slot_token_counts.len() != n_slots
+        {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_forward_dense_layer_paged mismatched slot slices",
+            ));
+        }
+        let m: usize = slot_token_counts.iter().sum();
+        if m == 0 {
+            return Ok(());
+        }
+        let h = p.hidden_dim;
+        let q_dim = p.n_heads.saturating_mul(p.head_dim);
+        let kv_dim = p.n_kv_heads.saturating_mul(p.head_dim);
+        let ffn_dim = p.w_gate.n_rows;
+        let alloc_b = if (2..8).contains(&m) { 8 } else { m };
+
+        let mut flat_bt: Vec<u32> = Vec::new();
+        let mut slot_bt_offsets = Vec::with_capacity(n_slots);
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if p.layer_idx >= ws.resident.kv_n_layers
+            || p.n_kv_heads != ws.resident.kv_n_kv_heads
+            || p.head_dim != ws.resident.kv_head_dim
+        {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_forward_dense_layer_paged KV mismatch",
+            ));
+        }
+        let total_phys_blocks = ws.resident.kv_max_seq_len / crate::kv_cache::KV_PAGE_TOKENS;
+        for ((bt, &start_pos), &tok_cnt) in slot_block_tables
+            .iter()
+            .zip(slot_start_positions.iter())
+            .zip(slot_token_counts.iter())
+        {
+            if tok_cnt == 0 {
+                return Err(ComputeError::InvalidConfig(
+                    "gpu_forward_dense_layer_paged slot token count cannot be zero",
+                ));
+            }
+            let max_end_pos = start_pos.saturating_add(tok_cnt);
+            let req_blocks = max_end_pos.div_ceil(crate::kv_cache::KV_PAGE_TOKENS);
+            if bt.len() < req_blocks {
+                return Err(ComputeError::InvalidConfig(
+                    "gpu_forward_dense_layer_paged slot block table too short",
+                ));
+            }
+            for &phys in *bt {
+                if (phys as usize) >= total_phys_blocks {
+                    return Err(ComputeError::InvalidConfig(
+                        "gpu_forward_dense_layer_paged physical block ID out of bounds",
+                    ));
+                }
+            }
+            slot_bt_offsets.push(flat_bt.len());
+            flat_bt.extend_from_slice(bt);
+        }
+
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_forward_dense_layer_paged",
+                ));
+            }
+            let stream = ws.stream;
+            let bt_bytes = (flat_bt.len().max(1)) * std::mem::size_of::<u32>();
+            let (
+                d_hidden,
+                d_normed,
+                d_q,
+                d_k,
+                d_v,
+                d_attn_out,
+                d_proj_out,
+                d_gate,
+                d_up,
+                d_block_tables,
+                kv_k_base,
+                kv_v_base,
+                kv_ks_base,
+                kv_vs_base,
+                kv_is_q8,
+            ) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_hidden, &mut res.hidden_cap, alloc_b * h * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_normed, &mut res.normed_cap, alloc_b * h * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_q, &mut res.q_cap, alloc_b * q_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_k, &mut res.k_cap, alloc_b * kv_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_v, &mut res.v_cap, alloc_b * kv_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_attn_out, &mut res.attn_out_cap, alloc_b * q_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, alloc_b * h * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_gate, &mut res.gate_cap, alloc_b * ffn_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_up, &mut res.up_cap, alloc_b * ffn_dim * 4, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_block_tables, &mut res.block_tables_cap, bt_bytes, 4096)?;
+                let kv_is_q8 = res.kv_is_q8;
+                let kv_ks = if kv_is_q8 { res.kv_k_scales[p.layer_idx] } else { 0 };
+                let kv_vs = if kv_is_q8 { res.kv_v_scales[p.layer_idx] } else { 0 };
+                (
+                    res.d_hidden,
+                    res.d_normed,
+                    res.d_q,
+                    res.d_k,
+                    res.d_v,
+                    res.d_attn_out,
+                    res.d_proj_out,
+                    res.d_gate,
+                    res.d_up,
+                    res.d_block_tables,
+                    res.kv_k_layers[p.layer_idx],
+                    res.kv_v_layers[p.layer_idx],
+                    kv_ks,
+                    kv_vs,
+                    kv_is_q8,
+                )
+            };
+
+            if !flat_bt.is_empty()
+                && (self.fns.cu_memcpy_htod_async)(
+                    d_block_tables,
+                    flat_bt.as_ptr() as *const c_void,
+                    flat_bt.len() * std::mem::size_of::<u32>(),
+                    stream,
+                ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuMemcpyHtoDAsync block tables failed in paged",
+                ));
+            }
+
+            let d_attn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.attn_norm)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, m, h, p.eps)?;
+
+            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
+            self.launch_device_matmul_multi_slot(stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, m)?;
+            self.launch_device_matmul_multi_slot(stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, m)?;
+            self.launch_device_matmul_multi_slot(stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, m)?;
+
+            if let Some(bq) = p.bq {
+                let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bq)?;
+                self.launch_add_bias(stream, d_q, ptr, m * q_dim, q_dim)?;
+            }
+            if let Some(bk) = p.bk {
+                let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bk)?;
+                self.launch_add_bias(stream, d_k, ptr, m * kv_dim, kv_dim)?;
+            }
+            if let Some(bv) = p.bv {
+                let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bv)?;
+                self.launch_add_bias(stream, d_v, ptr, m * kv_dim, kv_dim)?;
+            }
+            if let Some(qn) = p.q_norm {
+                let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
+                self.launch_rmsnorm_heads(stream, d_q, ptr, m * p.n_heads, p.head_dim, p.eps)?;
+            }
+            if let Some(kn) = p.k_norm {
+                let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
+                self.launch_rmsnorm_heads(stream, d_k, ptr, m * p.n_kv_heads, p.head_dim, p.eps)?;
+            }
+
+            let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
+            let half_rope = active_dim / 2;
+            let inv_freq_scale = if p.freq_scale > 0.0 { 1.0 / p.freq_scale } else { 1.0 };
+            let inv_dim_log2_base = (-2.0 / active_dim as f32) * p.freq_base.log2();
+            let is_neox: u32 = if p.is_neox { 1 } else { 0 };
+            let scale = 1.0f32 / (p.head_dim as f32).sqrt();
+
+            let mut tok_cursor = 0usize;
+            for ((&start_pos, &cb), &bt_off) in slot_start_positions
+                .iter()
+                .zip(slot_token_counts.iter())
+                .zip(slot_bt_offsets.iter())
+            {
+                let d_q_s = d_q + (tok_cursor * q_dim * 4) as u64;
+                let d_k_s = d_k + (tok_cursor * kv_dim * 4) as u64;
+                let d_v_s = d_v + (tok_cursor * kv_dim * 4) as u64;
+                let d_ao_s = d_attn_out + (tok_cursor * q_dim * 4) as u64;
+                let mut a_bt = d_block_tables + (bt_off * std::mem::size_of::<u32>()) as u64;
+                tok_cursor += cb;
+
+                self.launch_rope(stream, d_q_s, cb, p.n_heads, p.head_dim, half_rope, start_pos, inv_freq_scale, inv_dim_log2_base, is_neox)?;
+                self.launch_rope(stream, d_k_s, cb, p.n_kv_heads, p.head_dim, half_rope, start_pos, inv_freq_scale, inv_dim_log2_base, is_neox)?;
+
+                if kv_is_q8 {
+                    let mut a_kq = kv_k_base;
+                    let mut a_ks = kv_ks_base;
+                    let mut a_vq = kv_v_base;
+                    let mut a_vs = kv_vs_base;
+                    let mut a_ki = d_k_s;
+                    let mut a_vi = d_v_s;
+                    let mut a_kvd = kv_dim as u32;
+                    let mut a_pos = start_pos as u32;
+                    let mut a_cb = cb as u32;
+                    let mut kv_p: [*mut c_void; 10] = [
+                        (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_kvd as *mut u32) as *mut c_void,
+                        (&mut a_pos as *mut u32) as *mut c_void,
+                        (&mut a_cb as *mut u32) as *mut c_void,
+                    ];
+                    if (self.fns.cu_launch_kernel)(
+                        self.fn_kv_append_q8_paged,
+                        ((cb * (kv_dim / 32)) as u32).max(1),
+                        1,
+                        1,
+                        32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        kv_p.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(ComputeError::InvalidConfig(
+                            "CUDA kv_append_q8_paged failed",
+                        ));
+                    }
+                    let mut a_q = d_q_s;
+                    let mut a_out = d_ao_s;
+                    let mut a_nh = p.n_heads as u32;
+                    let mut a_nkv = p.n_kv_heads as u32;
+                    let mut a_hd = p.head_dim as u32;
+                    let mut a_sc = scale;
+                    let mut fa_p: [*mut c_void; 13] = [
+                        (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_nh as *mut u32) as *mut c_void,
+                        (&mut a_nkv as *mut u32) as *mut c_void,
+                        (&mut a_hd as *mut u32) as *mut c_void,
+                        (&mut a_pos as *mut u32) as *mut c_void,
+                        (&mut a_cb as *mut u32) as *mut c_void,
+                        (&mut a_sc as *mut f32) as *mut c_void,
+                    ];
+                    if (self.fns.cu_launch_kernel)(
+                        self.fn_flash_attn_q8_paged,
+                        p.n_heads as u32,
+                        cb as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        fa_p.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(ComputeError::InvalidConfig(
+                            "CUDA flash_attn_q8_paged failed",
+                        ));
+                    }
+                } else {
+                    let mut a_kc = kv_k_base;
+                    let mut a_vc = kv_v_base;
+                    let mut a_ki = d_k_s;
+                    let mut a_vi = d_v_s;
+                    let mut a_kvd = kv_dim as u32;
+                    let mut a_pos = start_pos as u32;
+                    let mut a_cb = cb as u32;
+                    let mut kv_p: [*mut c_void; 8] = [
+                        (&mut a_kc as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vc as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_kvd as *mut u32) as *mut c_void,
+                        (&mut a_pos as *mut u32) as *mut c_void,
+                        (&mut a_cb as *mut u32) as *mut c_void,
+                    ];
+                    if (self.fns.cu_launch_kernel)(
+                        self.fn_kv_append_f16_paged,
+                        ((cb * kv_dim) as u32).div_ceil(256).max(1),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        kv_p.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(ComputeError::InvalidConfig(
+                            "CUDA kv_append_f16_paged failed",
+                        ));
+                    }
+                    let mut a_q = d_q_s;
+                    let mut a_out = d_ao_s;
+                    let mut a_nh = p.n_heads as u32;
+                    let mut a_nkv = p.n_kv_heads as u32;
+                    let mut a_hd = p.head_dim as u32;
+                    let mut a_sc = scale;
+                    let mut fa_p: [*mut c_void; 11] = [
+                        (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_kc as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_vc as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                        (&mut a_nh as *mut u32) as *mut c_void,
+                        (&mut a_nkv as *mut u32) as *mut c_void,
+                        (&mut a_hd as *mut u32) as *mut c_void,
+                        (&mut a_pos as *mut u32) as *mut c_void,
+                        (&mut a_cb as *mut u32) as *mut c_void,
+                        (&mut a_sc as *mut f32) as *mut c_void,
+                    ];
+                    if (self.fns.cu_launch_kernel)(
+                        self.fn_flash_attn_f16_paged,
+                        p.n_heads as u32,
+                        cb as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        fa_p.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    ) != CUDA_SUCCESS
+                    {
+                        return Err(ComputeError::InvalidConfig(
+                            "CUDA flash_attn_f16_paged failed",
+                        ));
+                    }
+                }
+            }
+
+            let d_bo = match p.bo {
+                Some(bo) => Some(Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bo)?),
+                None => None,
+            };
+            let d_ffn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ffn_norm)?;
+            let d_wo = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wo)?;
+            self.launch_device_matmul_multi_slot(stream, d_wo, p.wo.ggml_type, d_attn_out, d_proj_out, h, q_dim, m)?;
+            if let Some(bo_ptr) = d_bo {
+                self.launch_add_bias(stream, d_proj_out, bo_ptr, m * h, h)?;
+            }
+            self.launch_add_inplace(stream, d_hidden, d_proj_out, m * h)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, m, h, p.eps)?;
+
+            let d_wgate = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_gate)?;
+            self.launch_device_matmul_multi_slot(stream, d_wgate, p.w_gate.ggml_type, d_normed, d_gate, ffn_dim, h, m)?;
+            let d_wup = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_up)?;
+            self.launch_device_matmul_multi_slot(stream, d_wup, p.w_up.ggml_type, d_normed, d_up, ffn_dim, h, m)?;
+            {
+                let mut a_g = d_gate;
+                let mut a_u = d_up;
+                let mut a_n = (m * ffn_dim) as u32;
+                let mut params: [*mut c_void; 3] = [
+                    (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_u as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_n as *mut u32) as *mut c_void,
+                ];
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_swiglu_inplace_f32,
+                    ((m * ffn_dim) as u32).div_ceil(256).max(1),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA swiglu failed in paged",
+                    ));
+                }
+            }
+            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_down)?;
+            self.launch_device_matmul_multi_slot(stream, d_wdown, p.w_down.ggml_type, d_gate, d_proj_out, h, ffn_dim, m)?;
+            self.launch_add_inplace(stream, d_hidden, d_proj_out, m * h)?;
+        }
+        Ok(())
+    }
+
+    /// Copies one 16-token physical VRAM KV block across all layers (`src_block -> dst_block`)
+    /// directly device-to-device for zero-CPU Copy-on-Write prefix forking.
+    pub fn gpu_copy_kv_block(&self, src_block: u32, dst_block: u32) -> Result<()> {
+        if src_block == dst_block {
+            return Ok(());
+        }
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let res = &ws.resident;
+        if res.kv_n_layers == 0 || res.kv_max_seq_len == 0 {
+            return Ok(());
+        }
+        let page = crate::kv_cache::KV_PAGE_TOKENS;
+        let total_blocks = res.kv_max_seq_len / page;
+        if (src_block as usize) >= total_blocks || (dst_block as usize) >= total_blocks {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_copy_kv_block physical block out of range",
+            ));
+        }
+        let kv_dim = res.kv_n_kv_heads * res.kv_head_dim;
+        let elems_per_block = page * kv_dim;
+        let copy_dtod = self.fns.cu_memcpy_dtod_async.ok_or(ComputeError::InvalidConfig(
+            "CUDA cuMemcpyDtoDAsync unavailable for CoW block copy",
+        ))?;
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("cuCtxSetCurrent failed in gpu_copy_kv_block"));
+            }
+            let data_bytes = if res.kv_is_q8 { elems_per_block } else { elems_per_block * 2 };
+            let src_off = (src_block as usize * data_bytes) as u64;
+            let dst_off = (dst_block as usize * data_bytes) as u64;
+            for l in 0..res.kv_n_layers {
+                let _ = copy_dtod(res.kv_k_layers[l] + dst_off, res.kv_k_layers[l] + src_off, data_bytes, ws.stream);
+                let _ = copy_dtod(res.kv_v_layers[l] + dst_off, res.kv_v_layers[l] + src_off, data_bytes, ws.stream);
+                if res.kv_is_q8 {
+                    let s_bytes = (elems_per_block / 32) * 2;
+                    let s_src = (src_block as usize * s_bytes) as u64;
+                    let s_dst = (dst_block as usize * s_bytes) as u64;
+                    let _ = copy_dtod(res.kv_k_scales[l] + s_dst, res.kv_k_scales[l] + s_src, s_bytes, ws.stream);
+                    let _ = copy_dtod(res.kv_v_scales[l] + s_dst, res.kv_v_scales[l] + s_src, s_bytes, ws.stream);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Finalizes a GPU-resident multi-slot decode step: computes `output_norm` + batched `lm_head`
     /// for all `batch_size` slots in ONE weight read and copies `batch_size * vocab_size` logits
     /// back with a single `cuStreamSynchronize`.
@@ -12598,6 +13805,133 @@ impl CudaAccelerator {
         unsafe {
             self.launch_device_matmul(stream, d_w, weight_type, d_x, d_y, n_rows, n_cols, batch_size, None)
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    /// Test helper: compares `cipanion_kv_append_q8_paged` + `cipanion_flash_attn_q8_paged` using a
+    /// non-contiguous physical block table against contiguous `cipanion_flash_attn_q8_batch`.
+    pub fn test_paged_flash_attn_parity(
+        &self,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        block_table: &[u32],
+        q_host: &[f32],
+        k_host: &[f32],
+        v_host: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let kv_dim = n_kv_heads * head_dim;
+        let q_dim = n_heads * head_dim;
+        let max_phys_blk = block_table.iter().copied().max().unwrap_or(0) as usize + 1;
+        let cap_tokens = (max_phys_blk * crate::kv_cache::KV_PAGE_TOKENS).max(seq_len);
+        assert!(self.init_gpu_resident_kv(1, n_kv_heads, head_dim, cap_tokens));
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out_ref = vec![0.0f32; seq_len * q_dim];
+        let mut out_paged = vec![0.0f32; seq_len * q_dim];
+        unsafe {
+            (self.fns.cu_ctx_set_current)(self.context);
+            let stream = ws.stream;
+            let res = &mut ws.resident;
+            Self::ensure_device_buf(&self.fns, stream, &mut res.d_q, &mut res.q_cap, seq_len * q_dim * 4, 4096)?;
+            Self::ensure_device_buf(&self.fns, stream, &mut res.d_k, &mut res.k_cap, seq_len * kv_dim * 4, 4096)?;
+            Self::ensure_device_buf(&self.fns, stream, &mut res.d_v, &mut res.v_cap, seq_len * kv_dim * 4, 4096)?;
+            Self::ensure_device_buf(&self.fns, stream, &mut res.d_attn_out, &mut res.attn_out_cap, seq_len * q_dim * 4, 4096)?;
+            Self::ensure_device_buf(&self.fns, stream, &mut res.d_block_tables, &mut res.block_tables_cap, block_table.len() * 4, 4096)?;
+            (self.fns.cu_memcpy_htod_async)(res.d_q, q_host.as_ptr() as *const c_void, seq_len * q_dim * 4, stream);
+            (self.fns.cu_memcpy_htod_async)(res.d_k, k_host.as_ptr() as *const c_void, seq_len * kv_dim * 4, stream);
+            (self.fns.cu_memcpy_htod_async)(res.d_v, v_host.as_ptr() as *const c_void, seq_len * kv_dim * 4, stream);
+            (self.fns.cu_memcpy_htod_async)(res.d_block_tables, block_table.as_ptr() as *const c_void, block_table.len() * 4, stream);
+
+            // 1. Reference contiguous KV append + attention.
+            let mut a_kq = res.kv_k_layers[0];
+            let mut a_ks = res.kv_k_scales[0];
+            let mut a_vq = res.kv_v_layers[0];
+            let mut a_vs = res.kv_v_scales[0];
+            let mut a_ki = res.d_k;
+            let mut a_vi = res.d_v;
+            let mut a_kvd = kv_dim as u32;
+            let mut a_sp0 = 0u32;
+            let mut a_tot = seq_len as u32;
+            let mut kv_p: [*mut c_void; 9] = [
+                (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_kvd as *mut u32) as *mut c_void,
+                (&mut a_sp0 as *mut u32) as *mut c_void,
+                (&mut a_tot as *mut u32) as *mut c_void,
+            ];
+            (self.fns.cu_launch_kernel)(self.fn_kv_append_q8, ((seq_len * (kv_dim / 32)) as u32).max(1), 1, 1, 32, 1, 1, 0, stream, kv_p.as_mut_ptr(), std::ptr::null_mut());
+
+            let mut a_q = res.d_q;
+            let mut a_out = res.d_attn_out;
+            let mut a_nh = n_heads as u32;
+            let mut a_nkv = n_kv_heads as u32;
+            let mut a_hd = head_dim as u32;
+            let mut a_sc = 1.0f32 / (head_dim as f32).sqrt();
+            let mut fa_p: [*mut c_void; 12] = [
+                (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_nh as *mut u32) as *mut c_void,
+                (&mut a_nkv as *mut u32) as *mut c_void,
+                (&mut a_hd as *mut u32) as *mut c_void,
+                (&mut a_sp0 as *mut u32) as *mut c_void,
+                (&mut a_tot as *mut u32) as *mut c_void,
+                (&mut a_sc as *mut f32) as *mut c_void,
+            ];
+            (self.fns.cu_launch_kernel)(self.fn_flash_attn_q8_batch, n_heads as u32, seq_len as u32, 1, 256, 1, 1, 0, stream, fa_p.as_mut_ptr(), std::ptr::null_mut());
+            (self.fns.cu_memcpy_dtoh_async)(out_ref.as_mut_ptr() as *mut c_void, res.d_attn_out, seq_len * q_dim * 4, stream);
+            (self.fns.cu_stream_synchronize)(stream);
+
+            // 2. Paged KV append + attention via scrambled physical block table!
+            let mut a_bt = res.d_block_tables;
+            let mut kv_paged_p: [*mut c_void; 10] = [
+                (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_kvd as *mut u32) as *mut c_void,
+                (&mut a_sp0 as *mut u32) as *mut c_void,
+                (&mut a_tot as *mut u32) as *mut c_void,
+            ];
+            let rc_append = (self.fns.cu_launch_kernel)(self.fn_kv_append_q8_paged, ((seq_len * (kv_dim / 32)) as u32).max(1), 1, 1, 32, 1, 1, 0, stream, kv_paged_p.as_mut_ptr(), std::ptr::null_mut());
+            assert_eq!(rc_append, CUDA_SUCCESS, "kv_append_q8_paged failed: {rc_append}");
+
+            let mut fa_paged_p: [*mut c_void; 13] = [
+                (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_bt as *mut CUdeviceptr) as *mut c_void,
+                (&mut a_nh as *mut u32) as *mut c_void,
+                (&mut a_nkv as *mut u32) as *mut c_void,
+                (&mut a_hd as *mut u32) as *mut c_void,
+                (&mut a_sp0 as *mut u32) as *mut c_void,
+                (&mut a_tot as *mut u32) as *mut c_void,
+                (&mut a_sc as *mut f32) as *mut c_void,
+            ];
+            let rc_fa = (self.fns.cu_launch_kernel)(self.fn_flash_attn_q8_paged, n_heads as u32, seq_len as u32, 1, 256, 1, 1, 0, stream, fa_paged_p.as_mut_ptr(), std::ptr::null_mut());
+            assert_eq!(rc_fa, CUDA_SUCCESS, "flash_attn_q8_paged failed: {rc_fa}");
+            (self.fns.cu_memcpy_dtoh_async)(out_paged.as_mut_ptr() as *mut c_void, res.d_attn_out, seq_len * q_dim * 4, stream);
+            (self.fns.cu_stream_synchronize)(stream);
+        }
+        Ok((out_ref, out_paged))
     }
 
     #[cfg(test)]
@@ -14332,6 +15666,7 @@ impl Drop for CudaAccelerator {
                         &mut res.d_tc_w_f16,
                         &mut res.d_x_q8_1,
                         &mut res.d_fa_partial,
+                        &mut res.d_block_tables,
                     ] {
                         if *ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(*ptr);

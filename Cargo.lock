@@ -26,6 +26,13 @@ name = "cipanion-core"
 version = "0.3.17"
 
 [[package]]
+name = "cipanion-ffi"
+version = "0.3.17"
+dependencies = [
+ "cipanion-runtime",
+]
+
+[[package]]
 name = "cipanion-io-streamer"
 version = "0.3.17"
 dependencies = [

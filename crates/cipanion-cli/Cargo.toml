@@ -7,6 +7,12 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["studio-ui", "server-engine"]
+studio-ui = ["cipanion-runtime/studio-ui"]
+server-engine = ["cipanion-runtime/server-engine"]
+edge = ["cipanion-runtime/edge"]
+
 [[bin]]
 name = "cipanion"
 path = "src/main.rs"
@@ -16,4 +22,4 @@ cipanion-core.workspace = true
 cipanion-io-streamer.workspace = true
 cipanion-compute.workspace = true
 cipanion-scheduler.workspace = true
-cipanion-runtime.workspace = true
+cipanion-runtime = { path = "../cipanion-runtime", default-features = false }

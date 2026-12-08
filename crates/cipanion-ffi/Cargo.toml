@@ -1,0 +1,15 @@
+[package]
+name = "cipanion-ffi"
+description = "Zero-dependency C99 ABI shared and static SDK library for Cipanion Edge/Embedded inference"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "cipanion_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+cipanion-runtime = { path = "../cipanion-runtime", default-features = false, features = ["edge"] }

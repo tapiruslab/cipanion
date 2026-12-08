@@ -7,6 +7,12 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["studio-ui", "server-engine"]
+studio-ui = []
+server-engine = []
+edge = []
+
 [dependencies]
 cipanion-core.workspace = true
 cipanion-scheduler.workspace = true
