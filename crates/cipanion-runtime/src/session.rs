@@ -89,6 +89,30 @@ impl RuntimeProfile {
             Self::Hpc => "hpc",
         }
     }
+
+    /// Selects the safest, fastest runtime profile automatically for `hw`, protecting low-RAM
+    /// and GPU-less devices (e.g., 4 GB RAM laptops -> `Edge`, 8 GB GPU-less laptops -> `Eco`).
+    pub fn recommended_for_hardware(hw: &HardwareProfile) -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if hw.total_vram_bytes() == 0 {
+            if hw.ram_total_bytes <= 5 * GIB {
+                Self::Edge
+            } else if hw.ram_total_bytes <= 9 * GIB {
+                Self::Eco
+            } else {
+                Self::Balanced
+            }
+        } else if hw.ram_total_bytes <= 5 * GIB {
+            Self::Eco
+        } else {
+            Self::Balanced
+        }
+    }
+
+    /// Probes the current host hardware and returns [`Self::recommended_for_hardware`].
+    pub fn recommended_for_current_hardware() -> Self {
+        Self::recommended_for_hardware(&HardwareProfile::detect())
+    }
 }
 
 impl std::fmt::Display for RuntimeProfile {
@@ -253,6 +277,19 @@ impl RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self::for_profile(RuntimeProfile::Balanced)
+    }
+}
+
+impl RuntimeConfig {
+    /// Builds a hardware-aware [`RuntimeConfig`] using [`RuntimeProfile::recommended_for_hardware`],
+    /// capping MoE host RAM cache safely on constrained 4 GB GPU-less devices.
+    pub fn auto_for_hardware(hw: &HardwareProfile) -> Self {
+        let profile = RuntimeProfile::recommended_for_hardware(hw);
+        let mut cfg = Self::for_profile(profile);
+        if hw.total_vram_bytes() == 0 && hw.ram_total_bytes <= 5 * 1024 * 1024 * 1024 {
+            cfg.moe_cache_bytes = Some(hw.usable_ram_bytes(0.35).min(512 * 1024 * 1024));
+        }
+        cfg
     }
 }
 
@@ -545,21 +582,33 @@ impl CipanionRuntime {
             (max_kv.max(1), hd)
         };
 
+        let hardware = HardwareProfile::detect();
+        let is_tiny_no_gpu =
+            hardware.total_vram_bytes() == 0 && hardware.ram_total_bytes <= 5 * 1024 * 1024 * 1024;
+        let auto_tiny_guard = config.profile == RuntimeProfile::Balanced && is_tiny_no_gpu;
+
         let model_ctx = arch.context_length.unwrap_or(4096) as usize;
+        let default_ctx_cap = if auto_tiny_guard { 1024 } else { 4096 };
         let max_seq_len = config
             .context_len
-            .unwrap_or_else(|| model_ctx.min(4096))
+            .unwrap_or_else(|| model_ctx.min(default_ctx_cap))
             .clamp(1, model_ctx.max(1));
 
-        let mut kv_precision = config.kv_precision;
+        let mut kv_precision = if auto_tiny_guard && config.kv_precision == KvCachePrecision::F16 {
+            KvCachePrecision::Q4_0
+        } else {
+            config.kv_precision
+        };
         let mut sched_cfg = config.scheduler.clone();
+        if auto_tiny_guard {
+            sched_cfg.ram_headroom_ratio = sched_cfg.ram_headroom_ratio.max(0.35);
+        }
         sched_cfg.kv_cache_context_len = Some(max_seq_len as u32);
         sched_cfg.kv_cache_bytes_per_elem = match kv_precision {
             KvCachePrecision::F32 => 4,
             KvCachePrecision::F16 => 2,
             KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => 1,
         };
-        let hardware = HardwareProfile::detect();
         let mut plan = plan_execution(&layout, &hardware, &sched_cfg);
 
         // Smart KV-Cache Auto-Quantization: in `Balanced` profile, if F16 KV-cache causes layers
@@ -640,10 +689,11 @@ impl CipanionRuntime {
         };
         let keep_layers_warm = pinned_resident_layers >= layer_ids.len();
 
+        let effective_evict_os_page_cache = config.evict_os_page_cache || auto_tiny_guard;
         let prefetch_cfg = PrefetchConfig {
             ring_slots: effective_ring_slots,
             io_workers: config.io_workers.clamp(1, 8),
-            evict_os_page_cache: config.evict_os_page_cache && !keep_layers_warm,
+            evict_os_page_cache: effective_evict_os_page_cache && !keep_layers_warm,
             use_mmap: keep_layers_warm,
             read_filter: if has_moe_layers {
                 LayerReadFilter::NonExpertOnly
@@ -1077,7 +1127,12 @@ impl CipanionRuntime {
             radix_kv: RadixPrefixKvCache::new(if gpu_resident_active {
                 0
             } else {
-                kv_cache.memory_bytes().saturating_mul(2).min(32 * 1024 * 1024)
+                let cap = if auto_tiny_guard {
+                    4 * 1024 * 1024
+                } else {
+                    32 * 1024 * 1024
+                };
+                kv_cache.memory_bytes().saturating_mul(2).min(cap)
             }),
             kv_cache,
             recurrent: RecurrentStateCache::new(),

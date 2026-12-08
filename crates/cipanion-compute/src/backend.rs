@@ -204,12 +204,26 @@ unsafe fn execute_worker_chunk(job: &MatvecJob, worker_id: usize) {
         let out_base = job.out_ptr as *mut f32;
 
         if job.x_q8_ptr != 0 {
-            let x_q8 = &*(job.x_q8_ptr as *const QuantizedActivationQ8);
-            let out_slice = std::slice::from_raw_parts_mut(out_base.add(start_row), chunk_rows);
-            for (r, slot) in out_slice.iter_mut().enumerate() {
-                let row =
-                    std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
-                *slot = vec_dot_q8_activated_unchecked(row, job.weight_type, x_q8);
+            let x_q8_slice =
+                std::slice::from_raw_parts(job.x_q8_ptr as *const QuantizedActivationQ8, job.batch_size);
+            if job.batch_size == 1 {
+                let x_q8 = &x_q8_slice[0];
+                let out_slice = std::slice::from_raw_parts_mut(out_base.add(start_row), chunk_rows);
+                for (r, slot) in out_slice.iter_mut().enumerate() {
+                    let row =
+                        std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+                    *slot = vec_dot_q8_activated_unchecked(row, job.weight_type, x_q8);
+                }
+            } else {
+                for r in 0..chunk_rows {
+                    let row =
+                        std::slice::from_raw_parts(w_base.add(r * job.row_stride), job.row_stride);
+                    let global_row = start_row + r;
+                    for (b, x_q8) in x_q8_slice.iter().enumerate() {
+                        *out_base.add(b * job.n_rows + global_row) =
+                            vec_dot_q8_activated_unchecked(row, job.weight_type, x_q8);
+                    }
+                }
             }
         } else if job.batch_size == 1 {
             let x_slice = std::slice::from_raw_parts(x_base, job.n_cols);
@@ -374,6 +388,30 @@ impl PersistentWorkerPool {
         out: &mut [f32],
         active_workers: usize,
     ) {
+        self.execute_matvec_q8_batch(
+            weight_bytes,
+            weight_type,
+            n_rows,
+            n_cols,
+            row_stride,
+            std::slice::from_ref(x_q8),
+            out,
+            active_workers,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_matvec_q8_batch(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        row_stride: usize,
+        x_q8_batch: &[QuantizedActivationQ8],
+        out: &mut [f32],
+        active_workers: usize,
+    ) {
         let _dispatch_guard = self
             .dispatch_lock
             .lock()
@@ -393,11 +431,11 @@ impl PersistentWorkerPool {
             job.row_stride = row_stride;
             job.weight_type = weight_type;
             job.x_ptr = 0;
-            job.x_q8_ptr = (x_q8 as *const QuantizedActivationQ8) as usize;
+            job.x_q8_ptr = x_q8_batch.as_ptr() as usize;
             job.n_cols = n_cols;
             job.out_ptr = out.as_mut_ptr() as usize;
             job.n_rows = n_rows;
-            job.batch_size = 1;
+            job.batch_size = x_q8_batch.len().max(1);
             job.rows_per_chunk = rows_per_chunk;
             job.active_workers = active_workers;
             job.remaining_bg = bg_active;
@@ -408,7 +446,7 @@ impl PersistentWorkerPool {
             snap
         };
 
-        // SAFETY: `local_job` points to valid `x_q8`, `weight_bytes`, and `out` held alive until barrier completes.
+        // SAFETY: `local_job` points to valid `x_q8_batch`, `weight_bytes`, and `out` held alive until barrier completes.
         unsafe {
             execute_worker_chunk(&local_job, 0);
         }
@@ -632,11 +670,7 @@ impl ComputeEngine {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
-        if !matches!(
-            weight_type,
-            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4_NL
-        ) || n_cols % 32 != 0
-        {
+        if !QuantizedActivationQ8::supports_q8_activated(weight_type, n_cols) {
             return self.matvec(weight_bytes, weight_type, n_rows, n_cols, x, out);
         }
         if x.len() != n_cols {
@@ -907,6 +941,52 @@ impl ComputeEngine {
             })
         {
             // Dispatched live via Vulkan 1.1+ SPIR-V compute pipeline.
+        } else if n_cols >= 512
+            && matrix_ops >= 65_536
+            && QuantizedActivationQ8::supports_q8_activated(weight_type, n_cols)
+        {
+            let mut x_q8_batch = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                let x_slice = &x_batch[b * n_cols..(b + 1) * n_cols];
+                x_q8_batch.push(QuantizedActivationQ8::from_f32_slice(x_slice)?);
+            }
+            if let Some(pool) = &self.pool
+                && n_rows >= 8
+                && ops >= self.parallel_min_ops
+                && (batch_size > 1 || self.decode_threads > 1)
+            {
+                let thread_budget = if batch_size == 1 {
+                    self.decode_threads
+                } else {
+                    self.num_threads
+                };
+                let rows_per_chunk = n_rows.div_ceil(thread_budget);
+                let active_workers = n_rows.div_ceil(rows_per_chunk).min(thread_budget);
+                pool.execute_matvec_q8_batch(
+                    weight_bytes,
+                    weight_type,
+                    n_rows,
+                    n_cols,
+                    row_stride,
+                    &x_q8_batch,
+                    out_batch,
+                    active_workers,
+                );
+            } else if batch_size == 1 {
+                let x_q8 = &x_q8_batch[0];
+                for (r, slot) in out_batch.iter_mut().enumerate() {
+                    let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];
+                    *slot = vec_dot_q8_activated_unchecked(row, weight_type, x_q8);
+                }
+            } else {
+                for r in 0..n_rows {
+                    let row = &weight_bytes[r * row_stride..(r + 1) * row_stride];
+                    for (b, x_q8) in x_q8_batch.iter().enumerate() {
+                        out_batch[b * n_rows + r] =
+                            vec_dot_q8_activated_unchecked(row, weight_type, x_q8);
+                    }
+                }
+            }
         } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops

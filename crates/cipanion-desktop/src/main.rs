@@ -329,7 +329,7 @@ fn main() {
 fn parse_launch_args() -> (Option<PathBuf>, RuntimeProfile, bool, bool) {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut model_arg: Option<PathBuf> = None;
-    let mut profile = RuntimeProfile::Balanced;
+    let mut profile = RuntimeProfile::recommended_for_current_hardware();
     let mut enable_tray = true;
     let mut start_hidden = false;
     let mut i = 0usize;

@@ -3831,7 +3831,7 @@ impl McpHostBridge for CliMcpBridge {
 }
 
 fn cmd_mcp(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut profile = RuntimeProfile::Balanced;
+    let mut profile = RuntimeProfile::recommended_for_current_hardware();
     let mut model_arg: Option<String> = None;
     let mut i = 0;
     while i < args.len() {

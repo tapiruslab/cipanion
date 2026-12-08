@@ -5553,4 +5553,62 @@ mod tests {
         });
         resp
     }
+
+    #[test]
+    fn auto_hardware_profile_protects_4gb_no_gpu_devices() {
+        use cipanion_scheduler::{GpuInfo, GpuVendor, HardwareProfile};
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let tiny_4gb = HardwareProfile::custom(4, 4 * GIB, 2800 * MIB, vec![]);
+        assert_eq!(
+            RuntimeProfile::recommended_for_hardware(&tiny_4gb),
+            RuntimeProfile::Edge
+        );
+        let cfg_4gb = RuntimeConfig::auto_for_hardware(&tiny_4gb);
+        assert_eq!(cfg_4gb.profile, RuntimeProfile::Edge);
+        assert_eq!(cfg_4gb.kv_precision, KvCachePrecision::Q4_0);
+        assert_eq!(cfg_4gb.context_len, Some(1024));
+        assert!(cfg_4gb.moe_cache_bytes.unwrap() <= 512 * MIB);
+
+        let laptop_8gb = HardwareProfile::custom(8, 8 * GIB, 5 * GIB, vec![]);
+        assert_eq!(
+            RuntimeProfile::recommended_for_hardware(&laptop_8gb),
+            RuntimeProfile::Eco
+        );
+
+        let gpu_4gb_ram = HardwareProfile::custom(
+            4,
+            4 * GIB,
+            3 * GIB,
+            vec![GpuInfo {
+                name: "Test GPU".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_bytes: 4 * GIB,
+                vram_free_bytes: 3 * GIB,
+                unified_memory: false,
+            }],
+        );
+        assert_eq!(
+            RuntimeProfile::recommended_for_hardware(&gpu_4gb_ram),
+            RuntimeProfile::Eco
+        );
+
+        let desktop_16gb_8vram = HardwareProfile::custom(
+            12,
+            16 * GIB,
+            12 * GIB,
+            vec![GpuInfo {
+                name: "RTX Test".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_bytes: 8 * GIB,
+                vram_free_bytes: 7 * GIB,
+                unified_memory: false,
+            }],
+        );
+        assert_eq!(
+            RuntimeProfile::recommended_for_hardware(&desktop_16gb_8vram),
+            RuntimeProfile::Balanced
+        );
+    }
 }

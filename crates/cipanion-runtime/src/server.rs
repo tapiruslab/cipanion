@@ -366,8 +366,9 @@ pub fn serve_on_listener(
         })
         .unwrap_or_else(|_| {
             let hw = HardwareProfile::detect();
-            let st = format_standby_status_inner(&hw, RuntimeProfile::Balanced);
-            (hw, RuntimeProfile::Balanced, st, "cipanion_up 1\n".to_owned())
+            let rec = RuntimeProfile::recommended_for_hardware(&hw);
+            let st = format_standby_status_inner(&hw, rec);
+            (hw, rec, st, "cipanion_up 1\n".to_owned())
         });
 
     let (bind_host, bind_port) = listener

@@ -3560,4 +3560,176 @@ mod tests {
             assert_matmul_parity(&cuda, ty, 256, 1024, 16, 0.9998, 5e-3, "wmma_prefill");
         }
     }
+
+    fn deterministic_quant_matrix(ty: GgmlType, n_rows: usize, n_cols: usize) -> Vec<u8> {
+        let stride = row_byte_size(ty, n_cols).unwrap();
+        let blk_bytes = ty.type_size() as usize;
+        let mut weights = vec![0u8; n_rows * stride];
+        for (r, row) in weights.chunks_exact_mut(stride).enumerate() {
+            for (b, blk) in row.chunks_exact_mut(blk_bytes).enumerate() {
+                let seed = (r * 43 + b * 29 + 7) as u8;
+                for (i, byte) in blk.iter_mut().enumerate() {
+                    *byte = (((i * 71 + 31) ^ ((seed as usize) * 19)) & 0xFF) as u8;
+                }
+                match ty {
+                    GgmlType::Q8_0 => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                    }
+                    GgmlType::Q4_0 => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.03).to_le_bytes());
+                    }
+                    GgmlType::Q5_0 => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                    }
+                    GgmlType::IQ4_NL => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                    }
+                    GgmlType::Q4_K => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.008).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                    }
+                    GgmlType::Q5_K => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.006).to_le_bytes());
+                        blk[2..4].copy_from_slice(&f32_to_f16(0.003).to_le_bytes());
+                    }
+                    GgmlType::Q6_K => {
+                        blk[208..210].copy_from_slice(&f32_to_f16(0.0005).to_le_bytes());
+                    }
+                    GgmlType::IQ4_XS => {
+                        blk[0..2].copy_from_slice(&f32_to_f16(0.0008).to_le_bytes());
+                    }
+                    GgmlType::MXFP4 => {
+                        blk[0] = (120 + ((r + b) % 4)) as u8;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        weights
+    }
+
+    #[test]
+    fn cpu_q8_activated_parity_all_supported_quants() {
+        use crate::quant::{
+            dot_iq4_nl_q8_scalar, dot_iq4_xs_q8_scalar, dot_mxfp4_q8_scalar, dot_q4_0_q8_scalar,
+            dot_q4_k_q8_scalar, dot_q5_0_q8_scalar, dot_q5_k_q8_scalar, dot_q6_k_q8_scalar,
+            dot_q8_0_q8_scalar, vec_dot_q8_activated,
+        };
+
+        let n_rows = 64usize;
+        let n_cols = 512usize;
+        let x: Vec<f32> = (0..n_cols)
+            .map(|c| ((c as f32) * 0.041).sin() * 0.65)
+            .collect();
+        let x_q8 = QuantizedActivationQ8::from_f32_slice(&x).unwrap();
+
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+        ] {
+            assert!(QuantizedActivationQ8::supports_q8_activated(ty, n_cols));
+            let weights = deterministic_quant_matrix(ty, n_rows, n_cols);
+            let stride = row_byte_size(ty, n_cols).unwrap();
+
+            let mut dot_fp = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff2 = 0.0f64;
+            let mut dot_sc = 0.0f64;
+            let mut nsc = 0.0f64;
+            let mut max_avx_vs_scalar = 0.0f32;
+
+            for r in 0..n_rows {
+                let row = &weights[r * stride..(r + 1) * stride];
+                let fp = vec_dot_row(row, ty, &x).unwrap();
+                let q8_v = vec_dot_q8_activated(row, ty, &x_q8).unwrap();
+                let sc_v = match ty {
+                    GgmlType::Q8_0 => dot_q8_0_q8_scalar(row, &x_q8),
+                    GgmlType::Q4_0 => dot_q4_0_q8_scalar(row, &x_q8),
+                    GgmlType::Q5_0 => dot_q5_0_q8_scalar(row, &x_q8),
+                    GgmlType::Q4_K => dot_q4_k_q8_scalar(row, &x_q8),
+                    GgmlType::Q5_K => dot_q5_k_q8_scalar(row, &x_q8),
+                    GgmlType::Q6_K => dot_q6_k_q8_scalar(row, &x_q8),
+                    GgmlType::IQ4_NL => dot_iq4_nl_q8_scalar(row, &x_q8),
+                    GgmlType::IQ4_XS => dot_iq4_xs_q8_scalar(row, &x_q8),
+                    GgmlType::MXFP4 => dot_mxfp4_q8_scalar(row, &x_q8),
+                    _ => unreachable!(),
+                };
+                dot_fp += (fp as f64) * (q8_v as f64);
+                na += (fp as f64) * (fp as f64);
+                nb += (q8_v as f64) * (q8_v as f64);
+                diff2 += ((fp - q8_v) as f64) * ((fp - q8_v) as f64);
+                dot_sc += (sc_v as f64) * (q8_v as f64);
+                nsc += (sc_v as f64) * (sc_v as f64);
+                max_avx_vs_scalar = max_avx_vs_scalar.max((sc_v - q8_v).abs());
+            }
+
+            let cos_fp = dot_fp / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let l2_rel = (diff2.sqrt() / na.sqrt().max(1e-12)) as f32;
+            let cos_sc = dot_sc / (nsc.sqrt() * nb.sqrt()).max(1e-12);
+            eprintln!("  [cpu_q8 {ty}] cos_vs_fp32={cos_fp:.6}, l2_rel={l2_rel:.6}, cos_avx_vs_scalar={cos_sc:.6}, max_diff={max_avx_vs_scalar:.6}");
+            assert!(
+                cos_fp > 0.999 && l2_rel < 0.025,
+                "CPU Q8 parity vs FP32 failed for {ty}: cos={cos_fp:.6}, l2_rel={l2_rel:.6}"
+            );
+            assert!(
+                cos_sc > 0.99999 && max_avx_vs_scalar < 1e-3,
+                "CPU Q8 AVX2 vs scalar mismatch for {ty}: cos={cos_sc:.6}, max_diff={max_avx_vs_scalar:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_q8_batched_prefill_matches_fp32_reference() {
+        let engine = ComputeEngine::new(ComputeConfig {
+            use_gpu: false,
+            ..ComputeConfig::default()
+        });
+        let n_rows = 128usize;
+        let n_cols = 512usize; // >=512 cols & 65,536 ops -> triggers batched Q8 CPU prefill path!
+        let batch_size = 4usize;
+        let x: Vec<f32> = (0..batch_size * n_cols)
+            .map(|i| ((i as f32) * 0.033).cos() * 0.5)
+            .collect();
+
+        for ty in [
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+        ] {
+            let weights = deterministic_quant_matrix(ty, n_rows, n_cols);
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let mut out = vec![0.0f32; batch_size * n_rows];
+            engine
+                .matmul(&weights, ty, n_rows, n_cols, &x, batch_size, &mut out)
+                .unwrap();
+
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for b in 0..batch_size {
+                let xb = &x[b * n_cols..(b + 1) * n_cols];
+                for r in 0..n_rows {
+                    let row = &weights[r * stride..(r + 1) * stride];
+                    let ref_y = vec_dot_row(row, ty, xb).unwrap();
+                    let q8_y = out[b * n_rows + r];
+                    dot += (ref_y as f64) * (q8_y as f64);
+                    na += (ref_y as f64) * (ref_y as f64);
+                    nb += (q8_y as f64) * (q8_y as f64);
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            eprintln!("  [cpu_q8_batch {ty}] cos={cos:.6}");
+            assert!(cos > 0.999, "CPU Q8 batched prefill parity failed for {ty}: cos={cos:.6}");
+        }
+    }
 }

@@ -2509,19 +2509,41 @@ unsafe fn dot_mxfp4_avx2_fma(row_bytes: &[u8], x: &[f32]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Hardware Integer SIMD Dot-Product (`Q8_0` Activation x `Q8_0`/`Q4_0`/`IQ4_NL` via `vpmaddubsw`)
+// Hardware Integer SIMD Dot-Product (`Q8_0` Activation across GGML Quant Formats)
 // ---------------------------------------------------------------------------
 
 /// Pre-quantized `Q8_0` activation vector enabling hardware integer SIMD (`_mm256_maddubs_epi16` /
-/// `vpmaddubsw`) matrix-vector multiplication (`32` integer multiply-adds per instruction).
+/// `_mm_maddubs_epi16`) matrix-vector and batched prefill dot products across all major quant formats.
 #[derive(Debug, Clone)]
 pub struct QuantizedActivationQ8 {
     pub scales: Vec<f32>,
+    pub bsums16: Vec<f32>,
+    pub bsums32: Vec<f32>,
     pub qs: Vec<i8>,
 }
 
 impl QuantizedActivationQ8 {
-    /// Quantizes `x` (length must be a multiple of 32) into 32-element `i8` blocks + `f32` scales.
+    /// Returns `true` when `weight_type` and row width `n_cols` support `Q8_0` integer SIMD activation.
+    #[inline]
+    pub const fn supports_q8_activated(weight_type: GgmlType, n_cols: usize) -> bool {
+        if n_cols == 0 {
+            return false;
+        }
+        match weight_type {
+            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS => {
+                n_cols % 256 == 0
+            }
+            GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::IQ4_NL
+            | GgmlType::MXFP4 => n_cols % 32 == 0,
+            _ => false,
+        }
+    }
+
+    /// Quantizes `x` (length must be a multiple of 32) into 32-element `i8` blocks + `f32` scales
+    /// plus precomputed 16/32-element scaled activation sums for zero-overhead K-quant bias folding.
     pub fn from_f32_slice(x: &[f32]) -> Result<Self> {
         if x.is_empty() || x.len() % 32 != 0 {
             return Err(ComputeError::DimensionMismatch {
@@ -2532,10 +2554,11 @@ impl QuantizedActivationQ8 {
         }
         let n_blocks = x.len() / 32;
         let mut scales = Vec::with_capacity(n_blocks);
+        let mut bsums16 = Vec::with_capacity(n_blocks * 2);
+        let mut bsums32 = Vec::with_capacity(n_blocks);
         let mut qs = vec![0i8; x.len()];
 
-        for (b, (blk_f32, blk_q)) in x.chunks_exact(32).zip(qs.chunks_exact_mut(32)).enumerate() {
-            let _ = b;
+        for (blk_f32, blk_q) in x.chunks_exact(32).zip(qs.chunks_exact_mut(32)) {
             let mut amax = 0.0f32;
             for &v in blk_f32 {
                 amax = amax.max(v.abs());
@@ -2543,22 +2566,44 @@ impl QuantizedActivationQ8 {
             let d = amax / 127.0;
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             scales.push(d);
+            let mut sum_lo = 0i32;
+            let mut sum_hi = 0i32;
             for (j, &v) in blk_f32.iter().enumerate() {
-                blk_q[j] = (v * id).round().clamp(-127.0, 127.0) as i8;
+                let qi = (v * id).round().clamp(-127.0, 127.0) as i8;
+                blk_q[j] = qi;
+                if j < 16 {
+                    sum_lo += qi as i32;
+                } else {
+                    sum_hi += qi as i32;
+                }
             }
+            let b0 = d * (sum_lo as f32);
+            let b1 = d * (sum_hi as f32);
+            bsums16.push(b0);
+            bsums16.push(b1);
+            bsums32.push(b0 + b1);
         }
 
-        Ok(Self { scales, qs })
+        Ok(Self {
+            scales,
+            bsums16,
+            bsums32,
+            qs,
+        })
     }
 }
 
-/// Computes `dot(W_row, x_q8)` using hardware AVX2 integer dot-product instructions
-/// (`_mm256_sign_epi8` + `_mm256_maddubs_epi16` + `_mm256_madd_epi16`) for `Q8_0`, `Q4_0`, and `IQ4_NL`.
+/// Computes `dot(W_row, x_q8)` using hardware AVX2 or SSSE3 integer dot-product instructions
+/// (`vpmaddubsw` / `pmaddubsw`) across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`,
+/// `IQ4_NL`, `IQ4_XS`, and `MXFP4`.
 pub fn vec_dot_q8_activated(
     row_bytes: &[u8],
     weight_type: GgmlType,
     x_q8: &QuantizedActivationQ8,
 ) -> Result<f32> {
+    if !QuantizedActivationQ8::supports_q8_activated(weight_type, x_q8.qs.len()) {
+        return Err(ComputeError::UnsupportedQuantType(weight_type));
+    }
     let expected = row_byte_size(weight_type, x_q8.qs.len())?;
     if row_bytes.len() != expected {
         return Err(ComputeError::InvalidBufferSize {
@@ -2583,7 +2628,25 @@ pub(crate) fn vec_dot_q8_activated_unchecked(
                 match weight_type {
                     GgmlType::Q8_0 => return dot_q8_0_q8_avx2(row_bytes, x_q8),
                     GgmlType::Q4_0 => return dot_q4_0_q8_avx2(row_bytes, x_q8),
+                    GgmlType::Q5_0 => return dot_q5_0_q8_avx2(row_bytes, x_q8),
+                    GgmlType::Q4_K => return dot_q4_k_q8_avx2(row_bytes, x_q8),
+                    GgmlType::Q5_K => return dot_q5_k_q8_avx2(row_bytes, x_q8),
+                    GgmlType::Q6_K => return dot_q6_k_q8_avx2(row_bytes, x_q8),
                     GgmlType::IQ4_NL => return dot_iq4_nl_q8_avx2(row_bytes, x_q8),
+                    GgmlType::IQ4_XS => return dot_iq4_xs_q8_avx2(row_bytes, x_q8),
+                    GgmlType::MXFP4 => return dot_mxfp4_q8_avx2(row_bytes, x_q8),
+                    _ => {}
+                }
+            }
+        }
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe {
+                match weight_type {
+                    GgmlType::Q8_0 => return dot_q8_0_q8_ssse3(row_bytes, x_q8),
+                    GgmlType::Q4_0 => return dot_q4_0_q8_ssse3(row_bytes, x_q8),
+                    GgmlType::Q4_K => return dot_q4_k_q8_ssse3(row_bytes, x_q8),
+                    GgmlType::Q6_K => return dot_q6_k_q8_ssse3(row_bytes, x_q8),
+                    GgmlType::IQ4_XS => return dot_iq4_xs_q8_ssse3(row_bytes, x_q8),
                     _ => {}
                 }
             }
@@ -2593,7 +2656,13 @@ pub(crate) fn vec_dot_q8_activated_unchecked(
     match weight_type {
         GgmlType::Q8_0 => dot_q8_0_q8_scalar(row_bytes, x_q8),
         GgmlType::Q4_0 => dot_q4_0_q8_scalar(row_bytes, x_q8),
+        GgmlType::Q5_0 => dot_q5_0_q8_scalar(row_bytes, x_q8),
+        GgmlType::Q4_K => dot_q4_k_q8_scalar(row_bytes, x_q8),
+        GgmlType::Q5_K => dot_q5_k_q8_scalar(row_bytes, x_q8),
+        GgmlType::Q6_K => dot_q6_k_q8_scalar(row_bytes, x_q8),
         GgmlType::IQ4_NL => dot_iq4_nl_q8_scalar(row_bytes, x_q8),
+        GgmlType::IQ4_XS => dot_iq4_xs_q8_scalar(row_bytes, x_q8),
+        GgmlType::MXFP4 => dot_mxfp4_q8_scalar(row_bytes, x_q8),
         _ => 0.0,
     }
 }
@@ -2637,6 +2706,168 @@ pub(crate) fn dot_q4_0_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8)
     total
 }
 
+pub(crate) fn dot_q5_0_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(22)
+        .zip(x_q8.qs.chunks_exact(32))
+        .enumerate()
+    {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let mut isum = 0i32;
+        for j in 0..16 {
+            let byte = qs[j];
+            let xh0 = ((qh >> j) & 1) << 4;
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let q0 = ((byte & 0x0F) as u32 | xh0) as i32;
+            let q1 = ((byte >> 4) as u32 | xh1) as i32;
+            isum += q0 * (xq[j] as i32) + q1 * (xq[j + 16] as i32);
+        }
+        total += dw * (x_q8.scales[b] * (isum as f32) - 16.0 * x_q8.bsums32[b]);
+    }
+    total
+}
+
+pub(crate) fn dot_q4_k_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(144)
+        .zip(x_q8.qs.chunks_exact(256))
+        .enumerate()
+    {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let sb_base = b * 8;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let q_slice = &qs[chunk * 32..chunk * 32 + 32];
+            let x_lo = &xq[chunk * 64..chunk * 64 + 32];
+            let x_hi = &xq[chunk * 64 + 32..chunk * 64 + 64];
+
+            let mut isum1 = 0i32;
+            let mut isum2 = 0i32;
+            for l in 0..32 {
+                let byte = q_slice[l];
+                isum1 += (byte & 0x0F) as i32 * (x_lo[l] as i32);
+                isum2 += (byte >> 4) as i32 * (x_hi[l] as i32);
+            }
+            let s1 = sb_base + is;
+            let s2 = sb_base + is + 1;
+            total += (d * (sc1 as f32) * x_q8.scales[s1] * (isum1 as f32)
+                - dmin * (m1 as f32) * x_q8.bsums32[s1])
+                + (d * (sc2 as f32) * x_q8.scales[s2] * (isum2 as f32)
+                    - dmin * (m2 as f32) * x_q8.bsums32[s2]);
+        }
+    }
+    total
+}
+
+pub(crate) fn dot_q5_k_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(176)
+        .zip(x_q8.qs.chunks_exact(256))
+        .enumerate()
+    {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let sb_base = b * 8;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let u1 = 1u8 << (2 * chunk);
+            let u2 = 1u8 << (2 * chunk + 1);
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let q_slice = &qs[chunk * 32..chunk * 32 + 32];
+            let x_lo = &xq[chunk * 64..chunk * 64 + 32];
+            let x_hi = &xq[chunk * 64 + 32..chunk * 64 + 64];
+
+            let mut isum1 = 0i32;
+            let mut isum2 = 0i32;
+            for l in 0..32 {
+                let byte = q_slice[l];
+                let h1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+                let h2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+                isum1 += ((byte & 0x0F) + h1) as i32 * (x_lo[l] as i32);
+                isum2 += ((byte >> 4) + h2) as i32 * (x_hi[l] as i32);
+            }
+            let s1 = sb_base + is;
+            let s2 = sb_base + is + 1;
+            total += (d * (sc1 as f32) * x_q8.scales[s1] * (isum1 as f32)
+                - dmin * (m1 as f32) * x_q8.bsums32[s1])
+                + (d * (sc2 as f32) * x_q8.scales[s2] * (isum2 as f32)
+                    - dmin * (m2 as f32) * x_q8.bsums32[s2]);
+        }
+    }
+    total
+}
+
+pub(crate) fn dot_q6_k_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(210)
+        .zip(x_q8.qs.chunks_exact(256))
+        .enumerate()
+    {
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let blk32_base = b * 8;
+        let sub16_base = b * 16;
+
+        let mut blk_sum = 0.0f32;
+        for half in 0..2 {
+            let ql_h = &ql[half * 64..half * 64 + 64];
+            let qh_h = &qh[half * 32..half * 32 + 32];
+            let sc_h = &scales[half * 8..half * 8 + 8];
+            let x_h = &xq[half * 128..half * 128 + 128];
+            let sb32 = blk32_base + half * 4;
+            let sb16 = sub16_base + half * 8;
+
+            for is in 0..2 {
+                let off = is * 16;
+                let mut i1 = 0i32;
+                let mut i2 = 0i32;
+                let mut i3 = 0i32;
+                let mut i4 = 0i32;
+                for l in off..(off + 16) {
+                    let qh_b = qh_h[l];
+                    let q1 = ((ql_h[l] & 0x0F) | ((qh_b & 3) << 4)) as i32;
+                    let q2 = ((ql_h[l + 32] & 0x0F) | (((qh_b >> 2) & 3) << 4)) as i32;
+                    let q3 = ((ql_h[l] >> 4) | (((qh_b >> 4) & 3) << 4)) as i32;
+                    let q4 = ((ql_h[l + 32] >> 4) | (((qh_b >> 6) & 3) << 4)) as i32;
+                    i1 += q1 * (x_h[l] as i32);
+                    i2 += q2 * (x_h[l + 32] as i32);
+                    i3 += q3 * (x_h[l + 64] as i32);
+                    i4 += q4 * (x_h[l + 96] as i32);
+                }
+                let s1 = (sc_h[is] as i8) as f32;
+                let s2 = (sc_h[is + 2] as i8) as f32;
+                let s3 = (sc_h[is + 4] as i8) as f32;
+                let s4 = (sc_h[is + 6] as i8) as f32;
+                blk_sum += s1 * (x_q8.scales[sb32] * (i1 as f32) - 32.0 * x_q8.bsums16[sb16 + is]);
+                blk_sum += s2 * (x_q8.scales[sb32 + 1] * (i2 as f32) - 32.0 * x_q8.bsums16[sb16 + 2 + is]);
+                blk_sum += s3 * (x_q8.scales[sb32 + 2] * (i3 as f32) - 32.0 * x_q8.bsums16[sb16 + 4 + is]);
+                blk_sum += s4 * (x_q8.scales[sb32 + 3] * (i4 as f32) - 32.0 * x_q8.bsums16[sb16 + 6 + is]);
+            }
+        }
+        total += d * blk_sum;
+    }
+    total
+}
+
 pub(crate) fn dot_iq4_nl_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
     let mut total = 0.0f32;
     for (b, (blk, xq)) in row_bytes
@@ -2658,6 +2889,59 @@ pub(crate) fn dot_iq4_nl_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ
     total
 }
 
+pub(crate) fn dot_iq4_xs_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(136)
+        .zip(x_q8.qs.chunks_exact(256))
+        .enumerate()
+    {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        let sb_base = b * 8;
+
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+            let dl = d * ((ls as i32 - 32) as f32) * x_q8.scales[sb_base + ib];
+            let q_sub = &qs[ib * 16..ib * 16 + 16];
+            let x_sub = &xq[ib * 32..ib * 32 + 32];
+            let mut isum = 0i32;
+            for j in 0..16 {
+                let byte = q_sub[j];
+                let lo = KVALUES_IQ4NL[(byte & 0x0F) as usize] as i32;
+                let hi = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
+                isum += lo * (x_sub[j] as i32) + hi * (x_sub[j + 16] as i32);
+            }
+            total += dl * (isum as f32);
+        }
+    }
+    total
+}
+
+pub(crate) fn dot_mxfp4_q8_scalar(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    let mut total = 0.0f32;
+    for (b, (blk, xq)) in row_bytes
+        .chunks_exact(17)
+        .zip(x_q8.qs.chunks_exact(32))
+        .enumerate()
+    {
+        let d_half = mxfp4_e8m0_scale(blk[0]) * 0.5 * x_q8.scales[b];
+        let qs = &blk[1..17];
+        let mut isum = 0i32;
+        for j in 0..16 {
+            let byte = qs[j];
+            let lo = MXFP4_I8_X2_LUT[(byte & 0x0F) as usize] as i32;
+            let hi = MXFP4_I8_X2_LUT[(byte >> 4) as usize] as i32;
+            isum += lo * (xq[j] as i32) + hi * (xq[j + 16] as i32);
+        }
+        total += d_half * (isum as f32);
+    }
+    total
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[inline]
@@ -2670,6 +2954,20 @@ unsafe fn madd_i8x32_avx2(
     let ax = _mm256_sign_epi8(qw, qw);
     let sy = _mm256_sign_epi8(qx, qw);
     let prod16 = _mm256_maddubs_epi16(ax, sy);
+    let prod32 = _mm256_madd_epi16(prod16, ones16);
+    _mm256_cvtepi32_ps(prod32)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn madd_u8_i8x32_avx2(
+    uw: x86_intrinsics::__m256i,
+    qx: x86_intrinsics::__m256i,
+) -> x86_intrinsics::__m256 {
+    use x86_intrinsics::*;
+    let ones16 = _mm256_set1_epi16(1);
+    let prod16 = _mm256_maddubs_epi16(uw, qx);
     let prod32 = _mm256_madd_epi16(prod16, ones16);
     _mm256_cvtepi32_ps(prod32)
 }
@@ -2721,6 +3019,208 @@ unsafe fn dot_q4_0_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f3
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q5_0_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mut bias_sum = 0.0f32;
+    let mask_low = _mm_set1_epi8(0x0F);
+    let bit16 = _mm_set1_epi8(0x10);
+    let bit_mask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(22).enumerate() {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        bias_sum -= 16.0 * dw * x_q8.bsums32[b];
+        let vd = _mm256_set1_ps(dw * x_q8.scales[b]);
+        unsafe {
+            let raw128 = _mm_loadu_si128(blk.as_ptr().add(6) as *const __m128i);
+            let qh_lo = _mm_unpacklo_epi64(
+                _mm_set1_epi8(blk[2] as i8),
+                _mm_set1_epi8(blk[3] as i8),
+            );
+            let qh_hi = _mm_unpacklo_epi64(
+                _mm_set1_epi8(blk[4] as i8),
+                _mm_set1_epi8(blk[5] as i8),
+            );
+            let h_lo = _mm_and_si128(
+                _mm_cmpeq_epi8(_mm_and_si128(qh_lo, bit_mask), bit_mask),
+                bit16,
+            );
+            let h_hi = _mm_and_si128(
+                _mm_cmpeq_epi8(_mm_and_si128(qh_hi, bit_mask), bit_mask),
+                bit16,
+            );
+            let lo128 = _mm_or_si128(_mm_and_si128(raw128, mask_low), h_lo);
+            let hi128 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low), h_hi);
+            let uw = _mm256_set_m128i(hi128, lo128);
+            let qx = _mm256_loadu_si256(x_ptr.add(b * 32) as *const __m256i);
+            let sum_f32 = madd_u8_i8x32_avx2(uw, qx);
+            acc = _mm256_fmadd_ps(sum_f32, vd, acc);
+        }
+    }
+    unsafe { hsum256_ps(acc) + bias_sum }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q4_k_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mut bias_sum = 0.0f32;
+    let mask_low = _mm256_set1_epi8(0x0F);
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(144).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let sb_base = b * 8;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let s1 = sb_base + is;
+            let s2 = sb_base + is + 1;
+            bias_sum -= dmin * (m1 as f32) * x_q8.bsums32[s1] + dmin * (m2 as f32) * x_q8.bsums32[s2];
+
+            let vd1 = _mm256_set1_ps(d * (sc1 as f32) * x_q8.scales[s1]);
+            let vd2 = _mm256_set1_ps(d * (sc2 as f32) * x_q8.scales[s2]);
+
+            unsafe {
+                let raw256 = _mm256_loadu_si256(qs.as_ptr().add(chunk * 32) as *const __m256i);
+                let uw_lo = _mm256_and_si256(raw256, mask_low);
+                let uw_hi = _mm256_and_si256(_mm256_srli_epi16(raw256, 4), mask_low);
+                let x_lo = _mm256_loadu_si256(x_ptr.add(s1 * 32) as *const __m256i);
+                let x_hi = _mm256_loadu_si256(x_ptr.add(s2 * 32) as *const __m256i);
+                acc = _mm256_fmadd_ps(madd_u8_i8x32_avx2(uw_lo, x_lo), vd1, acc);
+                acc = _mm256_fmadd_ps(madd_u8_i8x32_avx2(uw_hi, x_hi), vd2, acc);
+            }
+        }
+    }
+    unsafe { hsum256_ps(acc) + bias_sum }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q5_k_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mut bias_sum = 0.0f32;
+    let mask_low = _mm256_set1_epi8(0x0F);
+    let bit16 = _mm256_set1_epi8(0x10);
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(176).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qh256 = unsafe { _mm256_loadu_si256(blk.as_ptr().add(16) as *const __m256i) };
+        let qs = &blk[48..176];
+        let sb_base = b * 8;
+
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let s1 = sb_base + is;
+            let s2 = sb_base + is + 1;
+            bias_sum -= dmin * (m1 as f32) * x_q8.bsums32[s1] + dmin * (m2 as f32) * x_q8.bsums32[s2];
+
+            let vd1 = _mm256_set1_ps(d * (sc1 as f32) * x_q8.scales[s1]);
+            let vd2 = _mm256_set1_ps(d * (sc2 as f32) * x_q8.scales[s2]);
+            let mask_u1 = _mm256_set1_epi8((1u8 << (2 * chunk)) as i8);
+            let mask_u2 = _mm256_set1_epi8((1u8 << (2 * chunk + 1)) as i8);
+
+            unsafe {
+                let raw256 = _mm256_loadu_si256(qs.as_ptr().add(chunk * 32) as *const __m256i);
+                let h1 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(_mm256_and_si256(qh256, mask_u1), mask_u1),
+                    bit16,
+                );
+                let h2 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(_mm256_and_si256(qh256, mask_u2), mask_u2),
+                    bit16,
+                );
+                let uw_lo = _mm256_or_si256(_mm256_and_si256(raw256, mask_low), h1);
+                let uw_hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw256, 4), mask_low), h2);
+                let x_lo = _mm256_loadu_si256(x_ptr.add(s1 * 32) as *const __m256i);
+                let x_hi = _mm256_loadu_si256(x_ptr.add(s2 * 32) as *const __m256i);
+                acc = _mm256_fmadd_ps(madd_u8_i8x32_avx2(uw_lo, x_lo), vd1, acc);
+                acc = _mm256_fmadd_ps(madd_u8_i8x32_avx2(uw_hi, x_hi), vd2, acc);
+            }
+        }
+    }
+    unsafe { hsum256_ps(acc) + bias_sum }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q6_k_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mut bias_sum = 0.0f32;
+    let mask_low = _mm256_set1_epi8(0x0F);
+    let mask_qh0 = _mm256_set1_epi8(0x03);
+    let mask_qh1 = _mm256_set1_epi8(0x0C);
+    let mask_qh2 = _mm256_set1_epi8(0x30);
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(210).enumerate() {
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let blk32_base = b * 8;
+        let sub16_base = b * 16;
+
+        for half in 0..2 {
+            let sc_h = &scales[half * 8..half * 8 + 8];
+            let sb32 = blk32_base + half * 4;
+            let sb16 = sub16_base + half * 8;
+
+            unsafe {
+                let ql_p = ql.as_ptr().add(half * 64);
+                let ql0 = _mm256_loadu_si256(ql_p as *const __m256i);
+                let ql1 = _mm256_loadu_si256(ql_p.add(32) as *const __m256i);
+                let qh256 = _mm256_loadu_si256(qh.as_ptr().add(half * 32) as *const __m256i);
+
+                let uw1 = _mm256_or_si256(
+                    _mm256_and_si256(ql0, mask_low),
+                    _mm256_slli_epi16(_mm256_and_si256(qh256, mask_qh0), 4),
+                );
+                let uw2 = _mm256_or_si256(
+                    _mm256_and_si256(ql1, mask_low),
+                    _mm256_slli_epi16(_mm256_and_si256(qh256, mask_qh1), 2),
+                );
+                let uw3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask_low),
+                    _mm256_and_si256(qh256, mask_qh2),
+                );
+                let uw4 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask_low),
+                    _mm256_and_si256(_mm256_srli_epi16(qh256, 2), mask_qh2),
+                );
+
+                let uws = [uw1, uw2, uw3, uw4];
+                for q in 0..4 {
+                    let s0 = (sc_h[q * 2] as i8) as f32;
+                    let s1 = (sc_h[q * 2 + 1] as i8) as f32;
+                    let dx = x_q8.scales[sb32 + q];
+                    bias_sum -= 32.0 * d * (s0 * x_q8.bsums16[sb16 + q * 2] + s1 * x_q8.bsums16[sb16 + q * 2 + 1]);
+                    let vscale = _mm256_set_m128(_mm_set1_ps(d * s1 * dx), _mm_set1_ps(d * s0 * dx));
+                    let xq = _mm256_loadu_si256(x_ptr.add((sb32 + q) * 32) as *const __m256i);
+                    acc = _mm256_fmadd_ps(madd_u8_i8x32_avx2(uws[q], xq), vscale, acc);
+                }
+            }
+        }
+    }
+    unsafe { hsum256_ps(acc) + bias_sum }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_iq4_nl_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
     use x86_intrinsics::*;
     let mut acc = _mm256_setzero_ps();
@@ -2742,4 +3242,300 @@ unsafe fn dot_iq4_nl_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> 
         }
     }
     unsafe { hsum256_ps(acc) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_iq4_xs_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let lut = unsafe { _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i) };
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(136).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        let sb_base = b * 8;
+
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+            let vd = _mm256_set1_ps(d * ((ls as i32 - 32) as f32) * x_q8.scales[sb_base + ib]);
+            unsafe {
+                let raw128 = _mm_loadu_si128(qs.as_ptr().add(ib * 16) as *const __m128i);
+                let lo128 = _mm_shuffle_epi8(lut, _mm_and_si128(raw128, mask_low));
+                let hi128 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low));
+                let qw = _mm256_set_m128i(hi128, lo128);
+                let qx = _mm256_loadu_si256(x_ptr.add((sb_base + ib) * 32) as *const __m256i);
+                acc = _mm256_fmadd_ps(madd_i8x32_avx2(qw, qx), vd, acc);
+            }
+        }
+    }
+    unsafe { hsum256_ps(acc) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_mxfp4_q8_avx2(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut acc = _mm256_setzero_ps();
+    let mask_low = _mm_set1_epi8(0x0F);
+    let lut = unsafe { _mm_loadu_si128(MXFP4_I8_X2_LUT.as_ptr() as *const __m128i) };
+    let x_ptr = x_q8.qs.as_ptr();
+
+    for (b, blk) in row_bytes.chunks_exact(17).enumerate() {
+        let d_half = mxfp4_e8m0_scale(blk[0]) * 0.5 * x_q8.scales[b];
+        let vd = _mm256_set1_ps(d_half);
+        unsafe {
+            let raw128 = _mm_loadu_si128(blk.as_ptr().add(1) as *const __m128i);
+            let lo128 = _mm_shuffle_epi8(lut, _mm_and_si128(raw128, mask_low));
+            let hi128 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low));
+            let qw = _mm256_set_m128i(hi128, lo128);
+            let qx = _mm256_loadu_si256(x_ptr.add(b * 32) as *const __m256i);
+            acc = _mm256_fmadd_ps(madd_i8x32_avx2(qw, qx), vd, acc);
+        }
+    }
+    unsafe { hsum256_ps(acc) }
+}
+
+// ---------------------------------------------------------------------------
+// SSSE3 Integer SIMD Fallback for Pre-AVX2 Budget Laptops
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn hsum_epi32_ssse3(v: x86_intrinsics::__m128i) -> i32 {
+    use x86_intrinsics::*;
+    let hi64 = _mm_unpackhi_epi64(v, v);
+    let sum64 = _mm_add_epi32(v, hi64);
+    let hi32 = _mm_shuffle_epi32(sum64, 0b01_01_01_01);
+    let sum32 = _mm_add_epi32(sum64, hi32);
+    _mm_cvtsi128_si32(sum32)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn madd_i8x16_ssse3(
+    qw: x86_intrinsics::__m128i,
+    qx: x86_intrinsics::__m128i,
+) -> i32 {
+    use x86_intrinsics::*;
+    let ones16 = _mm_set1_epi16(1);
+    let ax = _mm_sign_epi8(qw, qw);
+    let sy = _mm_sign_epi8(qx, qw);
+    let prod16 = _mm_maddubs_epi16(ax, sy);
+    let prod32 = _mm_madd_epi16(prod16, ones16);
+    unsafe { hsum_epi32_ssse3(prod32) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn madd_u8_i8x16_ssse3(
+    uw: x86_intrinsics::__m128i,
+    qx: x86_intrinsics::__m128i,
+) -> i32 {
+    use x86_intrinsics::*;
+    let ones16 = _mm_set1_epi16(1);
+    let prod16 = _mm_maddubs_epi16(uw, qx);
+    let prod32 = _mm_madd_epi16(prod16, ones16);
+    unsafe { hsum_epi32_ssse3(prod32) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn dot_q8_0_q8_ssse3(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut total = 0.0f32;
+    let x_ptr = x_q8.qs.as_ptr();
+    for (b, blk) in row_bytes.chunks_exact(34).enumerate() {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        unsafe {
+            let wp = blk.as_ptr().add(2);
+            let xp = x_ptr.add(b * 32);
+            let s0 = madd_i8x16_ssse3(
+                _mm_loadu_si128(wp as *const __m128i),
+                _mm_loadu_si128(xp as *const __m128i),
+            );
+            let s1 = madd_i8x16_ssse3(
+                _mm_loadu_si128(wp.add(16) as *const __m128i),
+                _mm_loadu_si128(xp.add(16) as *const __m128i),
+            );
+            total += dw * x_q8.scales[b] * ((s0 + s1) as f32);
+        }
+    }
+    total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn dot_q4_0_q8_ssse3(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut total = 0.0f32;
+    let mask_low = _mm_set1_epi8(0x0F);
+    let minus8 = _mm_set1_epi8(8);
+    let x_ptr = x_q8.qs.as_ptr();
+    for (b, blk) in row_bytes.chunks_exact(18).enumerate() {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        unsafe {
+            let raw128 = _mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i);
+            let lo128 = _mm_sub_epi8(_mm_and_si128(raw128, mask_low), minus8);
+            let hi128 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low), minus8);
+            let xp = x_ptr.add(b * 32);
+            let s0 = madd_i8x16_ssse3(lo128, _mm_loadu_si128(xp as *const __m128i));
+            let s1 = madd_i8x16_ssse3(hi128, _mm_loadu_si128(xp.add(16) as *const __m128i));
+            total += dw * x_q8.scales[b] * ((s0 + s1) as f32);
+        }
+    }
+    total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn dot_q4_k_q8_ssse3(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut total = 0.0f32;
+    let mask_low = _mm_set1_epi8(0x0F);
+    let x_ptr = x_q8.qs.as_ptr();
+    for (b, blk) in row_bytes.chunks_exact(144).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let sb_base = b * 8;
+        for chunk in 0..4 {
+            let is = chunk * 2;
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let s1 = sb_base + is;
+            let s2 = sb_base + is + 1;
+            unsafe {
+                let qp = qs.as_ptr().add(chunk * 32);
+                let x1p = x_ptr.add(s1 * 32);
+                let x2p = x_ptr.add(s2 * 32);
+                let mut sum1 = 0i32;
+                let mut sum2 = 0i32;
+                for sub16 in 0..2 {
+                    let raw = _mm_loadu_si128(qp.add(sub16 * 16) as *const __m128i);
+                    let uw_lo = _mm_and_si128(raw, mask_low);
+                    let uw_hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_low);
+                    sum1 += madd_u8_i8x16_ssse3(
+                        uw_lo,
+                        _mm_loadu_si128(x1p.add(sub16 * 16) as *const __m128i),
+                    );
+                    sum2 += madd_u8_i8x16_ssse3(
+                        uw_hi,
+                        _mm_loadu_si128(x2p.add(sub16 * 16) as *const __m128i),
+                    );
+                }
+                total += (d * (sc1 as f32) * x_q8.scales[s1] * (sum1 as f32)
+                    - dmin * (m1 as f32) * x_q8.bsums32[s1])
+                    + (d * (sc2 as f32) * x_q8.scales[s2] * (sum2 as f32)
+                        - dmin * (m2 as f32) * x_q8.bsums32[s2]);
+            }
+        }
+    }
+    total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn dot_q6_k_q8_ssse3(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut total = 0.0f32;
+    let mask_low = _mm_set1_epi8(0x0F);
+    let mask_qh0 = _mm_set1_epi8(0x03);
+    let mask_qh1 = _mm_set1_epi8(0x0C);
+    let mask_qh2 = _mm_set1_epi8(0x30);
+    let x_ptr = x_q8.qs.as_ptr();
+    for (b, blk) in row_bytes.chunks_exact(210).enumerate() {
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let blk32_base = b * 8;
+        let sub16_base = b * 16;
+        let mut blk_sum = 0.0f32;
+        for half in 0..2 {
+            let sc_h = &scales[half * 8..half * 8 + 8];
+            let sb32 = blk32_base + half * 4;
+            let sb16 = sub16_base + half * 8;
+            for is in 0..2 {
+                let off = is * 16;
+                unsafe {
+                    let ql0 = _mm_loadu_si128(ql.as_ptr().add(half * 64 + off) as *const __m128i);
+                    let ql1 = _mm_loadu_si128(ql.as_ptr().add(half * 64 + 32 + off) as *const __m128i);
+                    let qh16 = _mm_loadu_si128(qh.as_ptr().add(half * 32 + off) as *const __m128i);
+                    let uw1 = _mm_or_si128(
+                        _mm_and_si128(ql0, mask_low),
+                        _mm_slli_epi16(_mm_and_si128(qh16, mask_qh0), 4),
+                    );
+                    let uw2 = _mm_or_si128(
+                        _mm_and_si128(ql1, mask_low),
+                        _mm_slli_epi16(_mm_and_si128(qh16, mask_qh1), 2),
+                    );
+                    let uw3 = _mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(ql0, 4), mask_low),
+                        _mm_and_si128(qh16, mask_qh2),
+                    );
+                    let uw4 = _mm_or_si128(
+                        _mm_and_si128(_mm_srli_epi16(ql1, 4), mask_low),
+                        _mm_and_si128(_mm_srli_epi16(qh16, 2), mask_qh2),
+                    );
+                    let xp = x_ptr.add((sb32) * 32 + off);
+                    let d1 = madd_u8_i8x16_ssse3(uw1, _mm_loadu_si128(xp as *const __m128i));
+                    let d2 = madd_u8_i8x16_ssse3(uw2, _mm_loadu_si128(xp.add(32) as *const __m128i));
+                    let d3 = madd_u8_i8x16_ssse3(uw3, _mm_loadu_si128(xp.add(64) as *const __m128i));
+                    let d4 = madd_u8_i8x16_ssse3(uw4, _mm_loadu_si128(xp.add(96) as *const __m128i));
+                    let s1 = (sc_h[is] as i8) as f32;
+                    let s2 = (sc_h[is + 2] as i8) as f32;
+                    let s3 = (sc_h[is + 4] as i8) as f32;
+                    let s4 = (sc_h[is + 6] as i8) as f32;
+                    blk_sum += s1 * (x_q8.scales[sb32] * (d1 as f32) - 32.0 * x_q8.bsums16[sb16 + is]);
+                    blk_sum += s2 * (x_q8.scales[sb32 + 1] * (d2 as f32) - 32.0 * x_q8.bsums16[sb16 + 2 + is]);
+                    blk_sum += s3 * (x_q8.scales[sb32 + 2] * (d3 as f32) - 32.0 * x_q8.bsums16[sb16 + 4 + is]);
+                    blk_sum += s4 * (x_q8.scales[sb32 + 3] * (d4 as f32) - 32.0 * x_q8.bsums16[sb16 + 6 + is]);
+                }
+            }
+        }
+        total += d * blk_sum;
+    }
+    total
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn dot_iq4_xs_q8_ssse3(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> f32 {
+    use x86_intrinsics::*;
+    let mut total = 0.0f32;
+    let mask_low = _mm_set1_epi8(0x0F);
+    let lut = unsafe { _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i) };
+    let x_ptr = x_q8.qs.as_ptr();
+    for (b, blk) in row_bytes.chunks_exact(136).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        let sb_base = b * 8;
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                | ((((scales_h >> (2 * ib)) & 3) as u8) << 4);
+            let dl = d * ((ls as i32 - 32) as f32) * x_q8.scales[sb_base + ib];
+            unsafe {
+                let raw128 = _mm_loadu_si128(qs.as_ptr().add(ib * 16) as *const __m128i);
+                let lo128 = _mm_shuffle_epi8(lut, _mm_and_si128(raw128, mask_low));
+                let hi128 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw128, 4), mask_low));
+                let xp = x_ptr.add((sb_base + ib) * 32);
+                let s0 = madd_i8x16_ssse3(lo128, _mm_loadu_si128(xp as *const __m128i));
+                let s1 = madd_i8x16_ssse3(hi128, _mm_loadu_si128(xp.add(16) as *const __m128i));
+                total += dl * ((s0 + s1) as f32);
+            }
+        }
+    }
+    total
 }
