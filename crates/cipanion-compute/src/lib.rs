@@ -6,6 +6,7 @@
 //! routing, and full decoder-block forward passes directly on streamed [`LoadedLayer`] and
 //! [`MoeExpertStore`] buffers from `cipanion-io-streamer`.
 
+pub mod autotune;
 pub mod backend;
 pub mod cuda;
 mod cuda_deltanet_ptx;
@@ -31,6 +32,10 @@ pub mod spirv;
 pub mod vulkan;
 pub mod wgsl;
 
+pub use autotune::{
+    AutoTuneCandidate, AutoTuneProfile, compute_hardware_fingerprint, default_autotune_path,
+    load_cached_autotune, load_or_run_autotune, run_quick_autotune, save_cached_autotune,
+};
 pub use backend::{
     ComputeConfig, ComputeEngine, ComputeTelemetry, SimdIsa, detect_physical_cpu_cores,
 };
@@ -85,7 +90,7 @@ pub use recurrent::{
     chunked_gated_delta_net_prefill, chunked_mamba2_ssd_prefill, step_causal_conv1d_silu,
     step_gated_delta_net, step_mamba2_scan,
 };
-pub use metal::{CIPANION_METAL_MSL, MetalAccelerator, MetalDeviceInfo};
+pub use metal::{CIPANION_METAL_MSL, MetalAccelerator, MetalDeviceInfo, MetalDispatchConfig};
 pub use rocm::{CIPANION_ROCM_HIP_SOURCE, RocmAccelerator, RocmDeviceInfo};
 pub use spirv::{build_spirv_matvec_f32, build_spirv_matvec_q8_0};
 pub use vulkan::{VulkanAccelerator, VulkanDeviceInfo};

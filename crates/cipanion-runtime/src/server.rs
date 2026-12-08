@@ -20,10 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cipanion_compute::SimdIsa;
+use cipanion_compute::{ComputeConfig, ComputeEngine, SimdIsa, load_or_run_autotune};
 use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
 use crate::ChatMessage;
+use crate::agent_connect::{
+    CodingAgentKind, connect_agent, disconnect_agent, format_agents_status_json,
+};
 use crate::continuous_batch::{
     BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
     ContinuousBatchTelemetrySnapshot,
@@ -182,22 +185,118 @@ impl Default for ServerConfig {
     }
 }
 
-/// Zero-dependency primary LAN IPv4 discovery using local OS routing table lookup (no packets sent).
-fn detect_primary_lan_ipv4() -> Option<String> {
-    for target in ["1.1.1.1:80", "8.8.8.8:80", "192.168.1.1:80", "10.0.0.1:80"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(target).is_ok() {
-                if let Ok(addr) = sock.local_addr() {
-                    if let std::net::IpAddr::V4(v4) = addr.ip() {
-                        if !v4.is_loopback() && !v4.is_unspecified() {
-                            return Some(v4.to_string());
-                        }
-                    }
+/// Zero-dependency multi-NIC LAN IPv4 discovery using local OS routing table lookups (no packets sent).
+/// Prioritizes common Wi-Fi router subnets (`192.168.*`) before general private/VPN routes so dual-NIC
+/// laptops/desktops (e.g., Ethernet + Wi-Fi) surface and bind the phone-reachable Wi-Fi IP cleanly.
+fn detect_all_lan_ipv4s() -> Vec<String> {
+    let mut preferred_192 = Vec::new();
+    let mut other_ips = Vec::new();
+    for target in [
+        "192.168.0.1:80",
+        "192.168.1.1:80",
+        "192.168.100.1:80",
+        "1.1.1.1:80",
+        "8.8.8.8:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && let std::net::IpAddr::V4(v4) = addr.ip()
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+            && !v4.is_link_local()
+        {
+            let ip = v4.to_string();
+            if ip.starts_with("192.168.") {
+                if !preferred_192.contains(&ip) {
+                    preferred_192.push(ip);
                 }
+            } else if !other_ips.contains(&ip) {
+                other_ips.push(ip);
             }
         }
     }
+    preferred_192.extend(other_ips);
+    preferred_192
+}
+
+fn detect_primary_lan_ipv4() -> Option<String> {
+    detect_all_lan_ipv4s().into_iter().next()
+}
+
+fn windows_firewall_rule_name(port: u16) -> String {
+    format!("Cipanion Studio Wi-Fi (TCP {port})")
+}
+
+#[cfg(windows)]
+fn check_windows_firewall_allowed(port: u16) -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let rule_name = windows_firewall_rule_name(port);
+    if let Ok(out) = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &format!("name={rule_name}")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if out.status.success() && !stdout.contains("no rules match") && stdout.contains("rule name") {
+            return Some(true);
+        }
+    }
+    if let Ok(out) = std::process::Command::new("netsh")
+        .args(["advfirewall", "show", "currentprofile", "state"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if stdout.contains("off") && !stdout.contains(" on") {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(not(windows))]
+fn check_windows_firewall_allowed(_port: u16) -> Option<bool> {
     None
+}
+
+#[cfg(windows)]
+fn request_windows_firewall_allow(port: u16) -> std::result::Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let rule_name = windows_firewall_rule_name(port);
+    let netsh_cmd = format!(
+        "/c netsh advfirewall firewall delete rule name=\"{rule_name}\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol=TCP localport={port} profile=private,public,domain enable=yes"
+    );
+    let ps_arg = netsh_cmd.replace('\'', "''");
+    let ps_script = format!(
+        "try {{ $p = Start-Process -FilePath 'cmd.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '{ps_arg}'; if ($null -ne $p) {{ exit $p.ExitCode }} else {{ exit 1 }} }} catch {{ exit 1 }}"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to invoke Windows Firewall setup: {e}"))?;
+
+    if output.status.success() && check_windows_firewall_allowed(port) == Some(true) {
+        return Ok(format!(
+            "Windows Firewall now allows phone Wi-Fi access on TCP port {port}."
+        ));
+    }
+    Err(
+        "Windows Firewall permission was cancelled or not applied. Approve the Windows prompt to allow phone Wi-Fi access."
+            .to_owned(),
+    )
+}
+
+#[cfg(not(windows))]
+fn request_windows_firewall_allow(_port: u16) -> std::result::Result<String, String> {
+    Err("Windows Firewall helper is only needed on Windows.".to_owned())
 }
 
 fn is_lan_accessible_host(host: &str) -> bool {
@@ -206,13 +305,34 @@ fn is_lan_accessible_host(host: &str) -> bool {
 }
 
 fn format_network_info_json(shared: &ServerShared, message: Option<&str>) -> String {
-    let dynamic_ip = shared.dynamic_lan_ip();
-    let lan_dynamic = dynamic_ip.is_some();
-    let lan_ip = dynamic_ip.or_else(detect_primary_lan_ipv4);
+    let dynamic_ips = shared.dynamic_lan_ips();
+    let lan_dynamic = !dynamic_ips.is_empty();
+    let lan_ips = if lan_dynamic {
+        dynamic_ips
+    } else {
+        detect_all_lan_ipv4s()
+    };
+    let lan_ip = lan_ips.first().cloned();
     let lan_accessible = is_lan_accessible_host(&shared.bind_host) || lan_dynamic;
     let lan_url = lan_ip
         .as_ref()
         .map(|ip| format!("http://{ip}:{}", shared.bind_port));
+    let lan_ips_json = format!(
+        "[{}]",
+        lan_ips
+            .iter()
+            .map(|ip| json_string(ip))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let lan_urls_json = format!(
+        "[{}]",
+        lan_ips
+            .iter()
+            .map(|ip| json_string(&format!("http://{ip}:{}", shared.bind_port)))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let lan_ip_json = lan_ip
         .as_deref()
         .map(json_string)
@@ -221,20 +341,63 @@ fn format_network_info_json(shared: &ServerShared, message: Option<&str>) -> Str
         .as_deref()
         .map(json_string)
         .unwrap_or_else(|| "null".to_owned());
+    let firewall_allowed_json = match shared.cached_firewall_allowed() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
     let msg_field = match message {
         Some(m) => format!(r#","message":{}"#, json_string(m)),
         None => String::new(),
     };
     format!(
-        r#"{{"bind_host":{},"port":{},"lan_ip":{},"lan_accessible":{},"lan_dynamic":{},"lan_toggle_supported":true,"lan_url":{},"api_key_required":{}{msg_field}}}"#,
+        r#"{{"bind_host":{},"port":{},"lan_ip":{},"lan_ips":{},"lan_accessible":{},"lan_dynamic":{},"lan_toggle_supported":true,"lan_url":{},"lan_urls":{},"firewall_allowed":{},"firewall_fix_supported":{},"api_key_required":{}{msg_field}}}"#,
         json_string(&shared.bind_host),
         shared.bind_port,
         lan_ip_json,
+        lan_ips_json,
         lan_accessible,
         lan_dynamic,
         lan_url_json,
+        lan_urls_json,
+        firewall_allowed_json,
+        cfg!(windows),
         shared.auth_required
     )
+}
+
+fn current_active_model_label(shared: &ServerShared) -> String {
+    let slot_id = match &shared.slot {
+        RuntimeSlot::Fixed(m) => m.try_lock().ok().map(|r| r.model_id().to_owned()),
+        RuntimeSlot::Optional(m) => m
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.model_id().to_owned())),
+    };
+    if let Some(rt) = slot_id.filter(|s| !s.trim().is_empty()) {
+        return rt;
+    }
+    if let Some(id) = shared
+        .pool
+        .list_loaded()
+        .into_iter()
+        .next()
+        .map(|s| s.model_id)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return id;
+    }
+    scan_local_models(&shared.host_hw)
+        .into_iter()
+        .next()
+        .map(|m| {
+            Path::new(&m.filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&m.name)
+                .to_owned()
+        })
+        .unwrap_or_else(|| "cipanion".to_owned())
 }
 
 fn format_connect_info_json(shared: &ServerShared) -> String {
@@ -387,7 +550,8 @@ pub fn serve_on_listener(
         bind_host,
         bind_port,
         auth_required,
-        lan_listener: Mutex::new(None),
+        lan_listeners: Mutex::new(Vec::new()),
+        firewall_cache: Mutex::new(None),
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -508,7 +672,8 @@ pub fn serve_on_listener_optional_with_backends(
         bind_host,
         bind_port,
         auth_required,
-        lan_listener: Mutex::new(None),
+        lan_listeners: Mutex::new(Vec::new()),
+        firewall_cache: Mutex::new(None),
         host_hw,
         active_profile: Mutex::new(profile),
         downloader: DownloadManager::new(),
@@ -583,19 +748,18 @@ fn run_accept_loop(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(RuntimeError::Io(e)),
         }
-        let lan_stream = if let Ok(guard) = shared.lan_listener.lock() {
-            if let Some((_, ref lan_l)) = *guard {
-                match lan_l.accept() {
-                    Ok((stream, _peer)) => Some(stream),
-                    Err(_) => None,
+        let lan_streams = if let Ok(guard) = shared.lan_listeners.lock() {
+            let mut accepted_list = Vec::new();
+            for (_, lan_l) in guard.iter() {
+                if let Ok((stream, _peer)) = lan_l.accept() {
+                    accepted_list.push(stream);
                 }
-            } else {
-                None
             }
+            accepted_list
         } else {
-            None
+            Vec::new()
         };
-        if let Some(stream) = lan_stream {
+        for stream in lan_streams {
             accepted = true;
             spawn_http_client(stream, &shared, config.read_timeout);
         }
@@ -694,7 +858,8 @@ struct ServerShared {
     bind_host: String,
     bind_port: u16,
     auth_required: bool,
-    lan_listener: Mutex<Option<(String, TcpListener)>>,
+    lan_listeners: Mutex<Vec<(String, TcpListener)>>,
+    firewall_cache: Mutex<Option<(std::time::Instant, Option<bool>)>>,
     host_hw: HardwareProfile,
     active_profile: Mutex<RuntimeProfile>,
     downloader: DownloadManager,
@@ -716,11 +881,39 @@ struct ServerShared {
 }
 
 impl ServerShared {
+    fn dynamic_lan_ips(&self) -> Vec<String> {
+        self.lan_listeners
+            .lock()
+            .map(|g| g.iter().map(|(ip, _)| ip.clone()).collect())
+            .unwrap_or_default()
+    }
+
     fn dynamic_lan_ip(&self) -> Option<String> {
-        self.lan_listener
+        self.lan_listeners
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|(ip, _)| ip.clone()))
+            .and_then(|g| g.first().map(|(ip, _)| ip.clone()))
+    }
+
+    fn cached_firewall_allowed(&self) -> Option<bool> {
+        const TTL: Duration = Duration::from_secs(4);
+        if let Ok(guard) = self.firewall_cache.lock()
+            && let Some((ts, val)) = *guard
+            && ts.elapsed() < TTL
+        {
+            return val;
+        }
+        let fresh = check_windows_firewall_allowed(self.bind_port);
+        if let Ok(mut guard) = self.firewall_cache.lock() {
+            *guard = Some((std::time::Instant::now(), fresh));
+        }
+        fresh
+    }
+
+    fn invalidate_firewall_cache(&self) {
+        if let Ok(mut guard) = self.firewall_cache.lock() {
+            *guard = None;
+        }
     }
 
     fn set_lan_access(&self, enable: bool) -> std::result::Result<Option<String>, String> {
@@ -732,36 +925,64 @@ impl ServerShared {
                 )));
             }
             let mut guard = self
-                .lan_listener
+                .lan_listeners
                 .lock()
                 .map_err(|_| "Internal network lock poisoned.".to_owned())?;
-            if let Some((ref ip, _)) = *guard {
-                return Ok(Some(format!(
-                    "Wi-Fi LAN access is already enabled on http://{ip}:{}.",
-                    self.bind_port
-                )));
+            if !guard.is_empty() {
+                let urls = guard
+                    .iter()
+                    .map(|(ip, _)| format!("http://{ip}:{}", self.bind_port))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(Some(format!("Wi-Fi LAN access is already enabled on {urls}.")));
             }
-            let lan_ip = detect_primary_lan_ipv4().ok_or_else(|| {
-                "No active Wi-Fi or Ethernet IPv4 address was detected on this computer.".to_owned()
-            })?;
-            let bind_addr = format!("{lan_ip}:{}", self.bind_port);
-            let lan_l = TcpListener::bind(&bind_addr).map_err(|e| {
-                format!("Could not open Wi-Fi listener on {bind_addr}: {e}")
-            })?;
-            lan_l.set_nonblocking(true).map_err(|e| {
-                format!("Could not configure Wi-Fi listener on {bind_addr}: {e}")
-            })?;
-            *guard = Some((lan_ip.clone(), lan_l));
-            Ok(Some(format!(
-                "Wi-Fi access enabled on http://{lan_ip}:{}.",
-                self.bind_port
-            )))
+            let lan_ips = detect_all_lan_ipv4s();
+            if lan_ips.is_empty() {
+                return Err(
+                    "No active Wi-Fi or Ethernet IPv4 address was detected on this computer."
+                        .to_owned(),
+                );
+            }
+            let mut bound = Vec::with_capacity(lan_ips.len());
+            let mut last_err = None;
+            for ip in lan_ips {
+                let bind_addr = format!("{ip}:{}", self.bind_port);
+                match TcpListener::bind(&bind_addr) {
+                    Ok(lan_l) => {
+                        if let Err(e) = lan_l.set_nonblocking(true) {
+                            last_err = Some(format!(
+                                "Could not configure Wi-Fi listener on {bind_addr}: {e}"
+                            ));
+                            continue;
+                        }
+                        bound.push((ip, lan_l));
+                    }
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "Could not open Wi-Fi listener on {bind_addr}: {e}"
+                        ));
+                    }
+                }
+            }
+            if bound.is_empty() {
+                return Err(last_err.unwrap_or_else(|| {
+                    "Could not open Wi-Fi listener on any local IPv4 address.".to_owned()
+                }));
+            }
+            let urls = bound
+                .iter()
+                .map(|(ip, _)| format!("http://{ip}:{}", self.bind_port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            *guard = bound;
+            Ok(Some(format!("Wi-Fi access enabled on {urls}.")))
         } else {
             let mut guard = self
-                .lan_listener
+                .lan_listeners
                 .lock()
                 .map_err(|_| "Internal network lock poisoned.".to_owned())?;
-            if guard.take().is_some() {
+            if !guard.is_empty() {
+                guard.clear();
                 return Ok(Some(
                     "Wi-Fi access disabled. Engine is now local-only (127.0.0.1).".to_owned(),
                 ));
@@ -1780,6 +2001,161 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                         write_json_response(stream, 400, "Bad Request", &body)?;
                     }
                 }
+            }
+        }
+        ("POST", "/api/system/network/firewall") => {
+            let is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            if !is_loopback {
+                write_json_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    r#"{"error":{"message":"Firewall configuration can only be triggered from the local computer.","type":"forbidden"}}"#,
+                )?;
+            } else {
+                match request_windows_firewall_allow(shared.bind_port) {
+                    Ok(msg) => {
+                        shared.invalidate_firewall_cache();
+                        let body = format_network_info_json(shared, Some(&msg));
+                        write_json_response(stream, 200, "OK", &body)?;
+                    }
+                    Err(msg) => {
+                        shared.invalidate_firewall_cache();
+                        let body = format!(
+                            r#"{{"error":{{"message":{},"type":"firewall_error"}}}}"#,
+                            json_string(&msg)
+                        );
+                        write_json_response(stream, 400, "Bad Request", &body)?;
+                    }
+                }
+            }
+        }
+        ("GET", "/api/system/agents") => {
+            let is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            if !is_loopback {
+                write_json_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    r#"{"error":{"message":"Agent status can only be inspected from the local computer.","type":"forbidden"}}"#,
+                )?;
+            } else {
+                let base_url = format!("http://127.0.0.1:{}", shared.bind_port);
+                let model_id = current_active_model_label(shared);
+                let body = format_agents_status_json(&base_url, &model_id);
+                write_json_response(stream, 200, "OK", &body)?;
+            }
+        }
+        ("POST", "/api/system/agents/connect") => {
+            let is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            if !is_loopback {
+                write_json_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    r#"{"error":{"message":"Coding agent auto-configuration can only run from the local computer.","type":"forbidden"}}"#,
+                )?;
+            } else {
+                let parsed = parse_json(&req.body).ok();
+                let agent_raw = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("agent"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let disconnect = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("disconnect"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let model_id = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| current_active_model_label(shared));
+                let base_url = format!("http://127.0.0.1:{}", shared.bind_port);
+                let agents: Vec<CodingAgentKind> = if agent_raw.eq_ignore_ascii_case("all") {
+                    CodingAgentKind::ALL.to_vec()
+                } else if let Some(kind) = CodingAgentKind::parse(agent_raw) {
+                    vec![kind]
+                } else {
+                    Vec::new()
+                };
+                if agents.is_empty() {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"Invalid agent name (expected claude, codex, cline, cursor, opencode, or all).","type":"invalid_request_error"}}"#,
+                    )?;
+                } else {
+                    let mut messages = Vec::new();
+                    let mut err_msg: Option<String> = None;
+                    for a in agents {
+                        let res = if disconnect {
+                            disconnect_agent(a, false)
+                        } else {
+                            connect_agent(a, &base_url, "cipanion", &model_id, false)
+                        };
+                        match res {
+                            Ok(r) => messages.push(r.message),
+                            Err(e) => {
+                                err_msg = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(msg) = err_msg {
+                        let body = format!(
+                            r#"{{"error":{{"message":{},"type":"agent_connect_error"}}}}"#,
+                            json_string(&msg)
+                        );
+                        write_json_response(stream, 400, "Bad Request", &body)?;
+                    } else {
+                        let status_json = format_agents_status_json(&base_url, &model_id);
+                        let joined = messages.join(" • ");
+                        let body = format!(
+                            r#"{{"ok":true,"message":{},"state":{}}}"#,
+                            json_string(&joined),
+                            status_json
+                        );
+                        write_json_response(stream, 200, "OK", &body)?;
+                    }
+                }
+            }
+        }
+        ("GET", "/api/system/autotune") => {
+            let engine = ComputeEngine::new(ComputeConfig::default());
+            let profile = load_or_run_autotune(&engine, false);
+            write_json_response(stream, 200, "OK", &profile.to_json())?;
+        }
+        ("POST", "/api/system/autotune") => {
+            let is_loopback = stream
+                .peer_addr()
+                .map(|a| a.ip().is_loopback())
+                .unwrap_or(false);
+            if !is_loopback {
+                write_json_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    r#"{"error":{"message":"Kernel auto-tuning can only be triggered from the local computer.","type":"forbidden"}}"#,
+                )?;
+            } else {
+                let engine = ComputeEngine::new(ComputeConfig::default());
+                let profile = load_or_run_autotune(&engine, true);
+                write_json_response(stream, 200, "OK", &profile.to_json())?;
             }
         }
         ("GET", "/api/system/update-check") => {
@@ -10540,6 +10916,19 @@ mod tests {
         assert!(net_info.contains("\"lan_accessible\":false"), "net_info={net_info}");
         assert!(net_info.contains("\"lan_dynamic\":false"), "net_info={net_info}");
         assert!(net_info.contains("\"lan_toggle_supported\":true"), "net_info={net_info}");
+        assert!(net_info.contains("\"lan_ips\":["), "net_info={net_info}");
+        assert!(net_info.contains("\"lan_urls\":["), "net_info={net_info}");
+        assert!(net_info.contains("\"firewall_allowed\":"), "net_info={net_info}");
+        assert!(net_info.contains("\"firewall_fix_supported\":"), "net_info={net_info}");
+
+        // Verify detect_all_lan_ipv4s() returns unique, valid non-loopback/non-link-local IPs.
+        let discovered_ips = detect_all_lan_ipv4s();
+        let unique_ips: std::collections::HashSet<&String> = discovered_ips.iter().collect();
+        assert_eq!(unique_ips.len(), discovered_ips.len(), "duplicate IPs: {discovered_ips:?}");
+        for ip in &discovered_ips {
+            let v4: std::net::Ipv4Addr = ip.parse().expect("valid IPv4");
+            assert!(!v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(), "unexpected ip {v4}");
+        }
 
         // Verify live dynamic LAN toggle via POST /api/system/network/lan (when a LAN IP exists)
         if let Some(lan_ip) = detect_primary_lan_ipv4() {

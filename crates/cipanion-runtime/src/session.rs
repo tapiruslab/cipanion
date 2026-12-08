@@ -27,6 +27,7 @@ use cipanion_io_streamer::{
 };
 use cipanion_scheduler::{ExecutionPlan, HardwareProfile, SchedulerConfig, plan_execution};
 
+use crate::dflash::DFlashDraftEngine;
 use crate::error::{Result, RuntimeError};
 
 /// Outcome of the intelligent KV-preserving LLM RAG query router & formalizer.
@@ -498,9 +499,11 @@ pub struct CipanionRuntime {
     hot_profile_path: Option<PathBuf>,
     pub(crate) total_tokens_processed: u64,
     mtp: Option<NativeMtpEngine>,
+    dflash: Option<DFlashDraftEngine>,
     vision: Option<VisionProjector>,
     pub(crate) lora_adapters: LoraAdapterStack,
     draft_runtime: Option<Box<CipanionRuntime>>,
+    dflash_path: Option<PathBuf>,
     draft_tokens: usize,
     ngram_speculative: bool,
     kv_shift_sinks: usize,
@@ -720,17 +723,29 @@ impl CipanionRuntime {
                     .max(256 * 1024 * 1024)
             };
             let budget = config.moe_cache_bytes.unwrap_or(default_budget);
-            let mut store = MoeExpertStore::open(
+            let shared_non_expert: u64 = layout.layers.iter().map(|l| l.non_expert_bytes).sum();
+            let reserved_vram = shared_non_expert
+                .saturating_add(plan.kv_cache_budget_bytes)
+                .saturating_add(plan.global_tensors_bytes);
+            let moe_vram_budget = if config.use_gpu {
+                plan.usable_vram_bytes.saturating_sub(reserved_vram)
+            } else {
+                0
+            };
+            let mut store = MoeExpertStore::open_tiered(
                 &model_path,
                 Arc::clone(&index),
                 Arc::clone(&layout),
                 budget,
+                moe_vram_budget,
             )?;
-            // Auto-warm & pin top learned hot experts from persistent `CIPHOT01` profile (if present).
+            // Auto-warm & pin top learned hot experts from persistent `CIPHOT01` profile (if present),
+            // and promote hottest experts into the VRAM hot tier when VRAM headroom permits.
             if let Some(prof_path) = HotExpertProfile::default_path_for_layout(&layout) {
                 let fp = HotExpertProfile::model_fingerprint(&layout);
                 if let Some(prof) = HotExpertProfile::load(&prof_path, fp) {
                     let _ = store.warm_and_pin_from_profile(&prof, 0.55);
+                    let _ = store.promote_hot_to_vram(1);
                 }
                 hot_profile_path = Some(prof_path);
             }
@@ -746,6 +761,9 @@ impl CipanionRuntime {
             gpu_min_ops: config.gpu_min_ops,
             ..ComputeConfig::default()
         });
+        if let Some(cached) = cipanion_compute::load_cached_autotune(&engine) {
+            cached.apply_to_engine(&engine);
+        }
 
         let is_deltanet_arch = matches!(
             arch.architecture.as_str(),
@@ -1102,17 +1120,30 @@ impl CipanionRuntime {
         let draft_tokens = config.draft_tokens.clamp(1, 16);
         let ngram_speculative = config.ngram_speculative;
         let kv_shift_sinks = config.kv_shift_sinks;
+        let mut dflash: Option<DFlashDraftEngine> = None;
+        let mut dflash_path: Option<PathBuf> = None;
         let draft_runtime = if let Some(draft_path) = config.draft_model_path {
-            let mut draft_cfg = RuntimeConfig::for_profile(config.profile);
-            draft_cfg.context_len = Some(max_seq_len);
-            draft_cfg.kv_precision = config.kv_precision;
-            draft_cfg.num_threads = config.num_threads;
-            draft_cfg.decode_threads = config.decode_threads;
-            draft_cfg.use_gpu = config.use_gpu;
-            draft_cfg.draft_model_path = None;
-            draft_cfg.ngram_speculative = false;
-            draft_cfg.kv_shift_sinks = kv_shift_sinks;
-            Some(Box::new(CipanionRuntime::open(&draft_path, draft_cfg)?))
+            if DFlashDraftEngine::is_auxiliary_draft_file(&draft_path) {
+                dflash = Some(DFlashDraftEngine::try_load(
+                    &draft_path,
+                    hidden_dim,
+                    max_seq_len,
+                    config.kv_precision,
+                )?);
+                dflash_path = Some(draft_path);
+                None
+            } else {
+                let mut draft_cfg = RuntimeConfig::for_profile(config.profile);
+                draft_cfg.context_len = Some(max_seq_len);
+                draft_cfg.kv_precision = config.kv_precision;
+                draft_cfg.num_threads = config.num_threads;
+                draft_cfg.decode_threads = config.decode_threads;
+                draft_cfg.use_gpu = config.use_gpu;
+                draft_cfg.draft_model_path = None;
+                draft_cfg.ngram_speculative = false;
+                draft_cfg.kv_shift_sinks = kv_shift_sinks;
+                Some(Box::new(CipanionRuntime::open(&draft_path, draft_cfg)?))
+            }
         } else {
             None
         };
@@ -1137,9 +1168,11 @@ impl CipanionRuntime {
             hot_profile_path,
             total_tokens_processed: 0,
             mtp,
+            dflash,
             vision,
             lora_adapters: LoraAdapterStack::new(),
             draft_runtime,
+            dflash_path,
             draft_tokens,
             ngram_speculative,
             kv_shift_sinks,
@@ -1186,12 +1219,17 @@ impl CipanionRuntime {
     }
 
     pub fn has_draft_model(&self) -> bool {
-        self.draft_runtime.is_some()
+        self.draft_runtime.is_some() || self.dflash.is_some()
     }
 
     /// Returns `true` if this GGUF model carries an active Native Multi-Token Prediction (MTP/NextN) draft head.
     pub fn has_native_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Returns `true` when an auxiliary DFlash / EAGLE / Medusa drafter is attached.
+    pub fn has_dflash_drafter(&self) -> bool {
+        self.dflash.is_some()
     }
 
     /// Number of active Native MTP / NextN draft blocks loaded from this GGUF model.
@@ -1234,7 +1272,10 @@ impl CipanionRuntime {
     }
 
     pub fn draft_model_id(&self) -> Option<&str> {
-        self.draft_runtime.as_deref().map(CipanionRuntime::model_id)
+        self.dflash
+            .as_ref()
+            .map(DFlashDraftEngine::model_id)
+            .or_else(|| self.draft_runtime.as_deref().map(CipanionRuntime::model_id))
     }
 
     pub fn draft_tokens(&self) -> usize {
@@ -1348,24 +1389,41 @@ impl CipanionRuntime {
         Ok(Some(self.cached_tokens.len()))
     }
 
-    /// Attaches a lightweight resident draft GGUF model for lossless Speculative Decoding.
+    /// Attaches a lightweight resident draft GGUF model (full draft LLM or auxiliary DFlash/EAGLE/Medusa head)
+    /// for lossless Speculative Decoding.
     pub fn attach_draft_model<P: AsRef<Path>>(
         &mut self,
         path: P,
         draft_tokens: usize,
     ) -> Result<()> {
+        let p = path.as_ref();
+        if DFlashDraftEngine::is_auxiliary_draft_file(p) {
+            let dflash = DFlashDraftEngine::try_load(
+                p,
+                self.globals.hidden_dim,
+                self.max_seq_len,
+                self.kv_cache.config().precision,
+            )?;
+            self.draft_runtime = None;
+            self.dflash = Some(dflash);
+            self.dflash_path = Some(p.to_path_buf());
+            self.draft_tokens = draft_tokens.clamp(1, 16);
+            return Ok(());
+        }
         let mut draft_cfg = RuntimeConfig::for_profile(self.profile);
         draft_cfg.context_len = Some(self.max_seq_len);
         draft_cfg.kv_precision = self.kv_cache.config().precision;
         draft_cfg.num_threads = self.engine.num_threads();
         draft_cfg.use_gpu = self.engine.has_cuda_gpu();
         draft_cfg.draft_model_path = None;
-        let draft = CipanionRuntime::open(path, draft_cfg)?;
+        let draft = CipanionRuntime::open(p, draft_cfg)?;
         if draft.globals.vocab_size != self.globals.vocab_size {
             return Err(RuntimeError::InvalidConfig(
                 "draft model vocabulary size must match target model for lossless speculative decoding",
             ));
         }
+        self.dflash = None;
+        self.dflash_path = None;
         self.draft_runtime = Some(Box::new(draft));
         self.draft_tokens = draft_tokens.clamp(1, 16);
         Ok(())
@@ -1374,6 +1432,8 @@ impl CipanionRuntime {
     /// Detaches any active speculative decoding draft model.
     pub fn detach_draft_model(&mut self) {
         self.draft_runtime = None;
+        self.dflash = None;
+        self.dflash_path = None;
     }
 
     pub fn has_vision(&self) -> bool {
@@ -1398,7 +1458,9 @@ impl CipanionRuntime {
     }
 
     pub fn draft_model_path(&self) -> Option<&Path> {
-        self.draft_runtime.as_deref().map(CipanionRuntime::model_path)
+        self.dflash_path
+            .as_deref()
+            .or_else(|| self.draft_runtime.as_deref().map(CipanionRuntime::model_path))
     }
 
     pub fn model_id(&self) -> &str {
@@ -1524,6 +1586,9 @@ impl CipanionRuntime {
         self.cached_tokens.clear();
         if let Some(ref mut mtp) = self.mtp {
             mtp.clear_kv();
+        }
+        if let Some(ref mut dflash) = self.dflash {
+            dflash.clear_kv();
         }
         if let Some(ref mut draft) = self.draft_runtime {
             draft.clear_kv_cache();
@@ -4767,9 +4832,34 @@ impl CipanionRuntime {
             let rem_tokens = params.max_tokens.saturating_sub(generated_tokens);
             let rem_ctx = self.max_seq_len.saturating_sub(pos + 1);
             let max_draft = adaptive.current_k().min(rem_tokens).min(rem_ctx);
+            let allow_dflash =
+                self.dflash.is_some() && json_constraint.is_none() && !has_recurrent;
             let allow_native_mtp =
                 self.mtp.is_some() && json_constraint.is_none() && !has_recurrent;
-            let draft_candidates = if allow_native_mtp && max_draft >= 1 && adaptive.can_probe() {
+            let draft_candidates = if allow_dflash && max_draft >= 1 && adaptive.can_probe() {
+                let scales_embd = self.layout.arch.scales_embeddings();
+                if let Some(ref mut dflash) = self.dflash {
+                    dflash.draft_candidates(
+                        &self.engine,
+                        &self.layout.arch,
+                        &self.globals.token_embd_bytes,
+                        self.globals.token_embd_type,
+                        &self.globals.output_norm_bytes,
+                        self.globals.output_norm_type,
+                        self.globals.lm_head_bytes(),
+                        self.globals.output_type,
+                        self.globals.vocab_size,
+                        scales_embd,
+                        &self.tokenizer,
+                        next_tok,
+                        &self.hidden,
+                        pos,
+                        max_draft,
+                    )?
+                } else {
+                    Vec::new()
+                }
+            } else if allow_native_mtp && max_draft >= 1 && adaptive.can_probe() {
                 let scales_embd = self.layout.arch.scales_embeddings();
                 if let Some(ref mut mtp) = self.mtp {
                     mtp.draft_candidates(
@@ -4878,6 +4968,9 @@ impl CipanionRuntime {
                 if let Some(ref mut mtp) = self.mtp {
                     mtp.truncate_kv(valid_kv_len);
                 }
+                if let Some(ref mut dflash) = self.dflash {
+                    dflash.truncate_kv(valid_kv_len);
+                }
                 // Preserve exact final hidden state of the last accepted token for seamless MTP chaining.
                 let hdim = self.globals.hidden_dim;
                 let h_off = accepted.saturating_mul(hdim);
@@ -4897,6 +4990,12 @@ impl CipanionRuntime {
             } else {
                 self.forward_token(next_tok, pos, true)?;
                 pos += 1;
+            }
+            if generated_tokens > 0
+                && generated_tokens % 64 == 0
+                && let Some(ref mut store) = self.moe_store
+            {
+                let _ = store.promote_hot_to_vram(2);
             }
         }
 

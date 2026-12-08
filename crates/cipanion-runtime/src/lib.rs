@@ -1,6 +1,8 @@
 //! End-to-end inference runtime, GGUF tokenizer, token sampler, and OpenAI-compatible HTTP server (`Phase 5`).
 
+pub mod agent_connect;
 pub mod continuous_batch;
+pub(crate) mod dflash;
 pub mod emeans;
 pub mod error;
 pub mod governance;
@@ -40,6 +42,10 @@ pub(crate) fn configure_silent_command(
     cmd
 }
 
+pub use agent_connect::{
+    AgentConnectResult, AgentStatus, CodingAgentKind, connect_agent, detect_agent_status,
+    detect_installed_agents, disconnect_agent, format_agents_status_json,
+};
 pub use continuous_batch::{
     BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
     ContinuousBatchTelemetrySnapshot,

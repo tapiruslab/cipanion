@@ -8,7 +8,9 @@ pub mod ring_buffer;
 
 pub use cipanion_core::ModelLayout;
 pub use hardware::{GpuInfo, GpuVendor, HardwareProfile};
-pub use moe_cache::{AdmitOutcome, ExpertCacheEntry, ExpertKey, MoeCacheStats, MoeExpertCache};
+pub use moe_cache::{
+    AdmitOutcome, ExpertCacheEntry, ExpertKey, ExpertTier, MoeCacheStats, MoeExpertCache,
+};
 pub use planner::{
     ExecutionPlan, ExecutionStrategy, LayerPlacement, MemoryTier, SchedulerConfig,
     estimate_kv_cache_bytes, plan_execution,

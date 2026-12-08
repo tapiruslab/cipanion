@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -489,6 +489,8 @@ impl Drop for PersistentWorkerPool {
 pub struct ComputeEngine {
     num_threads: usize,
     decode_threads: usize,
+    tuned_decode_threads: AtomicUsize,
+    tuned_rows_per_chunk: AtomicUsize,
     parallel_min_ops: usize,
     use_gpu: bool,
     gpu_min_ops: usize,
@@ -502,6 +504,7 @@ pub struct ComputeEngine {
     flash_attn_calls: AtomicU64,
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
+    autotune_profile: Mutex<Option<crate::autotune::AutoTuneProfile>>,
 }
 
 impl ComputeEngine {
@@ -558,6 +561,8 @@ impl ComputeEngine {
         Self {
             num_threads,
             decode_threads,
+            tuned_decode_threads: AtomicUsize::new(decode_threads),
+            tuned_rows_per_chunk: AtomicUsize::new(0),
             parallel_min_ops: cfg.parallel_min_ops,
             use_gpu: cfg.use_gpu,
             gpu_min_ops: cfg.gpu_min_ops,
@@ -571,6 +576,7 @@ impl ComputeEngine {
             flash_attn_calls: AtomicU64::new(0),
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
+            autotune_profile: Mutex::new(None),
         }
     }
 
@@ -581,8 +587,71 @@ impl ComputeEngine {
 
     /// Active CPU thread count used for memory-bandwidth-bound single-token decode (`batch_size == 1`).
     #[inline]
-    pub const fn decode_threads(&self) -> usize {
-        self.decode_threads
+    pub fn decode_threads(&self) -> usize {
+        self.tuned_decode_threads.load(Ordering::Relaxed)
+    }
+
+    /// Updates tuned single-token CPU decode thread budget (clamped `1..=num_threads`).
+    #[inline]
+    pub fn set_tuned_decode_threads(&self, threads: usize) {
+        self.tuned_decode_threads
+            .store(threads.clamp(1, self.num_threads.max(1)), Ordering::Relaxed);
+    }
+
+    /// Sets minimum rows-per-worker chunk granularity (`0` = balanced default).
+    #[inline]
+    pub fn set_tuned_rows_per_chunk(&self, rows: usize) {
+        self.tuned_rows_per_chunk.store(rows, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn tuned_rows_per_chunk(&self) -> usize {
+        self.tuned_rows_per_chunk.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub const fn use_gpu(&self) -> bool {
+        self.use_gpu
+    }
+
+    #[inline]
+    pub const fn gpu_min_ops(&self) -> usize {
+        self.gpu_min_ops
+    }
+
+    pub fn set_autotune_profile(&self, profile: crate::autotune::AutoTuneProfile) {
+        if let Ok(mut guard) = self.autotune_profile.lock() {
+            *guard = Some(profile);
+        }
+    }
+
+    pub fn autotune_profile(&self) -> Option<crate::autotune::AutoTuneProfile> {
+        self.autotune_profile
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns a concise human-readable label for the highest-priority active compute backend.
+    pub fn active_backend_label(&self) -> String {
+        if self.use_gpu {
+            if let Some(cuda) = self.cuda_accelerator() {
+                return format!("CUDA ({})", cuda.device_name());
+            }
+            if let Some(rocm) = &self.rocm {
+                return format!("ROCm ({})", rocm.device_info().device_name);
+            }
+            if let Some(metal) = &self.metal {
+                return format!("Metal ({})", metal.device_info().device_name);
+            }
+            if let Some(vk) = &self.vulkan
+                && vk.has_compute_pipeline()
+            {
+                let name = vk.primary_device().map_or("Vulkan GPU", |d| d.device_name.as_str());
+                return format!("Vulkan ({name})");
+            }
+        }
+        format!("CPU ({})", self.simd_isa)
     }
 
     #[inline]
@@ -704,13 +773,19 @@ impl ComputeEngine {
         let x_q8 = QuantizedActivationQ8::from_f32_slice(x)?;
         let ops = n_rows.saturating_mul(n_cols);
 
+        let decode_threads = self.decode_threads();
         if let Some(pool) = &self.pool
-            && self.decode_threads > 1
+            && decode_threads > 1
             && n_rows >= 8
             && ops >= self.parallel_min_ops
         {
-            let rows_per_chunk = n_rows.div_ceil(self.decode_threads);
-            let active_workers = n_rows.div_ceil(rows_per_chunk).min(self.decode_threads);
+            let tuned_chunk = self.tuned_rows_per_chunk.load(Ordering::Relaxed);
+            let active_workers = if tuned_chunk > 0 {
+                n_rows.div_ceil(tuned_chunk).min(decode_threads).max(1)
+            } else {
+                let rows_per_chunk = n_rows.div_ceil(decode_threads);
+                n_rows.div_ceil(rows_per_chunk).min(decode_threads)
+            };
             pool.execute_matvec_q8(
                 weight_bytes,
                 weight_type,
@@ -950,18 +1025,24 @@ impl ComputeEngine {
                 let x_slice = &x_batch[b * n_cols..(b + 1) * n_cols];
                 x_q8_batch.push(QuantizedActivationQ8::from_f32_slice(x_slice)?);
             }
+            let decode_threads = self.decode_threads();
             if let Some(pool) = &self.pool
                 && n_rows >= 8
                 && ops >= self.parallel_min_ops
-                && (batch_size > 1 || self.decode_threads > 1)
+                && (batch_size > 1 || decode_threads > 1)
             {
                 let thread_budget = if batch_size == 1 {
-                    self.decode_threads
+                    decode_threads
                 } else {
                     self.num_threads
                 };
-                let rows_per_chunk = n_rows.div_ceil(thread_budget);
-                let active_workers = n_rows.div_ceil(rows_per_chunk).min(thread_budget);
+                let tuned_chunk = self.tuned_rows_per_chunk.load(Ordering::Relaxed);
+                let active_workers = if tuned_chunk > 0 {
+                    n_rows.div_ceil(tuned_chunk).min(thread_budget).max(1)
+                } else {
+                    let rows_per_chunk = n_rows.div_ceil(thread_budget);
+                    n_rows.div_ceil(rows_per_chunk).min(thread_budget)
+                };
                 pool.execute_matvec_q8_batch(
                     weight_bytes,
                     weight_type,
@@ -990,15 +1071,20 @@ impl ComputeEngine {
         } else if let Some(pool) = &self.pool
             && n_rows >= 8
             && ops >= self.parallel_min_ops
-            && (batch_size > 1 || self.decode_threads > 1)
+            && (batch_size > 1 || self.decode_threads() > 1)
         {
             let thread_budget = if batch_size == 1 {
-                self.decode_threads
+                self.decode_threads()
             } else {
                 self.num_threads
             };
-            let rows_per_chunk = n_rows.div_ceil(thread_budget);
-            let active_workers = n_rows.div_ceil(rows_per_chunk).min(thread_budget);
+            let tuned_chunk = self.tuned_rows_per_chunk.load(Ordering::Relaxed);
+            let active_workers = if tuned_chunk > 0 {
+                n_rows.div_ceil(tuned_chunk).min(thread_budget).max(1)
+            } else {
+                let rows_per_chunk = n_rows.div_ceil(thread_budget);
+                n_rows.div_ceil(rows_per_chunk).min(thread_budget)
+            };
             pool.execute_matvec(
                 weight_bytes,
                 weight_type,

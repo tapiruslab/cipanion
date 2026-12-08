@@ -404,6 +404,8 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/v1/admin/governance"
             | "/v1/admin/audit/verify"
             | "/api/system/update"
+            | "/api/system/agents/connect"
+            | "/api/system/autotune"
     ) {
         return Some(ApiRole::Admin);
     }

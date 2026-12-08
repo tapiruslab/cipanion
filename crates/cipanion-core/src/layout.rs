@@ -1082,8 +1082,8 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
         return ArchSupportInfo {
             tier: ArchSupportTier::RequiresEngineUpdate,
             status_str: "unsupported",
-            reason_en: "Auxiliary speculative draft head (DFlash/EAGLE/Medusa) without token embeddings — not a standalone chat model. Download the full base model instead.",
-            reason_bm: "Kepala draf spekulatif sampingan (DFlash/EAGLE/Medusa) tanpa token embedding — bukan model chat kendiri. Muat turun model asas penuh.",
+            reason_en: "Auxiliary speculative draft head (DFlash/EAGLE/Medusa) without token embeddings — not standalone; attach via --draft-model alongside a matching base model.",
+            reason_bm: "Kepala draf spekulatif sampingan (DFlash/EAGLE/Medusa) tanpa token embedding — bukan model chat kendiri; lampirkan melalui --draft-model bersama model asas.",
         };
     }
 

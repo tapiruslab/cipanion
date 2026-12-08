@@ -398,6 +398,18 @@ impl MoeExpertStore {
         layout: Arc<ModelLayout>,
         cache_capacity_bytes: u64,
     ) -> Result<Self> {
+        Self::open_tiered(path, index, layout, cache_capacity_bytes, 0)
+    }
+
+    /// Creates a 3-tier MoE expert store bounded to `ram_budget_bytes` of RAM and
+    /// `vram_budget_bytes` of hot VRAM residency, backed by NVMe streaming.
+    pub fn open_tiered<P: AsRef<Path>>(
+        path: P,
+        index: Arc<GgufIndex>,
+        layout: Arc<ModelLayout>,
+        ram_budget_bytes: u64,
+        vram_budget_bytes: u64,
+    ) -> Result<Self> {
         let model_path = path.as_ref().to_path_buf();
         let reader = GgufFileReader::open(&model_path, AccessPattern::Random)?;
         let prefetch_pool = MoePrefetchPool::spawn(
@@ -412,7 +424,7 @@ impl MoeExpertStore {
             reader,
             index,
             layout,
-            cache: MoeExpertCache::new(cache_capacity_bytes),
+            cache: MoeExpertCache::with_vram_budget(ram_budget_bytes, vram_budget_bytes),
             payloads: HashMap::new(),
             prefetched_unconsumed: HashSet::new(),
             usage_counts: HashMap::new(),
@@ -705,6 +717,18 @@ impl MoeExpertStore {
 
     pub fn unpin_expert(&mut self, key: ExpertKey) -> bool {
         self.cache.unpin(key)
+    }
+
+    /// Promotes the hottest resident experts (`access_count >= min_access_count`) into
+    /// the VRAM hot-tier budget and returns the active `VramHot` expert keys.
+    pub fn promote_hot_to_vram(&mut self, min_access_count: u64) -> Vec<ExpertKey> {
+        self.cache.promote_hot_experts(min_access_count)
+    }
+
+    /// Returns all expert keys currently tracked in the `VramHot` tier.
+    #[inline]
+    pub fn vram_hot_experts(&self) -> Vec<ExpertKey> {
+        self.cache.vram_hot_keys()
     }
 
     #[inline]

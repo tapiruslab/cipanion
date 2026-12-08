@@ -8,22 +8,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG, f32_to_f16,
-    quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
+    ComputeConfig, ComputeEngine, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG,
+    default_autotune_path, f32_to_f16, load_or_run_autotune, quantize_f32_to_q4_0,
+    quantize_f32_to_q8_0, row_byte_size,
 };
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
-    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, DownloadManager, EDITION_NAME,
-    GenerationParams, LocalJsonMemoryBank, McpHostBridge, Modelfile, MultimodalMessage,
-    RuntimeConfig, RuntimeProfile,
-    SamplingParams,
-    ServerConfig, StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine,
-    TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
-    delete_model_alias, json_string, list_model_aliases, models_dir, offload_local_model,
+    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, CodingAgentKind, DownloadManager,
+    EDITION_NAME, GenerationParams, LocalJsonMemoryBank, McpHostBridge, Modelfile,
+    MultimodalMessage, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig,
+    StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine, TapisaurusClientConfig,
+    TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore, check_for_updates_live,
+    connect_agent, delete_model_alias, detect_installed_agents, disconnect_agent,
+    is_update_check_disabled, json_string, list_model_aliases, models_dir, offload_local_model,
     resolve_local_model_spec, run_mcp_stdio_loop, save_model_alias, scan_local_models,
-    serve_http_optional_with_backends, check_for_updates_live, is_update_check_disabled,
-    trigger_self_update,
+    serve_http_optional_with_backends, trigger_self_update,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -186,6 +186,20 @@ fn main() {
                 }
             }
         }
+        Some("connect") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_connect(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("autotune") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_autotune(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("systemone") | Some("tap") => {
             let rest: Vec<String> = args.collect();
             if let Err(err) = cmd_systemone(&rest) {
@@ -261,6 +275,9 @@ fn main() {
             println!("                                                    Run sub-ms TAP System-1 decisions (JEV & Laya wire-compatible)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
             println!("                                                    Launch a coding agent pre-wired to local Cipanion");
+            println!("  cipanion connect [claude|codex|cline|cursor|opencode|all|--list] [--model M] [--dry-run] [--disconnect]");
+            println!("                                                    1-click configure coding agents & IDEs to Cipanion");
+            println!("  cipanion autotune [--force]                       Benchmark & cache optimal SIMD/GPU kernel tuning");
             println!("  cipanion mcp [<model.gguf>] [--profile eco|balanced|hpc]");
             println!("                                                    Run native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server");
             println!("  cipanion update [--check] [--force] [--version X.Y.Z]");
@@ -3873,6 +3890,163 @@ fn cmd_mcp(args: &[String]) -> std::result::Result<(), Box<dyn std::error::Error
     let stdin = io::stdin();
     let stdout = io::stdout();
     run_mcp_stdio_loop(&bridge, stdin.lock(), stdout.lock())?;
+    Ok(())
+}
+
+fn cmd_connect(args: &[String]) -> std::result::Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut list_only = false;
+    let mut dry_run = false;
+    let mut disconnect = false;
+    let mut model: Option<String> = None;
+    let mut host = "127.0.0.1".to_owned();
+    let mut port: u16 = 11434;
+    let mut api_key = "cipanion".to_owned();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" | "-l" => list_only = true,
+            "--dry-run" => dry_run = true,
+            "--disconnect" => disconnect = true,
+            "--model" | "-m" => {
+                i += 1;
+                model = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --model".to_owned())?
+                        .clone(),
+                );
+            }
+            "--host" => {
+                i += 1;
+                host = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --host".to_owned())?
+                    .clone();
+            }
+            "--port" | "-p" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --port".to_owned())?;
+                port = p.parse::<u16>().map_err(|_| format!("invalid port `{p}`"))?;
+            }
+            "--api-key" => {
+                i += 1;
+                api_key = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --api-key".to_owned())?
+                    .clone();
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: cipanion connect [claude|codex|cline|cursor|opencode|all|--list] [--model M] [--host H] [--port P] [--api-key K] [--dry-run] [--disconnect]"
+                );
+                return Ok(());
+            }
+            arg if !arg.starts_with('-') && target.is_none() => {
+                target = Some(arg.to_owned());
+            }
+            other => {
+                return Err(format!("unknown flag or extra argument `{other}`"));
+            }
+        }
+        i += 1;
+    }
+
+    let connect_host = resolve_connect_host(&host);
+    let base_url = format!("http://{connect_host}:{port}");
+
+    if list_only || target.is_none() {
+        let statuses = detect_installed_agents(&base_url);
+        println!("Cipanion Coding Agent Connector ({base_url}):");
+        println!(
+            "  {:<10} {:<16} {:<24} {:<11} {:<11} CONFIG PATH",
+            "ID", "AGENT", "PROTOCOL", "DETECTED", "CONFIGURED"
+        );
+        for a in statuses {
+            println!(
+                "  {:<10} {:<16} {:<24} {:<11} {:<11} {}",
+                a.id,
+                a.name,
+                a.protocol,
+                if a.installed { "yes" } else { "no" },
+                if a.configured { "yes" } else { "no" },
+                a.config_path
+            );
+        }
+        println!("\nTip: Run `cipanion connect claude` or `cipanion connect all` for 1-click setup.");
+        return Ok(());
+    }
+
+    let target_str = target.unwrap_or_default();
+    let agents: Vec<CodingAgentKind> = if target_str.eq_ignore_ascii_case("all") {
+        CodingAgentKind::ALL.to_vec()
+    } else if let Some(kind) = CodingAgentKind::parse(&target_str) {
+        vec![kind]
+    } else {
+        return Err(format!(
+            "unknown agent `{target_str}` (supported: claude, codex, cline, cursor, opencode, all)"
+        ));
+    };
+
+    let model_id = model
+        .or_else(|| query_loaded_model_id(connect_host, port))
+        .or_else(|| {
+            resolve_launch_model_path(None)
+                .ok()
+                .flatten()
+                .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        })
+        .unwrap_or_else(|| "cipanion".to_owned());
+
+    for agent in agents {
+        let res = if disconnect {
+            disconnect_agent(agent, dry_run)?
+        } else {
+            connect_agent(agent, &base_url, &api_key, &model_id, dry_run)?
+        };
+        println!("{}", res.message);
+        if let Some(bak) = res.backup_path {
+            println!("  Backup saved: {bak}");
+        }
+        if dry_run && !res.preview.is_empty() {
+            println!("--- {} preview ---\n{}", res.config_path, res.preview);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_autotune(args: &[String]) -> std::result::Result<(), String> {
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            "--help" | "-h" => {
+                println!("Usage: cipanion autotune [--force]");
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    let engine = ComputeEngine::new(ComputeConfig::default());
+    let profile = load_or_run_autotune(&engine, force);
+    println!("Cipanion Kernel Auto-Tuner:");
+    println!("  Backend            : {}", profile.backend);
+    println!("  Fingerprint        : {}", profile.hardware_fingerprint);
+    println!("  Winning CPU Decode : {} threads (chunk_rows={})", profile.cpu_decode_threads, if profile.cpu_rows_per_chunk == 0 { "balanced".to_owned() } else { profile.cpu_rows_per_chunk.to_string() });
+    if engine.metal_accelerator().is_some() {
+        println!("  Metal Threadgroup  : {} threads (SIMD-group)", profile.metal_threads_per_tg);
+    }
+    println!("  Measured Bandwidth : {:.2} GB/s ({} ms)", profile.measured_gbps, profile.tuned_in_ms);
+    if !profile.candidates.is_empty() {
+        println!("  Candidates:");
+        for c in &profile.candidates {
+            println!("    - {:<18} {:>7.2} GB/s ({:.2} ms)", c.label, c.gbps, c.elapsed_ms);
+        }
+    }
+    println!("  Saved profile      : {}", default_autotune_path().display());
     Ok(())
 }
 

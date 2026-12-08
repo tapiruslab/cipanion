@@ -17,11 +17,23 @@ impl ExpertKey {
     }
 }
 
+/// Residency tier of a Mixture-of-Experts slice across the 3-tier hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertTier {
+    /// Hot expert promoted to resident GPU VRAM cache.
+    VramHot,
+    /// Warm expert cached in system RAM.
+    RamWarm,
+    /// Cold expert residing only on NVMe SSD until activated.
+    NvmeCold,
+}
+
 /// Public view of a cached expert entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertCacheEntry {
     pub key: ExpertKey,
     pub byte_size: u64,
+    pub tier: ExpertTier,
     pub pinned: bool,
     pub access_count: u64,
     pub last_access_tick: u64,
@@ -42,6 +54,9 @@ pub struct MoeCacheStats {
     pub capacity_bytes: u64,
     pub used_bytes: u64,
     pub pinned_bytes: u64,
+    pub vram_budget_bytes: u64,
+    pub vram_used_bytes: u64,
+    pub vram_entry_count: usize,
     pub entry_count: usize,
     pub hits: u64,
     pub misses: u64,
@@ -76,6 +91,9 @@ pub struct MoeExpertCache {
     capacity_bytes: u64,
     used_bytes: u64,
     pinned_bytes: u64,
+    vram_budget_bytes: u64,
+    vram_used_bytes: u64,
+    vram_entry_count: usize,
     nodes: Vec<LruNode>,
     free_indices: Vec<usize>,
     index: HashMap<ExpertKey, usize>,
@@ -90,12 +108,20 @@ pub struct MoeExpertCache {
 }
 
 impl MoeExpertCache {
-    /// Creates an empty MoE expert cache bounded to `capacity_bytes`.
+    /// Creates an empty MoE expert cache bounded to `capacity_bytes` of RAM.
     pub fn new(capacity_bytes: u64) -> Self {
+        Self::with_vram_budget(capacity_bytes, 0)
+    }
+
+    /// Creates an empty 3-tier MoE expert cache with `capacity_bytes` RAM and `vram_budget_bytes` hot VRAM.
+    pub fn with_vram_budget(capacity_bytes: u64, vram_budget_bytes: u64) -> Self {
         Self {
             capacity_bytes,
             used_bytes: 0,
             pinned_bytes: 0,
+            vram_budget_bytes,
+            vram_used_bytes: 0,
+            vram_entry_count: 0,
             nodes: Vec::new(),
             free_indices: Vec::new(),
             index: HashMap::new(),
@@ -186,6 +212,7 @@ impl MoeExpertCache {
         let entry = ExpertCacheEntry {
             key,
             byte_size,
+            tier: ExpertTier::RamWarm,
             pinned: false,
             access_count: 1,
             last_access_tick: now,
@@ -257,12 +284,110 @@ impl MoeExpertCache {
         entries
     }
 
+    /// Demotes least-hot `VramHot` experts back to `RamWarm` until at least `needed_bytes`
+    /// of VRAM budget is available, returning the demoted keys.
+    pub fn demote_cold_vram_experts(&mut self, needed_bytes: u64) -> Vec<ExpertKey> {
+        let mut demoted = Vec::new();
+        if self.vram_used_bytes.saturating_add(needed_bytes) <= self.vram_budget_bytes {
+            return demoted;
+        }
+        let mut candidates: Vec<(usize, ExpertCacheEntry)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.alive && n.entry.tier == ExpertTier::VramHot)
+            .map(|(i, n)| (i, n.entry))
+            .collect();
+        // Coldest first (lowest access_count, oldest last_access_tick).
+        candidates.sort_by(|(_, a), (_, b)| {
+            a.access_count
+                .cmp(&b.access_count)
+                .then_with(|| a.last_access_tick.cmp(&b.last_access_tick))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        for (idx, entry) in candidates {
+            if self.vram_used_bytes.saturating_add(needed_bytes) <= self.vram_budget_bytes {
+                break;
+            }
+            self.nodes[idx].entry.tier = ExpertTier::RamWarm;
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(entry.byte_size);
+            self.vram_entry_count = self.vram_entry_count.saturating_sub(1);
+            demoted.push(entry.key);
+        }
+        demoted
+    }
+
+    /// Promotes the hottest resident `RamWarm` experts (`access_count >= min_access_count`)
+    /// into [`ExpertTier::VramHot`] within `vram_budget_bytes`, displacing colder VRAM entries
+    /// back to `RamWarm` if needed. Returns the current list of `VramHot` expert keys.
+    pub fn promote_hot_experts(&mut self, min_access_count: u64) -> Vec<ExpertKey> {
+        if self.vram_budget_bytes == 0 {
+            return Vec::new();
+        }
+        let min_hits = min_access_count.max(1);
+        let mut ranked: Vec<(usize, ExpertCacheEntry)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.alive)
+            .map(|(i, n)| (i, n.entry))
+            .collect();
+        ranked.sort_by(|(_, a), (_, b)| {
+            b.access_count
+                .cmp(&a.access_count)
+                .then_with(|| b.last_access_tick.cmp(&a.last_access_tick))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        for (idx, entry) in ranked {
+            if entry.tier == ExpertTier::VramHot || entry.access_count < min_hits {
+                continue;
+            }
+            if entry.byte_size > self.vram_budget_bytes {
+                continue;
+            }
+            if self.vram_used_bytes.saturating_add(entry.byte_size) > self.vram_budget_bytes {
+                // Only displace strictly colder VRAM entries.
+                let has_colder = self.nodes.iter().any(|n| {
+                    n.alive
+                        && n.entry.tier == ExpertTier::VramHot
+                        && (n.entry.access_count, n.entry.last_access_tick)
+                            < (entry.access_count, entry.last_access_tick)
+                });
+                if !has_colder {
+                    continue;
+                }
+                self.demote_cold_vram_experts(entry.byte_size);
+            }
+            if self.vram_used_bytes.saturating_add(entry.byte_size) <= self.vram_budget_bytes {
+                self.nodes[idx].entry.tier = ExpertTier::VramHot;
+                self.vram_used_bytes = self.vram_used_bytes.saturating_add(entry.byte_size);
+                self.vram_entry_count = self.vram_entry_count.saturating_add(1);
+            }
+        }
+
+        self.vram_hot_keys()
+    }
+
+    /// Returns all expert keys currently in [`ExpertTier::VramHot`].
+    pub fn vram_hot_keys(&self) -> Vec<ExpertKey> {
+        self.nodes
+            .iter()
+            .filter(|n| n.alive && n.entry.tier == ExpertTier::VramHot)
+            .map(|n| n.entry.key)
+            .collect()
+    }
+
     /// Returns current capacity, usage, and hit/miss statistics.
     pub fn stats(&self) -> MoeCacheStats {
         MoeCacheStats {
             capacity_bytes: self.capacity_bytes,
             used_bytes: self.used_bytes,
             pinned_bytes: self.pinned_bytes,
+            vram_budget_bytes: self.vram_budget_bytes,
+            vram_used_bytes: self.vram_used_bytes,
+            vram_entry_count: self.vram_entry_count,
             entry_count: self.index.len(),
             hits: self.hits,
             misses: self.misses,
@@ -348,10 +473,50 @@ impl MoeExpertCache {
         self.nodes[idx].alive = false;
         self.index.remove(&entry.key);
         self.used_bytes = self.used_bytes.saturating_sub(entry.byte_size);
+        if entry.tier == ExpertTier::VramHot {
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(entry.byte_size);
+            self.vram_entry_count = self.vram_entry_count.saturating_sub(1);
+        }
         if entry.pinned {
             self.pinned_bytes = self.pinned_bytes.saturating_sub(entry.byte_size);
         }
         self.free_indices.push(idx);
         entry.key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotes_hot_experts_to_vram_within_budget_and_demotes_colder_entries() {
+        let mut cache = MoeExpertCache::with_vram_budget(1024, 200);
+        let e0 = ExpertKey::new(0, 0);
+        let e1 = ExpertKey::new(0, 1);
+        let e2 = ExpertKey::new(0, 2);
+
+        cache.admit(e0, 100);
+        cache.admit(e1, 100);
+        cache.admit(e2, 100);
+
+        cache.get(e0);
+        cache.get(e1);
+        let hot = cache.promote_hot_experts(2);
+        assert_eq!(hot.len(), 2);
+        assert!(hot.contains(&e0));
+        assert!(hot.contains(&e1));
+        assert_eq!(cache.stats().vram_used_bytes, 200);
+
+        // Now e2 becomes much hotter than e0/e1 and should displace the coldest VRAM expert.
+        for _ in 0..4 {
+            cache.get(e2);
+        }
+        let hot_after = cache.promote_hot_experts(2);
+        assert_eq!(hot_after.len(), 2);
+        assert!(hot_after.contains(&e2));
+        assert!(hot_after.contains(&e1));
+        assert!(!hot_after.contains(&e0));
+        assert_eq!(cache.stats().vram_used_bytes, 200);
     }
 }
