@@ -19,6 +19,7 @@ use cipanion_compute::{
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
+    is_auxiliary_draft_arch,
 };
 use cipanion_io_streamer::{
     AccessPattern, GgufFileReader, HotExpertProfile, LayerPrefetcher, LayerReadFilter,
@@ -5008,6 +5009,24 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         return Err(RuntimeError::UnsupportedModel(
             "file appears to be a multimodal vision projector (mmproj), not a standalone text LLM; attach it alongside a Vision model".to_owned(),
         ));
+    }
+
+    let missing_token_embd = index.tensor("token_embd.weight").is_none();
+    let is_aux_draft = is_auxiliary_draft_arch(&arch_lower)
+        || (missing_token_embd
+            && (index.tensor("fc.weight").is_some()
+                || index.get_u32("dflash.block_size").is_some()
+                || index.get_str("dflash.block_size").is_some()));
+    if is_aux_draft {
+        let base_hint = index
+            .get_str("general.base_model.0.name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(" Download and load the full base model ({b}) instead."))
+            .unwrap_or_else(|| " Download and load the full base model instead.".to_owned());
+        return Err(RuntimeError::UnsupportedModel(format!(
+            "`{arch_raw}` is an auxiliary speculative draft head (no `token_embd.weight`), not a standalone chat model.{base_hint}"
+        )));
     }
 
     if matches!(

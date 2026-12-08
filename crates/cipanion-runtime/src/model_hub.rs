@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use cipanion_core::{
-    GgufIndex, ModelLayout, ParseOptions, discover_gguf_shards, is_secondary_gguf_shard,
+    GgufIndex, ModelLayout, ParseOptions, discover_gguf_shards, is_auxiliary_draft_arch,
+    is_secondary_gguf_shard,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
 
@@ -540,6 +541,8 @@ pub struct LocalModelInfo {
     pub is_moe: bool,
     pub has_vision: bool,
     pub is_embedding_only: bool,
+    pub is_auxiliary_draft: bool,
+    pub base_model_name: Option<String>,
     pub mmproj_path: Option<String>,
     pub mmproj_size_bytes: u64,
     pub managed: bool,
@@ -565,6 +568,17 @@ pub struct OffloadReport {
 fn is_mmproj_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.starts_with("mmproj") || lower.contains("-mmproj") || lower.contains("_mmproj")
+}
+
+fn is_auxiliary_draft_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.starts_with("dflash-")
+        || lower.starts_with("dflash_")
+        || lower.starts_with("eagle-")
+        || lower.starts_with("eagle3-")
+        || lower.starts_with("medusa-")
+        || lower.contains("-dflash")
+        || lower.contains("_dflash")
 }
 
 /// Automatically discovers a matching companion `mmproj-*.gguf` vision projector in the same
@@ -913,7 +927,7 @@ pub fn discover_external_gguf_models() -> Vec<ExternalModelCandidate> {
     out
 }
 
-fn inspect_model_candidate(
+pub(crate) fn inspect_model_candidate(
     path: &Path,
     override_name: Option<&str>,
     override_mmproj: Option<PathBuf>,
@@ -962,10 +976,26 @@ fn inspect_model_candidate(
             })
             .unwrap_or_else(|| filename.clone());
         let is_moe = layout.layers.iter().any(|l| l.has_moe_experts());
-        let is_embedding_only = layout.arch.is_bidirectional_embedding()
-            || is_embedding_only_model(&name, &layout.arch.architecture);
+        let is_auxiliary_draft = is_auxiliary_draft_arch(&layout.arch.architecture)
+            || index.tensor("token_embd.weight").is_none();
+        let base_model_name = index
+            .get_str("general.base_model.0.name")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let is_embedding_only = !is_auxiliary_draft
+            && (layout.arch.is_bidirectional_embedding()
+                || is_embedding_only_model(&name, &layout.arch.architecture));
         let recommended_profile = recommend_profile(size_bytes, hw);
-        let lang_badge = infer_language_capability(&name, &layout.arch.architecture, size_bytes);
+        let strategy = if is_auxiliary_draft {
+            "Draft Adapter".to_owned()
+        } else {
+            plan.strategy.to_string()
+        };
+        let lang_badge = if is_auxiliary_draft {
+            "Auxiliary Speculative Draft Head • Not Standalone"
+        } else {
+            infer_language_capability(&name, &layout.arch.architecture, size_bytes)
+        };
         Some(LocalModelInfo {
             name,
             filename,
@@ -977,12 +1007,14 @@ fn inspect_model_candidate(
             is_moe,
             has_vision,
             is_embedding_only,
+            is_auxiliary_draft,
+            base_model_name,
             mmproj_path,
             mmproj_size_bytes,
             managed,
             source,
             catalog_id,
-            strategy: plan.strategy.to_string(),
+            strategy,
             recommended_profile,
             lang_badge,
         })
@@ -999,9 +1031,20 @@ fn inspect_model_candidate(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| filename.clone());
-        let is_embedding_only = is_embedding_only_model(&display_name, "gguf");
+        let is_auxiliary_draft = is_auxiliary_draft_filename(&filename);
+        let is_embedding_only =
+            !is_auxiliary_draft && is_embedding_only_model(&display_name, "gguf");
         let recommended_profile = recommend_profile(size_bytes, hw);
-        let lang_badge = infer_language_capability(&display_name, "gguf", size_bytes);
+        let strategy = if is_auxiliary_draft {
+            "Draft Adapter".to_owned()
+        } else {
+            "Auto-3-Tier".to_owned()
+        };
+        let lang_badge = if is_auxiliary_draft {
+            "Auxiliary Speculative Draft Head • Not Standalone"
+        } else {
+            infer_language_capability(&display_name, "gguf", size_bytes)
+        };
         Some(LocalModelInfo {
             name: display_name,
             filename,
@@ -1013,12 +1056,14 @@ fn inspect_model_candidate(
             is_moe: false,
             has_vision,
             is_embedding_only,
+            is_auxiliary_draft,
+            base_model_name: None,
             mmproj_path,
             mmproj_size_bytes,
             managed,
             source,
             catalog_id,
-            strategy: "Auto-3-Tier".to_owned(),
+            strategy,
             recommended_profile,
             lang_badge,
         })
@@ -1780,8 +1825,25 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
     let local_json = local
         .iter()
         .map(|m| {
-            let (_fit_badge, fit_level, _rec_prof, fit_warning) =
+            let (_fit_badge, fit_level, _rec_prof, mut fit_warning) =
                 evaluate_hardware_fit(m.size_bytes, hw);
+            if m.is_auxiliary_draft {
+                fit_warning = match m.base_model_name.as_deref() {
+                    Some(base) => format!(
+                        "Auxiliary draft head ({}) for {base} — cannot be loaded standalone. Download the full base model to chat, or Offload to free disk space.",
+                        m.architecture
+                    ),
+                    None => format!(
+                        "Auxiliary draft head ({}) — cannot be loaded standalone. Download the full base model to chat, or Offload to free disk space.",
+                        m.architecture
+                    ),
+                };
+            }
+            let base_json = m
+                .base_model_name
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
             let mm_json = m
                 .mmproj_path
                 .as_deref()
@@ -1792,7 +1854,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"is_auxiliary_draft":{},"base_model_name":{base_json},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -1803,6 +1865,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 m.is_moe,
                 m.has_vision,
                 m.is_embedding_only,
+                m.is_auxiliary_draft,
                 m.mmproj_size_bytes,
                 m.managed,
                 json_string(m.source),

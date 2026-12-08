@@ -532,6 +532,9 @@ impl ModelArchMeta {
     /// Returns `true` for bidirectional embedding architectures (`attention.causal == false`).
     #[inline]
     pub fn is_bidirectional_embedding(&self) -> bool {
+        if is_auxiliary_draft_arch(&self.architecture) {
+            return false;
+        }
         self.causal_attn == Some(false)
             || matches!(
                 self.architecture.as_str(),
@@ -970,6 +973,16 @@ pub struct ArchSupportInfo {
     pub reason_bm: &'static str,
 }
 
+/// Returns `true` for auxiliary speculative-decoding draft-head architectures
+/// (DFlash, EAGLE, Medusa) that lack `token_embd.weight` and cannot run standalone.
+#[inline]
+pub fn is_auxiliary_draft_arch(arch: &str) -> bool {
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "dflash" | "eagle" | "eagle2" | "eagle3" | "medusa"
+    )
+}
+
 /// Classifies whether a GGUF `general.architecture` value is natively supported by Cipanion.
 pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
     let a = arch.trim().to_ascii_lowercase();
@@ -1062,6 +1075,15 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
             status_str: "unsupported",
             reason_en: "Next-gen architecture not yet enabled in this Cipanion release.",
             reason_bm: "Seni bina generasi baharu belum diaktifkan dalam versi Cipanion ini.",
+        };
+    }
+
+    if is_auxiliary_draft_arch(&a) {
+        return ArchSupportInfo {
+            tier: ArchSupportTier::RequiresEngineUpdate,
+            status_str: "unsupported",
+            reason_en: "Auxiliary speculative draft head (DFlash/EAGLE/Medusa) without token embeddings — not a standalone chat model. Download the full base model instead.",
+            reason_bm: "Kepala draf spekulatif sampingan (DFlash/EAGLE/Medusa) tanpa token embedding — bukan model chat kendiri. Muat turun model asas penuh.",
         };
     }
 

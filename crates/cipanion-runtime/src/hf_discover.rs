@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cipanion_core::{
-    ArchSupportTier, classify_architecture_support, parse_split_gguf_filename,
+    ArchSupportTier, classify_architecture_support, is_auxiliary_draft_arch,
+    parse_split_gguf_filename,
 };
 use cipanion_scheduler::HardwareProfile;
 
@@ -361,6 +362,26 @@ fn is_mmproj_or_imatrix(rfilename: &str) -> (bool, bool) {
     (is_mmproj, is_imatrix)
 }
 
+fn is_auxiliary_draft_filename(rfilename: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    base.starts_with("dflash-")
+        || base.starts_with("dflash_")
+        || base.starts_with("eagle-")
+        || base.starts_with("eagle3-")
+        || base.starts_with("medusa-")
+        || base.contains("-dflash-")
+        || base.contains("-dflash.")
+        || base.contains("_dflash_")
+        || base.contains("_dflash.")
+        || base.contains("-eagle-")
+        || base.contains("-eagle3-")
+        || base.contains("-medusa-")
+}
+
 fn quant_quality_score(quant: &str) -> i32 {
     match quant {
         "UD-Q4_K_XL" => 100,
@@ -573,7 +594,13 @@ fn extract_arch_and_meta(obj: &JsonValue, repo_id: &str) -> (String, u64, u64, b
 
     let lower_repo = repo_id.to_ascii_lowercase();
     if arch.is_empty() {
-        if lower_repo.contains("inkling") || lower_repo.contains("looped") {
+        if lower_repo.contains("dflash") {
+            arch = "dflash".to_owned();
+        } else if lower_repo.contains("-eagle") || lower_repo.contains("eagle3") {
+            arch = "eagle".to_owned();
+        } else if lower_repo.contains("-medusa") {
+            arch = "medusa".to_owned();
+        } else if lower_repo.contains("inkling") || lower_repo.contains("looped") {
             arch = "inkling2_loop".to_owned();
         } else if lower_repo.contains("qwen-image") || pipeline.contains("text-to-image") {
             arch = "image-diffusion".to_owned();
@@ -775,6 +802,9 @@ pub fn parse_hf_repo_inspection_json(
 
             let (is_mmproj, is_imatrix) = is_mmproj_or_imatrix(rfilename);
             if is_imatrix {
+                continue;
+            }
+            if is_auxiliary_draft_filename(rfilename) && !is_auxiliary_draft_arch(&arch) {
                 continue;
             }
             if is_mmproj {
@@ -1575,5 +1605,42 @@ mod tests {
         assert!(!is_safe_model_download_url(
             "https://huggingface.co/../../etc/passwd"
         ));
+    }
+
+    #[test]
+    fn filters_auxiliary_draft_ggufs_from_base_repo_and_marks_dflash_unsupported() {
+        let base_repo_json = r#"{
+            "id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+            "author": "nvidia",
+            "tags": ["gguf"],
+            "gguf": {"architecture": "gemma4", "total": 4000000000, "context_length": 131072},
+            "siblings": [
+                {"rfilename": "NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf", "size": 2700000000},
+                {"rfilename": "dflash-NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf", "size": 398892256}
+            ]
+        }"#;
+        let hw = sample_hw(6, 16);
+        let inspected = parse_hf_repo_inspection_json(base_repo_json, &hw, &[]).unwrap();
+        assert_eq!(inspected.support_status, "supported");
+        assert_eq!(inspected.quants.len(), 1);
+        assert_eq!(
+            inspected.quants[0].filename,
+            "NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+        );
+
+        let dflash_list_json = r#"[
+            {
+                "id": "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-DFlash-GGUF",
+                "author": "unsloth",
+                "downloads": 12000,
+                "likes": 80,
+                "tags": ["gguf"]
+            }
+        ]"#;
+        let parsed = parse_hf_discovery_list_json(dflash_list_json, true, false).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].architecture, "dflash");
+        assert_eq!(parsed[0].support_status, "unsupported");
+        assert!(!parsed[0].is_embedding);
     }
 }

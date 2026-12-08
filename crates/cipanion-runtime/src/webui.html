@@ -5003,10 +5003,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             const offloadBtnHtml = m.managed !== false
               ? `<button type="button" class="btn btn-sm btn-danger" data-offload-idx="${idx}" title="Remove local GGUF file(s) from SSD to free ${fmtBytes(totalSize)} (re-downloadable anytime)">${ICO.trash}<span>${esc(t("offloadBtn"))}</span></button>`
               : `<span class="badge" title="Loaded from external folder outside ~/.cipanion/models">${esc(t("externalFile"))}</span>`;
+            const loadActionHtml = m.is_auxiliary_draft
+              ? `<button type="button" class="btn btn-sm" disabled title="Auxiliary speculative draft head — requires full base model, cannot be loaded standalone">Not Standalone</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>`;
             return `<div class="hub-card">
           <div>
             <div class="hub-card-top">
-              <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_embedding_only ? ` <span class="badge amber" style="margin-left:4px" title="Vector embedding model only (POST /v1/embeddings), not for chat">Embedding Only</span>` : ""}</strong>
+              <strong>${esc(m.name)}${m.has_vision ? ` <span class="badge green" style="margin-left:4px">${ICO.eye}Vision</span>` : ""}${m.is_auxiliary_draft ? ` <span class="badge amber" style="margin-left:4px" title="Auxiliary speculative draft head — requires full base model, cannot load standalone">Draft Head (Not Standalone)</span>` : (m.is_embedding_only ? ` <span class="badge amber" style="margin-left:4px" title="Vector embedding model only (POST /v1/embeddings), not for chat">Embedding Only</span>` : "")}</strong>
               <span class="badge ${isCurrent ? "green" : (m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : ""))}">${esc(isCurrent ? t("activeModelBadge") : m.strategy)}</span>
             </div>
             <div class="hub-meta">${esc(m.architecture)} • ${m.layers}L${shardMeta} • ${fmtBytes(totalSize)}${visionSizeNote}</div>
@@ -5017,7 +5020,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span class="badge">Profile: ${esc(m.recommended_profile)}</span>
             <div style="display:inline-flex;gap:6px;align-items:center">
               ${offloadBtnHtml}
-              <button type="button" class="btn btn-sm btn-primary" data-load-path="${esc(m.path)}" data-warn="${esc(m.fit_warning || "")}">${esc(t("loadBtn"))}</button>
+              ${loadActionHtml}
             </div>
           </div>
         </div>`;

@@ -2538,8 +2538,11 @@ fn ensure_model_loaded_for_request(
                 .map(|m| m.path.clone())
         }
     } else if active_info.is_none() {
-        scan_local_models(&shared.host_hw)
-            .first()
+        let locals = scan_local_models(&shared.host_hw);
+        locals
+            .iter()
+            .find(|m| !m.is_auxiliary_draft && !m.is_embedding_only)
+            .or_else(|| locals.iter().find(|m| !m.is_auxiliary_draft))
             .map(|m| m.path.clone())
     } else {
         None
@@ -2583,6 +2586,9 @@ fn handle_openai_models(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> R
         ids.push(id);
     }
     for local in scan_local_models(&shared.host_hw) {
+        if local.is_auxiliary_draft {
+            continue;
+        }
         let stem = Path::new(&local.filename)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -4135,6 +4141,9 @@ fn handle_ollama_tags(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Res
     }
 
     for m in scan_local_models(&shared.host_hw) {
+        if m.is_auxiliary_draft {
+            continue;
+        }
         let tag_name = if m.source == "ollama" {
             m.name.clone()
         } else {
@@ -8292,7 +8301,8 @@ fn handle_studio_rag_neural_status(
     let local_emb_json = scan_local_models(&shared.host_hw)
         .into_iter()
         .filter(|m| {
-            m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture)
+            !m.is_auxiliary_draft
+                && (m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture))
         })
         .map(|m| {
             format!(
@@ -8402,7 +8412,8 @@ fn handle_studio_rag_neural_index(
                 })
         } else {
             local_models.into_iter().find(|m| {
-                m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture)
+                !m.is_auxiliary_draft
+                    && (m.is_embedding_only || is_embedding_only_model(&m.filename, &m.architecture))
             })
         };
 

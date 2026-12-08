@@ -6314,4 +6314,77 @@ mod tests {
         assert_eq!(p_granite, "<|start_of_role|>user<|end_of_role|>Hai<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>");
         assert!(granite_tok.default_chat_stop_sequences("granite").contains(&"<|end_of_text|>"));
     }
+
+    #[test]
+    fn dflash_auxiliary_draft_fails_preflight_with_base_hint_and_hub_marks_not_standalone() {
+        let path = temp_gguf_path("dflash_NVIDIA_Nemotron_guard");
+        let hidden = 16usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let tensors = vec![
+            (
+                "fc.weight".to_owned(),
+                vec![(hidden * 5) as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, hidden * 5, 0.05),
+            ),
+            (
+                "output_norm.weight".to_owned(),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h.clone(),
+            ),
+            (
+                "blk.0.attn_norm.weight".to_owned(),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h,
+            ),
+        ];
+
+        build_custom_gguf(
+            &path,
+            "dflash",
+            6,
+            |buf| {
+                write_kv_u32(buf, "dflash.block_count", 1);
+                write_kv_u32(buf, "dflash.context_length", 128);
+                write_kv_u32(buf, "dflash.embedding_length", hidden as u32);
+                write_kv_u32(buf, "dflash.attention.head_count", 2);
+                write_kv_bool(buf, "dflash.attention.causal", false);
+                write_kv_str(buf, "general.base_model.0.name", "NVIDIA Nemotron 3.5 Bolt E4B");
+            },
+            &tensors,
+        );
+
+        let err = preflight_validate_gguf(&path).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, RuntimeError::UnsupportedModel(_)),
+            "expected UnsupportedModel, got: {msg}"
+        );
+        assert!(
+            msg.contains("auxiliary speculative draft head")
+                && msg.contains("NVIDIA Nemotron 3.5 Bolt E4B")
+                && !msg.contains("missing required global tensor"),
+            "unexpected preflight error message: {msg}"
+        );
+
+        let hw = cipanion_scheduler::HardwareProfile::custom(
+            8,
+            16 * 1024 * 1024 * 1024,
+            12 * 1024 * 1024 * 1024,
+            vec![],
+        );
+        let info = crate::model_hub::inspect_model_candidate(&path, None, None, true, "local", &hw)
+            .expect("dflash GGUF should still appear in local models so user can offload it");
+        assert!(info.is_auxiliary_draft);
+        assert!(!info.is_embedding_only);
+        assert_eq!(info.strategy, "Draft Adapter");
+        assert_eq!(
+            info.base_model_name.as_deref(),
+            Some("NVIDIA Nemotron 3.5 Bolt E4B")
+        );
+
+        let _ = fs::remove_file(&path);
+    }
 }

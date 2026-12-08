@@ -13,7 +13,7 @@ pub use gguf::{
 };
 pub use layout::{
     ArchSupportInfo, ArchSupportTier, LayerOffsetMap, LayerTensorRef, LayerTensorRole,
-    ModelArchMeta, ModelLayout, classify_architecture_support,
+    ModelArchMeta, ModelLayout, classify_architecture_support, is_auxiliary_draft_arch,
 };
 pub use safetensors::{
     SafetensorsDtype, SafetensorsIndex, SafetensorsLayoutSummary, SafetensorsTensorInfo,
@@ -412,5 +412,19 @@ mod tests {
             classify_architecture_support("").tier,
             ArchSupportTier::Experimental
         );
+        assert!(is_auxiliary_draft_arch("dflash"));
+        assert!(is_auxiliary_draft_arch("EAGLE3"));
+        assert!(!is_auxiliary_draft_arch("gemma4"));
+        assert!(!is_auxiliary_draft_arch("qwen35"));
+        assert_eq!(
+            classify_architecture_support("dflash").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        let dflash_meta = ModelArchMeta {
+            architecture: "dflash".to_owned(),
+            causal_attn: Some(false),
+            ..ModelArchMeta::default()
+        };
+        assert!(!dflash_meta.is_bidirectional_embedding());
     }
 }
