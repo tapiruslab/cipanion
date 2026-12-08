@@ -281,11 +281,16 @@ impl CipanionRuntime {
                         )));
                         continue;
                     }
-                    let full_text = if let Some(ref msgs) = req.chat_messages {
+                    let (full_text, mut slot_params) = if let Some(ref msgs) = req.chat_messages {
+                        let p = self
+                            .tokenizer
+                            .format_chat_prompt(&self.layout.arch.architecture, msgs);
+                        let mut sp = req.params;
                         self.tokenizer
-                            .format_chat_prompt(&self.layout.arch.architecture, msgs)
+                            .merge_default_chat_stops(&self.layout.arch.architecture, &mut sp.stop_sequences);
+                        (p, sp)
                     } else {
-                        req.prompt_text.clone().unwrap_or_default()
+                        (req.prompt_text.clone().unwrap_or_default(), req.params)
                     };
                     let mut raw_tokens = self.tokenizer.encode(&full_text, None);
                     if raw_tokens.is_empty() {
@@ -318,7 +323,7 @@ impl CipanionRuntime {
                             }
                         } else {
                             let base_kv_cfg = self.kv_cache.config();
-                            let slot_max_seq = (prompt_len + req.params.max_tokens + 1)
+                            let slot_max_seq = (prompt_len + slot_params.max_tokens + 1)
                                 .min(self.max_seq_len)
                                 .max(prompt_len + 1);
                             match KvCache::new(KvCacheConfig {
@@ -352,26 +357,28 @@ impl CipanionRuntime {
                         continue;
                     }
 
-                    let json_constraint = if let Some(ref schema) = req.params.json_schema {
+                    let json_constraint = if let Some(ref schema) = slot_params.json_schema {
                         Some(StructuredOutputConstraint::JsonSchema(Box::new(
                             JsonSchemaConstraint::from_schema(
                                 schema,
-                                req.params.allow_thinking_in_schema,
+                                slot_params.allow_thinking_in_schema,
                             ),
                         )))
-                    } else if req.params.json_mode {
+                    } else if slot_params.json_mode {
                         Some(StructuredOutputConstraint::JsonObject(JsonConstraint::new()))
                     } else {
                         None
                     };
 
+                    // Ensure request params preserve any dynamically merged stop sequences.
+                    slot_params.stop_sequences.dedup();
                     queue.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
                     slots.push(ActiveContinuousSlot {
                         seq_id,
                         tx: req.tx,
                         cancel: req.cancel,
-                        sampler: Sampler::new(req.params.sampling),
-                        params: req.params,
+                        sampler: Sampler::new(slot_params.sampling),
+                        params: slot_params,
                         decoder: Utf8StreamDecoder::new(),
                         json_constraint,
                         all_tokens: prompt_slice.clone(),

@@ -2557,7 +2557,12 @@ impl CipanionRuntime {
         let prompt = self
             .tokenizer
             .format_chat_prompt(&self.layout.arch.architecture, messages);
-        self.generate(&prompt, params, on_token)
+        let mut effective_params = params.clone();
+        self.tokenizer.merge_default_chat_stops(
+            &self.layout.arch.architecture,
+            &mut effective_params.stop_sequences,
+        );
+        self.generate(&prompt, &effective_params, on_token)
     }
 
     /// Formats multimodal OpenAI-style chat messages (text + base64 images), encodes attached
@@ -2675,6 +2680,11 @@ impl CipanionRuntime {
             .into_iter()
             .filter(|&id| (id as usize) < self.globals.vocab_size)
             .collect();
+        let mut effective_params = params.clone();
+        self.tokenizer.merge_default_chat_stops(
+            &self.layout.arch.architecture,
+            &mut effective_params.stop_sequences,
+        );
         self.run_decode_loop(
             text_history,
             total_positions,
@@ -2684,7 +2694,7 @@ impl CipanionRuntime {
             io_before,
             moe_hits_before,
             moe_misses_before,
-            params,
+            &effective_params,
             on_token,
         )
     }

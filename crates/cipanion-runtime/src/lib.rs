@@ -6255,4 +6255,63 @@ mod tests {
         }
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn universal_chat_templates_cover_tulu_olmoe_zephyr_commandr_granite_and_stop_sequences() {
+        let mk_tok = |specials: &[&str], eos_idx: u32, hint: Option<&str>| {
+            let mut vocab = vec!["<unk>".to_owned(), "<s>".to_owned()];
+            let mut ttypes = vec![2i32, 3];
+            vocab.extend(specials.iter().map(|s| (*s).to_owned()));
+            ttypes.extend(std::iter::repeat_n(3i32, specials.len()));
+            Tokenizer::from_parts(
+                TokenizerKind::Bpe,
+                vocab,
+                vec![0.0; 2 + specials.len()],
+                ttypes,
+                Vec::new(),
+                Some(1),
+                Some(eos_idx),
+                None,
+                Some(0),
+                false,
+                false,
+                hint.map(str::to_owned),
+            )
+            .unwrap()
+        };
+
+        // 1. Tulu / OLMoE (<|user|>, <|assistant|>, <|endoftext|>)
+        let olmoe_tok = mk_tok(&["<|endoftext|>", "<|system|>", "<|user|>", "<|assistant|>"], 2, None);
+        let msgs = vec![
+            ChatMessage { role: ChatRole::System, content: "Ringkas.".to_owned() },
+            ChatMessage { role: ChatRole::User, content: "Hai".to_owned() },
+            ChatMessage { role: ChatRole::Assistant, content: "Hai!".to_owned() },
+            ChatMessage { role: ChatRole::User, content: "Apa khabar?".to_owned() },
+        ];
+        let p_olmoe = olmoe_tok.format_chat_prompt("olmoe", &msgs);
+        assert!(p_olmoe.starts_with("<|system|>\nRingkas.\n<|user|>\nHai\n<|assistant|>\nHai!<|endoftext|>\n<|user|>\nApa khabar?\n<|assistant|>\n"));
+        assert!(!p_olmoe.contains("[INST]"));
+        assert_eq!(olmoe_tok.format_branch_turn("olmoe", "Sihat", false), "<|endoftext|>\n<|user|>\nSihat\n<|assistant|>\n");
+        assert!(olmoe_tok.default_chat_stop_sequences("olmoe").contains(&"<|user|>"));
+        assert!(olmoe_tok.default_chat_stop_sequences("olmoe").contains(&"</s>"));
+
+        // 2. Zephyr (<|user|> + </s>)
+        let zephyr_tok = mk_tok(&["</s>", "<|system|>", "<|user|>", "<|assistant|>"], 2, None);
+        let p_zeph = zephyr_tok.format_chat_prompt("mistral", &msgs[..2]);
+        assert_eq!(p_zeph, "<|system|>\nRingkas.</s>\n<|user|>\nHai</s>\n<|assistant|>\n");
+        assert_eq!(zephyr_tok.format_branch_turn("mistral", "Next", false), "</s>\n<|user|>\nNext</s>\n<|assistant|>\n");
+
+        // 3. Command-R (<|START_OF_TURN_TOKEN|>, <|END_OF_TURN_TOKEN|>)
+        let cmdr_tok = mk_tok(&["<|END_OF_TURN_TOKEN|>", "<|START_OF_TURN_TOKEN|>", "<|USER_TOKEN|>", "<|CHATBOT_TOKEN|>"], 2, None);
+        assert!(cmdr_tok.is_stop_token(2));
+        let p_cmdr = cmdr_tok.format_chat_prompt("command-r", &msgs[1..2]);
+        assert_eq!(p_cmdr, "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Hai<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>");
+        assert!(cmdr_tok.default_chat_stop_sequences("command-r").contains(&"<|END_OF_TURN_TOKEN|>"));
+
+        // 4. IBM Granite (<|start_of_role|>, <|end_of_role|>, <|end_of_text|>)
+        let granite_tok = mk_tok(&["<|end_of_text|>", "<|start_of_role|>", "<|end_of_role|>"], 2, None);
+        let p_granite = granite_tok.format_chat_prompt("granite", &msgs[1..2]);
+        assert_eq!(p_granite, "<|start_of_role|>user<|end_of_role|>Hai<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>");
+        assert!(granite_tok.default_chat_stop_sequences("granite").contains(&"<|end_of_text|>"));
+    }
 }

@@ -58,8 +58,12 @@ pub struct MultimodalMessage {
 enum ChatTemplateFormat {
     Llama3,
     Llama4,
+    CommandR,
+    Granite,
     Phi4,
     Phi3,
+    Zephyr,
+    Tulu,
     DeepSeek,
     SmolVlm,
     ChatMl,
@@ -215,6 +219,8 @@ impl Tokenizer {
                     | "<turn|>"
                     | "<|return|>"
                     | "<|end|>"
+                    | "<|END_OF_TURN_TOKEN|>"
+                    | "<|eot_token|>"
                     | "<end_of_utterance>"
                     | "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"
             ) {
@@ -311,6 +317,13 @@ impl Tokenizer {
     #[inline]
     pub fn eos_token_id(&self) -> Option<u32> {
         self.eos_token_id
+    }
+
+    #[inline]
+    fn eos_token_str(&self) -> Option<&str> {
+        self.eos_token_id
+            .and_then(|id| self.vocab.get(id as usize))
+            .map(String::as_str)
     }
 
     #[inline]
@@ -453,6 +466,19 @@ impl Tokenizer {
         if hint.contains("<|im_sep|>") || self.token_to_id.contains_key("<|im_sep|>") {
             return ChatTemplateFormat::Phi4;
         }
+        if hint.contains("<|START_OF_TURN_TOKEN|>")
+            || self.token_to_id.contains_key("<|START_OF_TURN_TOKEN|>")
+            || arch.starts_with("command-r")
+            || arch.starts_with("cohere")
+        {
+            return ChatTemplateFormat::CommandR;
+        }
+        if hint.contains("<|start_of_role|>")
+            || self.token_to_id.contains_key("<|start_of_role|>")
+            || arch.starts_with("granite")
+        {
+            return ChatTemplateFormat::Granite;
+        }
         let has_chatml_tokens =
             hint.contains("<|im_start|>") || self.token_to_id.contains_key("<|im_start|>");
         if (hint.contains("<|user|>") && hint.contains("<|end|>"))
@@ -461,6 +487,21 @@ impl Tokenizer {
             || (arch.eq_ignore_ascii_case("phi3") && !has_chatml_tokens)
         {
             return ChatTemplateFormat::Phi3;
+        }
+        if (hint.contains("<|user|>") && hint.contains("</s>"))
+            || (self.token_to_id.contains_key("<|user|>")
+                && self.token_to_id.contains_key("</s>")
+                && !hint.contains("<|endoftext|>")
+                && !arch.starts_with("olmo"))
+        {
+            return ChatTemplateFormat::Zephyr;
+        }
+        if (hint.contains("<|user|>") && hint.contains("<|assistant|>"))
+            || (self.token_to_id.contains_key("<|user|>")
+                && self.token_to_id.contains_key("<|assistant|>"))
+            || arch.starts_with("olmo")
+        {
+            return ChatTemplateFormat::Tulu;
         }
         if hint.contains("<\u{ff5c}User\u{ff5c}>")
             || hint.contains("<\u{ff5c}Assistant\u{ff5c}>")
@@ -555,6 +596,35 @@ impl Tokenizer {
                 }
                 prompt.push_str("<|start|>assistant<|channel|>final<|message|>");
             }
+            ChatTemplateFormat::CommandR => {
+                for msg in messages {
+                    let role_tok = match msg.role {
+                        ChatRole::System => "<|SYSTEM_TOKEN|>",
+                        ChatRole::User => "<|USER_TOKEN|>",
+                        ChatRole::Assistant => "<|CHATBOT_TOKEN|>",
+                    };
+                    prompt.push_str("<|START_OF_TURN_TOKEN|>");
+                    prompt.push_str(role_tok);
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|END_OF_TURN_TOKEN|>");
+                }
+                prompt.push_str("<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>");
+            }
+            ChatTemplateFormat::Granite => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|start_of_role|>");
+                    prompt.push_str(role);
+                    prompt.push_str("<|end_of_role|>");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("<|end_of_text|>\n");
+                }
+                prompt.push_str("<|start_of_role|>assistant<|end_of_role|>");
+            }
             ChatTemplateFormat::Phi4 => {
                 for msg in messages {
                     let role = match msg.role {
@@ -582,6 +652,45 @@ impl Tokenizer {
                     prompt.push_str("|>\n");
                     prompt.push_str(&msg.content);
                     prompt.push_str("<|end|>\n");
+                }
+                prompt.push_str("<|assistant|>\n");
+            }
+            ChatTemplateFormat::Zephyr => {
+                for msg in messages {
+                    let role = match msg.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    prompt.push_str("<|");
+                    prompt.push_str(role);
+                    prompt.push_str("|>\n");
+                    prompt.push_str(&msg.content);
+                    prompt.push_str("</s>\n");
+                }
+                prompt.push_str("<|assistant|>\n");
+            }
+            ChatTemplateFormat::Tulu => {
+                let eos = self.eos_token_str().unwrap_or("<|endoftext|>");
+                for msg in messages {
+                    match msg.role {
+                        ChatRole::System => {
+                            prompt.push_str("<|system|>\n");
+                            prompt.push_str(&msg.content);
+                            prompt.push('\n');
+                        }
+                        ChatRole::User => {
+                            prompt.push_str("<|user|>\n");
+                            prompt.push_str(&msg.content);
+                            prompt.push('\n');
+                        }
+                        ChatRole::Assistant => {
+                            prompt.push_str("<|assistant|>\n");
+                            prompt.push_str(&msg.content);
+                            prompt.push_str(eos);
+                            prompt.push('\n');
+                        }
+                    }
                 }
                 prompt.push_str("<|assistant|>\n");
             }
@@ -758,11 +867,24 @@ impl Tokenizer {
             ChatTemplateFormat::Harmony => format!(
                 "<|end|><|start|>user<|message|>{user_msg}<|end|><|start|>assistant<|channel|>final<|message|>"
             ),
+            ChatTemplateFormat::CommandR => format!(
+                "<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|USER_TOKEN|>{user_msg}<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
+            ),
+            ChatTemplateFormat::Granite => format!(
+                "<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>{user_msg}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+            ),
             ChatTemplateFormat::Phi4 => format!(
                 "<|im_end|><|im_start|>user<|im_sep|>{user_msg}<|im_end|><|im_start|>assistant<|im_sep|>"
             ),
             ChatTemplateFormat::Phi3 => {
                 format!("<|end|>\n<|user|>\n{user_msg}<|end|>\n<|assistant|>\n")
+            }
+            ChatTemplateFormat::Zephyr => {
+                format!("</s>\n<|user|>\n{user_msg}</s>\n<|assistant|>\n")
+            }
+            ChatTemplateFormat::Tulu => {
+                let eos = self.eos_token_str().unwrap_or("<|endoftext|>");
+                format!("{eos}\n<|user|>\n{user_msg}\n<|assistant|>\n")
             }
             ChatTemplateFormat::DeepSeek => format!(
                 "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>{user_msg}<\u{ff5c}Assistant\u{ff5c}>"
@@ -783,6 +905,41 @@ impl Tokenizer {
                 "<end_of_turn>\n<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n"
             ),
             ChatTemplateFormat::Llama2Inst => format!(" </s>[INST] {user_msg} [/INST]"),
+        }
+    }
+
+    /// Returns turn-boundary stop strings appropriate for the detected chat template so models
+    /// stop cleanly instead of continuing into simulated user/system turns.
+    pub fn default_chat_stop_sequences(&self, arch: &str) -> Vec<&'static str> {
+        match self.detect_chat_format(arch) {
+            ChatTemplateFormat::Llama3 => vec!["<|eot_id|>", "<|start_header_id|>"],
+            ChatTemplateFormat::Llama4 => vec!["<|eot|>", "<|header_start|>"],
+            ChatTemplateFormat::CommandR => {
+                vec!["<|END_OF_TURN_TOKEN|>", "<|START_OF_TURN_TOKEN|>"]
+            }
+            ChatTemplateFormat::Granite => vec!["<|end_of_text|>", "<|start_of_role|>"],
+            ChatTemplateFormat::Phi4 => vec!["<|im_end|>", "<|im_start|>"],
+            ChatTemplateFormat::Phi3 => vec!["<|end|>", "<|user|>", "<|system|>"],
+            ChatTemplateFormat::Zephyr => vec!["</s>", "<|user|>", "<|system|>"],
+            ChatTemplateFormat::Tulu => vec!["<|user|>", "<|system|>", "<|endoftext|>", "</s>"],
+            ChatTemplateFormat::DeepSeek => {
+                vec!["<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>", "<\u{ff5c}User\u{ff5c}>"]
+            }
+            ChatTemplateFormat::SmolVlm => vec!["<end_of_utterance>", "\nUser:"],
+            ChatTemplateFormat::ChatMl => vec!["<|im_end|>", "<|im_start|>"],
+            ChatTemplateFormat::Gemma => vec!["<end_of_turn>", "<start_of_turn>"],
+            ChatTemplateFormat::Gemma4 => vec!["<turn|>", "<|turn>"],
+            ChatTemplateFormat::Harmony => vec!["<|end|>", "<|start|>"],
+            ChatTemplateFormat::Llama2Inst => vec!["</s>", "[INST]"],
+        }
+    }
+
+    /// Appends any missing template stop sequences for `arch` into `stop_sequences`.
+    pub fn merge_default_chat_stops(&self, arch: &str, stop_sequences: &mut Vec<String>) {
+        for stop in self.default_chat_stop_sequences(arch) {
+            if !stop_sequences.iter().any(|s| s == stop) {
+                stop_sequences.push(stop.to_owned());
+            }
         }
     }
 
