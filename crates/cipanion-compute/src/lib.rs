@@ -10,6 +10,7 @@ pub mod backend;
 pub mod cuda;
 mod cuda_deltanet_ptx;
 mod cuda_lowbit_ptx;
+mod cuda_quant_fast_ptx;
 pub mod distributed;
 pub mod engines;
 pub mod error;
@@ -3389,6 +3390,174 @@ mod tests {
                 cos32 > 0.9998 && max_rel32 < 5e-3,
                 "CUDA low-bit TC prefill parity failed for {ty}: cos={cos32:.6}, max_rel={max_rel32:.6}"
             );
+        }
+    }
+
+    #[test]
+    fn cuda_dp4a_and_wmma_quant_matrix_parity() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+
+        fn fill_test_weights(ty: GgmlType, n_rows: usize, n_cols: usize) -> Vec<u8> {
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let blk_bytes = ty.type_size() as usize;
+            let mut weights = vec![0u8; n_rows * stride];
+            if ty == GgmlType::BF16 {
+                for r in 0..n_rows {
+                    let row = &mut weights[r * stride..(r + 1) * stride];
+                    for c in 0..n_cols {
+                        let v = ((r * 17 + c * 7) as f32 * 0.031).sin() * 0.15;
+                        let bf = (v.to_bits() >> 16) as u16;
+                        row[c * 2..c * 2 + 2].copy_from_slice(&bf.to_le_bytes());
+                    }
+                }
+                return weights;
+            }
+            for (r, row) in weights.chunks_exact_mut(stride).enumerate() {
+                for (b, blk) in row.chunks_exact_mut(blk_bytes).enumerate() {
+                    let seed = (r * 41 + b * 23) as u8;
+                    for (i, byte) in blk.iter_mut().enumerate() {
+                        *byte = (((i * 67 + 29) ^ ((seed as usize) * 17)) & 0xFF) as u8;
+                    }
+                    match ty {
+                        GgmlType::Q8_0 => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+                        }
+                        GgmlType::Q4_0 => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.03).to_le_bytes());
+                        }
+                        GgmlType::Q5_0 => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+                        }
+                        GgmlType::IQ4_NL => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                        }
+                        GgmlType::Q4_K => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.008).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                        }
+                        GgmlType::Q5_K => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.006).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.003).to_le_bytes());
+                        }
+                        GgmlType::Q6_K => {
+                            blk[208..210].copy_from_slice(&f32_to_f16(0.0005).to_le_bytes());
+                        }
+                        GgmlType::IQ4_XS => {
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.0008).to_le_bytes());
+                        }
+                        GgmlType::MXFP4 => {
+                            blk[0] = (120 + ((r + b) % 4)) as u8;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            weights
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn assert_matmul_parity(
+            cuda: &CudaAccelerator,
+            ty: GgmlType,
+            n_rows: usize,
+            n_cols: usize,
+            batch_size: usize,
+            min_cos: f64,
+            max_rel_lim: f32,
+            label: &str,
+        ) {
+            let weights = fill_test_weights(ty, n_rows, n_cols);
+            let stride = row_byte_size(ty, n_cols).unwrap();
+            let x: Vec<f32> = (0..batch_size * n_cols)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.6)
+                .collect();
+            let mut gpu_y = vec![0.0f32; batch_size * n_rows];
+            cuda.matmul(&weights, ty, n_rows, n_cols, &x, batch_size, &mut gpu_y)
+                .unwrap_or_else(|e| panic!("{label} failed for {ty}: {e}"));
+
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut diff2 = 0.0f64;
+            let mut max_rel = 0.0f32;
+            for bi in 0..batch_size {
+                let xb = &x[bi * n_cols..(bi + 1) * n_cols];
+                for r in 0..n_rows {
+                    let row = &weights[r * stride..(r + 1) * stride];
+                    let cy = vec_dot_row(row, ty, xb).unwrap();
+                    let gy = gpu_y[bi * n_rows + r];
+                    dot += (cy as f64) * (gy as f64);
+                    na += (cy as f64) * (cy as f64);
+                    nb += (gy as f64) * (gy as f64);
+                    diff2 += ((cy - gy) as f64) * ((cy - gy) as f64);
+                    max_rel = max_rel.max((cy - gy).abs() / cy.abs().max(gy.abs()).max(1.0));
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            let l2_rel = (diff2.sqrt() / na.sqrt().max(1e-12)) as f32;
+            let mut q8_note = String::new();
+            if batch_size == 1 && matches!(ty, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::IQ4_NL) {
+                let x_q8 = QuantizedActivationQ8::from_f32_slice(&x).unwrap();
+                let mut q_dot = 0.0f64;
+                let mut q_na = 0.0f64;
+                let mut q_nb = 0.0f64;
+                let mut q_max = 0.0f32;
+                for r in 0..n_rows {
+                    let row = &weights[r * stride..(r + 1) * stride];
+                    let qy = crate::quant::vec_dot_q8_activated(row, ty, &x_q8).unwrap();
+                    let gy = gpu_y[r];
+                    q_dot += (qy as f64) * (gy as f64);
+                    q_na += (qy as f64) * (qy as f64);
+                    q_nb += (gy as f64) * (gy as f64);
+                    q_max = q_max.max((qy - gy).abs());
+                }
+                let q_cos = q_dot / (q_na.sqrt() * q_nb.sqrt()).max(1e-12);
+                q8_note = format!(" | vs_cpu_q8: cos={q_cos:.6}, max_abs={q_max:.6}");
+            }
+            eprintln!("  [{label} {ty} {n_rows}x{n_cols} b={batch_size}] cos={cos:.6}, l2_rel={l2_rel:.6}, max_rel={max_rel:.6}{q8_note}");
+            assert!(
+                cos > min_cos && l2_rel < max_rel_lim,
+                "{label} parity failed for {ty} ({n_rows}x{n_cols} b={batch_size}): cos={cos:.6}, l2_rel={l2_rel:.6}, max_rel={max_rel:.6}"
+            );
+        }
+
+        // 1. Decode dp4a parity (256x1024 = 262,144 ops -> activates Q8_1 dp4a fast path)
+        for ty in [
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+        ] {
+            assert_matmul_parity(&cuda, ty, 256, 1024, 1, 0.999, 0.025, "dp4a_decode");
+        }
+
+        // 2. 32-aligned (non-256) dp4a decode parity
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::IQ4_NL,
+            GgmlType::MXFP4,
+        ] {
+            assert_matmul_parity(&cuda, ty, 256, 1056, 1, 0.999, 0.025, "dp4a_32aligned");
+        }
+
+        // 3. Tensor Core WMMA prefill parity across newly added dequantizers
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::IQ4_NL,
+            GgmlType::Q5_K,
+            GgmlType::BF16,
+        ] {
+            assert_matmul_parity(&cuda, ty, 256, 1024, 16, 0.9998, 5e-3, "wmma_prefill");
         }
     }
 }

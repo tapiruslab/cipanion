@@ -8747,6 +8747,7 @@ pub struct CudaAccelerator {
     module: CUmodule,
     module_lowbit: CUmodule,
     module_deltanet: CUmodule,
+    module_quant_fast: CUmodule,
     d_iq_tables: CUdeviceptr,
     fn_matvec_f32: CUfunction,
     fn_matvec_f16: CUfunction,
@@ -8777,6 +8778,13 @@ pub struct CudaAccelerator {
     fn_quantize_f32_to_q8_1: CUfunction,
     fn_matvec_q4_k_dp4a: CUfunction,
     fn_matvec_q6_k_dp4a: CUfunction,
+    fn_matvec_q8_0_dp4a: CUfunction,
+    fn_matvec_q4_0_dp4a: CUfunction,
+    fn_matvec_q5_0_dp4a: CUfunction,
+    fn_matvec_q5_k_dp4a: CUfunction,
+    fn_matvec_iq4_nl_dp4a: CUfunction,
+    fn_matvec_iq4_xs_dp4a: CUfunction,
+    fn_matvec_mxfp4_dp4a: CUfunction,
     fn_tc_gemm_f16: CUfunction,
     fn_tc_gemm_f16_smem: CUfunction,
     fn_tc_gemm_f16_acc_smem: CUfunction,
@@ -8784,6 +8792,11 @@ pub struct CudaAccelerator {
     fn_dequant_q4_k_to_f16: CUfunction,
     fn_dequant_q6_k_to_f16: CUfunction,
     fn_dequant_q8_0_to_f16: CUfunction,
+    fn_dequant_q4_0_to_f16: CUfunction,
+    fn_dequant_q5_0_to_f16: CUfunction,
+    fn_dequant_iq4_nl_to_f16: CUfunction,
+    fn_dequant_q5_k_to_f16: CUfunction,
+    fn_dequant_bf16_to_f16: CUfunction,
     fn_dequant_q2_k_to_f16: CUfunction,
     fn_dequant_q3_k_to_f16: CUfunction,
     fn_dequant_iq4_xs_to_f16: CUfunction,
@@ -9130,6 +9143,31 @@ impl CudaAccelerator {
                 let log_str = String::from_utf8_lossy(&dn_err_log[..log_end]);
                 return Err(format!(
                     "cuModuleLoadDataEx (deltanet) failed: rc={rc_dn}, log={log_str}"
+                ));
+            }
+
+            let mut module_quant_fast: CUmodule = std::ptr::null_mut();
+            let mut qf_err_log = [0u8; 2048];
+            let mut qf_opts: [u32; 2] = [5, 6];
+            let mut qf_opt_vals: [*mut c_void; 2] = [
+                qf_err_log.as_mut_ptr() as *mut c_void,
+                2048usize as *mut c_void,
+            ];
+            let rc_qf = cu_module_load_data_ex(
+                &mut module_quant_fast,
+                crate::cuda_quant_fast_ptx::CIPANION_QUANT_FAST_CUDA_PTX.as_ptr(),
+                2,
+                qf_opts.as_mut_ptr(),
+                qf_opt_vals.as_mut_ptr(),
+            );
+            if rc_qf != CUDA_SUCCESS || module_quant_fast.is_null() {
+                let log_end = qf_err_log
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(qf_err_log.len());
+                let log_str = String::from_utf8_lossy(&qf_err_log[..log_end]);
+                return Err(format!(
+                    "cuModuleLoadDataEx (quant_fast) failed: rc={rc_qf}, log={log_str}"
                 ));
             }
 
@@ -9757,6 +9795,40 @@ impl CudaAccelerator {
                 }
             }
 
+            let mut fn_matvec_q8_0_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_q4_0_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_q5_0_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_q5_k_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq4_nl_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_iq4_xs_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_matvec_mxfp4_dp4a: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q4_0_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q5_0_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_iq4_nl_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_q5_k_to_f16: CUfunction = std::ptr::null_mut();
+            let mut fn_dequant_bf16_to_f16: CUfunction = std::ptr::null_mut();
+            let quant_fast_entries: [(&[u8], &mut CUfunction); 12] = [
+                (b"cipanion_matvec_q8_0_dp4a\0", &mut fn_matvec_q8_0_dp4a),
+                (b"cipanion_matvec_q4_0_dp4a\0", &mut fn_matvec_q4_0_dp4a),
+                (b"cipanion_matvec_q5_0_dp4a\0", &mut fn_matvec_q5_0_dp4a),
+                (b"cipanion_matvec_q5_k_dp4a\0", &mut fn_matvec_q5_k_dp4a),
+                (b"cipanion_matvec_iq4_nl_dp4a\0", &mut fn_matvec_iq4_nl_dp4a),
+                (b"cipanion_matvec_iq4_xs_dp4a\0", &mut fn_matvec_iq4_xs_dp4a),
+                (b"cipanion_matvec_mxfp4_dp4a\0", &mut fn_matvec_mxfp4_dp4a),
+                (b"cipanion_dequant_q4_0_to_f16\0", &mut fn_dequant_q4_0_to_f16),
+                (b"cipanion_dequant_q5_0_to_f16\0", &mut fn_dequant_q5_0_to_f16),
+                (b"cipanion_dequant_iq4_nl_to_f16\0", &mut fn_dequant_iq4_nl_to_f16),
+                (b"cipanion_dequant_q5_k_to_f16\0", &mut fn_dequant_q5_k_to_f16),
+                (b"cipanion_dequant_bf16_to_f16\0", &mut fn_dequant_bf16_to_f16),
+            ];
+            for (name_nul, dst_fn) in quant_fast_entries {
+                let rc = cu_module_get_function(dst_fn, module_quant_fast, name_nul.as_ptr());
+                if rc != CUDA_SUCCESS {
+                    let label = String::from_utf8_lossy(&name_nul[..name_nul.len() - 1]);
+                    return Err(format!("cuModuleGetFunction {label} failed: {rc}"));
+                }
+            }
+
             let iq_blob = crate::cuda_lowbit_ptx::pack_iq_tables_blob();
             let mut d_iq_tables: CUdeviceptr = 0;
             let rc_iq = cu_mem_alloc(&mut d_iq_tables, iq_blob.len());
@@ -9802,6 +9874,7 @@ impl CudaAccelerator {
                 module,
                 module_lowbit,
                 module_deltanet,
+                module_quant_fast,
                 d_iq_tables,
                 fn_matvec_f32,
                 fn_matvec_f16,
@@ -9832,6 +9905,13 @@ impl CudaAccelerator {
                 fn_quantize_f32_to_q8_1,
                 fn_matvec_q4_k_dp4a,
                 fn_matvec_q6_k_dp4a,
+                fn_matvec_q8_0_dp4a,
+                fn_matvec_q4_0_dp4a,
+                fn_matvec_q5_0_dp4a,
+                fn_matvec_q5_k_dp4a,
+                fn_matvec_iq4_nl_dp4a,
+                fn_matvec_iq4_xs_dp4a,
+                fn_matvec_mxfp4_dp4a,
                 fn_tc_gemm_f16,
                 fn_tc_gemm_f16_smem,
                 fn_tc_gemm_f16_acc_smem,
@@ -9839,6 +9919,11 @@ impl CudaAccelerator {
                 fn_dequant_q4_k_to_f16,
                 fn_dequant_q6_k_to_f16,
                 fn_dequant_q8_0_to_f16,
+                fn_dequant_q4_0_to_f16,
+                fn_dequant_q5_0_to_f16,
+                fn_dequant_iq4_nl_to_f16,
+                fn_dequant_q5_k_to_f16,
+                fn_dequant_bf16_to_f16,
                 fn_dequant_q2_k_to_f16,
                 fn_dequant_q3_k_to_f16,
                 fn_dequant_iq4_xs_to_f16,
@@ -10388,8 +10473,7 @@ impl CudaAccelerator {
 
             let d_x_q8_1 = if batch_size == 1
                 && n_cols >= 1024
-                && n_cols % 256 == 0
-                && tasks.iter().any(|t| Self::supports_dp4a(t.weight_type))
+                && tasks.iter().any(|t| Self::supports_dp4a_cols(t.weight_type, n_cols))
                 && tasks
                     .iter()
                     .map(|t| t.n_rows.saturating_mul(n_cols))
@@ -11765,8 +11849,7 @@ impl CudaAccelerator {
                     let d_hidden = ws.resident.d_hidden;
                     let d_normed = ws.resident.d_normed;
                     let d_logits = ws.resident.d_logits;
-                    let d_lm_xq8 = if hidden_dim % 256 == 0
-                        && Self::supports_dp4a(lm_head.lm_head.ggml_type)
+                    let d_lm_xq8 = if Self::supports_dp4a_cols(lm_head.lm_head.ggml_type, hidden_dim)
                         && ws.resident.d_x_q8_1 != 0
                     {
                         Some(ws.resident.d_x_q8_1)
@@ -12138,10 +12221,9 @@ impl CudaAccelerator {
                 // Emit entire dense layer into the captured stream using dynamic `d_pos` kernels.
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, 1, h, p.eps)?;
                 let qkv_dp4a = if let Some(xq8) = d_x_q8
-                    && h % 256 == 0
-                    && (Self::supports_dp4a(p.wq.ggml_type)
-                        || Self::supports_dp4a(p.wk.ggml_type)
-                        || Self::supports_dp4a(p.wv.ggml_type))
+                    && (Self::supports_dp4a_cols(p.wq.ggml_type, h)
+                        || Self::supports_dp4a_cols(p.wk.ggml_type, h)
+                        || Self::supports_dp4a_cols(p.wv.ggml_type, h))
                 {
                     self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                     Some(xq8)
@@ -12190,8 +12272,7 @@ impl CudaAccelerator {
                     stream, kv_is_q8, d_q, kv_k, kv_ks, kv_v, kv_vs, d_attn_out, p.n_heads, p.n_kv_heads, p.head_dim, d_pos, d_fa_partial,
                 )?;
                 let wo_dp4a = if let Some(xq8) = d_x_q8
-                    && q_dim % 256 == 0
-                    && Self::supports_dp4a(p.wo.ggml_type)
+                    && Self::supports_dp4a_cols(p.wo.ggml_type, q_dim)
                 {
                     self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
                     Some(xq8)
@@ -12207,8 +12288,7 @@ impl CudaAccelerator {
                 self.launch_add_inplace(stream, d_hidden, d_proj_out, h)?;
                 self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, 1, h, p.eps)?;
                 let gu_dp4a = if let Some(xq8) = d_x_q8
-                    && h % 256 == 0
-                    && (Self::supports_dp4a(p.w_gate.ggml_type) || Self::supports_dp4a(p.w_up.ggml_type))
+                    && (Self::supports_dp4a_cols(p.w_gate.ggml_type, h) || Self::supports_dp4a_cols(p.w_up.ggml_type, h))
                 {
                     self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                     Some(xq8)
@@ -12250,8 +12330,7 @@ impl CudaAccelerator {
                     }
                 }
                 let down_dp4a = if let Some(xq8) = d_x_q8
-                    && ffn_dim % 256 == 0
-                    && Self::supports_dp4a(p.w_down.ggml_type)
+                    && Self::supports_dp4a_cols(p.w_down.ggml_type, ffn_dim)
                 {
                     self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
                     Some(xq8)
@@ -12478,10 +12557,9 @@ impl CudaAccelerator {
             let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             let qkv_dp4a = if let Some(xq8) = d_x_q8
-                && h % 256 == 0
-                && (Self::supports_dp4a(p.wq.ggml_type)
-                    || Self::supports_dp4a(p.wk.ggml_type)
-                    || Self::supports_dp4a(p.wv.ggml_type))
+                && (Self::supports_dp4a_cols(p.wq.ggml_type, h)
+                    || Self::supports_dp4a_cols(p.wk.ggml_type, h)
+                    || Self::supports_dp4a_cols(p.wv.ggml_type, h))
             {
                 self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                 Some(xq8)
@@ -12852,8 +12930,7 @@ impl CudaAccelerator {
             {
                 let emit_post_attn_ffn = || -> Result<()> {
                     let wo_dp4a = if let Some(xq8) = d_x_q8
-                        && q_dim % 256 == 0
-                        && Self::supports_dp4a(p.wo.ggml_type)
+                        && Self::supports_dp4a_cols(p.wo.ggml_type, q_dim)
                     {
                         self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
                         Some(xq8)
@@ -12869,9 +12946,8 @@ impl CudaAccelerator {
                     self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
                     self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
                     let gu_dp4a = if let Some(xq8) = d_x_q8
-                        && h % 256 == 0
-                        && (Self::supports_dp4a(p.w_gate.ggml_type)
-                            || Self::supports_dp4a(p.w_up.ggml_type))
+                        && (Self::supports_dp4a_cols(p.w_gate.ggml_type, h)
+                            || Self::supports_dp4a_cols(p.w_up.ggml_type, h))
                     {
                         self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                         Some(xq8)
@@ -12914,8 +12990,7 @@ impl CudaAccelerator {
                         }
                     }
                     let down_dp4a = if let Some(xq8) = d_x_q8
-                        && ffn_dim % 256 == 0
-                        && Self::supports_dp4a(p.w_down.ggml_type)
+                        && Self::supports_dp4a_cols(p.w_down.ggml_type, ffn_dim)
                     {
                         self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
                         Some(xq8)
@@ -13216,8 +13291,7 @@ impl CudaAccelerator {
                         vocab_size * 4,
                         4096,
                     )?;
-                    let lm_xq8 = if hidden_dim % 256 == 0
-                        && Self::supports_dp4a(lm.lm_head.ggml_type)
+                    let lm_xq8 = if Self::supports_dp4a_cols(lm.lm_head.ggml_type, hidden_dim)
                     {
                         let q8_bytes = (hidden_dim / 32) * 36;
                         if Self::ensure_device_buf(
@@ -13948,9 +14022,8 @@ impl CudaAccelerator {
             // 2. DeltaNet Input Projections (`qkv_mixed`, `z`, `beta`, `alpha`)
             let mut norm_q8_ready = false;
             let qkv_dp4a = if let Some(xq8) = d_x_q8
-                && h % 256 == 0
-                && (Self::supports_dp4a(p.wqkv_or_fused.ggml_type)
-                    || Self::supports_dp4a(p.w_beta_or_fused.ggml_type))
+                && (Self::supports_dp4a_cols(p.wqkv_or_fused.ggml_type, h)
+                    || Self::supports_dp4a_cols(p.w_beta_or_fused.ggml_type, h))
             {
                 self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                 norm_q8_ready = true;
@@ -14227,8 +14300,7 @@ impl CudaAccelerator {
             // 8. Output Projection (`ssm_out`) + Residual
             let d_ssm_out = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.ssm_out)?;
             let out_dp4a = if let Some(xq8) = d_x_q8
-                && value_dim % 256 == 0
-                && Self::supports_dp4a(p.ssm_out.ggml_type)
+                && Self::supports_dp4a_cols(p.ssm_out.ggml_type, value_dim)
             {
                 self.launch_quantize_q8_1(stream, d_attn_out, xq8, value_dim)?;
                 Some(xq8)
@@ -14245,8 +14317,7 @@ impl CudaAccelerator {
             self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
 
             let gu_dp4a = if let Some(xq8) = d_x_q8
-                && h % 256 == 0
-                && (Self::supports_dp4a(p.w_gate.ggml_type) || Self::supports_dp4a(p.w_up.ggml_type))
+                && (Self::supports_dp4a_cols(p.w_gate.ggml_type, h) || Self::supports_dp4a_cols(p.w_up.ggml_type, h))
             {
                 self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                 Some(xq8)
@@ -14291,8 +14362,7 @@ impl CudaAccelerator {
                 }
             }
             let down_dp4a = if let Some(xq8) = d_x_q8
-                && ffn_dim % 256 == 0
-                && Self::supports_dp4a(p.w_down.ggml_type)
+                && Self::supports_dp4a_cols(p.w_down.ggml_type, ffn_dim)
             {
                 self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
                 Some(xq8)
@@ -14468,10 +14538,9 @@ impl CudaAccelerator {
             let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             let qkv_dp4a = if let Some(xq8) = d_x_q8
-                && h % 256 == 0
-                && (Self::supports_dp4a(p.wq.ggml_type)
-                    || Self::supports_dp4a(p.wk.ggml_type)
-                    || Self::supports_dp4a(p.wv.ggml_type))
+                && (Self::supports_dp4a_cols(p.wq.ggml_type, h)
+                    || Self::supports_dp4a_cols(p.wk.ggml_type, h)
+                    || Self::supports_dp4a_cols(p.wv.ggml_type, h))
             {
                 self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
                 Some(xq8)
@@ -14680,8 +14749,7 @@ impl CudaAccelerator {
 
             let d_wo = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wo)?;
             let wo_dp4a = if let Some(xq8) = d_x_q8
-                && q_dim % 256 == 0
-                && Self::supports_dp4a(p.wo.ggml_type)
+                && Self::supports_dp4a_cols(p.wo.ggml_type, q_dim)
             {
                 self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
                 Some(xq8)
@@ -14919,8 +14987,7 @@ impl CudaAccelerator {
 
             let gu_dp4a = if k_tok == 1
                 && let Some(xq8) = d_x_q8
-                && hidden_dim % 256 == 0
-                && (Self::supports_dp4a(w_gate.ggml_type) || Self::supports_dp4a(w_up.ggml_type))
+                && (Self::supports_dp4a_cols(w_gate.ggml_type, hidden_dim) || Self::supports_dp4a_cols(w_up.ggml_type, hidden_dim))
             {
                 self.launch_quantize_q8_1(stream, d_in, xq8, hidden_dim)?;
                 Some(xq8)
@@ -14954,8 +15021,7 @@ impl CudaAccelerator {
 
             let down_dp4a = if k_tok == 1
                 && let Some(xq8) = d_x_q8
-                && ffn_dim % 256 == 0
-                && Self::supports_dp4a(w_down.ggml_type)
+                && Self::supports_dp4a_cols(w_down.ggml_type, ffn_dim)
             {
                 self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
                 Some(xq8)
@@ -16206,8 +16272,22 @@ impl CudaAccelerator {
     }
 
     #[inline]
-    fn supports_dp4a(weight_type: GgmlType) -> bool {
-        matches!(weight_type, GgmlType::Q4_K | GgmlType::Q6_K)
+    fn dp4a_block_align(weight_type: GgmlType) -> usize {
+        match weight_type {
+            GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS => 256,
+            GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::IQ4_NL
+            | GgmlType::MXFP4 => 32,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn supports_dp4a_cols(weight_type: GgmlType, n_cols: usize) -> bool {
+        let align = Self::dp4a_block_align(weight_type);
+        align != 0 && n_cols >= 256 && n_cols % align == 0
     }
 
     unsafe fn launch_quantize_q8_1(
@@ -16303,13 +16383,20 @@ impl CudaAccelerator {
         let mut arg_rows = n_rows as u32;
         let mut arg_cols = n_cols as u32;
 
-        // Hardware dp4a.u32.s32 Q8_1 x Q4_K / Q6_K single-token decode fast path!
+        // Hardware dp4a Q8_1 single-token decode fast path across K/IQ4/MXFP4/legacy quantizations!
         if batch_size == 1
-            && n_cols % 256 == 0
+            && Self::supports_dp4a_cols(weight_type, n_cols)
             && let Some(xq8) = d_x_q8_1
             && let Some(dp4a_fn) = match weight_type {
                 GgmlType::Q4_K => Some(self.fn_matvec_q4_k_dp4a),
+                GgmlType::Q5_K => Some(self.fn_matvec_q5_k_dp4a),
                 GgmlType::Q6_K => Some(self.fn_matvec_q6_k_dp4a),
+                GgmlType::Q8_0 => Some(self.fn_matvec_q8_0_dp4a),
+                GgmlType::Q4_0 => Some(self.fn_matvec_q4_0_dp4a),
+                GgmlType::Q5_0 => Some(self.fn_matvec_q5_0_dp4a),
+                GgmlType::IQ4_NL => Some(self.fn_matvec_iq4_nl_dp4a),
+                GgmlType::IQ4_XS => Some(self.fn_matvec_iq4_xs_dp4a),
+                GgmlType::MXFP4 => Some(self.fn_matvec_mxfp4_dp4a),
                 _ => None,
             }
         {
@@ -16401,8 +16488,23 @@ impl CudaAccelerator {
             {
                 let dequant_spec: Option<(Option<CUfunction>, usize, usize, bool)> = match weight_type {
                     GgmlType::F16 => Some((None, 1, n_cols * 2, false)),
+                    GgmlType::BF16 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_bf16_to_f16), 32, n_cols * 2, false))
+                    }
+                    GgmlType::Q4_0 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_q4_0_to_f16), 32, (n_cols / 32) * 18, false))
+                    }
+                    GgmlType::Q5_0 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_q5_0_to_f16), 32, (n_cols / 32) * 22, false))
+                    }
+                    GgmlType::IQ4_NL if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_iq4_nl_to_f16), 32, (n_cols / 32) * 18, false))
+                    }
                     GgmlType::Q4_K if batch_size >= 32 && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144, false))
+                    }
+                    GgmlType::Q5_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q5_k_to_f16), 256, (n_cols / 256) * 176, false))
                     }
                     GgmlType::Q6_K if batch_size >= 32 && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210, false))
@@ -17920,6 +18022,11 @@ impl Drop for CudaAccelerator {
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
                     ws.stream = std::ptr::null_mut();
+                }
+                if !self.module_quant_fast.is_null()
+                    && let Some(unload) = self.fns.cu_module_unload
+                {
+                    let _ = unload(self.module_quant_fast);
                 }
                 if !self.module_deltanet.is_null()
                     && let Some(unload) = self.fns.cu_module_unload
