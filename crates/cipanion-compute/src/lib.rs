@@ -38,7 +38,8 @@ pub use cipanion_core::GgmlType;
 pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDeltaNetLayerParams,
     GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
-    GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
+    GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition, compute_self_healing_vram_budget,
+    compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
@@ -3799,5 +3800,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn self_healing_vram_budget_does_not_permanently_collapse() {
+        let gib = 1024 * 1024 * 1024;
+        // Under sudden transient VRAM pressure (prev_budget 5 GiB, post-eviction 2 GiB cached,
+        // 64 MiB free), the dynamic budget shrinks below prev_budget without collapsing permanently.
+        let squeezed = compute_self_healing_vram_budget(2 * gib, 64 * 1024 * 1024, 5 * gib);
+        assert!(
+            (2 * gib..3 * gib).contains(&squeezed),
+            "transient VRAM pressure should shrink budget below 5 GiB prev_budget: squeezed={squeezed}"
+        );
+        // Once another GPU workload exits and 4 GiB is free again while 1.5 GiB is cached,
+        // the budget heals upward to free + cached minus safety reserve instead of staying stuck.
+        let healed = compute_self_healing_vram_budget((3 * gib) / 2, 4 * gib, squeezed);
+        assert!(
+            healed > 5 * gib,
+            "budget must recover upward after free VRAM rises instead of collapsing: healed={healed}"
+        );
+        assert_eq!(compute_self_healing_vram_budget(gib, 0, 3 * gib), 3 * gib);
     }
 }

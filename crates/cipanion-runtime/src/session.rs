@@ -589,7 +589,7 @@ impl CipanionRuntime {
 
         let model_ctx = arch.context_length.unwrap_or(4096) as usize;
         let default_ctx_cap = if auto_tiny_guard { 1024 } else { 4096 };
-        let max_seq_len = config
+        let mut max_seq_len = config
             .context_len
             .unwrap_or_else(|| model_ctx.min(default_ctx_cap))
             .clamp(1, model_ctx.max(1));
@@ -1030,7 +1030,30 @@ impl CipanionRuntime {
             ) {
                 (true, "active")
             } else {
-                (false, "kv-vram-alloc-failed")
+                // Self-healing context auto-scaling: halve max_seq_len down to >= 512
+                // when initial KV VRAM allocation fails on tight-VRAM GPUs.
+                let mut healed = false;
+                let mut try_ctx = max_seq_len / 2;
+                while try_ctx >= 512 {
+                    if engine.init_gpu_resident_kv_masked_ex(
+                        layer_ids.len(),
+                        n_kv_heads,
+                        head_dim,
+                        try_ctx,
+                        Some(&kv_layer_mask),
+                        force_f16_kv,
+                    ) {
+                        max_seq_len = try_ctx;
+                        healed = true;
+                        break;
+                    }
+                    try_ctx /= 2;
+                }
+                if healed {
+                    (true, "active-auto-ctx")
+                } else {
+                    (false, "kv-vram-alloc-failed")
+                }
             }
         };
 
@@ -5399,6 +5422,8 @@ struct AdaptiveDraftController {
     use_backoff: bool,
     backoff_steps: usize,
     consecutive_misses: usize,
+    total_drafted: usize,
+    total_accepted: usize,
 }
 
 impl AdaptiveDraftController {
@@ -5410,6 +5435,8 @@ impl AdaptiveDraftController {
             use_backoff,
             backoff_steps: 0,
             consecutive_misses: 0,
+            total_drafted: 0,
+            total_accepted: 0,
         }
     }
 
@@ -5432,6 +5459,8 @@ impl AdaptiveDraftController {
         if drafted == 0 {
             return;
         }
+        self.total_drafted = self.total_drafted.saturating_add(drafted);
+        self.total_accepted = self.total_accepted.saturating_add(accepted.min(drafted));
         if accepted >= drafted {
             self.consecutive_misses = 0;
             self.backoff_steps = 0;
@@ -5440,7 +5469,13 @@ impl AdaptiveDraftController {
             self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             self.cur_k = (self.cur_k / 2).max(1);
             if self.use_backoff {
-                self.backoff_steps = self.consecutive_misses.min(3);
+                let low_acceptance_window =
+                    self.total_drafted >= 12 && self.total_accepted * 100 < self.total_drafted * 15;
+                self.backoff_steps = if self.consecutive_misses >= 3 || low_acceptance_window {
+                    (self.consecutive_misses * 2).min(16)
+                } else {
+                    self.consecutive_misses.min(3)
+                };
             }
         } else {
             self.consecutive_misses = 0;
@@ -5584,5 +5619,27 @@ mod tests {
             classify_or_sanitize_rag_rewrite(multibyte, "apa kabar"),
             RagRewriteOutcome::Rewritten(multibyte.to_owned())
         );
+    }
+
+    #[test]
+    fn adaptive_draft_controller_backs_off_on_low_acceptance_and_recovers() {
+        let mut ctrl = AdaptiveDraftController::new(4, 6, true);
+        // Three consecutive zero-acceptance rounds trigger deeper backoff (<= 16 steps).
+        ctrl.record_round(4, 0);
+        ctrl.record_round(4, 0);
+        ctrl.record_round(4, 0);
+        assert_eq!(ctrl.current_k(), 1);
+        let mut skipped = 0usize;
+        while !ctrl.can_probe() {
+            skipped += 1;
+        }
+        assert!(
+            (4..=16).contains(&skipped),
+            "expected escalated speculative backoff in 4..=16, got {skipped}"
+        );
+        // Once draft acceptance recovers, backoff clears and cur_k ramps back up.
+        ctrl.record_round(2, 2);
+        assert!(ctrl.can_probe());
+        assert_eq!(ctrl.current_k(), 2);
     }
 }

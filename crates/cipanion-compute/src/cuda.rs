@@ -8349,6 +8349,7 @@ struct CudaDriverFns {
         unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     cu_memcpy_dtod_async:
         Option<unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult>,
+    cu_stream_wait_event: Option<unsafe extern "C" fn(CUstream, *mut c_void, u32) -> CUresult>,
     cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     cu_launch_kernel: unsafe extern "C" fn(
@@ -8522,6 +8523,7 @@ struct VramCacheEntry {
 
 struct DeviceWorkspace {
     stream: CUstream,
+    copy_stream: CUstream,
     /// Pointer-independent content-addressed Tier-1 VRAM weight cache: `(byte_len, fingerprint_128)`.
     /// Tracks access frequency + LRU recency so hot MoE experts and resident layers stay pinned in VRAM
     /// while cold one-off weights are gracefully evicted when VRAM budget is full.
@@ -8543,6 +8545,8 @@ struct DeviceWorkspace {
     h_w_pinned_cap: [usize; 2],
     w_pinned_in_flight: [bool; 2],
     w_scratch_events: [*mut c_void; 2],
+    w_compute_events: [*mut c_void; 2],
+    w_prev_slot: Option<usize>,
     d_x: CUdeviceptr,
     x_cap: usize,
     d_y: CUdeviceptr,
@@ -8558,6 +8562,7 @@ impl Default for DeviceWorkspace {
     fn default() -> Self {
         Self {
             stream: std::ptr::null_mut(),
+            copy_stream: std::ptr::null_mut(),
             vram_cache: HashMap::new(),
             vram_cache_bytes: 0,
             vram_cache_budget: 0,
@@ -8573,6 +8578,8 @@ impl Default for DeviceWorkspace {
             h_w_pinned_cap: [0; 2],
             w_pinned_in_flight: [false; 2],
             w_scratch_events: [std::ptr::null_mut(); 2],
+            w_compute_events: [std::ptr::null_mut(); 2],
+            w_prev_slot: None,
             d_x: 0,
             x_cap: 0,
             d_y: 0,
@@ -8968,6 +8975,9 @@ impl CudaAccelerator {
                 std::mem::transmute(
                     get_symbol(lib, b"cuStreamCreate\0").ok_or("missing cuStreamCreate")?,
                 );
+            let cu_stream_wait_event: Option<
+                unsafe extern "C" fn(CUstream, *mut c_void, u32) -> CUresult,
+            > = get_symbol(lib, b"cuStreamWaitEvent\0").map(|p| std::mem::transmute(p));
             let cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult =
                 std::mem::transmute(
                     get_symbol(lib, b"cuStreamSynchronize\0")
@@ -9750,6 +9760,11 @@ impl CudaAccelerator {
             if rc != CUDA_SUCCESS {
                 stream = std::ptr::null_mut();
             }
+            let mut copy_stream: CUstream = std::ptr::null_mut();
+            let rc_cp_s = cu_stream_create(&mut copy_stream, 1); // CU_STREAM_NON_BLOCKING async DMA
+            if rc_cp_s != CUDA_SUCCESS {
+                copy_stream = std::ptr::null_mut();
+            }
 
             let mut fn_matvec_q4_1: CUfunction = std::ptr::null_mut();
             let mut fn_matvec_mxfp4: CUfunction = std::ptr::null_mut();
@@ -9919,6 +9934,7 @@ impl CudaAccelerator {
             };
             let workspace = DeviceWorkspace {
                 stream,
+                copy_stream,
                 vram_cache_budget,
                 ..DeviceWorkspace::default()
             };
@@ -10055,6 +10071,7 @@ impl CudaAccelerator {
                     cu_memcpy_htod_async,
                     cu_memcpy_dtoh_async,
                     cu_memcpy_dtod_async,
+                    cu_stream_wait_event,
                     cu_stream_synchronize,
                     cu_stream_destroy,
                     cu_launch_kernel,
@@ -19053,8 +19070,8 @@ impl CudaAccelerator {
         Ok(())
     }
 
-    /// Evicts largest cached weights from `ws.vram_cache` to reclaim at least `needed_bytes`
-    /// of physical VRAM (safely syncing the stream and clearing captured CUDA graphs first).
+    /// Evicts largest cold cached weights from `ws.vram_cache` to reclaim at least `needed_bytes`
+    /// of physical VRAM without permanently collapsing future decode cache budget.
     unsafe fn evict_vram_cache_for_bytes(
         fns: &CudaDriverFns,
         ws: &mut DeviceWorkspace,
@@ -19064,6 +19081,9 @@ impl CudaAccelerator {
             return false;
         }
         unsafe {
+            if !ws.copy_stream.is_null() {
+                let _ = (fns.cu_stream_synchronize)(ws.copy_stream);
+            }
             let _ = (fns.cu_stream_synchronize)(ws.stream);
             Self::destroy_all_graphs(fns, &mut ws.resident);
             type VramEvictCandidate = ((usize, u128), bool, u64, u64, usize);
@@ -19072,7 +19092,7 @@ impl CudaAccelerator {
                 .iter()
                 .map(|(&k, e)| (k, e.pinned, e.access_count, e.last_tick, e.bytes))
                 .collect();
-            // Evict unpinned coldest/largest entries first before ever touching pinned tiny norms.
+            // Evict unpinned coldest/largest entries first before ever touching pinned tiny norms or hot experts.
             keys.sort_unstable_by(|a, b| {
                 a.1.cmp(&b.1)
                     .then_with(|| a.2.cmp(&b.2))
@@ -19092,7 +19112,18 @@ impl CudaAccelerator {
                     }
                 }
             }
-            ws.vram_cache_budget = ws.vram_cache_bytes;
+            let mut free_now = 0usize;
+            let mut total_now = 0usize;
+            if let Some(get_info) = fns.cu_mem_get_info
+                && get_info(&mut free_now, &mut total_now) == CUDA_SUCCESS
+                && free_now > 0
+            {
+                ws.vram_cache_budget = compute_self_healing_vram_budget(
+                    ws.vram_cache_bytes,
+                    free_now,
+                    ws.vram_cache_budget,
+                );
+            }
             freed > 0
         }
     }
@@ -19106,8 +19137,28 @@ impl CudaAccelerator {
         let slot = ws.w_scratch_idx;
         ws.w_scratch_idx ^= 1;
         unsafe {
+            // Record completion fence for the previous slot's compute kernel on `ws.stream`
+            // so future reuse of that slot on `copy_stream` overlaps safely without CPU sync.
+            if let Some(prev) = ws.w_prev_slot
+                && !ws.resident.capturing_full_graph
+                && let (Some(ev_create), Some(ev_rec)) = (fns.cu_event_create, fns.cu_event_record)
+            {
+                if ws.w_compute_events[prev].is_null() {
+                    let mut ev = std::ptr::null_mut();
+                    if ev_create(&mut ev, 0x2) == CUDA_SUCCESS {
+                        ws.w_compute_events[prev] = ev;
+                    }
+                }
+                if !ws.w_compute_events[prev].is_null() {
+                    let _ = ev_rec(ws.w_compute_events[prev], ws.stream);
+                }
+            }
+
             if ws.w_scratch_cap[slot] < w_bytes {
                 if ws.d_w_scratch[slot] != 0 {
+                    if !ws.copy_stream.is_null() {
+                        let _ = (fns.cu_stream_synchronize)(ws.copy_stream);
+                    }
                     let _ = (fns.cu_stream_synchronize)(ws.stream);
                     let _ = (fns.cu_mem_free)(ws.d_w_scratch[slot]);
                     ws.d_w_scratch[slot] = 0;
@@ -19128,8 +19179,8 @@ impl CudaAccelerator {
                 ws.w_scratch_cap[slot] = alloc_len;
             }
 
-            // Use double-buffered page-locked (pinned) host staging for <= 64 MiB streaming weights
-            // so Windows WDDM / Linux DMA transfers hit full PCIe hardware bandwidth without stalls.
+            // Use double-buffered page-locked (pinned) host staging + async copy stream DMA
+            // so PCIe weight HtoD overlaps behind compute kernels executing on the alternate slot.
             const MAX_PINNED_STAGING: usize = 64 * 1024 * 1024;
             let mut src_ptr = weight_bytes.as_ptr() as *const c_void;
             let mut used_pinned = false;
@@ -19175,35 +19226,66 @@ impl CudaAccelerator {
                         );
                         src_ptr = ws.h_w_pinned[slot] as *const c_void;
                         used_pinned = true;
-                        if (fns.cu_memcpy_htod_async)(
-                            ws.d_w_scratch[slot],
-                            src_ptr,
-                            w_bytes,
-                            ws.stream,
-                        ) != CUDA_SUCCESS
-                        {
-                            return Err(ComputeError::InvalidConfig(
-                                "CUDA cuMemcpyHtoDAsync d_w_scratch (pinned) failed",
-                            ));
+                        let async_dma = !ws.copy_stream.is_null()
+                            && !ws.resident.capturing_full_graph
+                            && fns.cu_stream_wait_event.is_some();
+                        if async_dma {
+                            let wait_ev = fns.cu_stream_wait_event.unwrap();
+                            if !ws.w_compute_events[slot].is_null() {
+                                let _ = wait_ev(ws.copy_stream, ws.w_compute_events[slot], 0);
+                            }
+                            if (fns.cu_memcpy_htod_async)(
+                                ws.d_w_scratch[slot],
+                                src_ptr,
+                                w_bytes,
+                                ws.copy_stream,
+                            ) != CUDA_SUCCESS
+                            {
+                                return Err(ComputeError::InvalidConfig(
+                                    "CUDA cuMemcpyHtoDAsync d_w_scratch (copy_stream) failed",
+                                ));
+                            }
+                            let _ = ev_rec(ws.w_scratch_events[slot], ws.copy_stream);
+                            let _ = wait_ev(ws.stream, ws.w_scratch_events[slot], 0);
+                        } else {
+                            if (fns.cu_memcpy_htod_async)(
+                                ws.d_w_scratch[slot],
+                                src_ptr,
+                                w_bytes,
+                                ws.stream,
+                            ) != CUDA_SUCCESS
+                            {
+                                return Err(ComputeError::InvalidConfig(
+                                    "CUDA cuMemcpyHtoDAsync d_w_scratch (pinned) failed",
+                                ));
+                            }
+                            let _ = ev_rec(ws.w_scratch_events[slot], ws.stream);
                         }
-                        let _ = ev_rec(ws.w_scratch_events[slot], ws.stream);
                         ws.w_pinned_in_flight[slot] = true;
                     }
                 }
             }
 
-            if !used_pinned
-                && (fns.cu_memcpy_htod_async)(
+            if !used_pinned {
+                if !ws.w_compute_events[slot].is_null()
+                    && !ws.resident.capturing_full_graph
+                    && let Some(wait_ev) = fns.cu_stream_wait_event
+                {
+                    let _ = wait_ev(ws.stream, ws.w_compute_events[slot], 0);
+                }
+                if (fns.cu_memcpy_htod_async)(
                     ws.d_w_scratch[slot],
                     src_ptr,
                     w_bytes,
                     ws.stream,
                 ) != CUDA_SUCCESS
-            {
-                return Err(ComputeError::InvalidConfig(
-                    "CUDA cuMemcpyHtoDAsync d_w_scratch failed",
-                ));
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemcpyHtoDAsync d_w_scratch failed",
+                    ));
+                }
             }
+            ws.w_prev_slot = Some(slot);
             ws.vram_cache_misses = ws.vram_cache_misses.saturating_add(1);
             Ok(ws.d_w_scratch[slot])
         }
@@ -19215,6 +19297,9 @@ impl Drop for CudaAccelerator {
         if let Ok(mut ws) = self.workspace.lock() {
             unsafe {
                 let _ = (self.fns.cu_ctx_set_current)(self.context);
+                if !ws.copy_stream.is_null() {
+                    let _ = (self.fns.cu_stream_synchronize)(ws.copy_stream);
+                }
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_synchronize)(ws.stream);
                 }
@@ -19310,6 +19395,12 @@ impl Drop for CudaAccelerator {
                         let _ = ev_destroy(ws.w_scratch_events[slot]);
                         ws.w_scratch_events[slot] = std::ptr::null_mut();
                     }
+                    if !ws.w_compute_events[slot].is_null()
+                        && let Some(ev_destroy) = self.fns.cu_event_destroy
+                    {
+                        let _ = ev_destroy(ws.w_compute_events[slot]);
+                        ws.w_compute_events[slot] = std::ptr::null_mut();
+                    }
                 }
                 if ws.d_x != 0 {
                     let _ = (self.fns.cu_mem_free)(ws.d_x);
@@ -19329,6 +19420,10 @@ impl Drop for CudaAccelerator {
                 }
                 if self.d_iq_tables != 0 {
                     let _ = (self.fns.cu_mem_free)(self.d_iq_tables);
+                }
+                if !ws.copy_stream.is_null() {
+                    let _ = (self.fns.cu_stream_destroy)(ws.copy_stream);
+                    ws.copy_stream = std::ptr::null_mut();
                 }
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
@@ -19449,6 +19544,21 @@ impl CudaMultiGpuPool {
         }
         &self.devices[0]
     }
+}
+
+/// Recomputes dynamic VRAM cache budget from live free physical VRAM so transient prefill spikes
+/// never permanently collapse decode weight caching.
+pub fn compute_self_healing_vram_budget(
+    cached_bytes: usize,
+    free_bytes: usize,
+    prev_budget: usize,
+) -> usize {
+    if free_bytes == 0 {
+        return prev_budget.max(cached_bytes);
+    }
+    let reserve = (192 * 1024 * 1024usize).min(free_bytes / 4);
+    let safe_add = free_bytes.saturating_sub(reserve);
+    cached_bytes.saturating_add(safe_add).max(cached_bytes)
 }
 
 /// Pure helper computing VRAM-proportional contiguous `[start, end)` layer ranges across GPUs.
