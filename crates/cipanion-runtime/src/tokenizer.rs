@@ -437,6 +437,10 @@ impl Tokenizer {
         out
     }
 
+    fn has_think_tokens(&self) -> bool {
+        self.token_to_id.contains_key("<think>") && self.token_to_id.contains_key("</think>")
+    }
+
     fn detect_chat_format(&self, arch: &str) -> ChatTemplateFormat {
         let hint = self.chat_template.as_deref().unwrap_or("");
         if hint.contains("<|header_start|>")
@@ -534,6 +538,16 @@ impl Tokenizer {
 
     /// Formats OpenAI-style chat messages into a model-appropriate prompt string.
     pub fn format_chat_prompt(&self, arch: &str, messages: &[ChatMessage]) -> String {
+        self.format_chat_prompt_with_options(arch, messages, None)
+    }
+
+    /// Formats OpenAI-style chat messages with optional explicit thinking control (`enable_thinking`).
+    pub fn format_chat_prompt_with_options(
+        &self,
+        arch: &str,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+    ) -> String {
         let mut prompt = String::new();
         match self.detect_chat_format(arch) {
             ChatTemplateFormat::Llama3 => {
@@ -695,7 +709,9 @@ impl Tokenizer {
                 prompt.push_str("<|assistant|>\n");
             }
             ChatTemplateFormat::DeepSeek => {
+                let supports_think_tags = self.has_think_tokens();
                 let mut first_sys = true;
+                let mut last_user_directive: Option<bool> = None;
                 for msg in messages {
                     match msg.role {
                         ChatRole::System => {
@@ -707,7 +723,13 @@ impl Tokenizer {
                         }
                         ChatRole::User => {
                             prompt.push_str("<\u{ff5c}User\u{ff5c}>");
-                            prompt.push_str(&msg.content);
+                            if supports_think_tags {
+                                let (cleaned, directive) = strip_think_directives(&msg.content);
+                                last_user_directive = directive;
+                                prompt.push_str(&cleaned);
+                            } else {
+                                prompt.push_str(&msg.content);
+                            }
                         }
                         ChatRole::Assistant => {
                             prompt.push_str("<\u{ff5c}Assistant\u{ff5c}>");
@@ -717,6 +739,9 @@ impl Tokenizer {
                     }
                 }
                 prompt.push_str("<\u{ff5c}Assistant\u{ff5c}>");
+                if supports_think_tags && last_user_directive.or(enable_thinking) == Some(false) {
+                    prompt.push_str("<think>\n</think>\n");
+                }
             }
             ChatTemplateFormat::SmolVlm => {
                 // Exact SmolVLM / SmolVLM2 / Idefics3 chat format:
@@ -745,8 +770,8 @@ impl Tokenizer {
                 if !messages.iter().any(|m| m.role == ChatRole::System) {
                     prompt.push_str("<|im_start|>system\nYou are a helpful AI assistant fluent in Bahasa Melayu (BM) and English. When the user speaks Bahasa Melayu or asks \"boleh cakap BM?\", reply in standard Malaysian Bahasa Melayu (for example: \"Ya, saya boleh berbahasa Melayu. Bagaimana saya boleh membantu anda hari ini?\"). Always use Malaysian Malay words (\"boleh\", \"faham\", \"anda\") instead of Indonesian (\"bisa\", \"mengerti\").<|im_end|>\n");
                 }
-                let is_qwen3 = arch.eq_ignore_ascii_case("qwen3");
-                let mut prev_user_no_think = false;
+                let supports_think_tags = is_qwen3_thinking_arch(arch) || self.has_think_tokens();
+                let mut last_user_directive: Option<bool> = None;
                 for msg in messages {
                     let role = match msg.role {
                         ChatRole::System => "system",
@@ -756,28 +781,17 @@ impl Tokenizer {
                     prompt.push_str("<|im_start|>");
                     prompt.push_str(role);
                     prompt.push('\n');
-                    if is_qwen3
-                        && msg.role == ChatRole::Assistant
-                        && prev_user_no_think
-                        && !msg.content.trim_start().starts_with("<think>")
-                    {
-                        prompt.push_str("<think>\n\n</think>\n\n");
-                    }
-                    if is_qwen3 && msg.role == ChatRole::User {
-                        let has_no_think = msg.content.contains("/no_think");
-                        prev_user_no_think = has_no_think;
-                        if has_no_think {
-                            prompt.push_str(msg.content.replace("/no_think", "").trim_end());
-                        } else {
-                            prompt.push_str(&msg.content);
-                        }
+                    if supports_think_tags && msg.role == ChatRole::User {
+                        let (cleaned, directive) = strip_think_directives(&msg.content);
+                        last_user_directive = directive;
+                        prompt.push_str(&cleaned);
                     } else {
                         prompt.push_str(&msg.content);
                     }
                     prompt.push_str("<|im_end|>\n");
                 }
                 prompt.push_str("<|im_start|>assistant\n");
-                if is_qwen3 && prev_user_no_think {
+                if supports_think_tags && last_user_directive.or(enable_thinking) == Some(false) {
                     prompt.push_str("<think>\n\n</think>\n\n");
                 }
             }
@@ -886,9 +900,15 @@ impl Tokenizer {
                 let eos = self.eos_token_str().unwrap_or("<|endoftext|>");
                 format!("{eos}\n<|user|>\n{user_msg}\n<|assistant|>\n")
             }
-            ChatTemplateFormat::DeepSeek => format!(
-                "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>{user_msg}<\u{ff5c}Assistant\u{ff5c}>"
-            ),
+            ChatTemplateFormat::DeepSeek => {
+                let mut s = format!(
+                    "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><\u{ff5c}User\u{ff5c}>{user_msg}<\u{ff5c}Assistant\u{ff5c}>"
+                );
+                if disable_thinking && self.has_think_tokens() {
+                    s.push_str("<think>\n</think>\n");
+                }
+                s
+            }
             ChatTemplateFormat::SmolVlm => format!(
                 "<end_of_utterance>\nUser: {user_msg}<end_of_utterance>\nAssistant:"
             ),
@@ -896,7 +916,7 @@ impl Tokenizer {
                 let mut s = format!(
                     "<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n"
                 );
-                if disable_thinking && arch.eq_ignore_ascii_case("qwen3") {
+                if disable_thinking && (is_qwen3_thinking_arch(arch) || self.has_think_tokens()) {
                     s.push_str("<think>\n\n</think>\n\n");
                 }
                 s
@@ -950,6 +970,16 @@ impl Tokenizer {
         arch: &str,
         messages: &[MultimodalMessage],
     ) -> (String, Vec<String>) {
+        self.format_multimodal_prompt_with_options(arch, messages, None)
+    }
+
+    /// Formats multimodal chat messages with optional explicit thinking control (`enable_thinking`).
+    pub fn format_multimodal_prompt_with_options(
+        &self,
+        arch: &str,
+        messages: &[MultimodalMessage],
+        enable_thinking: Option<bool>,
+    ) -> (String, Vec<String>) {
         let mut flat_messages = Vec::with_capacity(messages.len());
         let mut images = Vec::new();
         let is_gemma = arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_image>");
@@ -989,7 +1019,7 @@ impl Tokenizer {
             }
         }
 
-        let prompt = self.format_chat_prompt(arch, &flat_messages);
+        let prompt = self.format_chat_prompt_with_options(arch, &flat_messages, enable_thinking);
         (prompt, images)
     }
 
@@ -1613,4 +1643,62 @@ fn gpt2_piece_to_bytes(piece: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+fn is_qwen3_thinking_arch(arch: &str) -> bool {
+    arch.trim().to_ascii_lowercase().starts_with("qwen3")
+}
+
+fn strip_think_directives(text: &str) -> (String, Option<bool>) {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut directive: Option<bool> = None;
+
+    while i < n {
+        let prev_ok = i == 0 || text[..i].chars().next_back().is_some_and(char::is_whitespace);
+        if prev_ok && bytes[i] == b'/' {
+            let matched = if n - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"/no_think") {
+                Some((9usize, false))
+            } else if n - i >= 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"/think") {
+                Some((6usize, true))
+            } else {
+                None
+            };
+            if let Some((len, enable)) = matched {
+                let after = i + len;
+                let next_ok = after == n
+                    || text[after..].chars().next().is_some_and(|c| {
+                        c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+                    });
+                if next_ok {
+                    directive = Some(enable);
+                    if out.is_empty() {
+                        i = after;
+                        while i < n && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    } else {
+                        while out.ends_with(' ') || out.ends_with('\t') {
+                            out.pop();
+                        }
+                        i = after;
+                        if i < n && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                            out.push(' ');
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if directive.is_none() {
+        return (text.to_owned(), None);
+    }
+    (out.trim_end().to_owned(), directive)
 }

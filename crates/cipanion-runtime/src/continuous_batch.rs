@@ -282,9 +282,11 @@ impl CipanionRuntime {
                         continue;
                     }
                     let (full_text, mut slot_params) = if let Some(ref msgs) = req.chat_messages {
-                        let p = self
-                            .tokenizer
-                            .format_chat_prompt(&self.layout.arch.architecture, msgs);
+                        let p = self.tokenizer.format_chat_prompt_with_options(
+                            &self.layout.arch.architecture,
+                            msgs,
+                            req.params.enable_thinking,
+                        );
                         let mut sp = req.params;
                         self.tokenizer
                             .merge_default_chat_stops(&self.layout.arch.architecture, &mut sp.stop_sequences);

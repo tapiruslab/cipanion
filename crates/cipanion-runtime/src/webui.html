@@ -6159,16 +6159,22 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           $("hintLeft").textContent = ragSavedNote || memorySavedNote || "Compacted oldest chat turns to keep context fast & full-length";
           setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
         }
-        const activeArch = (statusData?.model?.architecture || "").toLowerCase();
-        const activeId = (statusData?.model?.id || "").toLowerCase();
-        const isQwen3 = activeArch === "qwen3" || activeId.includes("qwen3");
         const nonAssistantMsgs = priorMsgs;
         for (let i = ctxStartIdx; i < nonAssistantMsgs.length; i++) {
           const m = nonAssistantMsgs[i];
           const isLastUser = m.role === "user" && i === nonAssistantMsgs.length - 1;
           if (!isLastUser && m.role === "user" && typeof m._sentContent !== "undefined") {
-            // Reuse bit-exact content sent in the earlier turn so Prefix KV-Cache hits ~99%!
-            apiMessages.push({ role: m.role, content: m._sentContent });
+            // Reuse bit-exact content sent in the earlier turn so Prefix KV-Cache hits ~99%,
+            // while stripping any legacy appended `/no_think` directive from earlier sessions.
+            let prevContent = m._sentContent;
+            if (typeof prevContent === "string") {
+              prevContent = prevContent.replace(/\s*\/no_think\b/gi, "").trimEnd();
+            } else if (Array.isArray(prevContent)) {
+              prevContent = prevContent.map(p => (p && typeof p.text === "string")
+                ? { ...p, text: p.text.replace(/\s*\/no_think\b/gi, "").trimEnd() }
+                : p);
+            }
+            apiMessages.push({ role: m.role, content: prevContent });
             continue;
           }
           let content = buildApiMessageContent(m);
@@ -6180,13 +6186,6 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               content = prefix + content;
             } else if (Array.isArray(content)) {
               content = [{ type: "text", text: prefix }, ...content];
-            }
-          }
-          // Fast Direct mode on Qwen3: apply Qwen3's official `/no_think` switch on the latest user turn
-          // unless the user enabled `Think` or explicitly wrote `/think`.
-          if (isQwen3 && !state.params.think_mode && isLastUser) {
-            if (typeof content === "string" && !/\/(?:no_)?think\b/i.test(content)) {
-              content = content + " /no_think";
             }
           }
           if (isLastUser) {
@@ -6201,6 +6200,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           model: statusData?.model?.id || "cipanion",
           messages: apiMessages,
           stream: true,
+          enable_thinking: !!state.params.think_mode,
           temperature: Number(state.params.temperature),
           top_p: Number(state.params.top_p),
           top_k: Number(state.params.top_k),

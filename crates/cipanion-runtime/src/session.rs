@@ -308,6 +308,9 @@ pub struct GenerationParams {
     pub json_schema: Option<JsonValue>,
     /// When `json_schema` is active, permit a single-pass `<think>...</think>` reasoning prefix before JSON starts.
     pub allow_thinking_in_schema: bool,
+    /// Optional explicit toggle for native thinking templates (e.g., Qwen3/Qwen3.5/DeepSeek).
+    /// `Some(false)` suppresses chain-of-thought thinking; `Some(true)` enables it; `None` uses model default.
+    pub enable_thinking: Option<bool>,
 }
 
 impl Default for GenerationParams {
@@ -320,6 +323,7 @@ impl Default for GenerationParams {
             json_mode: false,
             json_schema: None,
             allow_thinking_in_schema: true,
+            enable_thinking: None,
         }
     }
 }
@@ -1664,9 +1668,6 @@ impl CipanionRuntime {
                 format!(" (Scope: {clipped})")
             })
             .unwrap_or_default();
-        let is_qwen3 = self.layout.arch.architecture.eq_ignore_ascii_case("qwen3");
-        let no_think_tag = if is_qwen3 { " /no_think" } else { "" };
-
         // Never risk evicting a nearly-full conversation KV-cache just for a query rewrite.
         if saved_kv_len > 0 && saved_kv_len.saturating_add(160) >= self.max_seq_len {
             return Ok(RagRewriteOutcome::Unchanged);
@@ -1711,12 +1712,14 @@ impl CipanionRuntime {
                     },
                     ChatMessage {
                         role: ChatRole::User,
-                        content: format!("{ctx_block}User message: {q}{no_think_tag}"),
+                        content: format!("{ctx_block}User message: {q}"),
                     },
                 ];
-                let prompt = self
-                    .tokenizer
-                    .format_chat_prompt(&self.layout.arch.architecture, &msgs);
+                let prompt = self.tokenizer.format_chat_prompt_with_options(
+                    &self.layout.arch.architecture,
+                    &msgs,
+                    Some(false),
+                );
                 let mut prompt_tokens = self.tokenizer.encode(&prompt, None);
                 if prompt_tokens.is_empty() {
                     return Ok(String::new());
@@ -2555,9 +2558,11 @@ impl CipanionRuntime {
     where
         F: FnMut(&GeneratedToken) -> bool,
     {
-        let prompt = self
-            .tokenizer
-            .format_chat_prompt(&self.layout.arch.architecture, messages);
+        let prompt = self.tokenizer.format_chat_prompt_with_options(
+            &self.layout.arch.architecture,
+            messages,
+            params.enable_thinking,
+        );
         let mut effective_params = params.clone();
         self.tokenizer.merge_default_chat_stops(
             &self.layout.arch.architecture,
@@ -2601,9 +2606,11 @@ impl CipanionRuntime {
         let io_before = self.total_nvme_bytes();
         let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
 
-        let (formatted, image_urls) = self
-            .tokenizer
-            .format_multimodal_prompt(&self.layout.arch.architecture, messages);
+        let (formatted, image_urls) = self.tokenizer.format_multimodal_prompt_with_options(
+            &self.layout.arch.architecture,
+            messages,
+            params.enable_thinking,
+        );
 
         // 1. Encode all attached images on-demand (streams mmproj weights, then releases RAM/VRAM).
         let hidden_dim = self.globals.hidden_dim;

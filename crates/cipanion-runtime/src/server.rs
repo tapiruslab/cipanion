@@ -4844,6 +4844,7 @@ fn parse_ollama_generation_params(json: &JsonValue) -> GenerationParams {
     }
     if let Some(think) = json.get("think").and_then(JsonValue::as_bool) {
         params.allow_thinking_in_schema = think;
+        params.enable_thinking = Some(think);
     }
     params
 }
@@ -9220,9 +9221,18 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
             }
         }
     }
+    let enable_thinking = json
+        .get("enable_thinking")
+        .or_else(|| {
+            json.get("chat_template_kwargs")
+                .and_then(|obj| obj.get("enable_thinking"))
+        })
+        .or_else(|| json.get("think"))
+        .and_then(JsonValue::as_bool);
     let allow_thinking_in_schema = json
         .get("allow_thinking")
         .or_else(|| json.get("think"))
+        .or_else(|| json.get("enable_thinking"))
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
 
@@ -9234,6 +9244,7 @@ fn parse_generation_params(json: &JsonValue) -> GenerationParams {
         json_mode,
         json_schema,
         allow_thinking_in_schema,
+        enable_thinking,
     }
 }
 

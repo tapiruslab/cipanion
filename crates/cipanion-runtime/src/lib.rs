@@ -6387,4 +6387,106 @@ mod tests {
 
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn universal_thinking_control_covers_qwen3_qwen35_and_deepseek_without_no_think_leakage() {
+        let mk_tok = |specials: &[&str]| {
+            let mut vocab = vec!["<unk>".to_owned(), "<s>".to_owned()];
+            let mut ttypes = vec![2i32, 3];
+            vocab.extend(specials.iter().map(|s| (*s).to_owned()));
+            ttypes.extend(std::iter::repeat_n(3i32, specials.len()));
+            Tokenizer::from_parts(
+                TokenizerKind::Bpe,
+                vocab,
+                vec![0.0; 2 + specials.len()],
+                ttypes,
+                Vec::new(),
+                Some(1),
+                Some(2),
+                None,
+                Some(0),
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+
+        let qwen_tok = mk_tok(&["<|im_end|>", "<|im_start|>", "<think>", "</think>"]);
+        let clean_msgs = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "salam".to_owned(),
+        }];
+
+        // 1. Qwen 3.5 (`qwen35`, `qwen35moe`) & Qwen 3 with `enable_thinking = Some(false)` emit empty `<think>` prefill.
+        for arch in ["qwen35", "qwen35moe", "qwen3", "qwen3next"] {
+            let off_prompt =
+                qwen_tok.format_chat_prompt_with_options(arch, &clean_msgs, Some(false));
+            assert!(
+                off_prompt.ends_with(
+                    "<|im_start|>user\nsalam<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                ),
+                "{arch} enable_thinking=false got: {off_prompt}"
+            );
+            assert!(!off_prompt.contains("/no_think"));
+
+            let on_prompt =
+                qwen_tok.format_chat_prompt_with_options(arch, &clean_msgs, Some(true));
+            assert!(
+                on_prompt.ends_with("<|im_start|>user\nsalam<|im_end|>\n<|im_start|>assistant\n"),
+                "{arch} enable_thinking=true got: {on_prompt}"
+            );
+
+            let branch = qwen_tok.format_branch_turn(arch, "salam", true);
+            assert!(
+                branch.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+                "{arch} branch disable_thinking=true got: {branch}"
+            );
+        }
+
+        // 2. Legacy `"salam /no_think"` in prior or current turn is stripped cleanly while suppressing thinking.
+        let legacy_msgs = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hai /no_think".to_owned(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Hai!".to_owned(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "salam /no_think".to_owned(),
+            },
+        ];
+        let legacy_prompt =
+            qwen_tok.format_chat_prompt_with_options("qwen35", &legacy_msgs, None);
+        assert!(!legacy_prompt.contains("/no_think"), "got: {legacy_prompt}");
+        assert!(legacy_prompt.contains("<|im_start|>user\nhai<|im_end|>\n"));
+        assert!(legacy_prompt.ends_with(
+            "<|im_start|>user\nsalam<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        ));
+
+        // 3. Paths containing `/think/` must never be stripped.
+        let path_msgs = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "semak foo/think/bar".to_owned(),
+        }];
+        let path_prompt = qwen_tok.format_chat_prompt_with_options("qwen35", &path_msgs, Some(true));
+        assert!(path_prompt.contains("foo/think/bar"), "got: {path_prompt}");
+
+        // 4. DeepSeek with `<think>` / `</think>` tokens respects `enable_thinking = Some(false)`.
+        let ds_tok = mk_tok(&[
+            "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+            "<\u{ff5c}User\u{ff5c}>",
+            "<\u{ff5c}Assistant\u{ff5c}>",
+            "<think>",
+            "</think>",
+        ]);
+        let ds_off = ds_tok.format_chat_prompt_with_options("deepseek2", &clean_msgs, Some(false));
+        assert!(
+            ds_off.ends_with("<\u{ff5c}User\u{ff5c}>salam<\u{ff5c}Assistant\u{ff5c}><think>\n</think>\n"),
+            "deepseek off got: {ds_off}"
+        );
+    }
 }
