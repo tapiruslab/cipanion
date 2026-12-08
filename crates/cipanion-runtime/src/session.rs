@@ -742,7 +742,10 @@ impl CipanionRuntime {
             ..ComputeConfig::default()
         });
 
-        let is_qwen35_dense = matches!(arch.architecture.as_str(), "qwen35" | "qwen3next");
+        let is_deltanet_arch = matches!(
+            arch.architecture.as_str(),
+            "qwen35" | "qwen35moe" | "qwen3next"
+        );
         let is_nextgen_arch = matches!(
             arch.architecture.as_str(),
             "llama4"
@@ -752,7 +755,6 @@ impl CipanionRuntime {
                 | "gemma-embedding"
                 | "gemma-embedding2"
                 | "deepseek2"
-                | "qwen35moe"
                 | "nemotron_h"
                 | "nemotron_h_moe"
                 | "mamba2"
@@ -773,10 +775,6 @@ impl CipanionRuntime {
         let all_layers_gpu_eligible = engine.has_cuda_gpu()
             && !is_nextgen_arch
             && !is_looped_arch
-            && !arch.uses_geglu()
-            && arch.attn_logit_softcapping.is_none()
-            && arch.final_logit_softcapping.is_none()
-            && arch.attn_scale.is_none()
             && !arch.has_yarn_rope()
             && head_dim > 0
             && head_dim <= 256
@@ -824,12 +822,16 @@ impl CipanionRuntime {
                         .copied()
                         .fold(1u64, |a, b| a.saturating_mul(b)) as usize;
                     match tref.role {
-                        LayerTensorRole::FfnPostNorm
-                        | LayerTensorRole::FfnPreNorm2
-                        | LayerTensorRole::FfnGateInpShexp
+                        LayerTensorRole::FfnPreNorm2
                         | LayerTensorRole::AttnKvAMqa
                         | LayerTensorRole::AttnSinks
                         | LayerTensorRole::PerLayerInpGate => return false,
+                        LayerTensorRole::FfnGateInpShexp => {
+                            if !is_bias && !is_scale && !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                        }
+                        LayerTensorRole::FfnPostNorm => {}
                         LayerTensorRole::FfnGateInp if is_2d => {
                             if !engine.supports_gpu_type(t.dtype) {
                                 return false;
@@ -855,7 +857,7 @@ impl CipanionRuntime {
                             }
                             if n_rows == q_dim {
                                 has_q = true;
-                            } else if is_qwen35_dense && n_rows == q_dim.saturating_mul(2) {
+                            } else if is_deltanet_arch && n_rows == q_dim.saturating_mul(2) {
                                 has_q = true;
                                 has_q_gate_rows = true;
                             } else {
@@ -881,7 +883,7 @@ impl CipanionRuntime {
                             has_o = true;
                         }
                         LayerTensorRole::AttnQkvGate | LayerTensorRole::SsmIn if is_2d => {
-                            if is_qwen35_dense
+                            if is_deltanet_arch
                                 && n_rows == dn_conv_dim.saturating_add(dn_val_dim)
                                 && engine.supports_gpu_type(t.dtype)
                             {
@@ -889,7 +891,7 @@ impl CipanionRuntime {
                             }
                         }
                         LayerTensorRole::AttnQkv if is_2d => {
-                            if !is_qwen35_dense {
+                            if !is_deltanet_arch {
                                 return false;
                             }
                             if n_rows == dn_conv_dim && engine.supports_gpu_type(t.dtype) {
@@ -897,7 +899,7 @@ impl CipanionRuntime {
                             }
                         }
                         LayerTensorRole::AttnGate if is_2d => {
-                            if is_qwen35_dense
+                            if is_deltanet_arch
                                 && n_rows == dn_val_dim
                                 && engine.supports_gpu_type(t.dtype)
                             {
@@ -905,7 +907,7 @@ impl CipanionRuntime {
                             }
                         }
                         LayerTensorRole::SsmBetaAlpha if is_2d => {
-                            if is_qwen35_dense
+                            if is_deltanet_arch
                                 && n_rows == dn_nv.saturating_mul(2)
                                 && engine.supports_gpu_type(t.dtype)
                             {
@@ -913,7 +915,7 @@ impl CipanionRuntime {
                             }
                         }
                         LayerTensorRole::SsmBeta if is_2d => {
-                            if is_qwen35_dense
+                            if is_deltanet_arch
                                 && n_rows == dn_nv
                                 && engine.supports_gpu_type(t.dtype)
                             {
@@ -921,7 +923,7 @@ impl CipanionRuntime {
                             }
                         }
                         LayerTensorRole::SsmAlpha if is_2d => {
-                            if is_qwen35_dense
+                            if is_deltanet_arch
                                 && n_rows == dn_nv
                                 && engine.supports_gpu_type(t.dtype)
                             {
@@ -965,22 +967,13 @@ impl CipanionRuntime {
                         _ => {}
                     }
                 }
-                if has_ffn_norm && has_attn_post_norm {
-                    return false;
-                }
                 let has_pre_ffn_norm =
-                    has_ffn_norm || (is_qwen35_dense && has_attn_post_norm);
+                    has_ffn_norm || (is_deltanet_arch && has_attn_post_norm);
                 let is_dn_layer =
-                    is_qwen35_dense && (arch.is_recurrent_layer(l.layer_index) || has_ssm_out);
+                    is_deltanet_arch && (arch.is_recurrent_layer(l.layer_index) || has_ssm_out);
                 let is_moe_layer = has_router && has_expert_tensors && !has_expert_bias && !has_unsupported_expert_dtype && moe_store.is_some();
                 let dense_ffn_ok = has_gate && has_up && has_down;
-                let ffn_ok = has_attn_norm
-                    && has_pre_ffn_norm
-                    && if is_dn_layer {
-                        dense_ffn_ok
-                    } else {
-                        dense_ffn_ok || is_moe_layer
-                    };
+                let ffn_ok = has_attn_norm && has_pre_ffn_norm && (dense_ffn_ok || is_moe_layer);
                 if is_dn_layer {
                     let dn_dims_ok = dn_hd > 0
                         && dn_hd <= 256
@@ -1005,16 +998,12 @@ impl CipanionRuntime {
                         && has_v
                         && has_o
                         && !has_dn_qkv
-                        && (!has_q_gate_rows || is_qwen35_dense)
+                        && (!has_q_gate_rows || is_deltanet_arch)
                 }
             });
 
         let (gpu_resident_active, gpu_resident_status) = if !engine.has_cuda_gpu() {
             (false, "no-cuda")
-        } else if arch.uses_geglu() {
-            (false, "geglu-arch")
-        } else if arch.attn_logit_softcapping.is_some() || arch.final_logit_softcapping.is_some() {
-            (false, "softcap-arch")
         } else if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 {
             (false, "unsupported-head-dim")
         } else if !engine.supports_gpu_type(globals.output_type) {
@@ -1026,12 +1015,18 @@ impl CipanionRuntime {
                 .iter()
                 .map(|&l| !arch.is_recurrent_layer(l))
                 .collect();
-            if engine.init_gpu_resident_kv_masked(
+            let force_f16_kv = arch.attn_logit_softcapping.is_some()
+                || arch.attn_scale.is_some()
+                || layer_ids
+                    .iter()
+                    .any(|&l| arch.layer_sliding_window(l).is_some());
+            if engine.init_gpu_resident_kv_masked_ex(
                 layer_ids.len(),
                 n_kv_heads,
                 head_dim,
                 max_seq_len,
                 Some(&kv_layer_mask),
+                force_f16_kv,
             ) {
                 (true, "active")
             } else {
@@ -1419,15 +1414,19 @@ impl CipanionRuntime {
     /// GPU-resident pipeline rather than delegating to the continuous-batcher fallback
     /// (e.g., hybrid DeltaNet / Qwen 3.5 models that cannot use PagedAttention batching).
     pub fn prefers_direct_gpu_resident(&self) -> bool {
+        let arch = &self.layout.arch;
         self.gpu_resident_active
             && (self.moe_store.is_some()
-                || self
-                    .layer_ids
-                    .iter()
-                    .any(|&l| self.layout.arch.is_recurrent_layer(l))
+                || arch.uses_geglu()
+                || arch.attn_logit_softcapping.is_some()
+                || arch.final_logit_softcapping.is_some()
+                || arch.attn_scale.is_some()
+                || self.layer_ids.iter().any(|&l| {
+                    arch.is_recurrent_layer(l) || arch.layer_sliding_window(l).is_some()
+                })
                 || matches!(
-                    self.layout.arch.architecture.as_str(),
-                    "qwen35" | "qwen3next"
+                    arch.architecture.as_str(),
+                    "qwen35" | "qwen35moe" | "qwen3next"
                 ))
     }
 
@@ -1797,8 +1796,17 @@ impl CipanionRuntime {
         if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
             let is_hybrid_or_moe = self.moe_store.is_some()
-                || matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
-                || self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l));
+                || arch.uses_geglu()
+                || arch.attn_logit_softcapping.is_some()
+                || arch.final_logit_softcapping.is_some()
+                || arch.attn_scale.is_some()
+                || matches!(
+                    arch.architecture.as_str(),
+                    "qwen35" | "qwen35moe" | "qwen3next"
+                )
+                || self.layer_ids.iter().any(|&l| {
+                    arch.is_recurrent_layer(l) || arch.layer_sliding_window(l).is_some()
+                });
             // Ultra-fast single-launch full-model CUDA Graph decode replay: skips ALL 28-layer
             // host prefetcher lookups, weight fingerprinting, and ~300 WDDM kernel submissions!
             let mut ran_full_graph = false;
@@ -1862,6 +1870,7 @@ impl CipanionRuntime {
                             n_cols: hidden_dim,
                         },
                         eps,
+                        final_logit_softcap: arch.final_logit_softcapping,
                         logits_out: &mut self.logits,
                     };
                     ran_full_graph = self.engine.gpu_finish_decode_graph_capture(
@@ -1930,6 +1939,7 @@ impl CipanionRuntime {
                             n_cols: hidden_dim,
                         },
                         eps,
+                        final_logit_softcap: arch.final_logit_softcapping,
                         logits_out: &mut self.logits,
                     })
                 } else {
@@ -2220,6 +2230,7 @@ impl CipanionRuntime {
                         n_cols: hidden_dim,
                     },
                     eps,
+                    final_logit_softcap: arch.final_logit_softcapping,
                     logits_out: &mut self.logits,
                 };
                 self.engine.gpu_finish_forward(
@@ -2229,8 +2240,17 @@ impl CipanionRuntime {
                     Some(lm_head),
                 )?;
                 let is_hybrid_or_moe = self.moe_store.is_some()
-                    || matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
-                    || self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l));
+                    || arch.uses_geglu()
+                    || arch.attn_logit_softcapping.is_some()
+                    || arch.final_logit_softcapping.is_some()
+                    || arch.attn_scale.is_some()
+                    || matches!(
+                        arch.architecture.as_str(),
+                        "qwen35" | "qwen35moe" | "qwen3next"
+                    )
+                    || self.layer_ids.iter().any(|&l| {
+                        arch.is_recurrent_layer(l) || arch.layer_sliding_window(l).is_some()
+                    });
                 if !is_hybrid_or_moe {
                     self.gpu_full_graph_warmed = true;
                 }
@@ -3169,14 +3189,18 @@ impl CipanionRuntime {
             && self.lora_adapters.is_empty()
             && !self.is_looped_arch
             && self.moe_store.is_none()
+            && !self.layout.arch.uses_geglu()
+            && self.layout.arch.attn_logit_softcapping.is_none()
+            && self.layout.arch.final_logit_softcapping.is_none()
+            && self.layout.arch.attn_scale.is_none()
             && !matches!(
                 self.layout.arch.architecture.as_str(),
-                "qwen35" | "qwen3next"
+                "qwen35" | "qwen35moe" | "qwen3next"
             )
-            && !self
-                .layer_ids
-                .iter()
-                .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            && !self.layer_ids.iter().any(|&l| {
+                self.layout.arch.is_recurrent_layer(l)
+                    || self.layout.arch.layer_sliding_window(l).is_some()
+            })
         {
             let gpu_kv_cap = self.engine.gpu_resident_kv_max_seq_len();
             let mut total_needed = 0usize;
@@ -3840,6 +3864,7 @@ impl CipanionRuntime {
                             n_cols: hidden_dim,
                         },
                         eps,
+                        final_logit_softcap: self.layout.arch.final_logit_softcapping,
                         logits_out: &mut slot_logits,
                     };
                     self.engine.gpu_finish_forward(cb, hidden_dim, &mut slot_hidden, Some(lm_head))?;
@@ -4054,6 +4079,7 @@ impl CipanionRuntime {
                     n_cols: hidden_dim,
                 },
                 eps,
+                final_logit_softcap: self.layout.arch.final_logit_softcapping,
                 logits_out: &mut multi_logits,
             };
             self.engine

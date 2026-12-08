@@ -784,6 +784,7 @@ impl CipanionRuntime {
                     n_cols: hidden_dim,
                 },
                 eps,
+                final_logit_softcap: final_softcap,
                 logits_out: &mut multi_logits,
             };
             self.engine

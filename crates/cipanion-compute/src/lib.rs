@@ -37,8 +37,8 @@ pub use backend::{
 pub use cipanion_core::GgmlType;
 pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDeltaNetLayerParams,
-    GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef,
-    MultiGpuLayerPartition, compute_vram_layer_splits,
+    GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
+    GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
@@ -1872,6 +1872,7 @@ mod tests {
                         n_cols: hidden,
                     },
                     eps: 1e-6,
+                    final_logit_softcap: None,
                     logits_out: &mut gpu_logits,
                 }),
             )
@@ -1973,6 +1974,7 @@ mod tests {
                                     n_cols: hidden,
                                 },
                                 eps: 1e-6,
+                                final_logit_softcap: None,
                                 logits_out: &mut gpu_step_logits,
                             },
                         )
@@ -2012,6 +2014,7 @@ mod tests {
                             n_cols: hidden,
                         },
                         eps: 1e-6,
+                        final_logit_softcap: None,
                         logits_out: &mut gpu_nongraph_logits,
                     }),
                 )

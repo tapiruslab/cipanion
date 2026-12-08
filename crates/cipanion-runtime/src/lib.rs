@@ -5611,4 +5611,459 @@ mod tests {
             RuntimeProfile::Balanced
         );
     }
+
+    #[test]
+    fn gemma2_gemma3_gpu_resident_geglu_softcap_4norm_matches_cpu_parity() {
+        let path = temp_gguf_path("gemma2_gpu_resident_parity");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let vocab = 12usize;
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.08),
+        )];
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.11;
+            let norm_w: Vec<f32> = (0..hidden)
+                .map(|i| 0.85 + ((i * 7 + l * 3) % 11) as f32 * 0.03)
+                .collect();
+            let post_a_w: Vec<f32> = (0..hidden)
+                .map(|i| 0.90 + ((i * 5 + l * 2) % 9) as f32 * 0.025)
+                .collect();
+            let ffn_n_w: Vec<f32> = (0..hidden)
+                .map(|i| 0.88 + ((i * 3 + l * 5) % 7) as f32 * 0.03)
+                .collect();
+            let post_f_w: Vec<f32> = (0..hidden)
+                .map(|i| 0.92 + ((i * 11 + l) % 8) as f32 * 0.02)
+                .collect();
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                f32_bytes(&norm_w),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_post_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                f32_bytes(&post_a_w),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![hidden as u64, q_dim as u64],
+                GgmlType::F32,
+                f32_matrix(q_dim, hidden, s),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.04),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.08),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![q_dim as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, q_dim, s + 0.12),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                f32_bytes(&ffn_n_w),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_post_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                f32_bytes(&post_f_w),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s + 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s + 0.19),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![ffn as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, ffn, s + 0.23),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; hidden]),
+        ));
+
+        build_custom_gguf(
+            &path,
+            "gemma2",
+            11,
+            |buf| {
+                write_kv_u32(buf, "gemma2.block_count", 2);
+                write_kv_u32(buf, "gemma2.context_length", 64);
+                write_kv_u32(buf, "gemma2.embedding_length", hidden as u32);
+                write_kv_u32(buf, "gemma2.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "gemma2.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "gemma2.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "gemma2.attention.sliding_window", 4);
+                write_kv_f32(buf, "gemma2.attention.scale", 0.2);
+                write_kv_f32(buf, "gemma2.attn_logit_softcapping", 3.5);
+                write_kv_f32(buf, "gemma2.final_logit_softcapping", 4.0);
+                write_kv_f32(buf, "gemma2.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut gpu_rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        if gpu_rt.gpu_resident_status() == "no-cuda" {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert_eq!(
+            gpu_rt.gpu_resident_status(),
+            "active",
+            "Gemma 2/3 GeGLU + 4-Norm + softcap should activate GPU-resident mode"
+        );
+        assert!(gpu_rt.prefers_direct_gpu_resident());
+
+        let mut cpu_rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let prompt = [1u32, 3, 5, 7, 2, 4]; // Exceeds sliding window=4 to verify sliding mask!
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+
+        let check_parity = |label: &str, gpu: &[f32], cpu: &[f32]| {
+            let (mut dot, mut ng, mut nc, mut max_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+            for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+                assert!(g.is_finite() && c.is_finite(), "{label}: non-finite");
+                dot += (g as f64) * (c as f64);
+                ng += (g as f64) * (g as f64);
+                nc += (c as f64) * (c as f64);
+                max_abs = max_abs.max((g - c).abs());
+            }
+            let cos = dot / (ng.sqrt() * nc.sqrt()).max(1e-12);
+            assert!(
+                cos > 0.9999 && max_abs < 5e-3,
+                "{label}: Gemma GPU parity failed: cos={cos:.6} max_abs={max_abs:.6}"
+            );
+        };
+        check_parity("gemma2_prefill6", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        for (step, &tok) in [6u32, 8, 9].iter().enumerate() {
+            let pos = prompt.len() + step;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            cpu_rt.forward_token(tok, pos, true).unwrap();
+            check_parity(
+                &format!("gemma2_decode_{step}"),
+                gpu_rt.last_logits(),
+                cpu_rt.last_logits(),
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qwen35moe_gpu_resident_deltanet_moe_shexp_matches_cpu_parity() {
+        let path = temp_gguf_path("qwen35moe_gpu_resident_parity");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let ssm_state = 8usize;
+        let ssm_k_heads = 2usize;
+        let ssm_v_heads = 4usize;
+        let ssm_key_dim = ssm_state * ssm_k_heads;
+        let ssm_val_dim = ssm_state * ssm_v_heads;
+        let conv_dim = 2 * ssm_key_dim + ssm_val_dim;
+        let d_conv = 4usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.08),
+        )];
+        // Layer 0: Gated DeltaNet + Sparse MoE + Shared Expert + FfnGateInpShexp
+        tensors.push((
+            "blk.0.attn_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.0.attn_post_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.0.attn_qkv_gate.weight".to_owned(),
+            vec![hidden as u64, (conv_dim + ssm_val_dim) as u64],
+            GgmlType::F32,
+            f32_matrix(conv_dim + ssm_val_dim, hidden, 0.12),
+        ));
+        tensors.push((
+            "blk.0.ssm_conv1d.weight".to_owned(),
+            vec![d_conv as u64, conv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(conv_dim, d_conv, 0.18),
+        ));
+        tensors.push((
+            "blk.0.ssm_dt.bias".to_owned(),
+            vec![ssm_v_heads as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![0.1f32; ssm_v_heads]),
+        ));
+        tensors.push((
+            "blk.0.ssm_a".to_owned(),
+            vec![ssm_v_heads as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![-0.45f32; ssm_v_heads]),
+        ));
+        tensors.push((
+            "blk.0.ssm_beta_alpha.weight".to_owned(),
+            vec![hidden as u64, (2 * ssm_v_heads) as u64],
+            GgmlType::F32,
+            f32_matrix(2 * ssm_v_heads, hidden, 0.25),
+        ));
+        tensors.push((
+            "blk.0.ssm_norm.weight".to_owned(),
+            vec![ssm_state as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; ssm_state]),
+        ));
+        tensors.push((
+            "blk.0.ssm_out.weight".to_owned(),
+            vec![ssm_val_dim as u64, hidden as u64],
+            GgmlType::F32,
+            f32_matrix(hidden, ssm_val_dim, 0.22),
+        ));
+
+        // Layer 1: Gated Full Attention + Sparse MoE + Shared Expert + FfnGateInpShexp
+        tensors.push((
+            "blk.1.attn_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.1.attn_post_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.1.attn_q.weight".to_owned(),
+            vec![hidden as u64, (2 * q_dim) as u64],
+            GgmlType::F32,
+            f32_matrix(2 * q_dim, hidden, 0.16),
+        ));
+        tensors.push((
+            "blk.1.attn_k.weight".to_owned(),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(kv_dim, hidden, 0.21),
+        ));
+        tensors.push((
+            "blk.1.attn_v.weight".to_owned(),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(kv_dim, hidden, 0.27),
+        ));
+        tensors.push((
+            "blk.1.attn_q_norm.weight".to_owned(),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; head_dim]),
+        ));
+        tensors.push((
+            "blk.1.attn_k_norm.weight".to_owned(),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; head_dim]),
+        ));
+        tensors.push((
+            "blk.1.attn_output.weight".to_owned(),
+            vec![q_dim as u64, hidden as u64],
+            GgmlType::F32,
+            f32_matrix(hidden, q_dim, 0.31),
+        ));
+
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.14;
+            tensors.push((
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts, hidden, s + 0.03),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.06),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.09),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![ffn as u64, hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(hidden * n_experts, ffn, s + 0.12),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_shexp.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s + 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up_shexp.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s + 0.18),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down_shexp.weight"),
+                vec![ffn as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, ffn, s + 0.21),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                f32_matrix(1, hidden, s + 0.24),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h,
+        ));
+
+        build_custom_gguf(
+            &path,
+            "qwen35moe",
+            15,
+            |buf| {
+                write_kv_u32(buf, "qwen35moe.block_count", 2);
+                write_kv_u32(buf, "qwen35moe.context_length", 64);
+                write_kv_u32(buf, "qwen35moe.embedding_length", hidden as u32);
+                write_kv_u32(buf, "qwen35moe.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "qwen35moe.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "qwen35moe.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "qwen35moe.full_attention_interval", 2);
+                write_kv_u32(buf, "qwen35moe.ssm.conv_kernel", d_conv as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.inner_size", ssm_val_dim as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.state_size", ssm_state as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.time_step_rank", ssm_v_heads as u32);
+                write_kv_u32(buf, "qwen35moe.ssm.group_count", ssm_k_heads as u32);
+                write_kv_u32(buf, "qwen35moe.expert_count", n_experts as u32);
+                write_kv_u32(buf, "qwen35moe.expert_used_count", top_k as u32);
+                write_kv_f32(buf, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut gpu_rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        if gpu_rt.gpu_resident_status() == "no-cuda" {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert_eq!(
+            gpu_rt.gpu_resident_status(),
+            "active",
+            "Qwen 3.5 MoE (DeltaNet + MoE + Shexp) should activate GPU-resident mode"
+        );
+        assert!(gpu_rt.prefers_direct_gpu_resident());
+        assert_eq!(gpu_rt.kv_cache_bytes(), 4096);
+
+        let mut cpu_rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let prompt = [1u32, 3, 5, 7];
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+
+        let check_parity = |label: &str, gpu: &[f32], cpu: &[f32]| {
+            let (mut dot, mut ng, mut nc, mut max_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+            for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+                assert!(g.is_finite() && c.is_finite(), "{label}: non-finite");
+                dot += (g as f64) * (c as f64);
+                ng += (g as f64) * (g as f64);
+                nc += (c as f64) * (c as f64);
+                max_abs = max_abs.max((g - c).abs());
+            }
+            let cos = dot / (ng.sqrt() * nc.sqrt()).max(1e-12);
+            assert!(
+                cos > 0.9995 && max_abs < 5e-3,
+                "{label}: qwen35moe GPU parity failed: cos={cos:.6} max_abs={max_abs:.6}"
+            );
+        };
+        check_parity("qwen35moe_prefill4", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        for (step, &tok) in [2u32, 6, 9].iter().enumerate() {
+            let pos = prompt.len() + step;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            cpu_rt.forward_token(tok, pos, true).unwrap();
+            check_parity(
+                &format!("qwen35moe_decode_{step}"),
+                gpu_rt.last_logits(),
+                cpu_rt.last_logits(),
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
 }

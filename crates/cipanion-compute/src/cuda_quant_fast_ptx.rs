@@ -1300,6 +1300,375 @@ L_mxfp4d_reduce:
     st.global.b16 [%dst_ptr], %h_out;
     ret;
 }
+
+// ----------------------------------------------------------------------------
+// 13. GeGLU In-Place Activation: gate[i] = gelu_tanh(gate[i]) * up[i]
+// ----------------------------------------------------------------------------
+.visible .entry cipanion_geglu_inplace_f32(
+    .param .u64 param_gate,
+    .param .u64 param_up,
+    .param .u32 param_n
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %n;
+    .reg .u64 %g_base, %u_base, %off64, %g_ptr, %u_ptr;
+    .reg .f32 %g, %u, %g2, %g3, %inner, %z, %e2z, %num, %den, %th, %gelu, %out;
+
+    ld.param.u64 %g_base, [param_gate];
+    ld.param.u64 %u_base, [param_up];
+    ld.param.u32 %n, [param_n];
+
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %n;
+    @%p_oob ret;
+
+    cvt.u64.u32 %off64, %idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %g_ptr, %g_base, %off64;
+    add.u64 %u_ptr, %u_base, %off64;
+
+    ld.global.f32 %g, [%g_ptr];
+    ld.global.f32 %u, [%u_ptr];
+
+    mul.f32 %g2, %g, %g;
+    mul.f32 %g3, %g2, %g;
+    fma.rn.f32 %inner, %g3, 0f3d372713, %g;
+    mul.f32 %z, %inner, 0f3f4c422a;
+    max.f32 %z, %z, 0fc1700000;
+    min.f32 %z, %z, 0f41700000;
+    mul.f32 %z, %z, 0f4038aa3b;
+    ex2.approx.f32 %e2z, %z;
+    sub.f32 %num, %e2z, 0f3f800000;
+    add.f32 %den, %e2z, 0f3f800000;
+    div.rn.f32 %th, %num, %den;
+    add.f32 %th, %th, 0f3f800000;
+    mul.f32 %gelu, %g, 0f3f000000;
+    mul.f32 %gelu, %gelu, %th;
+    mul.f32 %out, %gelu, %u;
+
+    st.global.f32 [%g_ptr], %out;
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 14. In-Place Logit Softcap: x[i] = cap * tanh(x[i] / cap) when cap > 0
+// ----------------------------------------------------------------------------
+.visible .entry cipanion_softcap_inplace_f32(
+    .param .u64 param_x,
+    .param .u32 param_n,
+    .param .f32 param_cap
+)
+{
+    .reg .pred %p_oob, %p_cap;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %n;
+    .reg .u64 %x_base, %off64, %x_ptr;
+    .reg .f32 %cap, %x, %z, %e2z, %num, %den, %th, %out;
+
+    ld.param.u64 %x_base, [param_x];
+    ld.param.u32 %n, [param_n];
+    ld.param.f32 %cap, [param_cap];
+
+    setp.gt.f32 %p_cap, %cap, 0f00000000;
+    @!%p_cap ret;
+
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %n;
+    @%p_oob ret;
+
+    cvt.u64.u32 %off64, %idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %x_ptr, %x_base, %off64;
+
+    ld.global.f32 %x, [%x_ptr];
+    div.rn.f32 %z, %x, %cap;
+    max.f32 %z, %z, 0fc1700000;
+    min.f32 %z, %z, 0f41700000;
+    mul.f32 %z, %z, 0f4038aa3b;
+    ex2.approx.f32 %e2z, %z;
+    sub.f32 %num, %e2z, 0f3f800000;
+    add.f32 %den, %e2z, 0f3f800000;
+    div.rn.f32 %th, %num, %den;
+    mul.f32 %out, %cap, %th;
+    st.global.f32 [%x_ptr], %out;
+    ret;
+}
+
+// ----------------------------------------------------------------------------
+// 15. Extended Batched Causal FlashAttention (FP16 KV) with scale,
+//     attention logit softcapping, and per-layer sliding window attention.
+//     Grid=(n_heads, batch_size, 1), Block=(256, 1, 1).
+// ----------------------------------------------------------------------------
+.visible .entry cipanion_flash_attn_f16_batch_ext(
+    .param .u64 param_q,
+    .param .u64 param_k,
+    .param .u64 param_v,
+    .param .u64 param_out,
+    .param .u32 param_n_heads,
+    .param .u32 param_n_kv_heads,
+    .param .u32 param_head_dim,
+    .param .u32 param_start_pos,
+    .param .u32 param_batch_size,
+    .param .f32 param_scale,
+    .param .f32 param_softcap,
+    .param .u32 param_sliding_window
+)
+{
+    .shared .align 4 .f32 smem_m_ext[8];
+    .shared .align 4 .f32 smem_l_ext[8];
+    .shared .align 4 .f32 smem_o_ext[2048];
+
+    .reg .pred %p_oob, %p_t, %p_hi, %p_l0, %p_lpos, %p_wloop, %p_wpos, %p_cap, %p_win;
+    .reg .pred %p_d0, %p_d1, %p_d2, %p_d3, %p_d4, %p_d5, %p_d6, %p_d7;
+    .reg .u32 %h, %b, %r_tid, %warp, %lane, %n_heads, %n_kv_heads, %hd, %start_pos, %batch_size, %attend_len, %win, %start_t;
+    .reg .u32 %kv_group, %kv_h, %t, %pos_stride, %kv_base_h, %kv_off, %qh_idx, %d, %w, %wo_idx;
+    .reg .b16 %kh, %vh;
+    .reg .b32 %dot_b, %shfl_b;
+    .reg .u64 %q_base, %k_base, %v_base, %out_base, %sm_base, %sl_base, %so_base;
+    .reg .u64 %tmp64, %h_off, %kv_bytes, %k_ptr, %v_ptr, %ptr, %lane_hbytes, %lane_fbytes;
+    .reg .f32 %scale, %softcap, %m_i, %l_i, %m_new, %alpha, %p_val, %diff, %dot, %shfl_v, %score;
+    .reg .f32 %z_cap, %e2z, %num_c, %den_c, %th_c;
+    .reg .f32 %q0, %q1, %q2, %q3, %q4, %q5, %q6, %q7;
+    .reg .f32 %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7;
+    .reg .f32 %kv, %vv, %m_max, %l_tot, %o_tot, %mw, %lw, %sw, %ow, %inv_l;
+
+    ld.param.u64 %q_base, [param_q];
+    ld.param.u64 %k_base, [param_k];
+    ld.param.u64 %v_base, [param_v];
+    ld.param.u64 %out_base, [param_out];
+    ld.param.u32 %n_heads, [param_n_heads];
+    ld.param.u32 %n_kv_heads, [param_n_kv_heads];
+    ld.param.u32 %hd, [param_head_dim];
+    ld.param.u32 %start_pos, [param_start_pos];
+    ld.param.u32 %batch_size, [param_batch_size];
+    ld.param.f32 %scale, [param_scale];
+    ld.param.f32 %softcap, [param_softcap];
+    ld.param.u32 %win, [param_sliding_window];
+
+    mov.u32 %h, %ctaid.x;
+    mov.u32 %b, %ctaid.y;
+    setp.ge.u32 %p_oob, %h, %n_heads;
+    @%p_oob ret;
+    setp.ge.u32 %p_oob, %b, %batch_size;
+    @%p_oob ret;
+
+    mov.u32 %r_tid, %tid.x;
+    shr.u32 %warp, %r_tid, 5;
+    and.b32 %lane, %r_tid, 31;
+
+    add.u32 %attend_len, %start_pos, %b;
+    add.u32 %attend_len, %attend_len, 1;
+
+    mov.u32 %start_t, 0;
+    setp.gt.u32 %p_win, %win, 0;
+    @!%p_win bra L_fabe_win_done;
+    setp.gt.u32 %p_win, %attend_len, %win;
+    @%p_win sub.u32 %start_t, %attend_len, %win;
+L_fabe_win_done:
+
+    setp.gt.f32 %p_cap, %softcap, 0f00000000;
+
+    div.u32 %kv_group, %n_heads, %n_kv_heads;
+    div.u32 %kv_h, %h, %kv_group;
+    mul.lo.u32 %pos_stride, %n_kv_heads, %hd;
+    mul.lo.u32 %kv_base_h, %kv_h, %hd;
+
+    mov.u64 %sm_base, smem_m_ext;
+    mov.u64 %sl_base, smem_l_ext;
+    mov.u64 %so_base, smem_o_ext;
+
+    mad.lo.u32 %qh_idx, %b, %n_heads, %h;
+    cvt.u64.u32 %tmp64, %qh_idx;
+    cvt.u64.u32 %h_off, %hd;
+    mul.lo.u64 %h_off, %tmp64, %h_off;
+    shl.b64 %h_off, %h_off, 2;
+    add.u64 %q_base, %q_base, %h_off;
+    add.u64 %out_base, %out_base, %h_off;
+
+    cvt.u64.u32 %lane_hbytes, %lane;
+    shl.b64 %lane_fbytes, %lane_hbytes, 2;
+    shl.b64 %lane_hbytes, %lane_hbytes, 1;
+    add.u64 %ptr, %q_base, %lane_fbytes;
+
+    setp.gt.u32 %p_hi, %hd, 128;
+    setp.lt.u32 %p_d0, %lane, %hd;
+    add.u32 %d, %lane, 32;  setp.lt.u32 %p_d1, %d, %hd;
+    add.u32 %d, %lane, 64;  setp.lt.u32 %p_d2, %d, %hd;
+    add.u32 %d, %lane, 96;  setp.lt.u32 %p_d3, %d, %hd;
+    add.u32 %d, %lane, 128; setp.lt.u32 %p_d4, %d, %hd;
+    add.u32 %d, %lane, 160; setp.lt.u32 %p_d5, %d, %hd;
+    add.u32 %d, %lane, 192; setp.lt.u32 %p_d6, %d, %hd;
+    add.u32 %d, %lane, 224; setp.lt.u32 %p_d7, %d, %hd;
+
+    mov.f32 %q0, 0f00000000; mov.f32 %q1, 0f00000000; mov.f32 %q2, 0f00000000; mov.f32 %q3, 0f00000000;
+    mov.f32 %q4, 0f00000000; mov.f32 %q5, 0f00000000; mov.f32 %q6, 0f00000000; mov.f32 %q7, 0f00000000;
+    @%p_d0 ld.global.f32 %q0, [%ptr];
+    @%p_d1 ld.global.f32 %q1, [%ptr + 128];
+    @%p_d2 ld.global.f32 %q2, [%ptr + 256];
+    @%p_d3 ld.global.f32 %q3, [%ptr + 384];
+    @%p_d4 ld.global.f32 %q4, [%ptr + 512];
+    @%p_d5 ld.global.f32 %q5, [%ptr + 640];
+    @%p_d6 ld.global.f32 %q6, [%ptr + 768];
+    @%p_d7 ld.global.f32 %q7, [%ptr + 896];
+
+    mov.f32 %o0, 0f00000000; mov.f32 %o1, 0f00000000; mov.f32 %o2, 0f00000000; mov.f32 %o3, 0f00000000;
+    mov.f32 %o4, 0f00000000; mov.f32 %o5, 0f00000000; mov.f32 %o6, 0f00000000; mov.f32 %o7, 0f00000000;
+    mov.f32 %m_i, 0ff1800000;
+    mov.f32 %l_i, 0f00000000;
+    add.u32 %t, %start_t, %warp;
+
+L_fabe_t_loop:
+    setp.lt.u32 %p_t, %t, %attend_len;
+    @!%p_t bra L_fabe_merge_store;
+
+    mad.lo.u32 %kv_off, %t, %pos_stride, %kv_base_h;
+    cvt.u64.u32 %kv_bytes, %kv_off;
+    shl.b64 %kv_bytes, %kv_bytes, 1;
+    add.u64 %k_ptr, %k_base, %kv_bytes;
+    add.u64 %k_ptr, %k_ptr, %lane_hbytes;
+
+    mov.f32 %dot, 0f00000000;
+    @%p_d0 ld.global.b16 %kh, [%k_ptr];       @%p_d0 cvt.f32.f16 %kv, %kh; @%p_d0 fma.rn.f32 %dot, %q0, %kv, %dot;
+    @%p_d1 ld.global.b16 %kh, [%k_ptr + 64];  @%p_d1 cvt.f32.f16 %kv, %kh; @%p_d1 fma.rn.f32 %dot, %q1, %kv, %dot;
+    @%p_d2 ld.global.b16 %kh, [%k_ptr + 128]; @%p_d2 cvt.f32.f16 %kv, %kh; @%p_d2 fma.rn.f32 %dot, %q2, %kv, %dot;
+    @%p_d3 ld.global.b16 %kh, [%k_ptr + 192]; @%p_d3 cvt.f32.f16 %kv, %kh; @%p_d3 fma.rn.f32 %dot, %q3, %kv, %dot;
+    @!%p_hi bra L_fabe_dot_reduce;
+    @%p_d4 ld.global.b16 %kh, [%k_ptr + 256]; @%p_d4 cvt.f32.f16 %kv, %kh; @%p_d4 fma.rn.f32 %dot, %q4, %kv, %dot;
+    @%p_d5 ld.global.b16 %kh, [%k_ptr + 320]; @%p_d5 cvt.f32.f16 %kv, %kh; @%p_d5 fma.rn.f32 %dot, %q5, %kv, %dot;
+    @%p_d6 ld.global.b16 %kh, [%k_ptr + 384]; @%p_d6 cvt.f32.f16 %kv, %kh; @%p_d6 fma.rn.f32 %dot, %q6, %kv, %dot;
+    @%p_d7 ld.global.b16 %kh, [%k_ptr + 448]; @%p_d7 cvt.f32.f16 %kv, %kh; @%p_d7 fma.rn.f32 %dot, %q7, %kv, %dot;
+
+L_fabe_dot_reduce:
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 16, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 8, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 4, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 2, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+    mov.b32 %dot_b, %dot; shfl.sync.bfly.b32 %shfl_b, %dot_b, 1, 31, 0xffffffff; mov.b32 %shfl_v, %shfl_b; add.f32 %dot, %dot, %shfl_v;
+
+    mul.f32 %score, %dot, %scale;
+    @!%p_cap bra L_fabe_softmax;
+    div.rn.f32 %z_cap, %score, %softcap;
+    max.f32 %z_cap, %z_cap, 0fc1700000;
+    min.f32 %z_cap, %z_cap, 0f41700000;
+    mul.f32 %diff, %z_cap, 0f4038aa3b;
+    ex2.approx.f32 %e2z, %diff;
+    sub.f32 %num_c, %e2z, 0f3f800000;
+    add.f32 %den_c, %e2z, 0f3f800000;
+    div.rn.f32 %th_c, %num_c, %den_c;
+    mul.f32 %score, %softcap, %th_c;
+
+L_fabe_softmax:
+    max.f32 %m_new, %m_i, %score;
+    sub.f32 %diff, %m_i, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %alpha, %diff;
+    sub.f32 %diff, %score, %m_new;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %p_val, %diff;
+    fma.rn.f32 %l_i, %l_i, %alpha, %p_val;
+    mov.f32 %m_i, %m_new;
+
+    add.u64 %v_ptr, %v_base, %kv_bytes;
+    add.u64 %v_ptr, %v_ptr, %lane_hbytes;
+
+    @%p_d0 mul.f32 %o0, %o0, %alpha; @%p_d0 ld.global.b16 %vh, [%v_ptr];       @%p_d0 cvt.f32.f16 %vv, %vh; @%p_d0 fma.rn.f32 %o0, %p_val, %vv, %o0;
+    @%p_d1 mul.f32 %o1, %o1, %alpha; @%p_d1 ld.global.b16 %vh, [%v_ptr + 64];  @%p_d1 cvt.f32.f16 %vv, %vh; @%p_d1 fma.rn.f32 %o1, %p_val, %vv, %o1;
+    @%p_d2 mul.f32 %o2, %o2, %alpha; @%p_d2 ld.global.b16 %vh, [%v_ptr + 128]; @%p_d2 cvt.f32.f16 %vv, %vh; @%p_d2 fma.rn.f32 %o2, %p_val, %vv, %o2;
+    @%p_d3 mul.f32 %o3, %o3, %alpha; @%p_d3 ld.global.b16 %vh, [%v_ptr + 192]; @%p_d3 cvt.f32.f16 %vv, %vh; @%p_d3 fma.rn.f32 %o3, %p_val, %vv, %o3;
+    @!%p_hi bra L_fabe_next_t;
+    @%p_d4 mul.f32 %o4, %o4, %alpha; @%p_d4 ld.global.b16 %vh, [%v_ptr + 256]; @%p_d4 cvt.f32.f16 %vv, %vh; @%p_d4 fma.rn.f32 %o4, %p_val, %vv, %o4;
+    @%p_d5 mul.f32 %o5, %o5, %alpha; @%p_d5 ld.global.b16 %vh, [%v_ptr + 320]; @%p_d5 cvt.f32.f16 %vv, %vh; @%p_d5 fma.rn.f32 %o5, %p_val, %vv, %o5;
+    @%p_d6 mul.f32 %o6, %o6, %alpha; @%p_d6 ld.global.b16 %vh, [%v_ptr + 384]; @%p_d6 cvt.f32.f16 %vv, %vh; @%p_d6 fma.rn.f32 %o6, %p_val, %vv, %o6;
+    @%p_d7 mul.f32 %o7, %o7, %alpha; @%p_d7 ld.global.b16 %vh, [%v_ptr + 448]; @%p_d7 cvt.f32.f16 %vv, %vh; @%p_d7 fma.rn.f32 %o7, %p_val, %vv, %o7;
+
+L_fabe_next_t:
+    add.u32 %t, %t, 8;
+    bra L_fabe_t_loop;
+
+L_fabe_merge_store:
+    setp.eq.u32 %p_l0, %lane, 0;
+    @!%p_l0 bra L_fabe_store_o;
+    cvt.u64.u32 %tmp64, %warp;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sm_base, %tmp64; st.shared.f32 [%ptr], %m_i;
+    add.u64 %ptr, %sl_base, %tmp64; st.shared.f32 [%ptr], %l_i;
+
+L_fabe_store_o:
+    shl.b32 %wo_idx, %warp, 8;
+    add.u32 %wo_idx, %wo_idx, %lane;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64;
+    @%p_d0 st.shared.f32 [%ptr], %o0;
+    @%p_d1 st.shared.f32 [%ptr + 128], %o1;
+    @%p_d2 st.shared.f32 [%ptr + 256], %o2;
+    @%p_d3 st.shared.f32 [%ptr + 384], %o3;
+    @%p_d4 st.shared.f32 [%ptr + 512], %o4;
+    @%p_d5 st.shared.f32 [%ptr + 640], %o5;
+    @%p_d6 st.shared.f32 [%ptr + 768], %o6;
+    @%p_d7 st.shared.f32 [%ptr + 896], %o7;
+
+    bar.sync 0;
+
+    setp.ge.u32 %p_oob, %r_tid, %hd;
+    @%p_oob ret;
+
+    mov.f32 %m_max, 0ff1800000;
+    mov.u32 %w, 0;
+L_fabe_mmax:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fabe_combine;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    @%p_wpos max.f32 %m_max, %m_max, %mw;
+    add.u32 %w, %w, 1;
+    bra L_fabe_mmax;
+
+L_fabe_combine:
+    mov.f32 %l_tot, 0f00000000;
+    mov.f32 %o_tot, 0f00000000;
+    mov.u32 %w, 0;
+L_fabe_cloop:
+    setp.lt.u32 %p_wloop, %w, 8;
+    @!%p_wloop bra L_fabe_finalize;
+    cvt.u64.u32 %tmp64, %w;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %sl_base, %tmp64; ld.shared.f32 %lw, [%ptr];
+    setp.gt.f32 %p_wpos, %lw, 0f00000000;
+    @!%p_wpos bra L_fabe_cnext;
+    add.u64 %ptr, %sm_base, %tmp64; ld.shared.f32 %mw, [%ptr];
+    sub.f32 %diff, %mw, %m_max;
+    mul.f32 %diff, %diff, 0f3fb8aa3b;
+    ex2.approx.f32 %sw, %diff;
+    fma.rn.f32 %l_tot, %lw, %sw, %l_tot;
+    shl.b32 %wo_idx, %w, 8;
+    add.u32 %wo_idx, %wo_idx, %r_tid;
+    cvt.u64.u32 %tmp64, %wo_idx;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %so_base, %tmp64; ld.shared.f32 %ow, [%ptr];
+    fma.rn.f32 %o_tot, %ow, %sw, %o_tot;
+L_fabe_cnext:
+    add.u32 %w, %w, 1;
+    bra L_fabe_cloop;
+
+L_fabe_finalize:
+    setp.gt.f32 %p_lpos, %l_tot, 0f00000000;
+    mov.f32 %inv_l, 0f00000000;
+    @%p_lpos div.rn.f32 %inv_l, 0f3f800000, %l_tot;
+    mul.f32 %o_tot, %o_tot, %inv_l;
+    cvt.u64.u32 %tmp64, %r_tid;
+    shl.b64 %tmp64, %tmp64, 2;
+    add.u64 %ptr, %out_base, %tmp64;
+    st.global.f32 [%ptr], %o_tot;
+    ret;
+}
 "#,
     "\0"
 );

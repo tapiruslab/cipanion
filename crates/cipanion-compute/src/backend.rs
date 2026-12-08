@@ -23,8 +23,8 @@ impl Drop for LayerScopeGuard {
 use cipanion_core::GgmlType;
 
 use crate::cuda::{
-    CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDeltaNetLayerParams, GpuDenseLayerParams,
-    GpuLmHeadParams, GpuMoeAttnRouterParams,
+    CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDeltaNetLayerParams,
+    GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams, GpuMoeAttnRouterParams,
 };
 use crate::distributed::{CublasLtProbe, DistributedCapabilities, NcclProbe};
 use crate::error::{ComputeError, Result};
@@ -1408,11 +1408,39 @@ impl ComputeEngine {
         max_seq_len: usize,
         kv_layer_mask: Option<&[bool]>,
     ) -> bool {
+        self.init_gpu_resident_kv_masked_ex(
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            max_seq_len,
+            kv_layer_mask,
+            false,
+        )
+    }
+
+    /// Allocates GPU-resident FP16/Q8 KV-cache buffers only for attention layers where `kv_layer_mask[l]` is `true`
+    /// with optional `force_f16_kv` for extended attention features (logit softcap / custom scale / sliding window).
+    pub fn init_gpu_resident_kv_masked_ex(
+        &self,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        kv_layer_mask: Option<&[bool]>,
+        force_f16_kv: bool,
+    ) -> bool {
         if !self.use_gpu {
             return false;
         }
         self.cuda_accelerator().is_some_and(|c| {
-            c.init_gpu_resident_kv_masked(n_layers, n_kv_heads, head_dim, max_seq_len, kv_layer_mask)
+            c.init_gpu_resident_kv_masked_ex(
+                n_layers,
+                n_kv_heads,
+                head_dim,
+                max_seq_len,
+                kv_layer_mask,
+                force_f16_kv,
+            )
         })
     }
 
@@ -1601,11 +1629,21 @@ impl ComputeEngine {
         params: &GpuMoeAttnRouterParams<'_>,
         router_logits_out: &mut [f32],
     ) -> Result<()> {
+        self.gpu_forward_moe_attn_and_router_ex(params, router_logits_out, None)
+    }
+
+    /// Extended MoE Attention + Router forward that also optionally evaluates `FfnGateInpShexp`.
+    pub fn gpu_forward_moe_attn_and_router_ex(
+        &self,
+        params: &GpuMoeAttnRouterParams<'_>,
+        router_logits_out: &mut [f32],
+        shexp_scales_out: Option<&mut [f32]>,
+    ) -> Result<()> {
         let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
             "GPU-resident MoE requires active CUDA accelerator",
         ))?;
         let start = Instant::now();
-        cuda.gpu_forward_moe_attn_and_router(params, router_logits_out)?;
+        cuda.gpu_forward_moe_attn_and_router_ex(params, router_logits_out, shexp_scales_out)?;
         let b = params.batch_size as u64;
         let ops = ((params.wq.n_rows * params.wq.n_cols)
             + (params.wk.n_rows * params.wk.n_cols)
@@ -1614,6 +1652,37 @@ impl ComputeEngine {
             + (params.w_router.n_rows * params.w_router.n_cols)) as u64;
         self.matvec_calls.fetch_add(5, Ordering::Relaxed);
         self.flash_attn_calls.fetch_add(b, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add(ops.saturating_mul(b).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Executes GPU-resident Gated DeltaNet Attention + Pre-FFN RMSNorm + Router + optional `FfnGateInpShexp`.
+    pub fn gpu_forward_deltanet_attn_and_router(
+        &self,
+        params: &GpuDeltaNetMoeRouterParams<'_>,
+        router_logits_out: &mut [f32],
+        shexp_scales_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident DeltaNet MoE requires active CUDA accelerator",
+        ))?;
+        let start = Instant::now();
+        cuda.gpu_forward_deltanet_attn_and_router(params, router_logits_out, shexp_scales_out)?;
+        let b = params.batch_size as u64;
+        let qkv_ops = params.wqkv_or_fused.n_rows * params.wqkv_or_fused.n_cols
+            + params.w_gate_z.map_or(0, |m| m.n_rows * m.n_cols);
+        let ba_ops = params.w_beta_or_fused.n_rows * params.w_beta_or_fused.n_cols
+            + params.w_alpha.map_or(0, |m| m.n_rows * m.n_cols);
+        let ops = (qkv_ops
+            + ba_ops
+            + (params.ssm_out.n_rows * params.ssm_out.n_cols)
+            + (params.w_router.n_rows * params.w_router.n_cols)) as u64;
+        self.matvec_calls.fetch_add(4, Ordering::Relaxed);
         self.total_flops
             .fetch_add(ops.saturating_mul(b).saturating_mul(2), Ordering::Relaxed);
         self.total_matvec_ns.fetch_add(
@@ -1805,6 +1874,9 @@ impl ComputeEngine {
                     let row = &lm.lm_head.bytes[r * row_stride..(r + 1) * row_stride];
                     *slot = vec_dot_row_unchecked(row, lm.lm_head.ggml_type, &normed);
                 }
+            }
+            if let Some(cap) = lm.final_logit_softcap && cap > 0.0 {
+                crate::ops::softcap_logits_inplace(lm.logits_out, cap);
             }
         } else {
             cuda.gpu_finish_forward(batch_size, hidden_dim, hidden_out, lm_head)?;
