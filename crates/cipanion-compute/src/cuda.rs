@@ -8458,6 +8458,28 @@ struct GpuResidentState {
     /// Flat device array storing per-slot logical->physical KV block tables for PagedAttention.
     d_block_tables: CUdeviceptr,
     block_tables_cap: usize,
+    /// Scratch buffers for Gated Full Attention (`AttnQ` with `2 * q_dim` rows -> split `d_q` + `d_attn_gate`).
+    d_q_gate: CUdeviceptr,
+    q_gate_cap: usize,
+    d_attn_gate: CUdeviceptr,
+    attn_gate_cap: usize,
+    /// Scratch buffers for Gated DeltaNet hybrid linear attention layers.
+    d_dn_qkv: CUdeviceptr,
+    dn_qkv_cap: usize,
+    d_dn_z: CUdeviceptr,
+    dn_z_cap: usize,
+    d_dn_beta: CUdeviceptr,
+    dn_beta_cap: usize,
+    d_dn_alpha: CUdeviceptr,
+    dn_alpha_cap: usize,
+    d_dn_conv_out: CUdeviceptr,
+    dn_conv_out_cap: usize,
+    d_dn_tmp: CUdeviceptr,
+    dn_tmp_cap: usize,
+    /// Per-layer GPU-resident rolling convolution history `[conv_dim * (d_conv - 1)]`.
+    deltanet_conv_hist: HashMap<usize, (CUdeviceptr, usize)>,
+    /// Per-layer GPU-resident Gated DeltaNet recurrent state `[n_v_heads * head_dim * head_dim]`.
+    deltanet_ssm_state: HashMap<usize, (CUdeviceptr, usize)>,
     /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
     ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
     /// Captured full-model decode CUDA Graph covering all Transformer layers + final RMSNorm + LM head.
@@ -8581,6 +8603,7 @@ pub struct GpuDenseLayerParams<'a> {
     pub wq: GpuMatrixRef<'a>,
     pub wk: GpuMatrixRef<'a>,
     pub wv: GpuMatrixRef<'a>,
+    pub has_q_gate: bool,
     pub bq: Option<GpuVectorRef<'a>>,
     pub bk: Option<GpuVectorRef<'a>>,
     pub bv: Option<GpuVectorRef<'a>>,
@@ -8588,6 +8611,38 @@ pub struct GpuDenseLayerParams<'a> {
     pub k_norm: Option<GpuVectorRef<'a>>,
     pub wo: GpuMatrixRef<'a>,
     pub bo: Option<GpuVectorRef<'a>>,
+    pub ffn_norm: GpuVectorRef<'a>,
+    pub w_gate: GpuMatrixRef<'a>,
+    pub w_up: GpuMatrixRef<'a>,
+    pub w_down: GpuMatrixRef<'a>,
+}
+
+/// Complete Gated DeltaNet hybrid linear-attention + dense FFN layer descriptor for single-stream
+/// GPU-resident execution (Qwen 3.5 / Qwen3-Next).
+pub struct GpuDeltaNetLayerParams<'a> {
+    pub layer_idx: usize,
+    pub batch_size: usize,
+    pub hidden_dim: usize,
+    pub head_dim: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    pub d_conv: usize,
+    pub eps: f32,
+    pub attn_norm: GpuVectorRef<'a>,
+    /// Either fused `[conv_dim + value_dim, hidden_dim]` (`wqkv_gate`) or separate `wqkv` `[conv_dim, hidden_dim]`.
+    pub wqkv_or_fused: GpuMatrixRef<'a>,
+    pub has_fused_qkv_gate: bool,
+    pub w_gate_z: Option<GpuMatrixRef<'a>>,
+    /// Either fused `[2 * n_v_heads, hidden_dim]` (`w_beta_alpha`) or separate `w_beta` `[n_v_heads, hidden_dim]`.
+    pub w_beta_or_fused: GpuMatrixRef<'a>,
+    pub has_fused_beta_alpha: bool,
+    pub w_alpha: Option<GpuMatrixRef<'a>>,
+    pub dt_bias: GpuVectorRef<'a>,
+    pub ssm_a: GpuVectorRef<'a>,
+    pub conv_weight: GpuVectorRef<'a>,
+    pub conv_bias: Option<GpuVectorRef<'a>>,
+    pub ssm_norm: Option<GpuVectorRef<'a>>,
+    pub ssm_out: GpuMatrixRef<'a>,
     pub ffn_norm: GpuVectorRef<'a>,
     pub w_gate: GpuMatrixRef<'a>,
     pub w_up: GpuMatrixRef<'a>,
@@ -8649,6 +8704,7 @@ pub struct CudaAccelerator {
     context: CUcontext,
     module: CUmodule,
     module_lowbit: CUmodule,
+    module_deltanet: CUmodule,
     d_iq_tables: CUdeviceptr,
     fn_matvec_f32: CUfunction,
     fn_matvec_f16: CUfunction,
@@ -8728,6 +8784,15 @@ pub struct CudaAccelerator {
     fn_add_inplace_f32: CUfunction,
     fn_add_bias_f32: CUfunction,
     fn_swiglu_inplace_f32: CUfunction,
+    fn_dn_zero_f32: CUfunction,
+    fn_dn_split_q_gate_f32: CUfunction,
+    fn_dn_mul_sigmoid_inplace_f32: CUfunction,
+    fn_dn_split_2d_rows_f32: CUfunction,
+    fn_dn_beta_decay_f32: CUfunction,
+    fn_dn_conv1d_silu_f32: CUfunction,
+    fn_dn_l2_norm_qk_f32: CUfunction,
+    fn_dn_step_f32: CUfunction,
+    fn_dn_gated_rmsnorm_silu_f32: CUfunction,
     fns: CudaDriverFns,
     workspace: Mutex<DeviceWorkspace>,
 }
@@ -8995,6 +9060,31 @@ impl CudaAccelerator {
                 let log_str = String::from_utf8_lossy(&lb_err_log[..log_end]);
                 return Err(format!(
                     "cuModuleLoadDataEx (lowbit) failed: rc={rc_lb}, log={log_str}"
+                ));
+            }
+
+            let mut module_deltanet: CUmodule = std::ptr::null_mut();
+            let mut dn_err_log = [0u8; 2048];
+            let mut dn_opts: [u32; 2] = [5, 6];
+            let mut dn_opt_vals: [*mut c_void; 2] = [
+                dn_err_log.as_mut_ptr() as *mut c_void,
+                2048usize as *mut c_void,
+            ];
+            let rc_dn = cu_module_load_data_ex(
+                &mut module_deltanet,
+                crate::cuda_deltanet_ptx::CIPANION_DELTANET_CUDA_PTX.as_ptr(),
+                2,
+                dn_opts.as_mut_ptr(),
+                dn_opt_vals.as_mut_ptr(),
+            );
+            if rc_dn != CUDA_SUCCESS || module_deltanet.is_null() {
+                let log_end = dn_err_log
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(dn_err_log.len());
+                let log_str = String::from_utf8_lossy(&dn_err_log[..log_end]);
+                return Err(format!(
+                    "cuModuleLoadDataEx (deltanet) failed: rc={rc_dn}, log={log_str}"
                 ));
             }
 
@@ -9588,6 +9678,34 @@ impl CudaAccelerator {
                 }
             }
 
+            let mut fn_dn_zero_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_split_q_gate_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_mul_sigmoid_inplace_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_split_2d_rows_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_beta_decay_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_conv1d_silu_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_l2_norm_qk_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_step_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_dn_gated_rmsnorm_silu_f32: CUfunction = std::ptr::null_mut();
+            let deltanet_entries: [(&[u8], &mut CUfunction); 9] = [
+                (b"cipanion_zero_f32\0", &mut fn_dn_zero_f32),
+                (b"cipanion_split_q_gate_f32\0", &mut fn_dn_split_q_gate_f32),
+                (b"cipanion_mul_sigmoid_inplace_f32\0", &mut fn_dn_mul_sigmoid_inplace_f32),
+                (b"cipanion_split_2d_rows_f32\0", &mut fn_dn_split_2d_rows_f32),
+                (b"cipanion_deltanet_beta_decay_f32\0", &mut fn_dn_beta_decay_f32),
+                (b"cipanion_deltanet_conv1d_silu_f32\0", &mut fn_dn_conv1d_silu_f32),
+                (b"cipanion_deltanet_l2_norm_qk_f32\0", &mut fn_dn_l2_norm_qk_f32),
+                (b"cipanion_gated_deltanet_step_f32\0", &mut fn_dn_step_f32),
+                (b"cipanion_gated_rmsnorm_silu_f32\0", &mut fn_dn_gated_rmsnorm_silu_f32),
+            ];
+            for (name_nul, dst_fn) in deltanet_entries {
+                let rc = cu_module_get_function(dst_fn, module_deltanet, name_nul.as_ptr());
+                if rc != CUDA_SUCCESS {
+                    let label = String::from_utf8_lossy(&name_nul[..name_nul.len() - 1]);
+                    return Err(format!("cuModuleGetFunction {label} failed: {rc}"));
+                }
+            }
+
             let iq_blob = crate::cuda_lowbit_ptx::pack_iq_tables_blob();
             let mut d_iq_tables: CUdeviceptr = 0;
             let rc_iq = cu_mem_alloc(&mut d_iq_tables, iq_blob.len());
@@ -9632,6 +9750,7 @@ impl CudaAccelerator {
                 context,
                 module,
                 module_lowbit,
+                module_deltanet,
                 d_iq_tables,
                 fn_matvec_f32,
                 fn_matvec_f16,
@@ -9711,6 +9830,15 @@ impl CudaAccelerator {
                 fn_add_inplace_f32,
                 fn_add_bias_f32,
                 fn_swiglu_inplace_f32,
+                fn_dn_zero_f32,
+                fn_dn_split_q_gate_f32,
+                fn_dn_mul_sigmoid_inplace_f32,
+                fn_dn_split_2d_rows_f32,
+                fn_dn_beta_decay_f32,
+                fn_dn_conv1d_silu_f32,
+                fn_dn_l2_norm_qk_f32,
+                fn_dn_step_f32,
+                fn_dn_gated_rmsnorm_silu_f32,
                 fns: CudaDriverFns {
                     cu_ctx_set_current,
                     cu_mem_get_info,
@@ -11724,7 +11852,12 @@ impl CudaAccelerator {
                 "CudaAccelerator::gpu_forward_dense_layer invalid dimensions",
             ));
         }
-        if p.wq.n_rows != q_dim
+        let expected_wq_rows = if p.has_q_gate {
+            q_dim.saturating_mul(2)
+        } else {
+            q_dim
+        };
+        if p.wq.n_rows != expected_wq_rows
             || p.wq.n_cols != h
             || p.wk.n_rows != kv_dim
             || p.wk.n_cols != h
@@ -11793,7 +11926,7 @@ impl CudaAccelerator {
                     && ws.resident.gate_cap >= ffn_dim * 4
                     && ws.resident.up_cap >= ffn_dim * 4
                     && ws.resident.x_q8_1_cap >= q8_bytes;
-                if !bufs_ok {
+                if !bufs_ok || p.has_q_gate {
                     ws.resident.full_graph_capture_aborted = true;
                     ws.resident.full_graph_disabled = true;
                     return Ok(());
@@ -12130,6 +12263,24 @@ impl CudaAccelerator {
                     ffn_bytes,
                     4096,
                 )?;
+                if p.has_q_gate {
+                    Self::ensure_device_buf(
+                        &self.fns,
+                        stream,
+                        &mut res.d_q_gate,
+                        &mut res.q_gate_cap,
+                        q_bytes.saturating_mul(2),
+                        4096,
+                    )?;
+                    Self::ensure_device_buf(
+                        &self.fns,
+                        stream,
+                        &mut res.d_attn_gate,
+                        &mut res.attn_gate_cap,
+                        q_bytes,
+                        4096,
+                    )?;
+                }
                 let kv_is_q8 = res.kv_is_q8;
                 let kv_data_off = if kv_is_q8 {
                     (kv_base_offset * kv_dim) as u64
@@ -12247,8 +12398,13 @@ impl CudaAccelerator {
             } else {
                 None
             };
+            let d_q_dst = if p.has_q_gate {
+                ws.resident.d_q_gate
+            } else {
+                d_q
+            };
             let q_used_tc = self.launch_device_matmul_ex(
-                stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, b, tc_bufs, false, qkv_dp4a,
+                stream, d_wq, p.wq.ggml_type, d_normed, d_q_dst, expected_wq_rows, h, b, tc_bufs, false, qkv_dp4a,
             )?;
             let k_used_tc = self.launch_device_matmul_ex(
                 stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b, tc_bufs, q_used_tc, qkv_dp4a,
@@ -12258,10 +12414,15 @@ impl CudaAccelerator {
             )?;
             prof_mark(&mut ws.resident.profile.qkv_us, &mut t_stage);
 
-            // 3. Optional Q / K / V Biases
+            // 3. Optional Q / K / V Biases + Gated-Q split (`d_q_gate` -> `d_q` + `d_attn_gate`)
             if let Some(bq) = p.bq {
                 let d_bq = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bq)?;
-                self.launch_add_bias(stream, d_q, d_bq, b * q_dim, q_dim)?;
+                self.launch_add_bias(stream, d_q_dst, d_bq, b * expected_wq_rows, expected_wq_rows)?;
+            }
+            if p.has_q_gate {
+                let d_qg = ws.resident.d_q_gate;
+                let d_ag = ws.resident.d_attn_gate;
+                self.launch_split_q_gate(stream, d_qg, d_q, d_ag, b, p.n_heads, p.head_dim)?;
             }
             if let Some(bk) = p.bk {
                 let d_bk = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bk)?;
@@ -12572,6 +12733,11 @@ impl CudaAccelerator {
                         "CUDA cuLaunchKernel flash_attn_f16_batch failed",
                     ));
                 }
+            }
+
+            if p.has_q_gate {
+                let d_ag = ws.resident.d_attn_gate;
+                self.launch_mul_sigmoid_inplace(stream, d_attn_out, d_ag, b * q_dim)?;
             }
 
             prof_mark(&mut ws.resident.profile.flash_attn_us, &mut t_stage);
@@ -13425,6 +13591,632 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    /// Zeroes all GPU-resident Gated DeltaNet recurrent buffers (`conv_hist` + `ssm_state`)
+    /// so a new conversation turn or sequence reset starts cleanly without CPU allocation.
+    pub fn gpu_clear_recurrent_state(&self) {
+        let Ok(ws) = self.workspace.lock() else {
+            return;
+        };
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return;
+            }
+            let stream = ws.stream;
+            for (&_layer, &(ptr, cap_bytes)) in &ws.resident.deltanet_conv_hist {
+                if ptr != 0 && cap_bytes >= 4 {
+                    let _ = self.launch_zero_f32(stream, ptr, cap_bytes / 4);
+                }
+            }
+            for (&_layer, &(ptr, cap_bytes)) in &ws.resident.deltanet_ssm_state {
+                if ptr != 0 && cap_bytes >= 4 {
+                    let _ = self.launch_zero_f32(stream, ptr, cap_bytes / 4);
+                }
+            }
+        }
+    }
+
+    /// Executes a complete Gated DeltaNet hybrid linear-attention + dense SwiGLU FFN layer
+    /// directly inside GPU VRAM across `[0..batch_size]` tokens with zero CPU↔GPU ping-pong.
+    pub fn gpu_forward_deltanet_layer(&self, p: &GpuDeltaNetLayerParams<'_>) -> Result<()> {
+        let b = p.batch_size;
+        if b == 0 {
+            return Ok(());
+        }
+        let h = p.hidden_dim;
+        let hd = p.head_dim;
+        let nk = p.n_k_heads;
+        let nv = p.n_v_heads;
+        let d_conv = p.d_conv;
+        let key_dim = nk.saturating_mul(hd);
+        let value_dim = nv.saturating_mul(hd);
+        let conv_dim = key_dim.saturating_mul(2).saturating_add(value_dim);
+        let ffn_dim = p.w_gate.n_rows;
+
+        if h == 0
+            || hd == 0
+            || hd > 256
+            || nk == 0
+            || nv == 0
+            || d_conv == 0
+            || ffn_dim == 0
+            || p.ssm_out.n_rows != h
+            || p.ssm_out.n_cols != value_dim
+            || p.w_gate.n_cols != h
+            || p.w_up.n_rows != ffn_dim
+            || p.w_up.n_cols != h
+            || p.w_down.n_rows != h
+            || p.w_down.n_cols != ffn_dim
+            || p.dt_bias.len < nv
+            || p.ssm_a.len < nv
+            || p.conv_weight.len < conv_dim.saturating_mul(d_conv)
+            || p.conv_bias.is_some_and(|cb| cb.len < conv_dim)
+            || p.ssm_norm.is_some_and(|sn| sn.len != hd)
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::gpu_forward_deltanet_layer invalid dimensions",
+            ));
+        }
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_forward_deltanet_layer",
+                ));
+            }
+            let stream = ws.stream;
+
+            if ws.resident.d_hidden == 0 || ws.resident.hidden_cap < b * h * 4 {
+                return Err(ComputeError::InvalidConfig(
+                    "CudaAccelerator::gpu_forward_deltanet_layer missing d_hidden (call gpu_begin_forward)",
+                ));
+            }
+
+            let conv_hist_elems = conv_dim.saturating_mul(d_conv.saturating_sub(1)).max(1);
+            let conv_hist_bytes = conv_hist_elems * 4;
+            let ssm_state_elems = nv.saturating_mul(hd).saturating_mul(hd).max(1);
+            let ssm_state_bytes = ssm_state_elems * 4;
+
+            let mut need_zero_conv = false;
+            let d_conv_hist = {
+                let entry = ws.resident.deltanet_conv_hist.get(&p.layer_idx).copied();
+                match entry {
+                    Some((ptr, cap)) if ptr != 0 && cap >= conv_hist_bytes => ptr,
+                    Some((old_ptr, _)) => {
+                        if old_ptr != 0 {
+                            let _ = (self.fns.cu_mem_free)(old_ptr);
+                        }
+                        let mut new_ptr: CUdeviceptr = 0;
+                        if (self.fns.cu_mem_alloc)(&mut new_ptr, conv_hist_bytes) != CUDA_SUCCESS
+                            || new_ptr == 0
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuMemAlloc deltanet_conv_hist failed",
+                            ));
+                        }
+                        ws.resident
+                            .deltanet_conv_hist
+                            .insert(p.layer_idx, (new_ptr, conv_hist_bytes));
+                        need_zero_conv = true;
+                        new_ptr
+                    }
+                    None => {
+                        let mut new_ptr: CUdeviceptr = 0;
+                        if (self.fns.cu_mem_alloc)(&mut new_ptr, conv_hist_bytes) != CUDA_SUCCESS
+                            || new_ptr == 0
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuMemAlloc deltanet_conv_hist failed",
+                            ));
+                        }
+                        ws.resident
+                            .deltanet_conv_hist
+                            .insert(p.layer_idx, (new_ptr, conv_hist_bytes));
+                        need_zero_conv = true;
+                        new_ptr
+                    }
+                }
+            };
+            if need_zero_conv {
+                self.launch_zero_f32(stream, d_conv_hist, conv_hist_elems)?;
+            }
+
+            let mut need_zero_ssm = false;
+            let d_ssm_state = {
+                let entry = ws.resident.deltanet_ssm_state.get(&p.layer_idx).copied();
+                match entry {
+                    Some((ptr, cap)) if ptr != 0 && cap >= ssm_state_bytes => ptr,
+                    Some((old_ptr, _)) => {
+                        if old_ptr != 0 {
+                            let _ = (self.fns.cu_mem_free)(old_ptr);
+                        }
+                        let mut new_ptr: CUdeviceptr = 0;
+                        if (self.fns.cu_mem_alloc)(&mut new_ptr, ssm_state_bytes) != CUDA_SUCCESS
+                            || new_ptr == 0
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuMemAlloc deltanet_ssm_state failed",
+                            ));
+                        }
+                        ws.resident
+                            .deltanet_ssm_state
+                            .insert(p.layer_idx, (new_ptr, ssm_state_bytes));
+                        need_zero_ssm = true;
+                        new_ptr
+                    }
+                    None => {
+                        let mut new_ptr: CUdeviceptr = 0;
+                        if (self.fns.cu_mem_alloc)(&mut new_ptr, ssm_state_bytes) != CUDA_SUCCESS
+                            || new_ptr == 0
+                        {
+                            return Err(ComputeError::InvalidConfig(
+                                "CUDA cuMemAlloc deltanet_ssm_state failed",
+                            ));
+                        }
+                        ws.resident
+                            .deltanet_ssm_state
+                            .insert(p.layer_idx, (new_ptr, ssm_state_bytes));
+                        need_zero_ssm = true;
+                        new_ptr
+                    }
+                }
+            };
+            if need_zero_ssm {
+                self.launch_zero_f32(stream, d_ssm_state, ssm_state_elems)?;
+            }
+
+            let hidden_bytes = b * h * 4;
+            let conv_bytes = b * conv_dim * 4;
+            let val_bytes = b * value_dim * 4;
+            let nv_bytes = b * nv * 4;
+            let ffn_bytes = b * ffn_dim * 4;
+            let tmp_elems = b * conv_dim.saturating_add(value_dim).max(nv.saturating_mul(2));
+            let tmp_bytes = tmp_elems * 4;
+
+            let (
+                d_hidden,
+                d_normed,
+                d_attn_out,
+                d_proj_out,
+                d_gate,
+                d_up,
+                d_dn_qkv,
+                d_dn_z,
+                d_dn_beta,
+                d_dn_alpha,
+                d_dn_conv_out,
+                d_dn_tmp,
+                tc_bufs,
+                d_x_q8,
+            ) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_normed, &mut res.normed_cap, hidden_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_attn_out, &mut res.attn_out_cap, val_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, hidden_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_gate, &mut res.gate_cap, ffn_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_up, &mut res.up_cap, ffn_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_qkv, &mut res.dn_qkv_cap, conv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_z, &mut res.dn_z_cap, val_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_beta, &mut res.dn_beta_cap, nv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_alpha, &mut res.dn_alpha_cap, nv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_conv_out, &mut res.dn_conv_out_cap, conv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_tmp, &mut res.dn_tmp_cap, tmp_bytes, 4096)?;
+
+                let max_k = h.max(conv_dim).max(value_dim).max(ffn_dim);
+                let tc_bufs = if b >= 16 {
+                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
+                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    if tc_x_bytes > 0
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
+                    {
+                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let d_x_q8 = if b == 1 {
+                    let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
+                    if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
+                        Some(res.d_x_q8_1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    res.d_hidden,
+                    res.d_normed,
+                    res.d_attn_out,
+                    res.d_proj_out,
+                    res.d_gate,
+                    res.d_up,
+                    res.d_dn_qkv,
+                    res.d_dn_z,
+                    res.d_dn_beta,
+                    res.d_dn_alpha,
+                    res.d_dn_conv_out,
+                    res.d_dn_tmp,
+                    tc_bufs,
+                    d_x_q8,
+                )
+            };
+
+            // 1. Pre-Attention RMSNorm
+            let d_attn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.attn_norm)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, b, h, p.eps)?;
+
+            // 2. DeltaNet Input Projections (`qkv_mixed`, `z`, `beta`, `alpha`)
+            let mut norm_q8_ready = false;
+            let qkv_dp4a = if let Some(xq8) = d_x_q8
+                && h % 256 == 0
+                && (Self::supports_dp4a(p.wqkv_or_fused.ggml_type)
+                    || Self::supports_dp4a(p.w_beta_or_fused.ggml_type))
+            {
+                self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
+                norm_q8_ready = true;
+                Some(xq8)
+            } else {
+                None
+            };
+            let _ = norm_q8_ready;
+
+            let mut reused_tc_x = if p.has_fused_qkv_gate {
+                let src_rows = conv_dim + value_dim;
+                let d_w = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wqkv_or_fused)?;
+                let used = self.launch_device_matmul_ex(
+                    stream, d_w, p.wqkv_or_fused.ggml_type, d_normed, d_dn_tmp, src_rows, h, b, tc_bufs, false, qkv_dp4a,
+                )?;
+                self.launch_split_2d_rows(
+                    stream, d_dn_tmp, d_dn_qkv, d_dn_z, b, src_rows, conv_dim, value_dim,
+                )?;
+                used
+            } else {
+                let d_wqkv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wqkv_or_fused)?;
+                let used = self.launch_device_matmul_ex(
+                    stream, d_wqkv, p.wqkv_or_fused.ggml_type, d_normed, d_dn_qkv, conv_dim, h, b, tc_bufs, false, qkv_dp4a,
+                )?;
+                let wgz = p.w_gate_z.ok_or(ComputeError::InvalidConfig(
+                    "gpu_forward_deltanet_layer missing w_gate_z",
+                ))?;
+                let d_wgz = Self::resolve_device_weight_ptr(&self.fns, &mut ws, wgz)?;
+                used | self.launch_device_matmul_ex(
+                    stream, d_wgz, wgz.ggml_type, d_normed, d_dn_z, value_dim, h, b, tc_bufs, used, qkv_dp4a,
+                )?
+            };
+
+            if p.has_fused_beta_alpha {
+                let src_rows = nv * 2;
+                let d_wba = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_beta_or_fused)?;
+                let _ = self.launch_device_matmul_ex(
+                    stream, d_wba, p.w_beta_or_fused.ggml_type, d_normed, d_dn_tmp, src_rows, h, b, tc_bufs, reused_tc_x, qkv_dp4a,
+                )?;
+                self.launch_split_2d_rows(
+                    stream, d_dn_tmp, d_dn_beta, d_dn_alpha, b, src_rows, nv, nv,
+                )?;
+            } else {
+                let d_wb = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_beta_or_fused)?;
+                reused_tc_x |= self.launch_device_matmul_ex(
+                    stream, d_wb, p.w_beta_or_fused.ggml_type, d_normed, d_dn_beta, nv, h, b, tc_bufs, reused_tc_x, qkv_dp4a,
+                )?;
+                let wa = p.w_alpha.ok_or(ComputeError::InvalidConfig(
+                    "gpu_forward_deltanet_layer missing w_alpha",
+                ))?;
+                let d_wa = Self::resolve_device_weight_ptr(&self.fns, &mut ws, wa)?;
+                let _ = self.launch_device_matmul_ex(
+                    stream, d_wa, wa.ggml_type, d_normed, d_dn_alpha, nv, h, b, tc_bufs, reused_tc_x, qkv_dp4a,
+                )?;
+            }
+
+            // 3. Beta sigmoid & Decay gate (`softplus(alpha + dt_bias) * ssm_a`)
+            let d_dt_bias = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.dt_bias)?;
+            let d_ssm_a = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ssm_a)?;
+            {
+                let mut a_beta = d_dn_beta;
+                let mut a_alpha = d_dn_alpha;
+                let mut a_dt = d_dt_bias;
+                let mut a_sa = d_ssm_a;
+                let mut a_b = b as u32;
+                let mut a_nv = nv as u32;
+                let mut params: [*mut c_void; 6] = [
+                    (&mut a_beta as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_alpha as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_dt as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_sa as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_b as *mut u32) as *mut c_void,
+                    (&mut a_nv as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((b * nv) as u32).div_ceil(256).max(1);
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_dn_beta_decay_f32,
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel cipanion_deltanet_beta_decay_f32 failed",
+                    ));
+                }
+            }
+
+            // 4. Causal depthwise 1D convolution + SiLU across `[0..b]`
+            let d_conv_w = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.conv_weight)?;
+            let (d_conv_b, has_conv_bias) = if let Some(cb) = p.conv_bias {
+                (Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, cb)?, 1u32)
+            } else {
+                (0u64, 0u32)
+            };
+            {
+                let mut a_hist = d_conv_hist;
+                let mut a_in = d_dn_qkv;
+                let mut a_w = d_conv_w;
+                let mut a_bias = d_conv_b;
+                let mut a_out = d_dn_conv_out;
+                let mut a_cdim = conv_dim as u32;
+                let mut a_dc = d_conv as u32;
+                let mut a_b = b as u32;
+                let mut a_hb = has_conv_bias;
+                let mut params: [*mut c_void; 9] = [
+                    (&mut a_hist as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_in as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_w as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_bias as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_cdim as *mut u32) as *mut c_void,
+                    (&mut a_dc as *mut u32) as *mut c_void,
+                    (&mut a_b as *mut u32) as *mut c_void,
+                    (&mut a_hb as *mut u32) as *mut c_void,
+                ];
+                let grid_x = (conv_dim as u32).div_ceil(256).max(1);
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_dn_conv1d_silu_f32,
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel cipanion_deltanet_conv1d_silu_f32 failed",
+                    ));
+                }
+            }
+
+            // 5. Per-head L2-Normalization on Q & K heads inside `d_dn_conv_out`
+            {
+                let mut a_co = d_dn_conv_out;
+                let mut a_b = b as u32;
+                let mut a_cdim = conv_dim as u32;
+                let mut a_nk = nk as u32;
+                let mut a_hd = hd as u32;
+                let mut a_eps = p.eps;
+                let mut params: [*mut c_void; 6] = [
+                    (&mut a_co as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_b as *mut u32) as *mut c_void,
+                    (&mut a_cdim as *mut u32) as *mut c_void,
+                    (&mut a_nk as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                    (&mut a_eps as *mut f32) as *mut c_void,
+                ];
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_dn_l2_norm_qk_f32,
+                    (nk * 2) as u32,
+                    b as u32,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel cipanion_deltanet_l2_norm_qk_f32 failed",
+                    ));
+                }
+            }
+
+            // 6. Gated DeltaNet Recurrent Step across `[0..b]`
+            {
+                let mut a_st = d_ssm_state;
+                let mut a_co = d_dn_conv_out;
+                let mut a_dec = d_dn_alpha;
+                let mut a_beta = d_dn_beta;
+                let mut a_out = d_attn_out;
+                let mut a_b = b as u32;
+                let mut a_cdim = conv_dim as u32;
+                let mut a_kdim = key_dim as u32;
+                let mut a_vdim = value_dim as u32;
+                let mut a_nk = nk as u32;
+                let mut a_nv = nv as u32;
+                let mut a_hd = hd as u32;
+                let mut params: [*mut c_void; 12] = [
+                    (&mut a_st as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_co as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_dec as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_beta as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_b as *mut u32) as *mut c_void,
+                    (&mut a_cdim as *mut u32) as *mut c_void,
+                    (&mut a_kdim as *mut u32) as *mut c_void,
+                    (&mut a_vdim as *mut u32) as *mut c_void,
+                    (&mut a_nk as *mut u32) as *mut c_void,
+                    (&mut a_nv as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                ];
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_dn_step_f32,
+                    nv as u32,
+                    hd as u32,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel cipanion_gated_deltanet_step_f32 failed",
+                    ));
+                }
+            }
+
+            // 7. Gated RMSNorm * SiLU (`rms_norm(out, ssm_norm) * silu(z)`)
+            let (d_ssm_norm, has_head_norm) = if let Some(sn) = p.ssm_norm {
+                (Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, sn)?, 1u32)
+            } else {
+                (0u64, 0u32)
+            };
+            {
+                let mut a_out = d_attn_out;
+                let mut a_z = d_dn_z;
+                let mut a_nw = d_ssm_norm;
+                let mut a_b = b as u32;
+                let mut a_nv = nv as u32;
+                let mut a_hd = hd as u32;
+                let mut a_hn = has_head_norm;
+                let mut a_eps = p.eps;
+                let mut params: [*mut c_void; 8] = [
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_z as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_nw as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_b as *mut u32) as *mut c_void,
+                    (&mut a_nv as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                    (&mut a_hn as *mut u32) as *mut c_void,
+                    (&mut a_eps as *mut f32) as *mut c_void,
+                ];
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_dn_gated_rmsnorm_silu_f32,
+                    nv as u32,
+                    b as u32,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel cipanion_gated_rmsnorm_silu_f32 failed",
+                    ));
+                }
+            }
+
+            // 8. Output Projection (`ssm_out`) + Residual
+            let d_ssm_out = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.ssm_out)?;
+            let out_dp4a = if let Some(xq8) = d_x_q8
+                && value_dim % 256 == 0
+                && Self::supports_dp4a(p.ssm_out.ggml_type)
+            {
+                self.launch_quantize_q8_1(stream, d_attn_out, xq8, value_dim)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            self.launch_device_matmul_ex(
+                stream, d_ssm_out, p.ssm_out.ggml_type, d_attn_out, d_proj_out, h, value_dim, b, tc_bufs, false, out_dp4a,
+            )?;
+            self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+
+            // 9. Pre-FFN RMSNorm + SwiGLU FFN + Residual
+            let d_ffn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ffn_norm)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
+
+            let gu_dp4a = if let Some(xq8) = d_x_q8
+                && h % 256 == 0
+                && (Self::supports_dp4a(p.w_gate.ggml_type) || Self::supports_dp4a(p.w_up.ggml_type))
+            {
+                self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            let d_wgate = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_gate)?;
+            let gate_used_tc = self.launch_device_matmul_ex(
+                stream, d_wgate, p.w_gate.ggml_type, d_normed, d_gate, ffn_dim, h, b, tc_bufs, false, gu_dp4a,
+            )?;
+            let d_wup = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_up)?;
+            self.launch_device_matmul_ex(
+                stream, d_wup, p.w_up.ggml_type, d_normed, d_up, ffn_dim, h, b, tc_bufs, gate_used_tc, gu_dp4a,
+            )?;
+            {
+                let mut a_g = d_gate;
+                let mut a_u = d_up;
+                let mut a_n = (b * ffn_dim) as u32;
+                let mut params: [*mut c_void; 3] = [
+                    (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_u as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_n as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((b * ffn_dim) as u32).div_ceil(256).max(1);
+                if (self.fns.cu_launch_kernel)(
+                    self.fn_swiglu_inplace_f32,
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuLaunchKernel swiglu_inplace_f32 failed in deltanet",
+                    ));
+                }
+            }
+            let down_dp4a = if let Some(xq8) = d_x_q8
+                && ffn_dim % 256 == 0
+                && Self::supports_dp4a(p.w_down.ggml_type)
+            {
+                self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_down)?;
+            self.launch_device_matmul_ex(
+                stream, d_wdown, p.w_down.ggml_type, d_gate, d_proj_out, h, ffn_dim, b, tc_bufs, false, down_dp4a,
+            )?;
+            self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+        }
+
+        Ok(())
+    }
+
     /// Unified PagedAttention multi-slot layer forward supporting mixed chunked prefill and decode
     /// across `slot_block_tables.len()` active sequences in a single shared GEMM weight pass.
     pub fn gpu_forward_dense_layer_paged(
@@ -13441,6 +14233,11 @@ impl CudaAccelerator {
         {
             return Err(ComputeError::InvalidConfig(
                 "gpu_forward_dense_layer_paged mismatched slot slices",
+            ));
+        }
+        if p.has_q_gate {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_forward_dense_layer_paged does not support has_q_gate",
             ));
         }
         let m: usize = slot_token_counts.iter().sum();
@@ -15698,6 +16495,196 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    unsafe fn launch_zero_f32(
+        &self,
+        stream: CUstream,
+        d_buf: CUdeviceptr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 || d_buf == 0 {
+            return Ok(());
+        }
+        let mut a_buf = d_buf;
+        let mut a_n = n as u32;
+        let mut params: [*mut c_void; 2] = [
+            (&mut a_buf as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_n as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (n as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(
+                self.fn_dn_zero_f32,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel cipanion_zero_f32 failed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_split_q_gate(
+        &self,
+        stream: CUstream,
+        d_qg: CUdeviceptr,
+        d_q: CUdeviceptr,
+        d_gate: CUdeviceptr,
+        batch: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let total = batch * n_heads * head_dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut a_qg = d_qg;
+        let mut a_q = d_q;
+        let mut a_g = d_gate;
+        let mut a_b = batch as u32;
+        let mut a_nh = n_heads as u32;
+        let mut a_hd = head_dim as u32;
+        let mut params: [*mut c_void; 6] = [
+            (&mut a_qg as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_b as *mut u32) as *mut c_void,
+            (&mut a_nh as *mut u32) as *mut c_void,
+            (&mut a_hd as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (total as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(
+                self.fn_dn_split_q_gate_f32,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel cipanion_split_q_gate_f32 failed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn launch_mul_sigmoid_inplace(
+        &self,
+        stream: CUstream,
+        d_out: CUdeviceptr,
+        d_gate: CUdeviceptr,
+        total: usize,
+    ) -> Result<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        let mut a_o = d_out;
+        let mut a_g = d_gate;
+        let mut a_tot = total as u32;
+        let mut params: [*mut c_void; 3] = [
+            (&mut a_o as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_tot as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (total as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(
+                self.fn_dn_mul_sigmoid_inplace_f32,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel cipanion_mul_sigmoid_inplace_f32 failed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_split_2d_rows(
+        &self,
+        stream: CUstream,
+        d_src: CUdeviceptr,
+        d_a: CUdeviceptr,
+        d_b: CUdeviceptr,
+        batch: usize,
+        src_rows: usize,
+        a_rows: usize,
+        b_rows: usize,
+    ) -> Result<()> {
+        let total = batch * (a_rows + b_rows);
+        if total == 0 {
+            return Ok(());
+        }
+        let mut a_src = d_src;
+        let mut a_da = d_a;
+        let mut a_db = d_b;
+        let mut a_batch = batch as u32;
+        let mut a_sr = src_rows as u32;
+        let mut a_ar = a_rows as u32;
+        let mut a_br = b_rows as u32;
+        let mut params: [*mut c_void; 7] = [
+            (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_da as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_db as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_batch as *mut u32) as *mut c_void,
+            (&mut a_sr as *mut u32) as *mut c_void,
+            (&mut a_ar as *mut u32) as *mut c_void,
+            (&mut a_br as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (total as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(
+                self.fn_dn_split_2d_rows_f32,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuLaunchKernel cipanion_split_2d_rows_f32 failed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn launch_add_bias(
         &self,
         stream: CUstream,
@@ -15939,10 +16926,28 @@ impl Drop for CudaAccelerator {
                         &mut res.d_x_q8_1,
                         &mut res.d_fa_partial,
                         &mut res.d_block_tables,
+                        &mut res.d_q_gate,
+                        &mut res.d_attn_gate,
+                        &mut res.d_dn_qkv,
+                        &mut res.d_dn_z,
+                        &mut res.d_dn_beta,
+                        &mut res.d_dn_alpha,
+                        &mut res.d_dn_conv_out,
+                        &mut res.d_dn_tmp,
                     ] {
                         if *ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(*ptr);
                             *ptr = 0;
+                        }
+                    }
+                    for (_, (ptr, _)) in res.deltanet_conv_hist.drain() {
+                        if ptr != 0 {
+                            let _ = (self.fns.cu_mem_free)(ptr);
+                        }
+                    }
+                    for (_, (ptr, _)) in res.deltanet_ssm_state.drain() {
+                        if ptr != 0 {
+                            let _ = (self.fns.cu_mem_free)(ptr);
                         }
                     }
                 }
@@ -15993,6 +16998,11 @@ impl Drop for CudaAccelerator {
                 if !ws.stream.is_null() {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
                     ws.stream = std::ptr::null_mut();
+                }
+                if !self.module_deltanet.is_null()
+                    && let Some(unload) = self.fns.cu_module_unload
+                {
+                    let _ = unload(self.module_deltanet);
                 }
                 if !self.module_lowbit.is_null()
                     && let Some(unload) = self.fns.cu_module_unload

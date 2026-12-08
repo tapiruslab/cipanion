@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod cuda;
+mod cuda_deltanet_ptx;
 mod cuda_lowbit_ptx;
 pub mod distributed;
 pub mod engines;

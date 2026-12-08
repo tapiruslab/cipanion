@@ -6,16 +6,18 @@ use cipanion_core::{GgmlType, GgufIndex, LayerTensorRole, ModelArchMeta};
 use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 
 use crate::backend::ComputeEngine;
-use crate::cuda::{CudaMatmulTask, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef};
+use crate::cuda::{
+    CudaMatmulTask, GpuDeltaNetLayerParams, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef,
+};
 use crate::engines::{
     LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, can_use_gated_deltanet_batch,
     can_use_mamba2_ssd_batch, can_use_nextgen_dense_batch, dequantize_1d_into, find_1d_tensor,
-    find_2d_tensor, forward_deepseek_mla_attention, forward_gated_delta_net_attention,
-    forward_gated_deltanet_layer_batch, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
-    forward_general_moe_ffn_batch, forward_mamba2_or_nemotron_layer,
-    forward_mamba2_ssd_layer_batch, forward_nextgen_dense_layer_batch, is_deepseek_mla_layer,
-    is_gated_delta_net_layer, is_mamba_or_nemotron_arch, rope_scaling_for_arch,
-    uses_nextgen_layer_path,
+    find_2d_tensor, find_any_vector_tensor, forward_deepseek_mla_attention,
+    forward_gated_delta_net_attention, forward_gated_deltanet_layer_batch,
+    forward_gemma4_dual_moe_ffn, forward_general_moe_ffn, forward_general_moe_ffn_batch,
+    forward_mamba2_or_nemotron_layer, forward_mamba2_ssd_layer_batch,
+    forward_nextgen_dense_layer_batch, is_deepseek_mla_layer, is_gated_delta_net_layer,
+    is_mamba_or_nemotron_arch, rope_scaling_for_arch, uses_nextgen_layer_path,
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
@@ -1825,38 +1827,135 @@ pub fn can_use_gpu_resident_layer(
         || arch.attn_scale.is_some()
         || arch.has_yarn_rope()
         || arch.uses_geglu()
-        || uses_nextgen_layer_path(index, arch, layer)
     {
+        return false;
+    }
+    if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
+        || find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false).is_some()
+        || find_2d_tensor(index, layer, LayerTensorRole::AttnKvAMqa).is_some()
+        || find_1d_tensor(index, layer, LayerTensorRole::AttnSinks, false).is_some()
+        || find_2d_tensor(index, layer, LayerTensorRole::PerLayerInpGate).is_some()
+    {
+        return false;
+    }
+    let has_ffn_norm = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).is_some();
+    let has_attn_post_norm =
+        find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false).is_some();
+    if (has_ffn_norm && has_attn_post_norm)
+        || find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).is_none()
+        || (!has_ffn_norm && !has_attn_post_norm)
+    {
+        return false;
+    }
+    for role in [
+        LayerTensorRole::FfnGate,
+        LayerTensorRole::FfnUp,
+        LayerTensorRole::FfnDown,
+    ] {
+        let Some(m) = find_2d_tensor(index, layer, role) else {
+            return false;
+        };
+        if !engine.supports_gpu_type(m.ggml_type) {
+            return false;
+        }
+    }
+
+    let is_qwen35_dense = matches!(arch.architecture.as_str(), "qwen35" | "qwen3next");
+    if is_gated_delta_net_layer(index, arch, layer) {
+        if !is_qwen35_dense {
+            return false;
+        }
+        let ssm_hd = arch.ssm_state_size.unwrap_or(128) as usize;
+        let n_k_heads = arch.ssm_group_count.unwrap_or(16) as usize;
+        let n_v_heads = arch.ssm_time_step_rank.unwrap_or(32) as usize;
+        let d_conv = arch.ssm_conv_kernel.unwrap_or(4) as usize;
+        let key_dim = ssm_hd.saturating_mul(n_k_heads);
+        let value_dim = arch
+            .ssm_inner_size
+            .map(|v| v as usize)
+            .unwrap_or(ssm_hd.saturating_mul(n_v_heads));
+        let head_v_dim = value_dim / n_v_heads.max(1);
+        let conv_dim = key_dim.saturating_mul(2).saturating_add(value_dim);
+        if ssm_hd == 0
+            || ssm_hd > 256
+            || n_k_heads == 0
+            || n_v_heads == 0
+            || head_v_dim != ssm_hd
+            || d_conv == 0
+        {
+            return false;
+        }
+        let qkv_ok = if let Some(m) = find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
+            .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn))
+        {
+            m.n_rows == conv_dim.saturating_add(value_dim) && engine.supports_gpu_type(m.ggml_type)
+        } else if let (Some(qkv), Some(gate)) = (
+            find_2d_tensor(index, layer, LayerTensorRole::AttnQkv),
+            find_2d_tensor(index, layer, LayerTensorRole::AttnGate),
+        ) {
+            qkv.n_rows == conv_dim
+                && gate.n_rows == value_dim
+                && engine.supports_gpu_type(qkv.ggml_type)
+                && engine.supports_gpu_type(gate.ggml_type)
+        } else {
+            false
+        };
+        let ba_ok = if let Some(ba) = find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha) {
+            ba.n_rows == n_v_heads.saturating_mul(2) && engine.supports_gpu_type(ba.ggml_type)
+        } else if let (Some(beta), Some(alpha)) = (
+            find_2d_tensor(index, layer, LayerTensorRole::SsmBeta),
+            find_2d_tensor(index, layer, LayerTensorRole::SsmAlpha),
+        ) {
+            beta.n_rows == n_v_heads
+                && alpha.n_rows == n_v_heads
+                && engine.supports_gpu_type(beta.ggml_type)
+                && engine.supports_gpu_type(alpha.ggml_type)
+        } else {
+            false
+        };
+        let ssm_out_ok = find_2d_tensor(index, layer, LayerTensorRole::SsmOut)
+            .is_some_and(|m| engine.supports_gpu_type(m.ggml_type));
+        let vecs_ok = find_any_vector_tensor(index, layer, LayerTensorRole::SsmDt, None).is_some()
+            && find_any_vector_tensor(index, layer, LayerTensorRole::SsmA, None).is_some()
+            && find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, Some(".weight"))
+                .or_else(|| {
+                    find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, None)
+                })
+                .is_some()
+            && find_any_vector_tensor(index, layer, LayerTensorRole::SsmNorm, None)
+                .is_none_or(|sn| sn.len == head_v_dim);
+        return qkv_ok && ba_ok && ssm_out_ok && vecs_ok;
+    }
+
+    if !is_qwen35_dense && uses_nextgen_layer_path(index, arch, layer) {
         return false;
     }
     let Some(head_dim) = arch.effective_head_dim() else {
         return false;
     };
-    if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 {
+    let Some(n_heads) = arch.head_count.map(|v| v as usize) else {
+        return false;
+    };
+    if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 || n_heads == 0 {
         return false;
     }
-    if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()
-        || find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some()
-        || find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false).is_some()
-        || find_1d_tensor(index, layer, LayerTensorRole::FfnPostNorm, false).is_some()
+    if find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).is_some() {
+        return false;
+    }
+    let q_dim = n_heads.saturating_mul(head_dim);
+    let Some(wq) = find_2d_tensor(index, layer, LayerTensorRole::AttnQ) else {
+        return false;
+    };
+    if !engine.supports_gpu_type(wq.ggml_type)
+        || !(wq.n_rows == q_dim || (is_qwen35_dense && wq.n_rows == q_dim.saturating_mul(2)))
     {
         return false;
     }
-    if find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).is_none()
-        || find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).is_none()
-    {
-        return false;
-    }
-    let required_2d = [
-        LayerTensorRole::AttnQ,
+    for role in [
         LayerTensorRole::AttnK,
         LayerTensorRole::AttnV,
         LayerTensorRole::AttnOutput,
-        LayerTensorRole::FfnGate,
-        LayerTensorRole::FfnUp,
-        LayerTensorRole::FfnDown,
-    ];
-    for role in required_2d {
+    ] {
         let Some(m) = find_2d_tensor(index, layer, role) else {
             return false;
         };
@@ -2010,6 +2109,149 @@ fn forward_layer_gpu_resident_ext(
             role: LayerTensorRole::AttnNorm,
         },
     )?;
+    let ffn_norm = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false)
+        .or_else(|| find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false))
+        .ok_or(ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnNorm,
+        })?;
+    let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnGate,
+        },
+    )?;
+    let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnUp,
+        },
+    )?;
+    let w_down = find_2d_tensor(index, layer, LayerTensorRole::FfnDown).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnDown,
+        },
+    )?;
+
+    if is_gated_delta_net_layer(index, arch, layer) {
+        if paged.is_some() || multi_slot.is_some() || kv_base_offset > 0 {
+            return Err(ComputeError::InvalidConfig(
+                "GPU-resident Gated DeltaNet only supports single-stream sequential inference",
+            ));
+        }
+        let ssm_hd = arch.ssm_state_size.unwrap_or(128) as usize;
+        let n_k_heads = arch.ssm_group_count.unwrap_or(16) as usize;
+        let n_v_heads = arch.ssm_time_step_rank.unwrap_or(32) as usize;
+        let d_conv = arch.ssm_conv_kernel.unwrap_or(4) as usize;
+        let (wqkv_or_fused, has_fused_qkv_gate, w_gate_z) = if let Some(fused) =
+            find_2d_tensor(index, layer, LayerTensorRole::AttnQkvGate)
+                .or_else(|| find_2d_tensor(index, layer, LayerTensorRole::SsmIn))
+        {
+            (to_mat(fused), true, None)
+        } else {
+            let wqkv = find_2d_tensor(index, layer, LayerTensorRole::AttnQkv).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::AttnQkv,
+                },
+            )?;
+            let w_gate_z = find_2d_tensor(index, layer, LayerTensorRole::AttnGate).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::AttnGate,
+                },
+            )?;
+            (to_mat(wqkv), false, Some(to_mat(w_gate_z)))
+        };
+        let (w_beta_or_fused, has_fused_beta_alpha, w_alpha) = if let Some(fused) =
+            find_2d_tensor(index, layer, LayerTensorRole::SsmBetaAlpha)
+        {
+            (to_mat(fused), true, None)
+        } else {
+            let w_beta = find_2d_tensor(index, layer, LayerTensorRole::SsmBeta).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::SsmBeta,
+                },
+            )?;
+            let w_alpha = find_2d_tensor(index, layer, LayerTensorRole::SsmAlpha).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::SsmAlpha,
+                },
+            )?;
+            (to_mat(w_beta), false, Some(to_mat(w_alpha)))
+        };
+        let dt_bias = find_any_vector_tensor(index, layer, LayerTensorRole::SsmDt, None).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::SsmDt,
+            },
+        )?;
+        let ssm_a = find_any_vector_tensor(index, layer, LayerTensorRole::SsmA, None).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::SsmA,
+            },
+        )?;
+        let conv_weight =
+            find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, Some(".weight"))
+                .or_else(|| {
+                    find_any_vector_tensor(index, layer, LayerTensorRole::SsmConv1d, None)
+                })
+                .ok_or(ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::SsmConv1d,
+                })?;
+        let ssm_out = find_2d_tensor(index, layer, LayerTensorRole::SsmOut).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::SsmOut,
+            },
+        )?;
+
+        let dn_params = GpuDeltaNetLayerParams {
+            layer_idx: layer_idx as usize,
+            batch_size,
+            hidden_dim,
+            head_dim: ssm_hd,
+            n_k_heads,
+            n_v_heads,
+            d_conv,
+            eps,
+            attn_norm: to_vec(attn_norm),
+            wqkv_or_fused,
+            has_fused_qkv_gate,
+            w_gate_z,
+            w_beta_or_fused,
+            has_fused_beta_alpha,
+            w_alpha,
+            dt_bias: to_vec(dt_bias),
+            ssm_a: to_vec(ssm_a),
+            conv_weight: to_vec(conv_weight),
+            conv_bias: find_1d_tensor(index, layer, LayerTensorRole::SsmConv1d, true).map(to_vec),
+            ssm_norm: find_any_vector_tensor(index, layer, LayerTensorRole::SsmNorm, None)
+                .map(to_vec),
+            ssm_out: to_mat(ssm_out),
+            ffn_norm: to_vec(ffn_norm),
+            w_gate: to_mat(w_gate),
+            w_up: to_mat(w_up),
+            w_down: to_mat(w_down),
+        };
+        let t0 = Instant::now();
+        engine.gpu_forward_deltanet_layer(&dn_params)?;
+        return Ok(LayerForwardReport {
+            layer_index: layer_idx,
+            used_moe: false,
+            selected_experts: Vec::new(),
+            moe_cache_hits: 0,
+            moe_cache_misses: 0,
+            attn_duration: t0.elapsed(),
+            ffn_duration: Duration::ZERO,
+        });
+    }
+
     let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
         ComputeError::MissingTensor {
             layer_index: layer_idx,
@@ -2034,31 +2276,8 @@ fn forward_layer_gpu_resident_ext(
             role: LayerTensorRole::AttnOutput,
         },
     )?;
-    let ffn_norm = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false).ok_or(
-        ComputeError::MissingTensor {
-            layer_index: layer_idx,
-            role: LayerTensorRole::FfnNorm,
-        },
-    )?;
-    let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
-        ComputeError::MissingTensor {
-            layer_index: layer_idx,
-            role: LayerTensorRole::FfnGate,
-        },
-    )?;
-    let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
-        ComputeError::MissingTensor {
-            layer_index: layer_idx,
-            role: LayerTensorRole::FfnUp,
-        },
-    )?;
-    let w_down = find_2d_tensor(index, layer, LayerTensorRole::FfnDown).ok_or(
-        ComputeError::MissingTensor {
-            layer_index: layer_idx,
-            role: LayerTensorRole::FfnDown,
-        },
-    )?;
 
+    let has_q_gate = wq.n_rows == n_heads.saturating_mul(head_dim).saturating_mul(2);
     let params = GpuDenseLayerParams {
         layer_idx: layer_idx as usize,
         start_pos,
@@ -2076,6 +2295,7 @@ fn forward_layer_gpu_resident_ext(
         wq: to_mat(wq),
         wk: to_mat(wk),
         wv: to_mat(wv),
+        has_q_gate,
         bq: find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true).map(to_vec),
         bk: find_1d_tensor(index, layer, LayerTensorRole::AttnK, true).map(to_vec),
         bv: find_1d_tensor(index, layer, LayerTensorRole::AttnV, true).map(to_vec),

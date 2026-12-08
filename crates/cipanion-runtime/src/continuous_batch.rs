@@ -220,6 +220,10 @@ impl CipanionRuntime {
             && self.lora_adapters.is_empty()
             && !self.is_looped_arch
             && !has_recurrent
+            && !matches!(
+                self.layout.arch.architecture.as_str(),
+                "qwen35" | "qwen3next"
+            )
             && self.layer_ids.len() == self.logical_steps.len()
             && (self.engine.gpu_resident_kv_max_seq_len() / KV_PAGE_TOKENS) >= 2;
 

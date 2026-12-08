@@ -23,7 +23,8 @@ impl Drop for LayerScopeGuard {
 use cipanion_core::GgmlType;
 
 use crate::cuda::{
-    CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
+    CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDeltaNetLayerParams, GpuDenseLayerParams,
+    GpuLmHeadParams,
 };
 use crate::distributed::{CublasLtProbe, DistributedCapabilities, NcclProbe};
 use crate::error::{ComputeError, Result};
@@ -1462,6 +1463,41 @@ impl ComputeEngine {
             Ordering::Relaxed,
         );
         Ok(())
+    }
+
+    /// Queues a complete Gated DeltaNet GPU-resident layer directly in VRAM with zero intermediate syncs.
+    pub fn gpu_forward_deltanet_layer(&self, params: &GpuDeltaNetLayerParams<'_>) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident DeltaNet forward requires active CUDA accelerator",
+        ))?;
+        let start = Instant::now();
+        cuda.gpu_forward_deltanet_layer(params)?;
+        let b = params.batch_size as u64;
+        let qkv_ops = params.wqkv_or_fused.n_rows * params.wqkv_or_fused.n_cols
+            + params.w_gate_z.map_or(0, |m| m.n_rows * m.n_cols);
+        let ba_ops = params.w_beta_or_fused.n_rows * params.w_beta_or_fused.n_cols
+            + params.w_alpha.map_or(0, |m| m.n_rows * m.n_cols);
+        let layer_ops = (qkv_ops
+            + ba_ops
+            + (params.ssm_out.n_rows * params.ssm_out.n_cols)
+            + (params.w_gate.n_rows * params.w_gate.n_cols)
+            + (params.w_up.n_rows * params.w_up.n_cols)
+            + (params.w_down.n_rows * params.w_down.n_cols)) as u64;
+        self.matvec_calls.fetch_add(6, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add(layer_ops.saturating_mul(b).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Zeroes GPU-resident Gated DeltaNet recurrent states so a new sequence begins cleanly.
+    pub fn gpu_clear_recurrent_state(&self) {
+        if let Some(cuda) = self.cuda_accelerator() {
+            cuda.gpu_clear_recurrent_state();
+        }
     }
 
     /// Queues a GPU-resident multi-slot batched Transformer layer across `slot_positions.len()` concurrent users.

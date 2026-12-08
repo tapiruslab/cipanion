@@ -2696,6 +2696,287 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_dense_gpu_resident_matches_cpu_prefill_and_decode_parity() {
+        let path = temp_gguf_path("qwen35_dense_gpu_resident");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim; // 32
+        let kv_dim = n_kv * head_dim; // 16
+        let ssm_state = 8usize;
+        let ssm_k_heads = 2usize;
+        let ssm_v_heads = 4usize;
+        let ssm_key_dim = ssm_state * ssm_k_heads; // 16
+        let ssm_val_dim = ssm_state * ssm_v_heads; // 32
+        let conv_dim = 2 * ssm_key_dim + ssm_val_dim; // 64
+        let d_conv = 4usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.08),
+        )];
+        // Layer 0: Gated DeltaNet recurrent layer + dense SwiGLU FFN (AttnPostNorm as Pre-FFN norm)
+        tensors.push((
+            "blk.0.attn_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.0.attn_post_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.0.attn_qkv_gate.weight".to_owned(),
+            vec![hidden as u64, (conv_dim + ssm_val_dim) as u64],
+            GgmlType::F32,
+            f32_matrix(conv_dim + ssm_val_dim, hidden, 0.12),
+        ));
+        tensors.push((
+            "blk.0.ssm_conv1d.weight".to_owned(),
+            vec![d_conv as u64, conv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(conv_dim, d_conv, 0.18),
+        ));
+        tensors.push((
+            "blk.0.ssm_dt.bias".to_owned(),
+            vec![ssm_v_heads as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![0.1f32; ssm_v_heads]),
+        ));
+        tensors.push((
+            "blk.0.ssm_a".to_owned(),
+            vec![ssm_v_heads as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![-0.45f32; ssm_v_heads]),
+        ));
+        tensors.push((
+            "blk.0.ssm_beta_alpha.weight".to_owned(),
+            vec![hidden as u64, (2 * ssm_v_heads) as u64],
+            GgmlType::F32,
+            f32_matrix(2 * ssm_v_heads, hidden, 0.25),
+        ));
+        tensors.push((
+            "blk.0.ssm_norm.weight".to_owned(),
+            vec![ssm_state as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; ssm_state]),
+        ));
+        tensors.push((
+            "blk.0.ssm_out.weight".to_owned(),
+            vec![ssm_val_dim as u64, hidden as u64],
+            GgmlType::F32,
+            f32_matrix(hidden, ssm_val_dim, 0.22),
+        ));
+
+        // Layer 1: Gated Full Attention (`wq` outputs `2 * q_dim` = [Q, gate]) + QK-Norm + dense FFN
+        tensors.push((
+            "blk.1.attn_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.1.attn_post_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h.clone(),
+        ));
+        tensors.push((
+            "blk.1.attn_q.weight".to_owned(),
+            vec![hidden as u64, (2 * q_dim) as u64],
+            GgmlType::F32,
+            f32_matrix(2 * q_dim, hidden, 0.16),
+        ));
+        tensors.push((
+            "blk.1.attn_k.weight".to_owned(),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(kv_dim, hidden, 0.21),
+        ));
+        tensors.push((
+            "blk.1.attn_v.weight".to_owned(),
+            vec![hidden as u64, kv_dim as u64],
+            GgmlType::F32,
+            f32_matrix(kv_dim, hidden, 0.27),
+        ));
+        tensors.push((
+            "blk.1.attn_q_norm.weight".to_owned(),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; head_dim]),
+        ));
+        tensors.push((
+            "blk.1.attn_k_norm.weight".to_owned(),
+            vec![head_dim as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; head_dim]),
+        ));
+        tensors.push((
+            "blk.1.attn_output.weight".to_owned(),
+            vec![q_dim as u64, hidden as u64],
+            GgmlType::F32,
+            f32_matrix(hidden, q_dim, 0.31),
+        ));
+
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.14;
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![hidden as u64, ffn as u64],
+                GgmlType::F32,
+                f32_matrix(ffn, hidden, s + 0.05),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![ffn as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, ffn, s + 0.09),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h,
+        ));
+
+        build_custom_gguf(
+            &path,
+            "qwen35",
+            13,
+            |buf| {
+                write_kv_u32(buf, "qwen35.block_count", 2);
+                write_kv_u32(buf, "qwen35.context_length", 64);
+                write_kv_u32(buf, "qwen35.embedding_length", hidden as u32);
+                write_kv_u32(buf, "qwen35.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "qwen35.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "qwen35.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "qwen35.full_attention_interval", 2);
+                write_kv_u32(buf, "qwen35.ssm.conv_kernel", d_conv as u32);
+                write_kv_u32(buf, "qwen35.ssm.inner_size", ssm_val_dim as u32);
+                write_kv_u32(buf, "qwen35.ssm.state_size", ssm_state as u32);
+                write_kv_u32(buf, "qwen35.ssm.time_step_rank", ssm_v_heads as u32);
+                write_kv_u32(buf, "qwen35.ssm.group_count", ssm_k_heads as u32);
+                write_kv_f32(buf, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut gpu_rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        if gpu_rt.gpu_resident_status() == "no-cuda" {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert_eq!(
+            gpu_rt.gpu_resident_status(),
+            "active",
+            "Dense Qwen 3.5 should activate zero-sync GPU-resident path on CUDA"
+        );
+        let mut cpu_rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cpu_rt.gpu_resident_status(), "no-cuda");
+
+        fn compare_logits(label: &str, gpu: &[f32], cpu: &[f32]) {
+            assert_eq!(gpu.len(), cpu.len());
+            let mut dot = 0.0f64;
+            let mut norm_g = 0.0f64;
+            let mut norm_c = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+                assert!(g.is_finite(), "{label}: GPU logit is not finite: {g}");
+                assert!(c.is_finite(), "{label}: CPU logit is not finite: {c}");
+                dot += (g as f64) * (c as f64);
+                norm_g += (g as f64) * (g as f64);
+                norm_c += (c as f64) * (c as f64);
+                max_abs = max_abs.max((g - c).abs());
+            }
+            let cos = dot / (norm_g.sqrt() * norm_c.sqrt()).max(1e-12);
+            eprintln!("[qwen35_gpu_parity] {label}: cos={cos:.6}, max_abs={max_abs:.6}");
+            assert!(
+                cos > 0.9995,
+                "{label}: cosine similarity {cos} <= 0.9995"
+            );
+            assert!(max_abs < 5e-3, "{label}: max_abs {max_abs} >= 5e-3");
+        }
+
+        let prompt = [1u32, 3, 5, 7];
+        let decode_toks = [2u32, 6, 9];
+
+        // Prefill + 3 decode steps
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        let mut run1_gpu = Vec::new();
+        compare_logits("prefill_4", gpu_rt.last_logits(), cpu_rt.last_logits());
+        run1_gpu.push(gpu_rt.last_logits().to_vec());
+
+        for (i, &tok) in decode_toks.iter().enumerate() {
+            let pos = prompt.len() + i;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            cpu_rt.forward_token(tok, pos, true).unwrap();
+            compare_logits(
+                &format!("decode_{i}"),
+                gpu_rt.last_logits(),
+                cpu_rt.last_logits(),
+            );
+            run1_gpu.push(gpu_rt.last_logits().to_vec());
+        }
+
+        // Clear cache + GPU recurrent state and verify deterministic reset replay
+        gpu_rt.clear_kv_cache();
+        cpu_rt.clear_kv_cache();
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        let max_reset_prefill: f32 = gpu_rt
+            .last_logits()
+            .iter()
+            .zip(run1_gpu[0].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_reset_prefill < 1e-5,
+            "GPU recurrent state reset prefill drift: {max_reset_prefill}"
+        );
+        for (i, &tok) in decode_toks.iter().enumerate() {
+            let pos = prompt.len() + i;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            let max_reset_dec: f32 = gpu_rt
+                .last_logits()
+                .iter()
+                .zip(run1_gpu[i + 1].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                max_reset_dec < 1e-5,
+                "GPU recurrent state reset decode_{i} drift: {max_reset_dec}"
+            );
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn nextgen_engine_6_nemotron_h_mamba2_attn_and_relu_sqr_moe_works() {
         let path = temp_gguf_path("engine_nemotron_h_moe");
         let hidden = 32usize;
