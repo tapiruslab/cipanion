@@ -27,6 +27,19 @@ pub mod vision;
 pub mod web_crawler;
 pub mod webui;
 
+/// Configures a background subprocess to run without spawning a console window on Windows (`CREATE_NO_WINDOW`).
+#[inline]
+pub(crate) fn configure_silent_command(
+    cmd: &mut std::process::Command,
+) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 pub use continuous_batch::{
     BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
     ContinuousBatchTelemetrySnapshot,

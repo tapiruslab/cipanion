@@ -438,6 +438,7 @@ fn encode_hf_path(rfilename: &str) -> String {
 fn fetch_https_json(url: &str, timeout_secs: u64) -> std::result::Result<String, String> {
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(curl_bin);
+    crate::configure_silent_command(&mut cmd);
     cmd.args([
         "-fsSL",
         "--max-time",

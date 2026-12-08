@@ -259,7 +259,9 @@ fn call_stdio_mcp(
     method: &str,
     params_json: &str,
 ) -> std::result::Result<String, String> {
-    let mut child = Command::new(command)
+    let mut cmd = Command::new(command);
+    crate::configure_silent_command(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

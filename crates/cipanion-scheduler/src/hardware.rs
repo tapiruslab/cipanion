@@ -1,6 +1,16 @@
 use std::fmt;
 use std::process::Command;
 
+#[inline]
+fn configure_silent_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 /// GPU hardware vendor classification used for backend selection and memory heuristics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuVendor {
@@ -460,7 +470,9 @@ fn detect_gpus(ram_total_bytes: u64, ram_available_bytes: u64) -> (Vec<GpuInfo>,
 }
 
 fn probe_nvidia_smi() -> Option<Vec<GpuInfo>> {
-    let output = Command::new("nvidia-smi")
+    let mut cmd = Command::new("nvidia-smi");
+    configure_silent_command(&mut cmd);
+    let output = cmd
         .args([
             "--query-gpu=name,memory.total,memory.free",
             "--format=csv,noheader,nounits",
@@ -523,7 +535,9 @@ fn probe_apple_silicon(ram_total_bytes: u64, ram_available_bytes: u64) -> Option
 #[cfg(target_os = "windows")]
 fn probe_windows_video_controllers() -> Option<Vec<GpuInfo>> {
     // Query AdapterRAM via CIM; skip Microsoft Basic Display Adapter or 0-byte adapters.
-    let output = Command::new("powershell")
+    let mut cmd = Command::new("powershell");
+    configure_silent_command(&mut cmd);
+    let output = cmd
         .args([
             "-NoProfile",
             "-Command",

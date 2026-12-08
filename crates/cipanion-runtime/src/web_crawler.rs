@@ -1347,7 +1347,9 @@ pub fn fetch_url_resource(url: &str, timeout_secs: u64) -> std::result::Result<F
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let t_str = timeout_secs.clamp(5, 60).to_string();
     let max_bytes = MAX_WEB_PAGE_BYTES.to_string();
-    let output = Command::new(curl_bin)
+    let mut cmd = Command::new(curl_bin);
+    crate::configure_silent_command(&mut cmd);
+    let output = cmd
         .arg("-sSLf")
         .arg("--max-time")
         .arg(&t_str)
@@ -1403,7 +1405,9 @@ pub fn fetch_url_resource(url: &str, timeout_secs: u64) -> std::result::Result<F
 fn fetch_github_api_json(url: &str, timeout_secs: u64) -> std::result::Result<String, String> {
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let t_str = timeout_secs.clamp(5, 30).to_string();
-    let output = Command::new(curl_bin)
+    let mut cmd = Command::new(curl_bin);
+    crate::configure_silent_command(&mut cmd);
+    let output = cmd
         .arg("-sSLf")
         .arg("--max-time")
         .arg(&t_str)

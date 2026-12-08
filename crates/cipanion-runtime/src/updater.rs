@@ -153,7 +153,9 @@ fn curl_fetch_text(url: &str, timeout_secs: u32) -> Result<String> {
         "curl"
     };
     let timeout_str = timeout_secs.to_string();
-    let out = Command::new(curl_bin)
+    let mut cmd = Command::new(curl_bin);
+    crate::configure_silent_command(&mut cmd);
+    let out = cmd
         .args([
             "-fsSL",
             "--max-time",
@@ -594,6 +596,7 @@ try {{
         .arg(&script_path);
 
         if detached {
+            crate::configure_silent_command(&mut cmd);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -694,6 +697,7 @@ try {{
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &shell_cmd]);
         if detached {
+            crate::configure_silent_command(&mut cmd);
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

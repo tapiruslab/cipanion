@@ -1570,6 +1570,7 @@ impl DownloadManager {
                         .map(|m| m.len() > 0)
                         .unwrap_or(false);
                     let mut cmd = Command::new(curl_bin);
+                    crate::configure_silent_command(&mut cmd);
                     cmd.args([
                         "-fL",
                         "--connect-timeout",

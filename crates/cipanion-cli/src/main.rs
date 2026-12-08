@@ -2943,9 +2943,10 @@ fn try_open_chromium_app_window(url: &str) -> bool {
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        use std::os::windows::process::CommandExt;
+        let mut cmd = process::Command::new("cmd");
+        cmd.creation_flags(0x0800_0000);
+        let _ = cmd.args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
