@@ -12386,10 +12386,12 @@ impl CudaAccelerator {
                     self.launch_add_bias(stream, d_v, ptr, kv_dim, kv_dim)?;
                 }
                 if let Some(ptr) = d_qn {
-                    self.launch_rmsnorm_heads(stream, d_q, ptr, p.n_heads, p.head_dim, p.eps)?;
+                    let qn_len = p.q_norm.map_or(p.head_dim, |v| v.len);
+                    self.launch_qk_norm(stream, d_q, ptr, qn_len, 1, p.n_heads, p.head_dim, p.eps)?;
                 }
                 if let Some(ptr) = d_kn {
-                    self.launch_rmsnorm_heads(stream, d_k, ptr, p.n_kv_heads, p.head_dim, p.eps)?;
+                    let kn_len = p.k_norm.map_or(p.head_dim, |v| v.len);
+                    self.launch_qk_norm(stream, d_k, ptr, kn_len, 1, p.n_kv_heads, p.head_dim, p.eps)?;
                 }
                 let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
                 let half_rope = active_dim / 2;
@@ -12707,10 +12709,8 @@ impl CudaAccelerator {
             self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, b, h, p.eps)?;
             prof_mark(&mut ws.resident.profile.rmsnorm_us, &mut t_stage);
 
-            // 2. Q / K / V Projections (share converted X_f16 on prefill and Q8_1 on decode!)
-            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
-            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
-            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
+            // 2. Q / K / V Projections (resolve each matrix immediately before launch so 2-slot
+            // scratch / tight-VRAM eviction never aliases across Q, K, and V; share X_f16 / Q8_1!).
             let qkv_dp4a = if let Some(xq8) = d_x_q8
                 && (Self::supports_dp4a_cols(p.wq.ggml_type, h)
                     || Self::supports_dp4a_cols(p.wk.ggml_type, h)
@@ -12726,12 +12726,15 @@ impl CudaAccelerator {
             } else {
                 d_q
             };
+            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
             let q_used_tc = self.launch_device_matmul_ex(
                 stream, d_wq, p.wq.ggml_type, d_normed, d_q_dst, expected_wq_rows, h, b, tc_bufs, false, qkv_dp4a,
             )?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             let k_used_tc = self.launch_device_matmul_ex(
                 stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b, tc_bufs, q_used_tc, qkv_dp4a,
             )?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_ex(
                 stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, b, tc_bufs, q_used_tc || k_used_tc, qkv_dp4a,
             )?;
@@ -12756,14 +12759,14 @@ impl CudaAccelerator {
                 self.launch_add_bias(stream, d_v, d_bv, b * kv_dim, kv_dim)?;
             }
 
-            // 4. Optional QK-Norm (Qwen3 / Gemma-3 / Cohere)
+            // 4. Optional QK-Norm (Qwen3 / Gemma-3 / OLMoE / Cohere)
             if let Some(qn) = p.q_norm {
                 let d_qn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
-                self.launch_rmsnorm_heads(stream, d_q, d_qn, b * p.n_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_q, d_qn, qn.len, b, p.n_heads, p.head_dim, p.eps)?;
             }
             if let Some(kn) = p.k_norm {
                 let d_kn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
-                self.launch_rmsnorm_heads(stream, d_k, d_kn, b * p.n_kv_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_k, d_kn, kn.len, b, p.n_kv_heads, p.head_dim, p.eps)?;
             }
 
             // 5. RoPE on Q and K
@@ -13734,10 +13737,10 @@ impl CudaAccelerator {
             self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, m, h, p.eps)?;
 
             let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
-            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
-            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_multi_slot(stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, m)?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             self.launch_device_matmul_multi_slot(stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, m)?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_multi_slot(stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, m)?;
 
             if let Some(bq) = p.bq {
@@ -13754,11 +13757,11 @@ impl CudaAccelerator {
             }
             if let Some(qn) = p.q_norm {
                 let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
-                self.launch_rmsnorm_heads(stream, d_q, ptr, m * p.n_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_q, ptr, qn.len, m, p.n_heads, p.head_dim, p.eps)?;
             }
             if let Some(kn) = p.k_norm {
                 let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
-                self.launch_rmsnorm_heads(stream, d_k, ptr, m * p.n_kv_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_k, ptr, kn.len, m, p.n_kv_heads, p.head_dim, p.eps)?;
             }
 
             let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
@@ -15130,9 +15133,6 @@ impl CudaAccelerator {
             let d_attn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.attn_norm)?;
             self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, b, h, p.eps)?;
 
-            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
-            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
-            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             let qkv_dp4a = if let Some(xq8) = d_x_q8
                 && (Self::supports_dp4a_cols(p.wq.ggml_type, h)
                     || Self::supports_dp4a_cols(p.wk.ggml_type, h)
@@ -15144,12 +15144,15 @@ impl CudaAccelerator {
                 None
             };
             let d_q_dst = if p.has_q_gate { ws.resident.d_q_gate } else { d_q };
+            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
             let q_used_tc = self.launch_device_matmul_ex(
                 stream, d_wq, p.wq.ggml_type, d_normed, d_q_dst, expected_wq_rows, h, b, tc_bufs, false, qkv_dp4a,
             )?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             let k_used_tc = self.launch_device_matmul_ex(
                 stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b, tc_bufs, q_used_tc, qkv_dp4a,
             )?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_ex(
                 stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, b, tc_bufs, q_used_tc || k_used_tc, qkv_dp4a,
             )?;
@@ -15173,11 +15176,11 @@ impl CudaAccelerator {
             }
             if let Some(qn) = p.q_norm {
                 let d_qn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
-                self.launch_rmsnorm_heads(stream, d_q, d_qn, b * p.n_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_q, d_qn, qn.len, b, p.n_heads, p.head_dim, p.eps)?;
             }
             if let Some(kn) = p.k_norm {
                 let d_kn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
-                self.launch_rmsnorm_heads(stream, d_k, d_kn, b * p.n_kv_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_k, d_kn, kn.len, b, p.n_kv_heads, p.head_dim, p.eps)?;
             }
 
             let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
@@ -16454,10 +16457,10 @@ impl CudaAccelerator {
             self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, m, h, p.eps)?;
 
             let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
-            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
-            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_multi_slot(stream, d_wq, p.wq.ggml_type, d_normed, d_q, q_dim, h, m)?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
             self.launch_device_matmul_multi_slot(stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, m)?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
             self.launch_device_matmul_multi_slot(stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, m)?;
 
             if let Some(bq) = p.bq {
@@ -16474,11 +16477,11 @@ impl CudaAccelerator {
             }
             if let Some(qn) = p.q_norm {
                 let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
-                self.launch_rmsnorm_heads(stream, d_q, ptr, m * p.n_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_q, ptr, qn.len, m, p.n_heads, p.head_dim, p.eps)?;
             }
             if let Some(kn) = p.k_norm {
                 let ptr = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
-                self.launch_rmsnorm_heads(stream, d_k, ptr, m * p.n_kv_heads, p.head_dim, p.eps)?;
+                self.launch_qk_norm(stream, d_k, ptr, kn.len, m, p.n_kv_heads, p.head_dim, p.eps)?;
             }
 
             let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
@@ -18161,6 +18164,38 @@ impl CudaAccelerator {
             }
         }
         Ok(())
+    }
+
+    /// Dispatches QK-Norm either across the full concatenated head vector (`weight_len == n_heads * head_dim`,
+    /// e.g. OLMoE/OLMo2/Cohere) or per-head (`weight_len == head_dim`, e.g. Qwen3/3.5/Gemma3/4), matching CPU
+    /// `ops::rms_norm_heads_inplace`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_qk_norm(
+        &self,
+        stream: CUstream,
+        d_vec: CUdeviceptr,
+        d_w: CUdeviceptr,
+        weight_len: usize,
+        batch_size: usize,
+        n_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let total_dim = n_heads.saturating_mul(head_dim);
+        if weight_len == total_dim && weight_len != head_dim {
+            unsafe { self.launch_rmsnorm(stream, d_vec, d_vec, d_w, batch_size, total_dim, eps) }
+        } else {
+            unsafe {
+                self.launch_rmsnorm_heads(
+                    stream,
+                    d_vec,
+                    d_w,
+                    batch_size.saturating_mul(n_heads),
+                    head_dim,
+                    eps,
+                )
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

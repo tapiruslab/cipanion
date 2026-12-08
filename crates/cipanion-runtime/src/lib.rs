@@ -6071,4 +6071,188 @@ mod tests {
         }
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn olmoe_gpu_resident_full_dim_qk_norm_matches_cpu_parity() {
+        let path = temp_gguf_path("olmoe_full_dim_qk_norm");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim; // 32
+        let kv_dim = n_kv * head_dim; // 32
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+        let non_uniform_qn = f32_bytes(
+            &(0..q_dim)
+                .map(|i| 0.6 + 0.04 * (i as f32))
+                .collect::<Vec<_>>(),
+        );
+        let non_uniform_kn = f32_bytes(
+            &(0..kv_dim)
+                .map(|i| 1.4 - 0.03 * (i as f32))
+                .collect::<Vec<_>>(),
+        );
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.09),
+        )];
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.13;
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![hidden as u64, q_dim as u64],
+                GgmlType::F32,
+                f32_matrix(q_dim, hidden, s),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.05),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.09),
+            ));
+            // Real OLMoE stores full concatenated vector QK-Norm weights (`q_dim`, `kv_dim`) rather than `head_dim`.
+            tensors.push((
+                format!("blk.{l}.attn_q_norm.weight"),
+                vec![q_dim as u64],
+                GgmlType::F32,
+                non_uniform_qn.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k_norm.weight"),
+                vec![kv_dim as u64],
+                GgmlType::F32,
+                non_uniform_kn.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![q_dim as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, q_dim, s + 0.12),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts, hidden, s + 0.16),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.21),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.27),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![ffn as u64, hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(hidden * n_experts, ffn, s + 0.31),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h,
+        ));
+
+        build_custom_gguf(
+            &path,
+            "olmoe",
+            10,
+            |buf| {
+                write_kv_u32(buf, "olmoe.block_count", 2);
+                write_kv_u32(buf, "olmoe.context_length", 64);
+                write_kv_u32(buf, "olmoe.embedding_length", hidden as u32);
+                write_kv_u32(buf, "olmoe.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "olmoe.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "olmoe.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "olmoe.expert_count", n_experts as u32);
+                write_kv_u32(buf, "olmoe.expert_used_count", top_k as u32);
+                write_kv_f32(buf, "olmoe.attention.layer_norm_rms_epsilon", 1e-6);
+                write_kv_f32(buf, "olmoe.rope.freq_base", 10000.0);
+            },
+            &tensors,
+        );
+
+        let mut gpu_rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        if gpu_rt.gpu_resident_status() == "no-cuda" {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert_eq!(gpu_rt.gpu_resident_status(), "active");
+        let mut cpu_rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+
+        let check_parity = |label: &str, gpu: &[f32], cpu: &[f32]| {
+            let mut dot = 0.0f64;
+            let mut ng = 0.0f64;
+            let mut nc = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+                dot += (g as f64) * (c as f64);
+                ng += (g as f64) * (g as f64);
+                nc += (c as f64) * (c as f64);
+                max_abs = max_abs.max((g - c).abs());
+            }
+            let cos = dot / (ng.sqrt() * nc.sqrt()).max(1e-12);
+            assert!(
+                cos > 0.9995 && max_abs < 5e-3,
+                "{label}: OLMoE full-dim QK-Norm GPU parity failed: cos={cos:.6} max_abs={max_abs:.6}"
+            );
+        };
+
+        let prompt = [1u32, 3, 5, 7];
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        check_parity("olmoe_fulldim_prefill4", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        for (step, &tok) in [2u32, 6, 9].iter().enumerate() {
+            let pos = prompt.len() + step;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            cpu_rt.forward_token(tok, pos, true).unwrap();
+            check_parity(
+                &format!("olmoe_fulldim_decode_{step}"),
+                gpu_rt.last_logits(),
+                cpu_rt.last_logits(),
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
 }
