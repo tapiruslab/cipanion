@@ -24,7 +24,7 @@ use cipanion_core::GgmlType;
 
 use crate::cuda::{
     CudaAccelerator, CudaMatmulTask, CudaMultiGpuPool, GpuDeltaNetLayerParams, GpuDenseLayerParams,
-    GpuLmHeadParams,
+    GpuLmHeadParams, GpuMoeAttnRouterParams,
 };
 use crate::distributed::{CublasLtProbe, DistributedCapabilities, NcclProbe};
 use crate::error::{ComputeError, Result};
@@ -1512,6 +1512,101 @@ impl ComputeEngine {
         if let Some(cuda) = self.cuda_accelerator() {
             cuda.gpu_clear_recurrent_state();
         }
+    }
+
+    /// Executes GPU-resident Attention + Pre-FFN RMSNorm + Router projection on VRAM `d_hidden`,
+    /// returning `[batch_size, n_experts]` logits cleanly in `router_logits_out`.
+    pub fn gpu_forward_moe_attn_and_router(
+        &self,
+        params: &GpuMoeAttnRouterParams<'_>,
+        router_logits_out: &mut [f32],
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU-resident MoE requires active CUDA accelerator",
+        ))?;
+        let start = Instant::now();
+        cuda.gpu_forward_moe_attn_and_router(params, router_logits_out)?;
+        let b = params.batch_size as u64;
+        let ops = ((params.wq.n_rows * params.wq.n_cols)
+            + (params.wk.n_rows * params.wk.n_cols)
+            + (params.wv.n_rows * params.wv.n_cols)
+            + (params.wo.n_rows * params.wo.n_cols)
+            + (params.w_router.n_rows * params.w_router.n_cols)) as u64;
+        self.matvec_calls.fetch_add(5, Ordering::Relaxed);
+        self.flash_attn_calls.fetch_add(b, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add(ops.saturating_mul(b).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Begins a GPU-fused / GPU-resident MoE Top-K expert FFN pass (`d_moe_accum = 0`).
+    pub fn gpu_begin_moe_ffn_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        host_normed_in: Option<&[f32]>,
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU MoE FFN requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_begin_moe_ffn_resident(batch_size, hidden_dim, host_normed_in)
+    }
+
+    /// Accumulates one active SwiGLU expert on GPU (`gate + up -> swiglu -> down -> weighted accum`)
+    /// directly in VRAM with zero intermediate syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accumulate_moe_expert_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        w_gate: crate::cuda::GpuMatrixRef<'_>,
+        w_up: crate::cuda::GpuMatrixRef<'_>,
+        w_down: crate::cuda::GpuMatrixRef<'_>,
+        token_indices: Option<&[u32]>,
+        weights: &[f32],
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU MoE expert requires active CUDA accelerator",
+        ))?;
+        let start = Instant::now();
+        cuda.gpu_accumulate_moe_expert_resident(
+            batch_size,
+            hidden_dim,
+            w_gate,
+            w_up,
+            w_down,
+            token_indices,
+            weights,
+        )?;
+        let k_tok = token_indices.map_or(1, |ids| ids.len()) as u64;
+        let ops = ((w_gate.n_rows * w_gate.n_cols)
+            + (w_up.n_rows * w_up.n_cols)
+            + (w_down.n_rows * w_down.n_cols)) as u64;
+        self.matvec_calls.fetch_add(3, Ordering::Relaxed);
+        self.total_flops
+            .fetch_add(ops.saturating_mul(k_tok).saturating_mul(2), Ordering::Relaxed);
+        self.total_matvec_ns.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    /// Finishes a GPU-fused / GPU-resident MoE Top-K expert pass.
+    pub fn gpu_finish_moe_ffn_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        host_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let cuda = self.cuda_accelerator().ok_or(ComputeError::InvalidConfig(
+            "GPU MoE finish requires active CUDA accelerator",
+        ))?;
+        cuda.gpu_finish_moe_ffn_resident(batch_size, hidden_dim, host_out)
     }
 
     /// Queues a GPU-resident multi-slot batched Transformer layer across `slot_positions.len()` concurrent users.

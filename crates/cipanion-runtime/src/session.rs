@@ -13,8 +13,8 @@ use cipanion_compute::{
     TransformerScratch, can_use_multi_slot_dense_batch, dequantize_embedding_row, dequantize_row,
     forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
     forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
-    forward_layer_gpu_resident_multi_slot, forward_layer_multi_slot_batch,
-    forward_lm_head_with_softcap,
+    forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
+    forward_layer_multi_slot_batch, forward_lm_head_with_softcap,
     is_supported_quant, rms_norm, rope_scaling_for_arch, softcap_logits_inplace,
 };
 use cipanion_core::{
@@ -656,10 +656,13 @@ impl CipanionRuntime {
 
         let mut hot_profile_path: Option<PathBuf> = None;
         let moe_store = if has_moe_layers {
-            let default_budget = if plan.moe_cache_budget_bytes > 0 {
+            let default_budget: u64 = if plan.moe_cache_budget_bytes > 0 {
                 plan.moe_cache_budget_bytes
             } else {
-                256 * 1024 * 1024
+                layout
+                    .total_weight_bytes
+                    .min(((plan.usable_ram_bytes as f64) * 0.75) as u64)
+                    .max(256 * 1024 * 1024)
             };
             let budget = config.moe_cache_bytes.unwrap_or(default_budget);
             let mut store = MoeExpertStore::open(
@@ -720,7 +723,6 @@ impl CipanionRuntime {
         let all_layers_gpu_eligible = engine.has_cuda_gpu()
             && !is_nextgen_arch
             && !is_looped_arch
-            && moe_store.is_none()
             && !arch.uses_geglu()
             && arch.attn_logit_softcapping.is_none()
             && arch.final_logit_softcapping.is_none()
@@ -742,6 +744,10 @@ impl CipanionRuntime {
                 let mut has_gate = false;
                 let mut has_up = false;
                 let mut has_down = false;
+                let mut has_router = false;
+                let mut has_expert_tensors = false;
+                let mut has_expert_bias = false;
+                let mut has_unsupported_expert_dtype = false;
                 let mut has_attn_norm = false;
                 let mut has_ffn_norm = false;
                 let mut has_attn_post_norm = false;
@@ -768,12 +774,28 @@ impl CipanionRuntime {
                         .copied()
                         .fold(1u64, |a, b| a.saturating_mul(b)) as usize;
                     match tref.role {
-                        LayerTensorRole::FfnGateInp
-                        | LayerTensorRole::FfnExpert
-                        | LayerTensorRole::FfnPostNorm
+                        LayerTensorRole::FfnPostNorm
+                        | LayerTensorRole::FfnPreNorm2
+                        | LayerTensorRole::FfnGateInpShexp
                         | LayerTensorRole::AttnKvAMqa
                         | LayerTensorRole::AttnSinks
                         | LayerTensorRole::PerLayerInpGate => return false,
+                        LayerTensorRole::FfnGateInp if is_2d => {
+                            if !engine.supports_gpu_type(t.dtype) {
+                                return false;
+                            }
+                            has_router = true;
+                        }
+                        LayerTensorRole::FfnExpert => {
+                            if is_bias {
+                                has_expert_bias = true;
+                            } else if !is_scale && total_elems > 0 {
+                                if !engine.supports_gpu_type(t.dtype) {
+                                    has_unsupported_expert_dtype = true;
+                                }
+                                has_expert_tensors = true;
+                            }
+                        }
                         LayerTensorRole::AttnNorm if !is_bias => has_attn_norm = true,
                         LayerTensorRole::FfnNorm if !is_bias => has_ffn_norm = true,
                         LayerTensorRole::AttnPostNorm if !is_bias => has_attn_post_norm = true,
@@ -900,11 +922,15 @@ impl CipanionRuntime {
                     has_ffn_norm || (is_qwen35_dense && has_attn_post_norm);
                 let is_dn_layer =
                     is_qwen35_dense && (arch.is_recurrent_layer(l.layer_index) || has_ssm_out);
-                let ffn_ok = has_gate
-                    && has_up
-                    && has_down
-                    && has_attn_norm
-                    && has_pre_ffn_norm;
+                let is_moe_layer = has_router && has_expert_tensors && !has_expert_bias && !has_unsupported_expert_dtype && moe_store.is_some();
+                let dense_ffn_ok = has_gate && has_up && has_down;
+                let ffn_ok = has_attn_norm
+                    && has_pre_ffn_norm
+                    && if is_dn_layer {
+                        dense_ffn_ok
+                    } else {
+                        dense_ffn_ok || is_moe_layer
+                    };
                 if is_dn_layer {
                     let dn_dims_ok = dn_hd > 0
                         && dn_hd <= 256
@@ -923,6 +949,7 @@ impl CipanionRuntime {
                         && ssm_norm_ok
                 } else {
                     ffn_ok
+                        && (!has_router || is_moe_layer)
                         && has_q
                         && has_k
                         && has_v
@@ -934,8 +961,6 @@ impl CipanionRuntime {
 
         let (gpu_resident_active, gpu_resident_status) = if !engine.has_cuda_gpu() {
             (false, "no-cuda")
-        } else if moe_store.is_some() {
-            (false, "moe-model")
         } else if arch.uses_geglu() {
             (false, "geglu-arch")
         } else if arch.attn_logit_softcapping.is_some() || arch.final_logit_softcapping.is_some() {
@@ -1340,10 +1365,11 @@ impl CipanionRuntime {
     /// (e.g., hybrid DeltaNet / Qwen 3.5 models that cannot use PagedAttention batching).
     pub fn prefers_direct_gpu_resident(&self) -> bool {
         self.gpu_resident_active
-            && (self
-                .layer_ids
-                .iter()
-                .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            && (self.moe_store.is_some()
+                || self
+                    .layer_ids
+                    .iter()
+                    .any(|&l| self.layout.arch.is_recurrent_layer(l))
                 || matches!(
                     self.layout.arch.architecture.as_str(),
                     "qwen35" | "qwen3next"
@@ -1715,13 +1741,14 @@ impl CipanionRuntime {
 
         if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
-            let is_hybrid_or_qwen35 = matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
+            let is_hybrid_or_moe = self.moe_store.is_some()
+                || matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
                 || self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l));
             // Ultra-fast single-launch full-model CUDA Graph decode replay: skips ALL 28-layer
             // host prefetcher lookups, weight fingerprinting, and ~300 WDDM kernel submissions!
             let mut ran_full_graph = false;
             if compute_logits
-                && !is_hybrid_or_qwen35
+                && !is_hybrid_or_moe
                 && self.engine.gpu_try_replay_decode_graph(
                     &mut self.hidden,
                     pos,
@@ -1729,7 +1756,7 @@ impl CipanionRuntime {
                 )?
             {
                 ran_full_graph = true;
-            } else if compute_logits && !is_hybrid_or_qwen35 && self.gpu_full_graph_warmed {
+            } else if compute_logits && !is_hybrid_or_moe && self.gpu_full_graph_warmed {
                 let n_heads = arch.head_count.unwrap_or(1) as usize;
                 let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
                 let head_dim = arch.effective_head_dim().unwrap_or(hidden_dim / n_heads.max(1));
@@ -1801,14 +1828,32 @@ impl CipanionRuntime {
                     if let Some(&next_id) = self.layer_ids.get(step + 1) {
                         let _ = self.prefetcher.prefetch_layer(next_id)?;
                     }
-                    let res = forward_layer_gpu_resident(
-                        &self.engine,
-                        &self.index,
-                        arch,
-                        &loaded,
-                        pos,
-                        1,
-                    );
+                    let is_moe_layer = loaded
+                        .iter_tensors()
+                        .any(|(s, _)| s.role == LayerTensorRole::FfnGateInp);
+                    let res = if is_moe_layer
+                        && let Some(ref mut store) = self.moe_store
+                    {
+                        forward_layer_gpu_resident_moe(
+                            &self.engine,
+                            &self.index,
+                            arch,
+                            &loaded,
+                            pos,
+                            1,
+                            store,
+                            &mut self.scratch,
+                        )
+                    } else {
+                        forward_layer_gpu_resident(
+                            &self.engine,
+                            &self.index,
+                            arch,
+                            &loaded,
+                            pos,
+                            1,
+                        )
+                    };
                     let keep_this_warm =
                         self.keep_layers_warm || step < self.pinned_resident_layers;
                     let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
@@ -1837,7 +1882,7 @@ impl CipanionRuntime {
                 };
                 self.engine
                     .gpu_finish_forward(1, hidden_dim, &mut self.hidden, lm_head)?;
-                if compute_logits && !is_hybrid_or_qwen35 {
+                if compute_logits && !is_hybrid_or_moe {
                     self.gpu_full_graph_warmed = true;
                 }
             }
@@ -2073,14 +2118,32 @@ impl CipanionRuntime {
                     let _ = self.prefetcher.prefetch_layer(next_id)?;
                 }
 
-                let res = forward_layer_gpu_resident(
-                    &self.engine,
-                    &self.index,
-                    arch,
-                    &loaded,
-                    start_pos,
-                    batch_size,
-                );
+                let is_moe_layer = loaded
+                    .iter_tensors()
+                    .any(|(s, _)| s.role == LayerTensorRole::FfnGateInp);
+                let res = if is_moe_layer
+                    && let Some(ref mut store) = self.moe_store
+                {
+                    forward_layer_gpu_resident_moe(
+                        &self.engine,
+                        &self.index,
+                        arch,
+                        &loaded,
+                        start_pos,
+                        batch_size,
+                        store,
+                        &mut self.scratch,
+                    )
+                } else {
+                    forward_layer_gpu_resident(
+                        &self.engine,
+                        &self.index,
+                        arch,
+                        &loaded,
+                        start_pos,
+                        batch_size,
+                    )
+                };
                 let keep_this_warm =
                     self.keep_layers_warm || step < self.pinned_resident_layers;
                 let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
@@ -2110,10 +2173,10 @@ impl CipanionRuntime {
                     &mut self.hidden,
                     Some(lm_head),
                 )?;
-                let is_hybrid_or_qwen35 =
-                    matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
-                        || self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l));
-                if !is_hybrid_or_qwen35 {
+                let is_hybrid_or_moe = self.moe_store.is_some()
+                    || matches!(arch.architecture.as_str(), "qwen35" | "qwen3next")
+                    || self.layer_ids.iter().any(|&l| arch.is_recurrent_layer(l));
+                if !is_hybrid_or_moe {
                     self.gpu_full_graph_warmed = true;
                 }
             } else {
@@ -3050,6 +3113,7 @@ impl CipanionRuntime {
         if self.gpu_resident_active
             && self.lora_adapters.is_empty()
             && !self.is_looped_arch
+            && self.moe_store.is_none()
             && !matches!(
                 self.layout.arch.architecture.as_str(),
                 "qwen35" | "qwen3next"

@@ -808,6 +808,141 @@ L_dn_grs_silu:
 L_dn_grs_done:
     ret;
 }
+
+// 10. In-place scaled vector add: dst[i] += alpha * src[i]
+.visible .entry cipanion_axpy_inplace_f32(
+    .param .u64 param_dst,
+    .param .u64 param_src,
+    .param .f32 param_alpha,
+    .param .u32 param_n
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %n;
+    .reg .u64 %dst_base, %src_base, %off64, %p_dst, %p_src;
+    .reg .f32 %alpha, %dval, %sval;
+
+    ld.param.u64 %dst_base, [param_dst];
+    ld.param.u64 %src_base, [param_src];
+    ld.param.f32 %alpha, [param_alpha];
+    ld.param.u32 %n, [param_n];
+
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %n;
+    @%p_oob ret;
+
+    cvt.u64.u32 %off64, %idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %p_dst, %dst_base, %off64;
+    add.u64 %p_src, %src_base, %off64;
+    ld.global.f32 %dval, [%p_dst];
+    ld.global.f32 %sval, [%p_src];
+    fma.rn.f32 %dval, %alpha, %sval, %dval;
+    st.global.f32 [%p_dst], %dval;
+    ret;
+}
+
+// 11. Gather selected token rows: dst[r, d] = src[row_ids[r], d]
+.visible .entry cipanion_gather_rows_f32(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u64 param_row_ids,
+    .param .u32 param_k_tok,
+    .param .u32 param_dim
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %k_tok, %dim, %total, %r, %d, %src_row, %src_idx;
+    .reg .u64 %src_base, %dst_base, %ids_base, %off64, %ptr;
+    .reg .f32 %val;
+
+    ld.param.u64 %src_base, [param_src];
+    ld.param.u64 %dst_base, [param_dst];
+    ld.param.u64 %ids_base, [param_row_ids];
+    ld.param.u32 %k_tok, [param_k_tok];
+    ld.param.u32 %dim, [param_dim];
+
+    mul.lo.u32 %total, %k_tok, %dim;
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %total;
+    @%p_oob ret;
+
+    div.u32 %r, %idx, %dim;
+    rem.u32 %d, %idx, %dim;
+    cvt.u64.u32 %off64, %r;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %ids_base, %off64;
+    ld.global.u32 %src_row, [%ptr];
+
+    mad.lo.u32 %src_idx, %src_row, %dim, %d;
+    cvt.u64.u32 %off64, %src_idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %src_base, %off64;
+    ld.global.f32 %val, [%ptr];
+
+    cvt.u64.u32 %off64, %idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %dst_base, %off64;
+    st.global.f32 [%ptr], %val;
+    ret;
+}
+
+// 12. Weighted scatter-add rows (distinct row_ids per expert): dst[row_ids[r], d] += weights[r] * src[r, d]
+.visible .entry cipanion_scatter_axpy_rows_f32(
+    .param .u64 param_dst,
+    .param .u64 param_src,
+    .param .u64 param_row_ids,
+    .param .u64 param_weights,
+    .param .u32 param_k_tok,
+    .param .u32 param_dim
+)
+{
+    .reg .pred %p_oob;
+    .reg .u32 %r_ctaid, %r_tid, %idx, %k_tok, %dim, %total, %r, %d, %dst_row, %dst_idx;
+    .reg .u64 %dst_base, %src_base, %ids_base, %w_base, %off64, %ptr, %p_dst;
+    .reg .f32 %val, %w, %cur;
+
+    ld.param.u64 %dst_base, [param_dst];
+    ld.param.u64 %src_base, [param_src];
+    ld.param.u64 %ids_base, [param_row_ids];
+    ld.param.u64 %w_base, [param_weights];
+    ld.param.u32 %k_tok, [param_k_tok];
+    ld.param.u32 %dim, [param_dim];
+
+    mul.lo.u32 %total, %k_tok, %dim;
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_tid, %tid.x;
+    mad.lo.u32 %idx, %r_ctaid, 256, %r_tid;
+    setp.ge.u32 %p_oob, %idx, %total;
+    @%p_oob ret;
+
+    div.u32 %r, %idx, %dim;
+    rem.u32 %d, %idx, %dim;
+    cvt.u64.u32 %off64, %r;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %ids_base, %off64;
+    ld.global.u32 %dst_row, [%ptr];
+    add.u64 %ptr, %w_base, %off64;
+    ld.global.f32 %w, [%ptr];
+
+    cvt.u64.u32 %off64, %idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %ptr, %src_base, %off64;
+    ld.global.f32 %val, [%ptr];
+
+    mad.lo.u32 %dst_idx, %dst_row, %dim, %d;
+    cvt.u64.u32 %off64, %dst_idx;
+    shl.b64 %off64, %off64, 2;
+    add.u64 %p_dst, %dst_base, %off64;
+    ld.global.f32 %cur, [%p_dst];
+    fma.rn.f32 %cur, %w, %val, %cur;
+    st.global.f32 [%p_dst], %cur;
+    ret;
+}
 "#,
     "\0"
 );

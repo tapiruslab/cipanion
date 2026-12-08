@@ -3067,6 +3067,242 @@ mod tests {
     }
 
     #[test]
+    fn olmoe_gpu_resident_matches_cpu_prefill_and_decode_parity() {
+        let path = temp_gguf_path("olmoe_gpu_resident");
+        let hidden = 32usize;
+        let ffn = 48usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let head_dim = 16usize;
+        let q_dim = n_heads * head_dim; // 32
+        let kv_dim = n_kv * head_dim; // 32
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab = 12usize;
+        let ones_h = f32_bytes(&vec![1.0f32; hidden]);
+
+        let mut tensors = vec![(
+            "token_embd.weight".to_owned(),
+            vec![hidden as u64, vocab as u64],
+            GgmlType::F32,
+            f32_matrix(vocab, hidden, 0.09),
+        )];
+        for l in 0..2usize {
+            let s = (l + 1) as f32 * 0.13;
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![hidden as u64, q_dim as u64],
+                GgmlType::F32,
+                f32_matrix(q_dim, hidden, s),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.05),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![hidden as u64, kv_dim as u64],
+                GgmlType::F32,
+                f32_matrix(kv_dim, hidden, s + 0.09),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![q_dim as u64, hidden as u64],
+                GgmlType::F32,
+                f32_matrix(hidden, q_dim, s + 0.12),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![hidden as u64],
+                GgmlType::F32,
+                ones_h.clone(),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts, hidden, s + 0.16),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.21),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![hidden as u64, ffn as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(n_experts * ffn, hidden, s + 0.27),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![ffn as u64, hidden as u64, n_experts as u64],
+                GgmlType::F32,
+                f32_matrix(hidden * n_experts, ffn, s + 0.31),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_owned(),
+            vec![hidden as u64],
+            GgmlType::F32,
+            ones_h,
+        ));
+
+        build_custom_gguf(
+            &path,
+            "olmoe",
+            10,
+            |buf| {
+                write_kv_u32(buf, "olmoe.block_count", 2);
+                write_kv_u32(buf, "olmoe.context_length", 64);
+                write_kv_u32(buf, "olmoe.embedding_length", hidden as u32);
+                write_kv_u32(buf, "olmoe.attention.head_count", n_heads as u32);
+                write_kv_u32(buf, "olmoe.attention.head_count_kv", n_kv as u32);
+                write_kv_u32(buf, "olmoe.attention.key_length", head_dim as u32);
+                write_kv_u32(buf, "olmoe.expert_count", n_experts as u32);
+                write_kv_u32(buf, "olmoe.expert_used_count", top_k as u32);
+                write_kv_f32(buf, "olmoe.attention.layer_norm_rms_epsilon", 1e-6);
+                write_kv_f32(buf, "olmoe.rope.freq_base", 10000.0);
+            },
+            &tensors,
+        );
+
+        preflight_validate_gguf(&path).unwrap();
+        let mut gpu_rt = CipanionRuntime::open(&path, RuntimeConfig::default()).unwrap();
+        if gpu_rt.gpu_resident_status() == "no-cuda" {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        assert_eq!(
+            gpu_rt.gpu_resident_status(),
+            "active",
+            "OLMoE standard-attention SwiGLU MoE should activate GPU-resident path on CUDA"
+        );
+        assert!(
+            gpu_rt.prefers_direct_gpu_resident(),
+            "GPU-resident MoE runtime should route directly instead of slow continuous-batch fallback"
+        );
+
+        let mut cpu_rt = CipanionRuntime::open(
+            &path,
+            RuntimeConfig {
+                use_gpu: false,
+                ..RuntimeConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cpu_rt.gpu_resident_status(), "no-cuda");
+
+        fn compare_logits(label: &str, gpu: &[f32], cpu: &[f32]) {
+            assert_eq!(gpu.len(), cpu.len());
+            let mut dot = 0.0f64;
+            let mut norm_g = 0.0f64;
+            let mut norm_c = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+                assert!(g.is_finite(), "{label}: GPU logit is not finite: {g}");
+                assert!(c.is_finite(), "{label}: CPU logit is not finite: {c}");
+                dot += (g as f64) * (c as f64);
+                norm_g += (g as f64) * (g as f64);
+                norm_c += (c as f64) * (c as f64);
+                max_abs = max_abs.max((g - c).abs());
+            }
+            let cos = dot / (norm_g.sqrt() * norm_c.sqrt()).max(1e-12);
+            eprintln!("[olmoe_gpu_parity] {label}: cos={cos:.6}, max_abs={max_abs:.6}");
+            assert!(
+                cos > 0.9995,
+                "{label}: cosine similarity {cos} <= 0.9995"
+            );
+            assert!(max_abs < 5e-3, "{label}: max_abs {max_abs} >= 5e-3");
+        }
+
+        let prompt = [1u32, 3, 5, 7];
+        let decode_toks = [2u32, 6, 9];
+        gpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        cpu_rt.forward_tokens_batch(&prompt, 0, true).unwrap();
+        compare_logits("prefill_4", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        for (i, &tok) in decode_toks.iter().enumerate() {
+            let pos = prompt.len() + i;
+            gpu_rt.forward_token(tok, pos, true).unwrap();
+            cpu_rt.forward_token(tok, pos, true).unwrap();
+            compare_logits(
+                &format!("decode_{i}"),
+                gpu_rt.last_logits(),
+                cpu_rt.last_logits(),
+            );
+        }
+
+        gpu_rt.clear_kv_cache();
+        cpu_rt.clear_kv_cache();
+        let gen_params = GenerationParams {
+            max_tokens: 2,
+            sampling: SamplingParams::greedy(),
+            ..GenerationParams::default()
+        };
+        let mut t1_gpu = Vec::new();
+        let _ = gpu_rt
+            .generate_from_tokens(&prompt, &gen_params, |ev| {
+                t1_gpu.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut t1_cpu = Vec::new();
+        let _ = cpu_rt
+            .generate_from_tokens(&prompt, &gen_params, |ev| {
+                t1_cpu.push(ev.id);
+                true
+            })
+            .unwrap();
+        assert_eq!(t1_gpu, t1_cpu);
+
+        let mut t2_prompt = prompt.to_vec();
+        t2_prompt.push(t1_gpu[0]);
+        t2_prompt.extend_from_slice(&[2, 6]);
+        let mut t2_gpu = Vec::new();
+        let st2_gpu = gpu_rt
+            .generate_from_tokens(&t2_prompt, &gen_params, |ev| {
+                t2_gpu.push(ev.id);
+                true
+            })
+            .unwrap();
+        let mut t2_cpu = Vec::new();
+        let st2_cpu = cpu_rt
+            .generate_from_tokens(&t2_prompt, &gen_params, |ev| {
+                t2_cpu.push(ev.id);
+                true
+            })
+            .unwrap();
+        assert_eq!(st2_gpu.prefix_cache_tokens, prompt.len() + 1);
+        assert_eq!(st2_cpu.prefix_cache_tokens, prompt.len() + 1);
+        assert_eq!(t2_gpu, t2_cpu);
+        compare_logits("multiturn_reuse", gpu_rt.last_logits(), cpu_rt.last_logits());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn nextgen_engine_6_nemotron_h_mamba2_attn_and_relu_sqr_moe_works() {
         let path = temp_gguf_path("engine_nemotron_h_moe");
         let hidden = 32usize;

@@ -8480,6 +8480,17 @@ struct GpuResidentState {
     deltanet_conv_hist: HashMap<usize, (CUdeviceptr, usize)>,
     /// Per-layer GPU-resident Gated DeltaNet recurrent state `[n_v_heads * head_dim * head_dim]`.
     deltanet_ssm_state: HashMap<usize, (CUdeviceptr, usize)>,
+    /// Scratch buffers for GPU-resident & fused CUDA MoE execution.
+    d_moe_router: CUdeviceptr,
+    moe_router_cap: usize,
+    d_moe_accum: CUdeviceptr,
+    moe_accum_cap: usize,
+    d_moe_in: CUdeviceptr,
+    moe_in_cap: usize,
+    d_moe_tok_ids: CUdeviceptr,
+    moe_tok_ids_cap: usize,
+    d_moe_weights: CUdeviceptr,
+    moe_weights_cap: usize,
     /// Captured single-token Post-Attention + FFN CUDA Graphs keyed by `(layer_idx, signature)`.
     ffn_graphs: HashMap<(usize, u64), CUgraphExec>,
     /// Captured full-model decode CUDA Graph covering all Transformer layers + final RMSNorm + LM head.
@@ -8649,6 +8660,37 @@ pub struct GpuDeltaNetLayerParams<'a> {
     pub w_down: GpuMatrixRef<'a>,
 }
 
+/// Attention + Pre-FFN RMSNorm + Router projection descriptor for zero-sync GPU-resident MoE layers.
+pub struct GpuMoeAttnRouterParams<'a> {
+    pub layer_idx: usize,
+    pub start_pos: usize,
+    pub batch_size: usize,
+    pub hidden_dim: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub freq_base: f32,
+    pub freq_scale: f32,
+    pub is_neox: bool,
+    pub eps: f32,
+    pub attn_norm: GpuVectorRef<'a>,
+    pub wq: GpuMatrixRef<'a>,
+    pub wk: GpuMatrixRef<'a>,
+    pub wv: GpuMatrixRef<'a>,
+    pub has_q_gate: bool,
+    pub bq: Option<GpuVectorRef<'a>>,
+    pub bk: Option<GpuVectorRef<'a>>,
+    pub bv: Option<GpuVectorRef<'a>>,
+    pub q_norm: Option<GpuVectorRef<'a>>,
+    pub k_norm: Option<GpuVectorRef<'a>>,
+    pub wo: GpuMatrixRef<'a>,
+    pub bo: Option<GpuVectorRef<'a>>,
+    pub ffn_norm: GpuVectorRef<'a>,
+    pub w_router: GpuMatrixRef<'a>,
+    pub b_router: Option<GpuVectorRef<'a>>,
+}
+
 /// Final RMSNorm + LM Head descriptor executed directly on GPU before the single per-token sync.
 pub struct GpuLmHeadParams<'a> {
     pub output_norm: GpuVectorRef<'a>,
@@ -8793,6 +8835,9 @@ pub struct CudaAccelerator {
     fn_dn_l2_norm_qk_f32: CUfunction,
     fn_dn_step_f32: CUfunction,
     fn_dn_gated_rmsnorm_silu_f32: CUfunction,
+    fn_moe_axpy_inplace_f32: CUfunction,
+    fn_moe_gather_rows_f32: CUfunction,
+    fn_moe_scatter_axpy_rows_f32: CUfunction,
     fns: CudaDriverFns,
     workspace: Mutex<DeviceWorkspace>,
 }
@@ -9687,7 +9732,10 @@ impl CudaAccelerator {
             let mut fn_dn_l2_norm_qk_f32: CUfunction = std::ptr::null_mut();
             let mut fn_dn_step_f32: CUfunction = std::ptr::null_mut();
             let mut fn_dn_gated_rmsnorm_silu_f32: CUfunction = std::ptr::null_mut();
-            let deltanet_entries: [(&[u8], &mut CUfunction); 9] = [
+            let mut fn_moe_axpy_inplace_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_moe_gather_rows_f32: CUfunction = std::ptr::null_mut();
+            let mut fn_moe_scatter_axpy_rows_f32: CUfunction = std::ptr::null_mut();
+            let deltanet_entries: [(&[u8], &mut CUfunction); 12] = [
                 (b"cipanion_zero_f32\0", &mut fn_dn_zero_f32),
                 (b"cipanion_split_q_gate_f32\0", &mut fn_dn_split_q_gate_f32),
                 (b"cipanion_mul_sigmoid_inplace_f32\0", &mut fn_dn_mul_sigmoid_inplace_f32),
@@ -9697,6 +9745,9 @@ impl CudaAccelerator {
                 (b"cipanion_deltanet_l2_norm_qk_f32\0", &mut fn_dn_l2_norm_qk_f32),
                 (b"cipanion_gated_deltanet_step_f32\0", &mut fn_dn_step_f32),
                 (b"cipanion_gated_rmsnorm_silu_f32\0", &mut fn_dn_gated_rmsnorm_silu_f32),
+                (b"cipanion_axpy_inplace_f32\0", &mut fn_moe_axpy_inplace_f32),
+                (b"cipanion_gather_rows_f32\0", &mut fn_moe_gather_rows_f32),
+                (b"cipanion_scatter_axpy_rows_f32\0", &mut fn_moe_scatter_axpy_rows_f32),
             ];
             for (name_nul, dst_fn) in deltanet_entries {
                 let rc = cu_module_get_function(dst_fn, module_deltanet, name_nul.as_ptr());
@@ -9839,6 +9890,9 @@ impl CudaAccelerator {
                 fn_dn_l2_norm_qk_f32,
                 fn_dn_step_f32,
                 fn_dn_gated_rmsnorm_silu_f32,
+                fn_moe_axpy_inplace_f32,
+                fn_moe_gather_rows_f32,
+                fn_moe_scatter_axpy_rows_f32,
                 fns: CudaDriverFns {
                     cu_ctx_set_current,
                     cu_mem_get_info,
@@ -14255,6 +14309,724 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    /// Executes GPU-resident Attention + Pre-FFN RMSNorm + Router projection on VRAM `d_hidden`,
+    /// returning `[batch_size, n_experts]` router logits while leaving normalized hidden states in `d_normed`.
+    pub fn gpu_forward_moe_attn_and_router(
+        &self,
+        p: &GpuMoeAttnRouterParams<'_>,
+        router_logits_out: &mut [f32],
+    ) -> Result<()> {
+        let b = p.batch_size;
+        if b == 0 {
+            return Ok(());
+        }
+        let h = p.hidden_dim;
+        let q_dim = p.n_heads.saturating_mul(p.head_dim);
+        let kv_dim = p.n_kv_heads.saturating_mul(p.head_dim);
+        let n_experts = p.w_router.n_rows;
+        let expected_wq_rows = if p.has_q_gate {
+            q_dim.saturating_mul(2)
+        } else {
+            q_dim
+        };
+        if h == 0
+            || p.n_heads == 0
+            || p.n_kv_heads == 0
+            || p.head_dim == 0
+            || p.head_dim > 256
+            || (p.head_dim & 1) != 0
+            || n_experts == 0
+            || router_logits_out.len() < b * n_experts
+            || p.wq.n_rows != expected_wq_rows
+            || p.wq.n_cols != h
+            || p.wk.n_rows != kv_dim
+            || p.wk.n_cols != h
+            || p.wv.n_rows != kv_dim
+            || p.wv.n_cols != h
+            || p.wo.n_rows != h
+            || p.wo.n_cols != q_dim
+            || p.w_router.n_cols != h
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::gpu_forward_moe_attn_and_router invalid dimensions",
+            ));
+        }
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if p.layer_idx >= ws.resident.kv_n_layers
+            || ws.resident.kv_k_layers[p.layer_idx] == 0
+            || ws.resident.kv_v_layers[p.layer_idx] == 0
+            || p.n_kv_heads != ws.resident.kv_n_kv_heads
+            || p.head_dim != ws.resident.kv_head_dim
+            || p.start_pos.saturating_add(b) > ws.resident.kv_max_seq_len
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaAccelerator::gpu_forward_moe_attn_and_router KV-cache not initialized or out of bounds",
+            ));
+        }
+
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_forward_moe_attn_and_router",
+                ));
+            }
+            let stream = ws.stream;
+            if ws.resident.d_hidden == 0 || ws.resident.hidden_cap < b * h * 4 {
+                return Err(ComputeError::InvalidConfig(
+                    "CudaAccelerator::gpu_forward_moe_attn_and_router missing d_hidden",
+                ));
+            }
+            let hidden_bytes = b * h * 4;
+            let q_bytes = b * q_dim * 4;
+            let kv_bytes = b * kv_dim * 4;
+            let router_bytes = b * n_experts * 4;
+
+            let (
+                d_hidden,
+                d_normed,
+                d_q,
+                d_k,
+                d_v,
+                d_attn_out,
+                d_proj_out,
+                d_moe_router,
+                kv_k,
+                kv_v,
+                kv_ks,
+                kv_vs,
+                kv_is_q8,
+                tc_bufs,
+                d_x_q8,
+            ) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_normed, &mut res.normed_cap, hidden_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_q, &mut res.q_cap, q_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_k, &mut res.k_cap, kv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_v, &mut res.v_cap, kv_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_attn_out, &mut res.attn_out_cap, q_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, hidden_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_router, &mut res.moe_router_cap, router_bytes, 1024)?;
+                if p.has_q_gate {
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_q_gate, &mut res.q_gate_cap, q_bytes.saturating_mul(2), 4096)?;
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_attn_gate, &mut res.attn_gate_cap, q_bytes, 4096)?;
+                }
+                let kv_is_q8 = res.kv_is_q8;
+                let kv_ks = if kv_is_q8 { res.kv_k_scales[p.layer_idx] } else { 0 };
+                let kv_vs = if kv_is_q8 { res.kv_v_scales[p.layer_idx] } else { 0 };
+                let max_k = h.max(q_dim);
+                let tc_bufs = if b >= 16 {
+                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
+                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    if tc_x_bytes > 0
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
+                    {
+                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let d_x_q8 = if b == 1 {
+                    let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
+                    if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
+                        Some(res.d_x_q8_1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    res.d_hidden,
+                    res.d_normed,
+                    res.d_q,
+                    res.d_k,
+                    res.d_v,
+                    res.d_attn_out,
+                    res.d_proj_out,
+                    res.d_moe_router,
+                    res.kv_k_layers[p.layer_idx],
+                    res.kv_v_layers[p.layer_idx],
+                    kv_ks,
+                    kv_vs,
+                    kv_is_q8,
+                    tc_bufs,
+                    d_x_q8,
+                )
+            };
+
+            let d_attn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.attn_norm)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_attn_norm, b, h, p.eps)?;
+
+            let d_wq = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wq)?;
+            let d_wk = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wk)?;
+            let d_wv = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wv)?;
+            let qkv_dp4a = if let Some(xq8) = d_x_q8
+                && h % 256 == 0
+                && (Self::supports_dp4a(p.wq.ggml_type)
+                    || Self::supports_dp4a(p.wk.ggml_type)
+                    || Self::supports_dp4a(p.wv.ggml_type))
+            {
+                self.launch_quantize_q8_1(stream, d_normed, xq8, h)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            let d_q_dst = if p.has_q_gate { ws.resident.d_q_gate } else { d_q };
+            let q_used_tc = self.launch_device_matmul_ex(
+                stream, d_wq, p.wq.ggml_type, d_normed, d_q_dst, expected_wq_rows, h, b, tc_bufs, false, qkv_dp4a,
+            )?;
+            let k_used_tc = self.launch_device_matmul_ex(
+                stream, d_wk, p.wk.ggml_type, d_normed, d_k, kv_dim, h, b, tc_bufs, q_used_tc, qkv_dp4a,
+            )?;
+            self.launch_device_matmul_ex(
+                stream, d_wv, p.wv.ggml_type, d_normed, d_v, kv_dim, h, b, tc_bufs, q_used_tc || k_used_tc, qkv_dp4a,
+            )?;
+
+            if let Some(bq) = p.bq {
+                let d_bq = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bq)?;
+                self.launch_add_bias(stream, d_q_dst, d_bq, b * expected_wq_rows, expected_wq_rows)?;
+            }
+            if p.has_q_gate {
+                let d_qg = ws.resident.d_q_gate;
+                let d_ag = ws.resident.d_attn_gate;
+                self.launch_split_q_gate(stream, d_qg, d_q, d_ag, b, p.n_heads, p.head_dim)?;
+            }
+            if let Some(bk) = p.bk {
+                let d_bk = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bk)?;
+                self.launch_add_bias(stream, d_k, d_bk, b * kv_dim, kv_dim)?;
+            }
+            if let Some(bv) = p.bv {
+                let d_bv = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bv)?;
+                self.launch_add_bias(stream, d_v, d_bv, b * kv_dim, kv_dim)?;
+            }
+            if let Some(qn) = p.q_norm {
+                let d_qn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, qn)?;
+                self.launch_rmsnorm_heads(stream, d_q, d_qn, b * p.n_heads, p.head_dim, p.eps)?;
+            }
+            if let Some(kn) = p.k_norm {
+                let d_kn = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, kn)?;
+                self.launch_rmsnorm_heads(stream, d_k, d_kn, b * p.n_kv_heads, p.head_dim, p.eps)?;
+            }
+
+            let active_dim = p.rope_dim.clamp(2, p.head_dim) & !1;
+            let half_rope = active_dim / 2;
+            let inv_freq_scale = if p.freq_scale > 0.0 { 1.0 / p.freq_scale } else { 1.0 };
+            let inv_dim_log2_base = (-2.0 / active_dim as f32) * p.freq_base.log2();
+            let is_neox: u32 = if p.is_neox { 1 } else { 0 };
+            self.launch_rope(stream, d_q, b, p.n_heads, p.head_dim, half_rope, p.start_pos, inv_freq_scale, inv_dim_log2_base, is_neox)?;
+            self.launch_rope(stream, d_k, b, p.n_kv_heads, p.head_dim, half_rope, p.start_pos, inv_freq_scale, inv_dim_log2_base, is_neox)?;
+
+            if kv_is_q8 {
+                let mut a_kq = kv_k;
+                let mut a_ks = kv_ks;
+                let mut a_vq = kv_v;
+                let mut a_vs = kv_vs;
+                let mut a_ki = d_k;
+                let mut a_vi = d_v;
+                let mut a_kv_dim = kv_dim as u32;
+                let mut a_start_pos = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut params: [*mut c_void; 9] = [
+                    (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_kv_dim as *mut u32) as *mut c_void,
+                    (&mut a_start_pos as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((b * (kv_dim / 32)) as u32).max(1);
+                if (self.fns.cu_launch_kernel)(self.fn_kv_append_q8, grid_x, 1, 1, 32, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA kv_append_q8 failed in MoE layer"));
+                }
+            } else {
+                let mut a_kc = kv_k;
+                let mut a_vc = kv_v;
+                let mut a_ki = d_k;
+                let mut a_vi = d_v;
+                let mut a_kv_dim = kv_dim as u32;
+                let mut a_start_pos = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut params: [*mut c_void; 7] = [
+                    (&mut a_kc as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vc as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ki as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vi as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_kv_dim as *mut u32) as *mut c_void,
+                    (&mut a_start_pos as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((b * kv_dim) as u32).div_ceil(256).max(1);
+                if (self.fns.cu_launch_kernel)(self.fn_kv_append_f16, grid_x, 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA kv_append_f16 failed in MoE layer"));
+                }
+            }
+
+            let mut ran_vec_decode_fa = false;
+            if b == 1
+                && p.head_dim <= 128
+                && ((kv_is_q8 && p.head_dim % 32 == 0) || (!kv_is_q8 && p.head_dim % 4 == 0))
+            {
+                if ws.resident.d_pos == 0 {
+                    let mut ptr: CUdeviceptr = 0;
+                    if (self.fns.cu_mem_alloc)(&mut ptr, 16) == CUDA_SUCCESS {
+                        ws.resident.d_pos = ptr;
+                    }
+                }
+                if ws.resident.d_pos != 0 {
+                    ws.resident.h_pos_staging = p.start_pos as u32;
+                    let d_pos = ws.resident.d_pos;
+                    if (self.fns.cu_memcpy_htod_async)(d_pos, (&ws.resident.h_pos_staging as *const u32) as *const c_void, std::mem::size_of::<u32>(), stream) != CUDA_SUCCESS {
+                        return Err(ComputeError::InvalidConfig("CUDA HtoD d_pos failed in MoE FA"));
+                    }
+                    let d_fa_part = {
+                        let need = p.n_heads.saturating_mul(2080).max(4096);
+                        let res = &mut ws.resident;
+                        if Self::ensure_device_buf(&self.fns, stream, &mut res.d_fa_partial, &mut res.fa_partial_cap, need, 4096).is_ok() {
+                            res.d_fa_partial
+                        } else {
+                            0
+                        }
+                    };
+                    self.launch_flash_attn_decode_dpos(stream, kv_is_q8, d_q, kv_k, kv_ks, kv_v, kv_vs, d_attn_out, p.n_heads, p.n_kv_heads, p.head_dim, d_pos, d_fa_part)?;
+                    ran_vec_decode_fa = true;
+                }
+            }
+            if ran_vec_decode_fa {
+                // Already executed split-T decode FA above.
+            } else if kv_is_q8 {
+                let mut a_q = d_q;
+                let mut a_kq = kv_k;
+                let mut a_ks = kv_ks;
+                let mut a_vq = kv_v;
+                let mut a_vs = kv_vs;
+                let mut a_out = d_attn_out;
+                let mut a_nh = p.n_heads as u32;
+                let mut a_nkv = p.n_kv_heads as u32;
+                let mut a_hd = p.head_dim as u32;
+                let mut a_start = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut a_scale = 1.0f32 / (p.head_dim as f32).sqrt();
+                let mut params: [*mut c_void; 12] = [
+                    (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_kq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_ks as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vq as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_vs as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_nh as *mut u32) as *mut c_void,
+                    (&mut a_nkv as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                    (&mut a_start as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                    (&mut a_scale as *mut f32) as *mut c_void,
+                ];
+                let use_tc_fa_q8 = b >= 16 && p.head_dim >= 32 && p.head_dim <= 128 && p.head_dim % 32 == 0;
+                let (fa_fn, fa_gx, fa_gy, fa_bx) = if use_tc_fa_q8 {
+                    (self.fn_flash_attn_prefill_tc_q8, p.n_heads as u32, (b as u32).div_ceil(16).max(1), 128u32)
+                } else {
+                    (self.fn_flash_attn_q8_batch, p.n_heads as u32, b as u32, 256u32)
+                };
+                if (self.fns.cu_launch_kernel)(fa_fn, fa_gx, fa_gy, 1, fa_bx, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA flash_attn_q8_batch failed in MoE layer"));
+                }
+            } else {
+                let mut a_q = d_q;
+                let mut a_k = kv_k;
+                let mut a_v = kv_v;
+                let mut a_out = d_attn_out;
+                let mut a_nh = p.n_heads as u32;
+                let mut a_nkv = p.n_kv_heads as u32;
+                let mut a_hd = p.head_dim as u32;
+                let mut a_start = p.start_pos as u32;
+                let mut a_batch = b as u32;
+                let mut a_scale = 1.0f32 / (p.head_dim as f32).sqrt();
+                let mut params: [*mut c_void; 10] = [
+                    (&mut a_q as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_k as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_v as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_out as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_nh as *mut u32) as *mut c_void,
+                    (&mut a_nkv as *mut u32) as *mut c_void,
+                    (&mut a_hd as *mut u32) as *mut c_void,
+                    (&mut a_start as *mut u32) as *mut c_void,
+                    (&mut a_batch as *mut u32) as *mut c_void,
+                    (&mut a_scale as *mut f32) as *mut c_void,
+                ];
+                let use_tc_fa_f16 = b >= 16 && p.head_dim >= 16 && p.head_dim <= 128 && p.head_dim % 16 == 0;
+                let (fa_fn, fa_gx, fa_gy, fa_bx) = if use_tc_fa_f16 {
+                    (self.fn_flash_attn_prefill_tc_f16, p.n_heads as u32, (b as u32).div_ceil(16).max(1), 128u32)
+                } else {
+                    (self.fn_flash_attn_f16_batch, p.n_heads as u32, b as u32, 256u32)
+                };
+                if (self.fns.cu_launch_kernel)(fa_fn, fa_gx, fa_gy, 1, fa_bx, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA flash_attn_f16_batch failed in MoE layer"));
+                }
+            }
+
+            if p.has_q_gate {
+                let d_ag = ws.resident.d_attn_gate;
+                self.launch_mul_sigmoid_inplace(stream, d_attn_out, d_ag, b * q_dim)?;
+            }
+
+            let d_wo = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.wo)?;
+            let wo_dp4a = if let Some(xq8) = d_x_q8
+                && q_dim % 256 == 0
+                && Self::supports_dp4a(p.wo.ggml_type)
+            {
+                self.launch_quantize_q8_1(stream, d_attn_out, xq8, q_dim)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            self.launch_device_matmul_ex(stream, d_wo, p.wo.ggml_type, d_attn_out, d_proj_out, h, q_dim, b, tc_bufs, false, wo_dp4a)?;
+            if let Some(bo) = p.bo {
+                let d_bo = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, bo)?;
+                self.launch_add_bias(stream, d_proj_out, d_bo, b * h, h)?;
+            }
+            self.launch_add_inplace(stream, d_hidden, d_proj_out, b * h)?;
+
+            // Pre-FFN RMSNorm + Router Projection
+            let d_ffn_norm = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, p.ffn_norm)?;
+            self.launch_rmsnorm(stream, d_normed, d_hidden, d_ffn_norm, b, h, p.eps)?;
+            let d_wrouter = Self::resolve_device_weight_ptr(&self.fns, &mut ws, p.w_router)?;
+            self.launch_device_matmul_ex(stream, d_wrouter, p.w_router.ggml_type, d_normed, d_moe_router, n_experts, h, b, tc_bufs, false, None)?;
+            if let Some(br) = p.b_router {
+                let d_br = Self::resolve_device_f32_vec_ptr(&self.fns, &mut ws, br)?;
+                self.launch_add_bias(stream, d_moe_router, d_br, b * n_experts, n_experts)?;
+            }
+
+            if (self.fns.cu_memcpy_dtoh_async)(
+                router_logits_out.as_mut_ptr() as *mut c_void,
+                d_moe_router,
+                router_bytes,
+                stream,
+            ) != CUDA_SUCCESS
+                || (self.fns.cu_stream_synchronize)(stream) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA DtoH sync router_logits failed in gpu_forward_moe_attn_and_router",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes the GPU MoE accumulator buffer for Top-K experts (`d_moe_accum = 0`).
+    /// When `host_normed_in` is `Some`, uploads `d_normed` onto GPU for hybrid fallback models;
+    /// when `None`, reuses `d_normed` already computed by [`Self::gpu_forward_moe_attn_and_router`].
+    pub fn gpu_begin_moe_ffn_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        host_normed_in: Option<&[f32]>,
+    ) -> Result<()> {
+        if batch_size == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let needed_elems = batch_size * hidden_dim;
+        let needed_bytes = needed_elems * 4;
+        if let Some(inp) = host_normed_in
+            && inp.len() < needed_elems
+        {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_begin_moe_ffn_resident host_normed_in too short",
+            ));
+        }
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_begin_moe_ffn_resident",
+                ));
+            }
+            let stream = ws.stream;
+            let (d_accum, d_normed) = {
+                let res = &mut ws.resident;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_accum, &mut res.moe_accum_cap, needed_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, needed_bytes, 4096)?;
+                if host_normed_in.is_some() {
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_normed, &mut res.normed_cap, needed_bytes, 4096)?;
+                } else if res.d_normed == 0 || res.normed_cap < needed_bytes {
+                    return Err(ComputeError::InvalidConfig(
+                        "gpu_begin_moe_ffn_resident missing d_normed",
+                    ));
+                }
+                (res.d_moe_accum, res.d_normed)
+            };
+            if let Some(inp) = host_normed_in
+                && (self.fns.cu_memcpy_htod_async)(
+                    d_normed,
+                    inp.as_ptr() as *const c_void,
+                    needed_bytes,
+                    stream,
+                ) != CUDA_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA HtoD normed failed in gpu_begin_moe_ffn_resident",
+                ));
+            }
+            self.launch_zero_f32(stream, d_accum, needed_elems)?;
+        }
+        Ok(())
+    }
+
+    /// Executes one active SwiGLU expert on GPU (`gate + up -> swiglu -> down -> weighted accum`)
+    /// directly on `stream` with zero synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_accumulate_moe_expert_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        w_gate: GpuMatrixRef<'_>,
+        w_up: GpuMatrixRef<'_>,
+        w_down: GpuMatrixRef<'_>,
+        token_indices: Option<&[u32]>,
+        weights: &[f32],
+    ) -> Result<()> {
+        if batch_size == 0 || hidden_dim == 0 || weights.is_empty() {
+            return Ok(());
+        }
+        let ffn_dim = w_gate.n_rows;
+        if ffn_dim == 0
+            || w_gate.n_cols != hidden_dim
+            || w_up.n_rows != ffn_dim
+            || w_up.n_cols != hidden_dim
+            || w_down.n_rows != hidden_dim
+            || w_down.n_cols != ffn_dim
+        {
+            return Err(ComputeError::InvalidConfig(
+                "gpu_accumulate_moe_expert_resident weight dimension mismatch",
+            ));
+        }
+
+        let k_tok = match token_indices {
+            Some(ids) => {
+                if ids.is_empty() || ids.len() != weights.len() {
+                    return Err(ComputeError::InvalidConfig(
+                        "gpu_accumulate_moe_expert_resident mismatched token_indices/weights",
+                    ));
+                }
+                ids.len()
+            }
+            None => 1usize,
+        };
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_accumulate_moe_expert_resident",
+                ));
+            }
+            let stream = ws.stream;
+            let in_bytes = k_tok * hidden_dim * 4;
+            let ffn_bytes = k_tok * ffn_dim * 4;
+            let (
+                d_normed,
+                d_moe_accum,
+                d_moe_in,
+                d_moe_tok_ids,
+                d_moe_weights,
+                d_gate,
+                d_up,
+                d_proj_out,
+                tc_bufs,
+                d_x_q8,
+            ) = {
+                let res = &mut ws.resident;
+                if res.d_normed == 0 || res.d_moe_accum == 0 {
+                    return Err(ComputeError::InvalidConfig(
+                        "gpu_accumulate_moe_expert_resident missing initialized d_normed/d_moe_accum",
+                    ));
+                }
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_gate, &mut res.gate_cap, ffn_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_up, &mut res.up_cap, ffn_bytes, 4096)?;
+                Self::ensure_device_buf(&self.fns, stream, &mut res.d_proj_out, &mut res.proj_out_cap, in_bytes, 4096)?;
+                if token_indices.is_some() {
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_in, &mut res.moe_in_cap, in_bytes, 4096)?;
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_tok_ids, &mut res.moe_tok_ids_cap, k_tok * 4, 256)?;
+                    Self::ensure_device_buf(&self.fns, stream, &mut res.d_moe_weights, &mut res.moe_weights_cap, k_tok * 4, 256)?;
+                }
+                let max_k = hidden_dim.max(ffn_dim);
+                let tc_bufs = if k_tok >= 16 {
+                    let tc_x_bytes = (k_tok & !15).saturating_mul(max_k).saturating_mul(2);
+                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    if tc_x_bytes > 0
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
+                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
+                    {
+                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let d_x_q8 = if k_tok == 1 {
+                    let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
+                    if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
+                        Some(res.d_x_q8_1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    res.d_normed,
+                    res.d_moe_accum,
+                    res.d_moe_in,
+                    res.d_moe_tok_ids,
+                    res.d_moe_weights,
+                    res.d_gate,
+                    res.d_up,
+                    res.d_proj_out,
+                    tc_bufs,
+                    d_x_q8,
+                )
+            };
+
+            let d_in = if let Some(ids) = token_indices {
+                if (self.fns.cu_memcpy_htod_async)(d_moe_tok_ids, ids.as_ptr() as *const c_void, k_tok * 4, stream) != CUDA_SUCCESS
+                    || (self.fns.cu_memcpy_htod_async)(d_moe_weights, weights.as_ptr() as *const c_void, k_tok * 4, stream) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA HtoD tok_ids/weights failed in gpu_accumulate_moe_expert_resident",
+                    ));
+                }
+                self.launch_moe_gather_rows(stream, d_normed, d_moe_in, d_moe_tok_ids, k_tok, hidden_dim)?;
+                d_moe_in
+            } else {
+                d_normed
+            };
+
+            let gu_dp4a = if k_tok == 1
+                && let Some(xq8) = d_x_q8
+                && hidden_dim % 256 == 0
+                && (Self::supports_dp4a(w_gate.ggml_type) || Self::supports_dp4a(w_up.ggml_type))
+            {
+                self.launch_quantize_q8_1(stream, d_in, xq8, hidden_dim)?;
+                Some(xq8)
+            } else {
+                None
+            };
+
+            let d_wgate = Self::resolve_device_weight_ptr(&self.fns, &mut ws, w_gate)?;
+            let gate_used_tc = self.launch_device_matmul_ex(
+                stream, d_wgate, w_gate.ggml_type, d_in, d_gate, ffn_dim, hidden_dim, k_tok, tc_bufs, false, gu_dp4a,
+            )?;
+            let d_wup = Self::resolve_device_weight_ptr(&self.fns, &mut ws, w_up)?;
+            self.launch_device_matmul_ex(
+                stream, d_wup, w_up.ggml_type, d_in, d_up, ffn_dim, hidden_dim, k_tok, tc_bufs, gate_used_tc, gu_dp4a,
+            )?;
+
+            {
+                let mut a_g = d_gate;
+                let mut a_u = d_up;
+                let mut a_n = (k_tok * ffn_dim) as u32;
+                let mut params: [*mut c_void; 3] = [
+                    (&mut a_g as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_u as *mut CUdeviceptr) as *mut c_void,
+                    (&mut a_n as *mut u32) as *mut c_void,
+                ];
+                let grid_x = ((k_tok * ffn_dim) as u32).div_ceil(256).max(1);
+                if (self.fns.cu_launch_kernel)(self.fn_swiglu_inplace_f32, grid_x, 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("CUDA swiglu_inplace failed in MoE expert"));
+                }
+            }
+
+            let down_dp4a = if k_tok == 1
+                && let Some(xq8) = d_x_q8
+                && ffn_dim % 256 == 0
+                && Self::supports_dp4a(w_down.ggml_type)
+            {
+                self.launch_quantize_q8_1(stream, d_gate, xq8, ffn_dim)?;
+                Some(xq8)
+            } else {
+                None
+            };
+            let d_wdown = Self::resolve_device_weight_ptr(&self.fns, &mut ws, w_down)?;
+            self.launch_device_matmul_ex(
+                stream, d_wdown, w_down.ggml_type, d_gate, d_proj_out, hidden_dim, ffn_dim, k_tok, tc_bufs, false, down_dp4a,
+            )?;
+
+            if token_indices.is_some() {
+                self.launch_moe_scatter_axpy_rows(stream, d_moe_accum, d_proj_out, d_moe_tok_ids, d_moe_weights, k_tok, hidden_dim)?;
+            } else {
+                self.launch_moe_axpy_inplace(stream, d_moe_accum, d_proj_out, weights[0], hidden_dim)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Completes the MoE FFN block: either adds `d_moe_accum` directly into VRAM `d_hidden`
+    /// (`host_out == None`, zero sync) or downloads `d_moe_accum` into `host_out` (`Some`) for hybrid layers.
+    pub fn gpu_finish_moe_ffn_resident(
+        &self,
+        batch_size: usize,
+        hidden_dim: usize,
+        host_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        if batch_size == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let total = batch_size * hidden_dim;
+        let bytes = total * 4;
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in gpu_finish_moe_ffn_resident",
+                ));
+            }
+            let stream = ws.stream;
+            let d_accum = ws.resident.d_moe_accum;
+            if let Some(out) = host_out {
+                if out.len() < total {
+                    return Err(ComputeError::InvalidConfig(
+                        "gpu_finish_moe_ffn_resident host_out too short",
+                    ));
+                }
+                if (self.fns.cu_memcpy_dtoh_async)(
+                    out.as_mut_ptr() as *mut c_void,
+                    d_accum,
+                    bytes,
+                    stream,
+                ) != CUDA_SUCCESS
+                    || (self.fns.cu_stream_synchronize)(stream) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA DtoH sync failed in gpu_finish_moe_ffn_resident",
+                    ));
+                }
+            } else {
+                let d_hidden = ws.resident.d_hidden;
+                self.launch_add_inplace(stream, d_hidden, d_accum, total)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Unified PagedAttention multi-slot layer forward supporting mixed chunked prefill and decode
     /// across `slot_block_tables.len()` active sequences in a single shared GEMM weight pass.
     pub fn gpu_forward_dense_layer_paged(
@@ -16728,6 +17500,108 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    unsafe fn launch_moe_axpy_inplace(
+        &self,
+        stream: CUstream,
+        d_dst: CUdeviceptr,
+        d_src: CUdeviceptr,
+        alpha: f32,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut a_dst = d_dst;
+        let mut a_src = d_src;
+        let mut a_alpha = alpha;
+        let mut a_n = n as u32;
+        let mut params: [*mut c_void; 4] = [
+            (&mut a_dst as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_alpha as *mut f32) as *mut c_void,
+            (&mut a_n as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (n as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(self.fn_moe_axpy_inplace_f32, grid_x, 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("CUDA cipanion_axpy_inplace_f32 failed"));
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn launch_moe_gather_rows(
+        &self,
+        stream: CUstream,
+        d_src: CUdeviceptr,
+        d_dst: CUdeviceptr,
+        d_row_ids: CUdeviceptr,
+        k_tok: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = k_tok * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut a_src = d_src;
+        let mut a_dst = d_dst;
+        let mut a_ids = d_row_ids;
+        let mut a_k = k_tok as u32;
+        let mut a_d = dim as u32;
+        let mut params: [*mut c_void; 5] = [
+            (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_dst as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_ids as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_k as *mut u32) as *mut c_void,
+            (&mut a_d as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (total as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(self.fn_moe_gather_rows_f32, grid_x, 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("CUDA cipanion_gather_rows_f32 failed"));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_moe_scatter_axpy_rows(
+        &self,
+        stream: CUstream,
+        d_dst: CUdeviceptr,
+        d_src: CUdeviceptr,
+        d_row_ids: CUdeviceptr,
+        d_weights: CUdeviceptr,
+        k_tok: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let total = k_tok * dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut a_dst = d_dst;
+        let mut a_src = d_src;
+        let mut a_ids = d_row_ids;
+        let mut a_w = d_weights;
+        let mut a_k = k_tok as u32;
+        let mut a_d = dim as u32;
+        let mut params: [*mut c_void; 6] = [
+            (&mut a_dst as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_ids as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_w as *mut CUdeviceptr) as *mut c_void,
+            (&mut a_k as *mut u32) as *mut c_void,
+            (&mut a_d as *mut u32) as *mut c_void,
+        ];
+        let grid_x = (total as u32).div_ceil(256).max(1);
+        unsafe {
+            if (self.fns.cu_launch_kernel)(self.fn_moe_scatter_axpy_rows_f32, grid_x, 1, 1, 256, 1, 1, 0, stream, params.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig("CUDA cipanion_scatter_axpy_rows_f32 failed"));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn launch_add_bias(
         &self,
         stream: CUstream,
@@ -16977,6 +17851,11 @@ impl Drop for CudaAccelerator {
                         &mut res.d_dn_alpha,
                         &mut res.d_dn_conv_out,
                         &mut res.d_dn_tmp,
+                        &mut res.d_moe_router,
+                        &mut res.d_moe_accum,
+                        &mut res.d_moe_in,
+                        &mut res.d_moe_tok_ids,
+                        &mut res.d_moe_weights,
                     ] {
                         if *ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(*ptr);

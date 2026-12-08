@@ -3169,7 +3169,7 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     Ok((selected, hits, misses))
 }
 
-fn moe_routing_config(
+pub(crate) fn moe_routing_config(
     arch: &ModelArchMeta,
     has_exp_probs_b: bool,
 ) -> (ExpertGatingFunc, bool, f32, bool) {
@@ -3404,6 +3404,14 @@ pub(crate) fn forward_general_moe_ffn_batch(
     scratch.ffn_out.fill(0.0);
     let mut hits = 0usize;
     let mut misses = 0usize;
+    let can_try_gpu_fused = engine.has_cuda_gpu()
+        && !weight_before_ffn
+        && !arch.uses_geglu()
+        && arch_name != "gpt-oss";
+    let mut gpu_fused_started = false;
+    let mut gpu_fused_finished = false;
+    let mut tok_ids_scratch: Vec<u32> = Vec::new();
+    let mut weights_scratch: Vec<f32> = Vec::new();
 
     for (eid, assigns) in buckets.iter().enumerate() {
         if assigns.is_empty() {
@@ -3417,6 +3425,49 @@ pub(crate) fn forward_general_moe_ffn_batch(
         }
         let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
         let k_tok = assigns.len();
+        if can_try_gpu_fused
+            && !gpu_fused_finished
+            && let Some(gate_w) = exp_w.gate
+            && exp_w.gate_bias.is_none()
+            && exp_w.up_bias.is_none()
+            && exp_w.down_bias.is_none()
+            && engine.supports_gpu_type(gate_w.ggml_type)
+            && engine.supports_gpu_type(exp_w.up.ggml_type)
+            && engine.supports_gpu_type(exp_w.down.ggml_type)
+        {
+            if !gpu_fused_started {
+                engine.gpu_begin_moe_ffn_resident(batch_size, hidden_dim, Some(&scratch.normed))?;
+                gpu_fused_started = true;
+            }
+            fn exp_to_gpu<'a>(m: crate::moe::ExpertMatrixView<'a>) -> crate::cuda::GpuMatrixRef<'a> {
+                crate::cuda::GpuMatrixRef {
+                    bytes: m.bytes,
+                    ggml_type: m.ggml_type,
+                    n_rows: m.n_rows,
+                    n_cols: m.n_cols,
+                }
+            }
+            tok_ids_scratch.clear();
+            weights_scratch.clear();
+            for &(b, w) in assigns {
+                tok_ids_scratch.push(b as u32);
+                weights_scratch.push(w);
+            }
+            engine.gpu_accumulate_moe_expert_resident(
+                batch_size,
+                hidden_dim,
+                exp_to_gpu(gate_w),
+                exp_to_gpu(exp_w.up),
+                exp_to_gpu(exp_w.down),
+                Some(&tok_ids_scratch),
+                &weights_scratch,
+            )?;
+            continue;
+        }
+        if gpu_fused_started && !gpu_fused_finished {
+            engine.gpu_finish_moe_ffn_resident(batch_size, hidden_dim, Some(&mut scratch.ffn_out))?;
+            gpu_fused_finished = true;
+        }
 
         scratch.aux_a.resize(k_tok * hidden_dim, 0.0);
         for (r, &(b, w)) in assigns.iter().enumerate() {
@@ -3531,6 +3582,9 @@ pub(crate) fn forward_general_moe_ffn_batch(
             add_scaled_assign(dst, src, out_scale)?;
         }
     }
+    if gpu_fused_started && !gpu_fused_finished {
+        engine.gpu_finish_moe_ffn_resident(batch_size, hidden_dim, Some(&mut scratch.ffn_out))?;
+    }
 
     apply_shared_expert_batched(engine, index, arch, layer, batch_size, hidden_dim, scratch)?;
 
@@ -3617,6 +3671,12 @@ pub(crate) fn forward_general_moe_ffn(
     scratch.expert_out.resize(hidden_dim, 0.0);
     let mut hits = 0usize;
     let mut misses = 0usize;
+    let can_try_gpu_fused = engine.has_cuda_gpu()
+        && !weight_before_ffn
+        && !arch.uses_geglu()
+        && arch_name != "gpt-oss";
+    let mut gpu_fused_started = false;
+    let mut gpu_fused_finished = false;
 
     for sel in &selected_experts {
         let loaded_exp = moe_store.load_expert(layer_idx, sel.expert_id)?;
@@ -3626,6 +3686,44 @@ pub(crate) fn forward_general_moe_ffn(
             misses += 1;
         }
         let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
+        if can_try_gpu_fused
+            && !gpu_fused_finished
+            && let Some(gate_w) = exp_w.gate
+            && exp_w.gate_bias.is_none()
+            && exp_w.up_bias.is_none()
+            && exp_w.down_bias.is_none()
+            && engine.supports_gpu_type(gate_w.ggml_type)
+            && engine.supports_gpu_type(exp_w.up.ggml_type)
+            && engine.supports_gpu_type(exp_w.down.ggml_type)
+        {
+            if !gpu_fused_started {
+                engine.gpu_begin_moe_ffn_resident(1, hidden_dim, Some(&scratch.normed))?;
+                gpu_fused_started = true;
+            }
+            fn exp_to_gpu<'a>(m: crate::moe::ExpertMatrixView<'a>) -> crate::cuda::GpuMatrixRef<'a> {
+                crate::cuda::GpuMatrixRef {
+                    bytes: m.bytes,
+                    ggml_type: m.ggml_type,
+                    n_rows: m.n_rows,
+                    n_cols: m.n_cols,
+                }
+            }
+            let w_arr = [sel.weight];
+            engine.gpu_accumulate_moe_expert_resident(
+                1,
+                hidden_dim,
+                exp_to_gpu(gate_w),
+                exp_to_gpu(exp_w.up),
+                exp_to_gpu(exp_w.down),
+                None,
+                &w_arr,
+            )?;
+            continue;
+        }
+        if gpu_fused_started && !gpu_fused_finished {
+            engine.gpu_finish_moe_ffn_resident(1, hidden_dim, Some(&mut scratch.ffn_out))?;
+            gpu_fused_finished = true;
+        }
         let inp: &[f32] = if weight_before_ffn {
             scratch.aux_a.resize(hidden_dim, 0.0);
             for (d, &s) in scratch.aux_a.iter_mut().zip(scratch.normed.iter()) {
@@ -3716,6 +3814,9 @@ pub(crate) fn forward_general_moe_ffn(
 
         let out_scale = if weight_before_ffn { 1.0 } else { sel.weight };
         add_scaled_assign(&mut scratch.ffn_out, &scratch.expert_out, out_scale)?;
+    }
+    if gpu_fused_started && !gpu_fused_finished {
+        engine.gpu_finish_moe_ffn_resident(1, hidden_dim, Some(&mut scratch.ffn_out))?;
     }
 
     // Optional shared expert (`ffn_*_shexp` in Llama 4, DeepSeek, Qwen-MoE, Qwen 3.5 MoE, Qwen3-Next).

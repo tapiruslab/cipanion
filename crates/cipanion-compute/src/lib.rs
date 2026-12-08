@@ -35,8 +35,9 @@ pub use backend::{
 };
 pub use cipanion_core::GgmlType;
 pub use cuda::{
-    CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDenseLayerParams, GpuLmHeadParams,
-    GpuMatrixRef, GpuVectorRef, MultiGpuLayerPartition, compute_vram_layer_splits,
+    CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDeltaNetLayerParams,
+    GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef,
+    MultiGpuLayerPartition, compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
@@ -49,8 +50,9 @@ pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
     can_use_multi_slot_dense_batch, forward_layer, forward_layer_batch, forward_layer_batch_ex,
     forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
-    forward_layer_gpu_resident_multi_slot, forward_layer_gpu_resident_paged,
-    forward_layer_multi_slot_batch, forward_lm_head, forward_lm_head_with_softcap,
+    forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
+    forward_layer_gpu_resident_paged, forward_layer_multi_slot_batch, forward_lm_head,
+    forward_lm_head_with_softcap,
 };
 pub use paged_kv::{CowCopyOp, PagedKvBlockManager, PagedSequenceAlloc};
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};

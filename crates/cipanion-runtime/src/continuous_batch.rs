@@ -220,6 +220,7 @@ impl CipanionRuntime {
             && self.lora_adapters.is_empty()
             && !self.is_looped_arch
             && !has_recurrent
+            && self.moe_store.is_none()
             && !matches!(
                 self.layout.arch.architecture.as_str(),
                 "qwen35" | "qwen3next"

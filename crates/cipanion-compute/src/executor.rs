@@ -7,22 +7,24 @@ use cipanion_io_streamer::{LoadedLayer, MoeExpertStore};
 
 use crate::backend::ComputeEngine;
 use crate::cuda::{
-    CudaMatmulTask, GpuDeltaNetLayerParams, GpuDenseLayerParams, GpuMatrixRef, GpuVectorRef,
+    CudaMatmulTask, GpuDeltaNetLayerParams, GpuDenseLayerParams, GpuMatrixRef,
+    GpuMoeAttnRouterParams, GpuVectorRef,
 };
 use crate::engines::{
     LayerMatrix, LayerVector, apply_gemma4_ple_and_scale, can_use_gated_deltanet_batch,
     can_use_mamba2_ssd_batch, can_use_nextgen_dense_batch, dequantize_1d_into, find_1d_tensor,
-    find_2d_tensor, find_any_vector_tensor, forward_deepseek_mla_attention,
-    forward_gated_delta_net_attention, forward_gated_deltanet_layer_batch,
-    forward_gemma4_dual_moe_ffn, forward_general_moe_ffn, forward_general_moe_ffn_batch,
-    forward_mamba2_or_nemotron_layer, forward_mamba2_ssd_layer_batch,
-    forward_nextgen_dense_layer_batch, is_deepseek_mla_layer, is_gated_delta_net_layer,
-    is_mamba_or_nemotron_arch, rope_scaling_for_arch, uses_nextgen_layer_path,
+    find_2d_tensor, find_any_vector_tensor, find_shared_expert_tensors,
+    forward_deepseek_mla_attention, forward_gated_delta_net_attention,
+    forward_gated_deltanet_layer_batch, forward_gemma4_dual_moe_ffn, forward_general_moe_ffn,
+    forward_general_moe_ffn_batch, forward_mamba2_or_nemotron_layer,
+    forward_mamba2_ssd_layer_batch, forward_nextgen_dense_layer_batch, is_deepseek_mla_layer,
+    is_gated_delta_net_layer, is_mamba_or_nemotron_arch, moe_routing_config,
+    rope_scaling_for_arch, uses_nextgen_layer_path,
 };
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::lora::LoraAdapterStack;
-use crate::moe::SelectedExpert;
+use crate::moe::{SelectedExpert, resolve_expert_ffn_weights, route_top_k_ex};
 use crate::ops::{
     RopeStyle, add_assign, apply_rope_yarn_inplace, geglu_inplace, rms_norm,
     rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, sigmoid, softcap_logits_inplace,
@@ -2329,5 +2331,334 @@ fn forward_layer_gpu_resident_ext(
         moe_cache_misses: 0,
         attn_duration: elapsed,
         ffn_duration: Duration::ZERO,
+    })
+}
+
+/// Executes a complete GPU-resident MoE Transformer block (`OLMoE`, `Mixtral`, `Qwen2-MoE`, `Qwen3-MoE`):
+/// runs Attention + Pre-FFN RMSNorm + Router in VRAM with 1 router-logit sync, then runs all active Top-K
+/// SwiGLU experts + optional shared expert in a single zero-sync GPU stream.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_layer_gpu_resident_moe(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    start_pos: usize,
+    batch_size: usize,
+    moe_store: &mut MoeExpertStore,
+    scratch: &mut TransformerScratch,
+) -> Result<LayerForwardReport> {
+    if batch_size == 0 {
+        return Ok(LayerForwardReport {
+            layer_index: layer.layer_index,
+            used_moe: true,
+            selected_experts: Vec::new(),
+            moe_cache_hits: 0,
+            moe_cache_misses: 0,
+            attn_duration: Duration::ZERO,
+            ffn_duration: Duration::ZERO,
+        });
+    }
+    let hidden_dim = arch
+        .embedding_length
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing embedding_length",
+        ))? as usize;
+    let n_heads = arch
+        .head_count
+        .ok_or(ComputeError::InvalidConfig(
+            "ModelArchMeta missing head_count",
+        ))? as usize;
+    let n_kv_heads = arch.head_count_kv.unwrap_or(n_heads as u32) as usize;
+    let head_dim = arch.effective_head_dim().ok_or(ComputeError::InvalidConfig(
+        "embedding_length must be divisible by head_count or key_length must be set",
+    ))?;
+    let layer_idx = layer.layer_index;
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5);
+    let freq_base = arch.layer_rope_freq_base(layer_idx);
+    let rope_scaling = rope_scaling_for_arch(arch);
+    let rope_dim = arch.layer_rope_dim(layer_idx, head_dim);
+    let is_neox = matches!(
+        RopeStyle::for_architecture(&arch.architecture),
+        RopeStyle::NeoX
+    );
+
+    fn to_mat(m: LayerMatrix<'_>) -> GpuMatrixRef<'_> {
+        GpuMatrixRef {
+            bytes: m.bytes,
+            ggml_type: m.ggml_type,
+            n_rows: m.n_rows,
+            n_cols: m.n_cols,
+        }
+    }
+    fn to_vec(v: LayerVector<'_>) -> GpuVectorRef<'_> {
+        GpuVectorRef {
+            bytes: v.bytes,
+            ggml_type: v.ggml_type,
+            len: v.len,
+        }
+    }
+
+    let attn_norm = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnNorm,
+        },
+    )?;
+    let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnQ,
+        },
+    )?;
+    let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnK,
+        },
+    )?;
+    let wv = find_2d_tensor(index, layer, LayerTensorRole::AttnV).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnV,
+        },
+    )?;
+    let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::AttnOutput,
+        },
+    )?;
+    let ffn_norm = find_1d_tensor(index, layer, LayerTensorRole::FfnNorm, false)
+        .or_else(|| find_1d_tensor(index, layer, LayerTensorRole::AttnPostNorm, false))
+        .ok_or(ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnNorm,
+        })?;
+    let w_router = find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).ok_or(
+        ComputeError::MissingTensor {
+            layer_index: layer_idx,
+            role: LayerTensorRole::FfnGateInp,
+        },
+    )?;
+
+    let t0 = Instant::now();
+    let n_experts = w_router.n_rows;
+    scratch.router_logits.resize(batch_size * n_experts, 0.0);
+    let has_q_gate = wq.n_rows == n_heads.saturating_mul(head_dim).saturating_mul(2);
+    let attn_params = GpuMoeAttnRouterParams {
+        layer_idx: layer_idx as usize,
+        start_pos,
+        batch_size,
+        hidden_dim,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dim,
+        freq_base,
+        freq_scale: rope_scaling.freq_scale,
+        is_neox,
+        eps,
+        attn_norm: to_vec(attn_norm),
+        wq: to_mat(wq),
+        wk: to_mat(wk),
+        wv: to_mat(wv),
+        has_q_gate,
+        bq: find_1d_tensor(index, layer, LayerTensorRole::AttnQ, true).map(to_vec),
+        bk: find_1d_tensor(index, layer, LayerTensorRole::AttnK, true).map(to_vec),
+        bv: find_1d_tensor(index, layer, LayerTensorRole::AttnV, true).map(to_vec),
+        q_norm: find_1d_tensor(index, layer, LayerTensorRole::AttnQNorm, false).map(to_vec),
+        k_norm: find_1d_tensor(index, layer, LayerTensorRole::AttnKNorm, false).map(to_vec),
+        wo: to_mat(wo),
+        bo: find_1d_tensor(index, layer, LayerTensorRole::AttnOutput, true).map(to_vec),
+        ffn_norm: to_vec(ffn_norm),
+        w_router: to_mat(w_router),
+        b_router: find_1d_tensor(index, layer, LayerTensorRole::FfnGateInp, true).map(to_vec),
+    };
+    engine.gpu_forward_moe_attn_and_router(&attn_params, &mut scratch.router_logits)?;
+    let attn_duration = t0.elapsed();
+
+    let t_ffn = Instant::now();
+    let exp_probs_b =
+        if let Some(pb) = find_any_vector_tensor(index, layer, LayerTensorRole::FfnExpProbsB, None)
+        {
+            dequantize_1d_into(pb, &mut scratch.exp_bias)?;
+            Some(scratch.exp_bias.as_slice())
+        } else {
+            None
+        };
+    let (gating, normalize_w, weight_scale, weight_before_ffn) =
+        moe_routing_config(arch, exp_probs_b.is_some());
+    if weight_before_ffn || arch.uses_geglu() || arch.architecture == "gpt-oss" {
+        return Err(ComputeError::InvalidConfig(
+            "forward_layer_gpu_resident_moe only supports standard SwiGLU MoE routing",
+        ));
+    }
+    let top_k = arch.expert_used_count.unwrap_or(2) as usize;
+    let next_layer = arch
+        .block_count
+        .filter(|&bc| layer_idx + 1 < bc)
+        .map(|_| layer_idx + 1);
+
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+    let mut selected_last: Vec<SelectedExpert> = Vec::new();
+    fn to_exp_mat(m: crate::moe::ExpertMatrixView<'_>) -> GpuMatrixRef<'_> {
+        GpuMatrixRef {
+            bytes: m.bytes,
+            ggml_type: m.ggml_type,
+            n_rows: m.n_rows,
+            n_cols: m.n_cols,
+        }
+    }
+
+    engine.gpu_begin_moe_ffn_resident(batch_size, hidden_dim, None)?;
+
+    if batch_size == 1 {
+        let sel_list = route_top_k_ex(
+            &scratch.router_logits[..n_experts],
+            exp_probs_b,
+            top_k,
+            gating,
+            normalize_w,
+            weight_scale,
+        );
+        let selected_ids: Vec<u32> = sel_list.iter().map(|s| s.expert_id).collect();
+        moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+        for sel in &sel_list {
+            let loaded_exp = moe_store.load_expert(layer_idx, sel.expert_id)?;
+            if loaded_exp.cache_hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+            let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
+            let gate_w = exp_w.gate.ok_or(ComputeError::InvalidConfig(
+                "GPU-resident MoE expert missing gate projection",
+            ))?;
+            if exp_w.gate_bias.is_some() || exp_w.up_bias.is_some() || exp_w.down_bias.is_some()
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "GPU-resident MoE does not support expert biases",
+                ));
+            }
+            let w_arr = [sel.weight];
+            engine.gpu_accumulate_moe_expert_resident(
+                1,
+                hidden_dim,
+                to_exp_mat(gate_w),
+                to_exp_mat(exp_w.up),
+                to_exp_mat(exp_w.down),
+                None,
+                &w_arr,
+            )?;
+        }
+        selected_last = sel_list;
+    } else {
+        let mut buckets: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_experts];
+        for b in 0..batch_size {
+            let logits_b = &scratch.router_logits[b * n_experts..(b + 1) * n_experts];
+            let sel_list = route_top_k_ex(
+                logits_b,
+                exp_probs_b,
+                top_k,
+                gating,
+                normalize_w,
+                weight_scale,
+            );
+            for sel in &sel_list {
+                if let Some(bucket) = buckets.get_mut(sel.expert_id as usize) {
+                    bucket.push((b as u32, sel.weight));
+                }
+            }
+            if b + 1 == batch_size {
+                selected_last = sel_list;
+            }
+        }
+        let unique_active_ids: Vec<u32> = buckets
+            .iter()
+            .enumerate()
+            .filter_map(|(eid, list)| (!list.is_empty()).then_some(eid as u32))
+            .collect();
+        moe_store.hint_layer_routed(layer_idx, &unique_active_ids, next_layer);
+
+        let mut tok_ids: Vec<u32> = Vec::new();
+        let mut weights_buf: Vec<f32> = Vec::new();
+        for (eid, assigns) in buckets.iter().enumerate() {
+            if assigns.is_empty() {
+                continue;
+            }
+            let loaded_exp = moe_store.load_expert(layer_idx, eid as u32)?;
+            if loaded_exp.cache_hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+            let exp_w = resolve_expert_ffn_weights(index, loaded_exp.payload)?;
+            let gate_w = exp_w.gate.ok_or(ComputeError::InvalidConfig(
+                "GPU-resident MoE expert missing gate projection",
+            ))?;
+            if exp_w.gate_bias.is_some() || exp_w.up_bias.is_some() || exp_w.down_bias.is_some()
+            {
+                return Err(ComputeError::InvalidConfig(
+                    "GPU-resident MoE does not support expert biases",
+                ));
+            }
+            tok_ids.clear();
+            weights_buf.clear();
+            for &(tid, w) in assigns {
+                tok_ids.push(tid);
+                weights_buf.push(w);
+            }
+            engine.gpu_accumulate_moe_expert_resident(
+                batch_size,
+                hidden_dim,
+                to_exp_mat(gate_w),
+                to_exp_mat(exp_w.up),
+                to_exp_mat(exp_w.down),
+                Some(&tok_ids),
+                &weights_buf,
+            )?;
+        }
+    }
+
+    if let Some((Some(sg), su, sd)) = find_shared_expert_tensors(index, layer) {
+        if batch_size == 1 {
+            let ones = [1.0f32];
+            engine.gpu_accumulate_moe_expert_resident(
+                1,
+                hidden_dim,
+                to_mat(sg),
+                to_mat(su),
+                to_mat(sd),
+                None,
+                &ones,
+            )?;
+        } else {
+            let tok_ids: Vec<u32> = (0..batch_size as u32).collect();
+            let ones = vec![1.0f32; batch_size];
+            engine.gpu_accumulate_moe_expert_resident(
+                batch_size,
+                hidden_dim,
+                to_mat(sg),
+                to_mat(su),
+                to_mat(sd),
+                Some(&tok_ids),
+                &ones,
+            )?;
+        }
+    }
+
+    engine.gpu_finish_moe_ffn_resident(batch_size, hidden_dim, None)?;
+    let ffn_duration = t_ffn.elapsed();
+
+    Ok(LayerForwardReport {
+        layer_index: layer_idx,
+        used_moe: true,
+        selected_experts: selected_last,
+        moe_cache_hits: hits,
+        moe_cache_misses: misses,
+        attn_duration,
+        ffn_duration,
     })
 }
