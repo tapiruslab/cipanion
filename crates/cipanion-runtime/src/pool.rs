@@ -357,6 +357,21 @@ impl MultiModelPool {
         None
     }
 
+    /// Returns the first resident multimodal vision model in the pool (for Auto-Vision bridging).
+    pub fn acquire_vision_model(&self) -> Option<(String, Arc<Mutex<CipanionRuntime>>)> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            if entry
+                .runtime
+                .try_lock()
+                .is_ok_and(|rt| rt.has_vision() && !rt.is_embedding_only())
+            {
+                return Some((entry.model_id.clone(), Arc::clone(&entry.runtime)));
+            }
+        }
+        None
+    }
+
     /// Acquires a concurrency slot guard (tracks live parallel requests).
     pub fn enter_slot(&self) -> ParallelSlotGuard<'_> {
         self.active_slots.fetch_add(1, Ordering::Relaxed);
@@ -417,5 +432,11 @@ mod tests {
             assert_eq!(pool.telemetry().active_slots, 2);
         }
         assert_eq!(pool.telemetry().active_slots, 0);
+    }
+
+    #[test]
+    fn acquire_vision_model_returns_none_when_pool_is_empty() {
+        let pool = MultiModelPool::new(2, 4);
+        assert!(pool.acquire_vision_model().is_none());
     }
 }

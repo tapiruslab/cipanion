@@ -1080,6 +1080,54 @@
       font-variant-numeric: tabular-nums
     }
 
+    .model-guide-card {
+      margin: 0 auto 18px;
+      padding: 13px 15px;
+      border-radius: var(--radius-lg);
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: var(--shadow-sm, none)
+    }
+
+    .model-guide-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap
+    }
+
+    .model-guide-head strong {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--text)
+    }
+
+    .model-guide-card p {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-muted)
+    }
+
+    .model-guide-note {
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-muted);
+      padding-top: 2px
+    }
+
+    .model-guide-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px
+    }
+
     .quick-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4542,6 +4590,174 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         document.querySelectorAll(".cipanion-brand-img").forEach(img => { img.src = BRAND_ICON; });
       }
 
+      function stripThinkBlocks(text) {
+        return String(text || "")
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<think>[\s\S]*$/gi, "")
+          .replace(/\s*\/no_think\b/gi, "")
+          .trim();
+      }
+
+      function bestLocalVisionModel() {
+        const list = (hubData?.local_models || []).filter(m =>
+          m && m.has_vision && !m.is_auxiliary_draft && !m.is_embedding_only
+        );
+        if (!list.length) return null;
+        return list.slice().sort((a, b) => (a.size_bytes || 0) - (b.size_bytes || 0))[0];
+      }
+
+      function bestLocalChatModel() {
+        const activePath = statusData?.model?.path || "";
+        const list = (hubData?.local_models || []).filter(m =>
+          m && !m.is_auxiliary_draft && !m.is_embedding_only && m.path !== activePath
+        );
+        if (!list.length) return null;
+        const ramTotal = Number(statusData?.hardware?.ram_total_bytes || 0);
+        const vramTotal = Number(statusData?.hardware?.cuda?.vram_total_bytes || 0);
+        const comfyCeiling = (ramTotal + vramTotal) > 0 ? Math.max(vramTotal * 1.4, ramTotal * 0.72) : 12 * 1024 ** 3;
+        const ranked = list.slice().sort((a, b) => {
+          const score = m => {
+            let s = 0;
+            const sz = Number(m.size_bytes || 0);
+            if (!m.has_vision || sz >= 900 * 1024 * 1024) s += 40;
+            if (sz >= 900 * 1024 * 1024 && sz <= comfyCeiling) s += 30;
+            if (/bm|melayu|multilingual|100\+/i.test(String(m.lang_badge || ""))) s += 20;
+            if (/qwen3|gemma|llama/i.test(String(m.name || ""))) s += 10;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+        return ranked[0];
+      }
+
+      function recommendedCatalogVisionModel() {
+        const list = (hubData?.catalog || []).filter(c =>
+          c && (c.has_vision || c.category === "vision")
+        );
+        if (!list.length) return null;
+        const fitOk = list.filter(c => c.fit_level !== "heavy_warning");
+        const pool = fitOk.length ? fitOk : list;
+        const vramTotal = Number(statusData?.hardware?.cuda?.vram_total_bytes || 0);
+        const ramAvail = Number(statusData?.hardware?.ram_available_bytes || 0);
+        if (vramTotal > 0 && vramTotal < 6.5 * 1024 ** 3 && ramAvail < 6 * 1024 ** 3) {
+          return pool.slice().sort((a, b) => (a.size_bytes || 0) - (b.size_bytes || 0))[0];
+        }
+        return pool.find(c => /optimal/i.test(String(c.fit_level || ""))) || pool[0];
+      }
+
+      async function switchToRecommendedModel(path, startNewChat) {
+        if (!path) {
+          openHubModal();
+          return;
+        }
+        if (startNewChat) {
+          const id = "chat_" + Date.now();
+          state.chats.unshift({ id, title: t("newChat"), projectId: state.activeProjectId || null, messages: [] });
+          state.activeId = id;
+          saveState();
+          renderChats();
+          renderMessages();
+        }
+        await loadModelByPath(path);
+        updateVisionTip();
+      }
+
+      function classifyActiveModel(sd, hd) {
+        const isBm = state.lang === "bm";
+        const m = sd?.model;
+        if (!sd?.loaded || !m) return null;
+        const visionReady = !!m.vision_ready;
+        const embedOnly = !!m.embedding_only;
+        const sizeBytes = Number(m.size_bytes || 0);
+        const localChat = bestLocalChatModel();
+        const localVis = bestLocalVisionModel();
+        const catVis = recommendedCatalogVisionModel();
+        const sizeLabel = sizeBytes > 0 ? fmtBytes(sizeBytes) : "";
+
+        if (embedOnly) {
+          return {
+            kind: "embedding",
+            badge: isBm ? "Carian Dokumen Sahaja" : "Document Search Only",
+            badgeCls: "amber",
+            title: isBm ? `${m.id} ialah Model Carian & Memori` : `${m.id} is an Embedding Search Model`,
+            summary: isBm
+              ? "Model ini bertugas mengindeks dan mencari fakta dalam dokumen/memori secara automatik — ia tidak menjawab soalan sembang terus."
+              : "This model indexes and retrieves facts across your documents and memory — it cannot answer chat prompts directly.",
+            bestFor: isBm ? "Terbaik untuk: Carian fail projek & RAG." : "Best for: Project document search & RAG.",
+            limitNote: localChat
+              ? (isBm ? `Untuk bersembang, tukar ke ${localChat.name}.` : `To chat, switch to ${localChat.name}.`)
+              : (isBm ? "Muatkan model sembang di Model Hub untuk mula berbual." : "Load a chat model in Model Hub to start chatting."),
+            primaryAction: localChat
+              ? { label: isBm ? `Tukar ke ${localChat.name}` : `Switch to ${localChat.name}`, path: localChat.path, newChat: true }
+              : { label: t("openHubCta"), hub: true }
+          };
+        }
+
+        if (visionReady && sizeBytes > 0 && sizeBytes < 900 * 1024 * 1024) {
+          return {
+            kind: "vision-lite",
+            badge: isBm ? "Khas Baca Gambar (Ringan)" : "Lightweight Image Reader",
+            badgeCls: "green",
+            title: isBm ? `${m.id} — Pembaca Gambar Pantas${sizeLabel ? ` (${sizeLabel})` : ""}` : `${m.id} — Fast Image Reader${sizeLabel ? ` (${sizeLabel})` : ""}`,
+            summary: isBm
+              ? "Kerja utama model ini ialah melihat gambar, membaca resit/papan tanda, dan menerangkan foto dalam Bahasa Inggeris ringkas."
+              : "This compact Vision model focuses on looking at images, reading text/receipts (OCR), and describing photos in short English.",
+            bestFor: isBm
+              ? "Sesuai untuk: Lampir gambar & tanya soalan ringkas (EN)."
+              : "Best for: Attach an image and ask concise visual questions.",
+            limitNote: isBm
+              ? "Saiznya terlalu kecil untuk sembang panjang atau Bahasa Melayu. (Tip: jika anda guna model sembang seperti Qwen, cipanion Auto-Vision boleh panggil model ini secara senyap bila anda muat naik gambar!)"
+              : "Too compact for long reasoning or Bahasa Melayu chat. (Tip: if you switch to a chat model, Auto-Vision can invoke this reader silently whenever you attach an image.)",
+            primaryAction: localChat
+              ? { label: isBm ? `Tukar ke ${localChat.name} (Sembang BM & Auto-Vision)` : `Switch to ${localChat.name} (Chat + Auto-Vision)`, path: localChat.path, newChat: true }
+              : { label: t("openHubCta"), hub: true },
+            secondaryAction: { label: isBm ? "Lampir Gambar" : "Attach Image", attach: true }
+          };
+        }
+
+        if (visionReady) {
+          return {
+            kind: "multimodal",
+            badge: isBm ? "Sembang + Faham Gambar" : "Chat + Native Vision",
+            badgeCls: "green",
+            title: isBm ? `${m.id} — Sembang Pintar & Baca Gambar` : `${m.id} — Smart Chat & Native Vision`,
+            summary: isBm
+              ? "Boleh bersembang secara semula jadi (termasuk Bahasa Melayu & kod) dan juga terus membaca gambar yang anda lampirkan."
+              : "Handles natural conversation, writing, and coding while directly understanding any images you attach.",
+            bestFor: isBm
+              ? "Sesuai untuk: Sembang harian, analisis dokumen, kod & soalan bergambar."
+              : "Best for: Daily chat, document analysis, coding, and image Q&A.",
+            limitNote: "",
+            primaryAction: null
+          };
+        }
+
+        return {
+          kind: "chat",
+          badge: localVis
+            ? (isBm ? "Sembang + Auto-Vision Aktif" : "Chat + Auto-Vision Ready")
+            : (isBm ? "Sembang, Tulis & Kod" : "Chat, Writing & Code"),
+          badgeCls: localVis ? "green" : "",
+          title: isBm ? `${m.id} — Model Sembang & Pembantu Kerja` : `${m.id} — Conversational & Work Assistant`,
+          summary: localVis
+            ? (isBm
+              ? `Boleh bersembang Bahasa Melayu/Inggeris, menulis, dan buat kod. Anda juga boleh terus muat naik gambar di sini — Auto-Vision akan guna ${localVis.name} di belakang tabir.`
+              : `Great for conversation, writing, and coding. You can also attach images right here — Auto-Vision silently uses ${localVis.name} behind the scenes.`)
+            : (isBm
+              ? "Boleh bersembang Bahasa Melayu/Inggeris, merumus dokumen, menulis, dan membantu kod. Model ini tidak membaca gambar secara terbina."
+              : "Great for natural conversation, document summaries, writing, and coding. Text-only (does not read images natively)."),
+          bestFor: localVis
+            ? (isBm ? `Sesuai untuk: Sembang BM/EN, kod, dokumen & scan gambar (via Auto-Vision).` : `Best for: Chat, coding, docs & image scanning (via Auto-Vision).`)
+            : (catVis
+              ? (isBm ? `Tip scan gambar: Pasang ${catVis.name} (${fmtBytes(catVis.size_bytes)}) supaya gambar boleh dibaca terus dalam chat.` : `Want image scanning? Install ${catVis.name} (${fmtBytes(catVis.size_bytes)}) to enable Auto-Vision here.`)
+              : ""),
+          limitNote: "",
+          primaryAction: (!localVis && catVis)
+            ? { label: isBm ? `Muat Turun ${catVis.name} untuk Scan Gambar` : `Install ${catVis.name} for Images`, downloadId: catVis.id }
+            : null
+        };
+      }
+
       function renderMessages() {
         const chat = activeChat();
         const el = $("messages");
@@ -4589,39 +4805,86 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             chips.push(`RAM: ${fmtBytes(statusData.hardware.ram_available_bytes)} free`);
             if (statusData.hardware.cuda?.active) chips.push(`GPU: ${statusData.hardware.cuda.device_name}`);
           }
+          const guide = loaded ? classifyActiveModel(statusData, hubData) : null;
+          const isBm = state.lang === "bm";
+          const guideBtns = [];
+          if (guide?.primaryAction) {
+            guideBtns.push(`<button type="button" class="btn btn-sm btn-primary" id="btnGuidePrimary">${esc(guide.primaryAction.label)}</button>`);
+          }
+          if (guide?.secondaryAction) {
+            guideBtns.push(`<button type="button" class="btn btn-sm" id="btnGuideSecondary">${esc(guide.secondaryAction.label)}</button>`);
+          }
+          const guideHtml = guide ? `
+          <div class="model-guide-card">
+            <div class="model-guide-head">
+              <strong>${esc(guide.title)}</strong>
+              <span class="badge ${esc(guide.badgeCls || "")}">${esc(guide.badge)}</span>
+            </div>
+            <p>${esc(guide.summary)}</p>
+            ${guide.bestFor ? `<div class="model-guide-note">${esc(guide.bestFor)}</div>` : ""}
+            ${guide.limitNote ? `<div class="model-guide-note" style="color:var(--amber)">${esc(guide.limitNote)}</div>` : ""}
+            ${guideBtns.length ? `<div class="model-guide-actions">${guideBtns.join("")}</div>` : ""}
+          </div>` : "";
+          const quickCardsHtml = guide?.kind === "vision-lite" ? `
+          <div class="quick-grid">
+            <button type="button" class="quick-card" data-act="attach-prompt" data-text="Describe what is in this image clearly."><strong>${esc(isBm ? "Terangkan Gambar" : "Describe an Image")}</strong><span>${esc(isBm ? "Muat naik foto & dapat penerangan ringkas" : "Upload a photo for a clear visual summary")}</span></button>
+            <button type="button" class="quick-card" data-act="attach-prompt" data-text="Extract all text and numbers visible in this image."><strong>${esc(isBm ? "Baca Teks / Resit (OCR)" : "Read Text / Receipt (OCR)")}</strong><span>${esc(isBm ? "Ekstrak tulisan atau angka dari gambar" : "Extract printed text or numbers from an image")}</span></button>
+            <button type="button" class="quick-card" data-act="switch-chat"><strong>${esc(isBm ? "Tukar ke Model Sembang" : "Switch to Chat Model")}</strong><span>${esc(isBm ? "Untuk sembang BM, menulis & kerja kod" : "For full Bahasa Melayu / English chat & coding")}</span></button>
+            <button type="button" class="quick-card" data-act="open-hub"><strong>${esc(t("openHubCta"))}</strong><span>${esc(isBm ? "Pilih atau muat turun model lain" : "Pick or download another local model")}</span></button>
+          </div>` : `
+          <div class="quick-grid">
+            <button type="button" class="quick-card" data-q="q1p"><strong>${esc(t("q1t"))}</strong><span>${esc(t("q1d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q2p"><strong>${esc(t("q2t"))}</strong><span>${esc(t("q2d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q3p" data-json="1"><strong>${esc(t("q3t"))}</strong><span>${esc(t("q3d"))}</span></button>
+            <button type="button" class="quick-card" data-q="q4p"><strong>${esc(t("q4t"))}</strong><span>${esc(t("q4d"))}</span></button>
+          </div>`;
           el.innerHTML = `
         <div class="empty">
           <div class="empty-icon">${BRAND_ICON ? `<img src="${BRAND_ICON}" alt="Cipanion">` : "C"}</div>
           <h1>${esc(loaded ? t("emptyTitle") : t("standbyTitle"))}</h1>
           <p>${esc(loaded ? t("emptySub") : t("standbySub"))}</p>
           <div class="hw-summary">${chips.map(c => `<span class="hw-chip">${esc(c)}</span>`).join("")}</div>
+          ${guideHtml}
           ${!loaded ? `<div style="margin-bottom:22px"><button type="button" class="btn btn-primary" id="btnHeroHub" style="padding:9px 16px;font-size:13.5px">${ICO.box}<span>${esc(t("openHubCta"))}</span></button></div>` : ""}
-          <div class="quick-grid">
-            <button type="button" class="quick-card" data-q="q1p"><strong>${esc(t("q1t"))}</strong><span>${esc(t("q1d"))}</span></button>
-            <button type="button" class="quick-card" data-q="q2p"><strong>${esc(t("q2t"))}</strong><span>${esc(t("q2d"))}</span></button>
-            <button type="button" class="quick-card" data-q="q3p" data-json="1"><strong>${esc(t("q3t"))}</strong><span>${esc(t("q3d"))}</span></button>
-            <button type="button" class="quick-card" data-q="q4p"><strong>${esc(t("q4t"))}</strong><span>${esc(t("q4d"))}</span></button>
-          </div>
+          ${quickCardsHtml}
         </div>`;
           const heroBtn = $("btnHeroHub");
           if (heroBtn) heroBtn.addEventListener("click", openHubModal);
+          const runGuideAction = act => {
+            if (!act) return;
+            if (act.path) switchToRecommendedModel(act.path, !!act.newChat);
+            else if (act.downloadId) { startCatalogDownload(act.downloadId); openHubModal("vision"); }
+            else if (act.attach) $("fileInput")?.click();
+            else if (act.hub) openHubModal();
+          };
+          $("btnGuidePrimary")?.addEventListener("click", () => runGuideAction(guide?.primaryAction));
+          $("btnGuideSecondary")?.addEventListener("click", () => runGuideAction(guide?.secondaryAction));
           el.querySelectorAll(".quick-card").forEach(card => {
             card.addEventListener("click", () => {
               if (statusData?.loaded === false) {
                 openHubModal();
                 return;
               }
+              const act = card.dataset.act;
+              if (act === "attach-prompt") {
+                $("promptInput").value = card.dataset.text || "";
+                autoResize();
+                $("fileInput")?.click();
+                return;
+              }
+              if (act === "switch-chat") {
+                const c = bestLocalChatModel();
+                if (c) switchToRecommendedModel(c.path, true);
+                else openHubModal();
+                return;
+              }
+              if (act === "open-hub") {
+                openHubModal();
+                return;
+              }
               if (card.dataset.json) {
                 state.params.json_mode = true;
-                // Load self-hosted Geist font automatically on tapirusdb.com without issuing 404s offline/locally
-      if (location.hostname === "tapirusdb.com" || location.hostname.endsWith(".tapirusdb.com")) {
-        const fs = document.createElement("style");
-        fs.textContent = "@font-face{font-family:'Geist';font-style:normal;font-weight:100 900;font-display:swap;src:url('/studio/assets/geist-latin-wght-normal-BgDaEnEv.woff2') format('woff2');}";
-        document.head.appendChild(fs);
-      }
-      document.querySelectorAll("button:not([type])").forEach(b => { b.type = "button"; });
-
-      syncControlsFromState();
+                syncControlsFromState();
               }
               $("promptInput").value = t(card.dataset.q);
               sendMessage();
@@ -4646,7 +4909,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           const html = m.role === "assistant"
             ? (m.streaming && !m.content
-              ? `<p style="color:var(--text-muted)">${esc(state.lang === "bm" ? "Membaca konteks & menjana jawapan..." : "Reading context & generating...")}<span class="cursor"></span></p>`
+              ? `<p style="color:var(--text-muted)">${esc(m._autoVisionWait
+                  ? (state.lang === "bm" ? "Auto-Vision sedang membaca gambar & menyediakan jawapan..." : "Auto-Vision is reading your image & preparing the answer...")
+                  : (state.lang === "bm" ? "Membaca konteks & menjana jawapan..." : "Reading context & generating..."))}<span class="cursor"></span></p>`
               : renderMarkdown(m.content) + (m.streaming ? '<span class="cursor"></span>' : ""))
             : `${attHtml}${m.content ? `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>` : ""}`;
           let meta = "";
@@ -4665,6 +4930,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               parts.push(`${m.stats.decode_tok_per_sec.toFixed(1)} tok/s`);
               parts.push(`TTFT ${Math.round(m.stats.ttft_ms)} ms`);
               parts.push(`${m.stats.generated_tokens} tok`);
+              if (m.stats.vision_bridge_model) parts.push(`Auto-Vision: ${m.stats.vision_bridge_model}`);
               if (m.stats.prefix_cache_tokens > 0) parts.push(`KV hit ${m.stats.prefix_cache_tokens}`);
               if (m.stats.nvme_bytes_read > 0) parts.push(`NVMe ${fmtBytes(m.stats.nvme_bytes_read)}`);
               if (m.finishReason === "length") parts.push(state.lang === "bm" ? "Had konteks/token dicapai" : "Context/max_tokens reached");
@@ -5055,6 +5321,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
           updateDownloadBar(hubData.download);
           renderHubModal();
+          updateVisionTip();
+          if (!activeChat().messages.length) renderMessages();
         } catch (_) {
           if (hubData) {
             $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
@@ -5928,16 +6196,119 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         renderAttachments();
       }
 
+      function detectUserIntentMismatch(text, hasImages, sd, hd) {
+        if (!sd?.loaded || !sd?.model) return null;
+        const isBm = state.lang === "bm";
+        const visionReady = !!sd.model.vision_ready;
+        const guide = classifyActiveModel(sd, hd);
+        const localVis = bestLocalVisionModel();
+        const localChat = bestLocalChatModel();
+        const catVis = recommendedCatalogVisionModel();
+        const trimmed = (text || "").trim();
+        const visionIntentRe = /\b(scan|imbas|baca|tengok|lihat|analis[ae]|ocr|ekstrak|extract|read|describe|check|semak)\b.{0,24}\b(gambar|foto|photo|image|pic|picture|resit|receipt|screenshot|tangkap\s*layar|dokumen\s*bergambar|bill|bil)\b|\b(ocr|scan\s+resit|baca\s+gambar|scan\s+gambar)\b/i;
+        const wantsVision = visionIntentRe.test(trimmed);
+
+        if (hasImages && !visionReady) {
+          if (localVis) {
+            return {
+              tone: "emerald",
+              text: isBm
+                ? `Auto-Vision aktif — ${localVis.name} akan membaca gambar anda secara automatik dan ${sd.model.id} akan menjawab dalam bahasa anda.`
+                : `Auto-Vision ready — ${localVis.name} will inspect your image automatically and ${sd.model.id} will answer in your language.`,
+              actions: [
+                { id: "btnTipSwitchVis", label: isBm ? `Tukar ke ${localVis.name}` : `Switch to ${localVis.name}`, primary: false, onClick: () => switchToRecommendedModel(localVis.path, true) }
+              ]
+            };
+          }
+          if (catVis) {
+            return {
+              tone: "amber",
+              text: isBm
+                ? `Model ini hanya baca teks & belum ada model Vision di PC anda. Pasang ${catVis.name} (${fmtBytes(catVis.size_bytes)}) supaya gambar boleh dibaca terus di sini.`
+                : `This model is text-only and no local Vision model is installed yet. Install ${catVis.name} (${fmtBytes(catVis.size_bytes)}) to enable image reading here.`,
+              actions: [
+                { id: "btnTipDlVis", label: isBm ? `Muat Turun ${catVis.name}` : `Download ${catVis.name}`, primary: true, onClick: () => { startCatalogDownload(catVis.id); openHubModal("vision"); } }
+              ]
+            };
+          }
+          return {
+            tone: "amber",
+            text: isBm
+              ? "Model aktif hanya menyokong teks. Buka Model Hub untuk memilih model Vision."
+              : "Active model is text-only. Open Model Hub to select a Vision model.",
+            actions: [{ id: "btnTipHubVis", label: "Vision Models", primary: true, onClick: () => openHubModal("vision") }]
+          };
+        }
+
+        if (!hasImages && wantsVision && !visionReady) {
+          if (localVis) {
+            return {
+              tone: "emerald",
+              text: isBm
+                ? `Nak scan/baca gambar? Terus lampirkan gambar di sini (Auto-Vision guna ${localVis.name}) atau tukar terus ke ${localVis.name}.`
+                : `Want to scan an image? Attach it right here (Auto-Vision via ${localVis.name}) or switch directly to ${localVis.name}.`,
+              actions: [
+                { id: "btnTipAttach", label: isBm ? "Lampir Gambar" : "Attach Image", primary: true, onClick: () => $("fileInput")?.click() },
+                { id: "btnTipSwitchVis2", label: isBm ? `Tukar ke ${localVis.name}` : `Switch to ${localVis.name}`, primary: false, onClick: () => switchToRecommendedModel(localVis.path, true) }
+              ]
+            };
+          }
+          if (catVis) {
+            return {
+              tone: "amber",
+              text: isBm
+                ? `Anda mahu scan/baca gambar, tetapi belum ada model Vision di PC ini. Disyorkan untuk PC anda: ${catVis.name} (${fmtBytes(catVis.size_bytes)}).`
+                : `To scan or read images on this PC, we recommend installing ${catVis.name} (${fmtBytes(catVis.size_bytes)}).`,
+              actions: [
+                { id: "btnTipDlVis2", label: isBm ? `Muat Turun ${catVis.name}` : `Download ${catVis.name}`, primary: true, onClick: () => { startCatalogDownload(catVis.id); openHubModal("vision"); } },
+                { id: "btnTipHubVis2", label: t("openHubCta"), primary: false, onClick: () => openHubModal("vision") }
+              ]
+            };
+          }
+        }
+
+        if (!hasImages && guide?.kind === "vision-lite" && trimmed.length >= 2) {
+          return {
+            tone: "amber",
+            text: localChat
+              ? (isBm
+                ? `${sd.model.id} ialah model pembaca gambar ringan (EN). Untuk sembang BM/umum tanpa keliru, tukar ke ${localChat.name}.`
+                : `${sd.model.id} is a compact English image-reader. For general chat or Bahasa Melayu, switch to ${localChat.name}.`)
+              : (isBm
+                ? `${sd.model.id} ialah model pembaca gambar ringan. Lampirkan gambar atau buka Model Hub untuk muat model sembang.`
+                : `${sd.model.id} is a compact image-reader. Attach an image or open Model Hub to load a chat model.`),
+            actions: localChat
+              ? [{ id: "btnTipSwitchChat", label: isBm ? `Tukar ke ${localChat.name} (Sembang Baru)` : `Switch to ${localChat.name} (New Chat)`, primary: true, onClick: () => switchToRecommendedModel(localChat.path, true) }]
+              : [{ id: "btnTipHubChat", label: t("openHubCta"), primary: true, onClick: () => openHubModal() }]
+          };
+        }
+
+        return null;
+      }
+
       function updateVisionTip() {
         const tip = $("visionTip");
         const hasImages = pendingAttachments.some(a => a.kind === "image");
-        const visionReady = !!(statusData?.loaded && statusData?.model?.vision_ready);
-        if (hasImages && !visionReady) {
+        const promptText = $("promptInput")?.value || "";
+        const hint = detectUserIntentMismatch(promptText, hasImages, statusData, hubData);
+        if (hint) {
           tip.style.display = "flex";
-          tip.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px">${ICO.eye}<span>Image attached, but the active model is text-only. Switch to a <strong>Vision</strong> model (e.g. SmolVLM 256M/500M or Gemma 3 4B Vision) to analyze images.</span></span><button type="button" class="btn btn-sm btn-primary" id="btnPickVision">Vision Models</button>`;
-          $("btnPickVision")?.addEventListener("click", () => openHubModal("vision"));
+          const isEmerald = hint.tone === "emerald";
+          tip.style.background = isEmerald ? "rgba(16,185,129,.08)" : "";
+          tip.style.borderColor = isEmerald ? "rgba(16,185,129,.35)" : "";
+          tip.style.color = isEmerald ? "var(--text)" : "";
+          const btns = (hint.actions || []).map(a =>
+            `<button type="button" class="btn btn-sm ${a.primary ? "btn-primary" : ""}" id="${esc(a.id)}">${esc(a.label)}</button>`
+          ).join("");
+          tip.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px">${ICO.eye}<span>${esc(hint.text)}</span></span>${btns ? `<div style="display:inline-flex;gap:6px;flex-wrap:wrap;flex-shrink:0">${btns}</div>` : ""}`;
+          (hint.actions || []).forEach(a => {
+            $(a.id)?.addEventListener("click", a.onClick);
+          });
         } else {
           tip.style.display = "none";
+          tip.style.background = "";
+          tip.style.borderColor = "";
+          tip.style.color = "";
           tip.innerHTML = "";
         }
       }
@@ -6008,8 +6379,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const seed = text || currentAtts[0]?.name || "Attachment";
           chat.title = seed.slice(0, 36) + (seed.length > 36 ? "…" : "");
         }
+        const hasPendingImages = currentAtts.some(a => a.kind === "image");
+        const activeHasVision = !!statusData?.model?.vision_ready;
         chat.messages.push({ role: "user", content: text, attachments: currentAtts });
-        const assistantMsg = { role: "assistant", content: "", streaming: true, stats: null };
+        const assistantMsg = {
+          role: "assistant",
+          content: "",
+          streaming: true,
+          stats: null,
+          _autoVisionWait: hasPendingImages && !activeHasVision
+        };
         chat.messages.push(assistantMsg);
         $("promptInput").value = "";
         autoResize();
@@ -6040,6 +6419,22 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             : "Response length: Match the user's conversational tone—answer casual banter or short follow-ups directly in context of earlier messages, and give clear, complete explanations for substantive questions without padding.";
         sysText = sysText ? `${sysText}\n\n${depthHint}` : depthHint;
 
+        // Dynamic capability self-awareness (no hardcoding; skip ultra-light vision models to keep their prompt fast & clean)
+        const activeGuide = classifyActiveModel(statusData, hubData);
+        if (activeGuide && activeGuide.kind !== "vision-lite" && activeGuide.kind !== "embedding") {
+          const localVis = bestLocalVisionModel();
+          const catVis = recommendedCatalogVisionModel();
+          const visCapability = statusData?.model?.vision_ready
+            ? "You can analyze images directly when attached."
+            : localVis
+              ? `Auto-Vision is enabled using local helper ${localVis.name}; when the user attaches an image or asks about <attached_image>, answer naturally from its extracted description without claiming you cannot see images. If they ask to scan/read an image without attaching one yet, invite them to attach the image directly here.`
+              : catVis
+                ? `You are a text-only model with no local Vision model installed yet. If the user asks to scan/read an image, honestly explain in the user's language that you currently handle text only and suggest downloading ${catVis.name} in Model Hub (1-Click Vision).`
+                : "You are a text-only model; if asked to inspect images, honestly explain your text-only limit in the user's language and suggest loading a Vision model in Model Hub.";
+          const capNote = `Active runtime capability (${statusData.model.id}): ${visCapability}`;
+          sysText = sysText ? `${sysText}\n\n${capNote}` : capNote;
+        }
+
         function isErrorAssistantMessage(m) {
           if (!m || m.role !== "assistant") return false;
           if (m.isError) return true;
@@ -6047,8 +6442,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           return /^\[Error(?::|\])/i.test(c);
         }
 
-        // Filter out prior failed/error turn pairs so error banners never leak into the LLM prompt
-        // and strict alternating user/assistant turn templates remain intact.
+        // Filter out prior failed/error turns and strip old <think>...</think> blocks
+        // so cross-model switches never leak stale reasoning traces into the next prompt.
         const rawPriorMsgs = chat.messages.filter(m => m !== assistantMsg);
         const priorMsgs = [];
         for (let i = 0; i < rawPriorMsgs.length; i++) {
@@ -6059,8 +6454,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             }
             continue;
           }
-          if (m.role === "assistant" && typeof m.content === "string" && m.content.includes("\n\n[Error:")) {
-            priorMsgs.push({ ...m, content: m.content.slice(0, m.content.indexOf("\n\n[Error:")).trimEnd() });
+          if (m.role === "assistant" && typeof m.content === "string") {
+            let clean = m.content.includes("\n\n[Error:")
+              ? m.content.slice(0, m.content.indexOf("\n\n[Error:")).trimEnd()
+              : m.content;
+            clean = stripThinkBlocks(clean);
+            if (!clean) {
+              if (priorMsgs.length && priorMsgs[priorMsgs.length - 1].role === "user") {
+                priorMsgs.pop();
+              }
+              continue;
+            }
+            priorMsgs.push({ ...m, content: clean });
           } else {
             priorMsgs.push(m);
           }
@@ -6554,7 +6959,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         $("dropOverlay").classList.remove("show");
         if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
       });
-      $("promptInput").addEventListener("input", autoResize);
+      $("promptInput").addEventListener("input", () => { autoResize(); updateVisionTip(); });
       $("promptInput").addEventListener("keydown", e => {
         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
       });
@@ -10057,6 +10462,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       refreshPwaUiState();
       pollStatus().then(() => {
         if (!isMobileUnconfiguredHosted()) {
+          if (engineWasOnline) fetchHubData();
           setTimeout(() => checkForEngineUpdates(false), 1800);
         }
       });

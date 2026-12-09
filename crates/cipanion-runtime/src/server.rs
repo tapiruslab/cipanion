@@ -51,8 +51,9 @@ use crate::memory_bank::{
     parse_candidate_facts_json,
 };
 use crate::model_hub::{
-    CURATED_MODELS, DownloadManager, format_models_hub_json, is_embedding_only_model, models_dir,
-    offload_local_model, resolve_managed_model_files, scan_local_models,
+    CURATED_MODELS, DownloadManager, LocalModelInfo, format_models_hub_json,
+    is_embedding_only_model, models_dir, offload_local_model, resolve_managed_model_files,
+    scan_local_models,
 };
 use crate::modelfile::{
     Modelfile, copy_model_alias, list_model_aliases, load_model_alias, resolve_local_model_spec,
@@ -574,6 +575,7 @@ pub fn serve_on_listener(
         mcp_registry: McpClientRegistry::open_default(),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
+        vision_bridge_cache: Mutex::new(HashMap::new()),
     });
 
     run_accept_loop(listener, shared, config, shutdown)
@@ -694,6 +696,7 @@ pub fn serve_on_listener_optional_with_backends(
         mcp_registry: McpClientRegistry::open_default(),
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
+        vision_bridge_cache: Mutex::new(HashMap::new()),
     });
 
     run_accept_loop(listener, shared, config, shutdown)
@@ -880,6 +883,7 @@ struct ServerShared {
     mcp_registry: McpClientRegistry,
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
+    vision_bridge_cache: Mutex<HashMap<u64, (String, String)>>,
 }
 
 impl ServerShared {
@@ -3423,8 +3427,9 @@ fn handle_chat_completions(
 
     let _busy = BusyGuard::enter(shared);
 
+    let vision_bridge_model = auto_vision_bridge_messages(shared, req_model, &mut messages);
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    if !is_stream && !has_images {
+    if !is_stream && !has_images && vision_bridge_model.is_none() {
         let text_msgs: Vec<ChatMessage> = messages
             .iter()
             .map(|m| ChatMessage {
@@ -3763,8 +3768,12 @@ fn handle_chat_completions(
             let decode_tps = safe_f64(stats.decode_tok_per_sec());
             let ttft_ms = safe_f64(stats.prefill_duration.as_secs_f64() * 1000.0);
             record_request_usage(&model_id, stats.prompt_tokens, stats.generated_tokens);
+            let bridge_json = vision_bridge_model
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_owned());
             let done_chunk = format!(
-                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{}}}}}\n\ndata: [DONE]\n\n",
+                "data: {{\"id\":{id_json},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_json},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"cipanion\":{{\"prompt_tokens\":{},\"prefix_cache_tokens\":{},\"generated_tokens\":{},\"prefill_tok_per_sec\":{prefill_tps:.2},\"decode_tok_per_sec\":{decode_tps:.2},\"ttft_ms\":{ttft_ms:.2},\"nvme_bytes_read\":{},\"moe_cache_hits\":{},\"moe_cache_misses\":{},\"vision_bridge_model\":{bridge_json}}}}}\n\ndata: [DONE]\n\n",
                 json_string(&finish_reason),
                 stats.prompt_tokens,
                 stats.generated_tokens,
@@ -3788,6 +3797,10 @@ fn handle_chat_completions(
             } else {
                 format!(",\"reasoning_content\":{}", json_string(&reasoning_text))
             };
+            let bridge_field = vision_bridge_model
+                .as_deref()
+                .map(|m| format!(r#","cipanion":{{"vision_bridge_model":{}}}"#, json_string(m)))
+                .unwrap_or_default();
             let resp_body = if !calls.is_empty() {
                 let content_json = if plain_text.is_empty() {
                     "null".to_owned()
@@ -3795,7 +3808,7 @@ fn handle_chat_completions(
                     json_string(&plain_text)
                 };
                 format!(
-                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{content_json}{reasoning_field},"tool_calls":[{}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{content_json}{reasoning_field},"tool_calls":[{}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}{bridge_field}}}"#,
                     json_string(&req_id),
                     created,
                     json_string(&model_id),
@@ -3806,7 +3819,7 @@ fn handle_chat_completions(
                 )
             } else {
                 format!(
-                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}{reasoning_field}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                    r#"{{"id":{},"object":"chat.completion","created":{},"model":{},"choices":[{{"index":0,"message":{{"role":"assistant","content":{}{reasoning_field}}},"finish_reason":{}}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}{bridge_field}}}"#,
                     json_string(&req_id),
                     created,
                     json_string(&model_id),
@@ -4188,6 +4201,7 @@ fn handle_anthropic_messages(
 
     let _busy = BusyGuard::enter(shared);
 
+    let _vision_bridge = auto_vision_bridge_messages(shared, req_model, &mut messages);
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
@@ -5296,6 +5310,7 @@ fn handle_ollama_chat(
 
     let _busy = BusyGuard::enter(shared);
 
+    let _vision_bridge = auto_vision_bridge_messages(shared, req_model, &mut messages);
     let has_images = messages.iter().any(|m| !m.images.is_empty());
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<(String, String)> {
         if guard.is_embedding_only() {
@@ -8108,6 +8123,196 @@ fn synthesize_web_doc_filename(url: &str, title: &str) -> String {
     }
 }
 
+fn fnv1a_hash64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn strip_think_tags_for_bridge(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        if let Some(start) = rest.find("<think>") {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 7..];
+            if let Some(end) = after_open.find("</think>") {
+                rest = &after_open[end + 8..];
+            } else {
+                break;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn find_best_local_vision_model(hw: &HardwareProfile) -> Option<LocalModelInfo> {
+    let mut candidates: Vec<LocalModelInfo> = scan_local_models(hw)
+        .into_iter()
+        .filter(|m| !m.is_auxiliary_draft && !m.is_embedding_only && m.has_vision)
+        .collect();
+    candidates.sort_by_key(|m| m.size_bytes);
+    candidates.into_iter().next()
+}
+
+fn describe_image_with_vision_rt(rt: &mut CipanionRuntime, image_url: &str) -> Result<String> {
+    rt.clear_kv_cache();
+    let msg = MultimodalMessage {
+        role: ChatRole::User,
+        content: "Describe everything visible in this image accurately and concisely, including any visible text, numbers, labels, objects, colors, and layout.".to_owned(),
+        images: vec![image_url.to_owned()],
+    };
+    let mut params = GenerationParams {
+        max_tokens: 192,
+        enable_thinking: Some(false),
+        ..GenerationParams::default()
+    };
+    params.sampling.temperature = 0.1;
+    params.sampling.top_p = 0.9;
+    params.sampling.top_k = 40;
+    params.sampling.repeat_penalty = 1.1;
+
+    let mut out = String::new();
+    let _ = rt.generate_multimodal_chat(&[msg], &params, |tok| {
+        out.push_str(&tok.text);
+        true
+    })?;
+    Ok(strip_think_tags_for_bridge(&out))
+}
+
+fn auto_vision_bridge_messages(
+    shared: &Arc<ServerShared>,
+    req_model: Option<&str>,
+    messages: &mut [MultimodalMessage],
+) -> Option<String> {
+    if !messages.iter().any(|m| !m.images.is_empty()) {
+        return None;
+    }
+    let target_has_vision = shared
+        .with_target_model_mut(req_model, |rt| rt.has_vision())
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if target_has_vision {
+        return None;
+    }
+    let target_is_emb = shared
+        .with_target_model_mut(req_model, |rt| rt.is_embedding_only())
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if target_is_emb {
+        return None;
+    }
+
+    let mut uncached: Vec<(u64, String)> = Vec::new();
+    if let Ok(cache) = shared.vision_bridge_cache.lock() {
+        for m in messages.iter() {
+            for img in &m.images {
+                let h = fnv1a_hash64(img.as_bytes());
+                if !cache.contains_key(&h) && !uncached.iter().any(|(uh, _)| *uh == h) {
+                    uncached.push((h, img.clone()));
+                }
+            }
+        }
+    }
+
+    if !uncached.is_empty() {
+        let mut acquired = shared.pool.acquire_vision_model();
+        let mut ephemeral_rt: Option<CipanionRuntime> = None;
+
+        if acquired.is_none() {
+            let target = find_best_local_vision_model(&shared.host_hw)?;
+            let mut cfg = RuntimeConfig::for_profile(RuntimeProfile::Eco);
+            cfg.ngram_speculative = false;
+            let vis_rt = CipanionRuntime::open(&target.path, cfg).ok()?;
+            if !vis_rt.has_vision() || vis_rt.is_embedding_only() {
+                return None;
+            }
+            if shared.pool.max_loaded_models() > 1 {
+                let _inserted = shared
+                    .pool
+                    .insert(vis_rt, Some(PathBuf::from(&target.path)), false);
+                shared
+                    .pool
+                    .evict_lru_if_over(shared.pool.max_loaded_models().saturating_sub(1));
+                acquired = shared.pool.acquire_vision_model();
+            } else {
+                ephemeral_rt = Some(vis_rt);
+            }
+        }
+
+        let mut fresh_entries: Vec<(u64, (String, String))> = Vec::with_capacity(uncached.len());
+        if let Some((vis_id, vis_arc)) = acquired {
+            let Ok(mut vis_rt) = vis_arc.lock() else {
+                return None;
+            };
+            for (h, img) in &uncached {
+                let desc = describe_image_with_vision_rt(&mut vis_rt, img).ok()?;
+                fresh_entries.push((*h, (vis_id.clone(), desc)));
+            }
+        } else {
+            let vis_rt = ephemeral_rt.as_mut()?;
+            let vis_id = vis_rt.model_id().to_owned();
+            for (h, img) in &uncached {
+                let desc = describe_image_with_vision_rt(vis_rt, img).ok()?;
+                fresh_entries.push((*h, (vis_id.clone(), desc)));
+            }
+        }
+
+        if let Ok(mut cache) = shared.vision_bridge_cache.lock() {
+            if cache.len() + fresh_entries.len() > 64 {
+                cache.clear();
+            }
+            for (h, val) in fresh_entries {
+                cache.insert(h, val);
+            }
+        }
+    }
+
+    let mut used_vision_model_id: Option<String> = None;
+    let Ok(cache) = shared.vision_bridge_cache.lock() else {
+        return None;
+    };
+    for m in messages.iter_mut() {
+        if m.images.is_empty() {
+            continue;
+        }
+        let mut blocks: Vec<String> = Vec::with_capacity(m.images.len());
+        for (idx, img) in m.images.iter().enumerate() {
+            let h = fnv1a_hash64(img.as_bytes());
+            let (vis_id, desc) = cache.get(&h)?;
+            if used_vision_model_id.is_none() {
+                used_vision_model_id = Some(vis_id.clone());
+            }
+            blocks.push(format!(
+                "<attached_image index=\"{}\" analyzer=\"{}\">\n{}\n</attached_image>",
+                idx + 1,
+                vis_id,
+                desc
+            ));
+        }
+        m.images.clear();
+        let joined = blocks.join("\n\n");
+        let user_text = m.content.trim();
+        if user_text.is_empty() {
+            m.content = format!(
+                "{joined}\n\nExplain the attached image clearly in the user's language."
+            );
+        } else {
+            m.content = format!("{joined}\n\n{user_text}");
+        }
+    }
+
+    used_vision_model_id
+}
+
 fn find_resident_embedding_runtime(
     shared: &Arc<ServerShared>,
     preferred_model: Option<&str>,
@@ -9834,6 +10039,10 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
 
     let vision_ready = rt.has_vision();
     let embedding_only = rt.is_embedding_only();
+    let model_size_bytes = std::fs::metadata(rt.model_path())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let is_moe = rt.arch().is_moe();
     let vision_proj = rt
         .vision_meta()
         .map(|v| format!("{} ({} • {}px)", v.name, v.kind.as_str(), v.image_size))
@@ -9853,7 +10062,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let rkv = rt.radix_kv_stats();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"size_bytes":{model_size_bytes},"is_moe":{is_moe},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -11185,5 +11394,24 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn vision_bridge_helpers_strip_think_and_hash_deterministically() {
+        assert_eq!(
+            strip_think_tags_for_bridge("<think>internal reasoning</think>\n\nA white cat."),
+            "A white cat."
+        );
+        assert_eq!(
+            strip_think_tags_for_bridge("Visible prefix<think>unclosed reasoning"),
+            "Visible prefix"
+        );
+        assert_eq!(strip_think_tags_for_bridge("Clean caption"), "Clean caption");
+
+        let h1 = fnv1a_hash64(b"data:image/png;base64,AAA");
+        let h2 = fnv1a_hash64(b"data:image/png;base64,AAA");
+        let h3 = fnv1a_hash64(b"data:image/png;base64,AAB");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }
