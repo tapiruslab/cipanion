@@ -15,7 +15,10 @@ use crate::cuda::CudaMatmulTask;
 use crate::error::{ComputeError, Result};
 use crate::executor::{ForwardLayerContext, LayerForwardReport, TransformerScratch};
 use crate::kv_cache::KvCache;
-use crate::moe::{ExpertGatingFunc, resolve_expert_ffn_weights, route_top_k_ex};
+use crate::moe::{
+    ExpertGatingFunc, maybe_apply_cache_route_affinity, next_two_moe_layers,
+    resolve_expert_ffn_weights, route_top_k_ex,
+};
 use crate::ops::{
     RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_yarn_inplace,
     geglu_inplace, gelu_tanh, l2_norm_heads_inplace, relu_sqr_inplace, rms_norm,
@@ -2734,6 +2737,14 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
             None
         };
         let top_k = arch.expert_used_count.unwrap_or(6) as usize;
+        let router_n_experts = scratch.router_logits.len();
+        maybe_apply_cache_route_affinity(
+            store,
+            layer_idx,
+            &mut scratch.router_logits,
+            1,
+            router_n_experts,
+        );
         selected_experts = route_top_k_ex(
             &scratch.router_logits,
             exp_probs_b,
@@ -2762,11 +2773,8 @@ pub(crate) fn forward_mamba2_or_nemotron_layer(
         let moe_dim = scratch.aux_a.len();
 
         let selected_ids: Vec<u32> = selected_experts.iter().map(|s| s.expert_id).collect();
-        let next_layer = arch
-            .block_count
-            .filter(|&bc| layer_idx + 1 < bc)
-            .map(|_| layer_idx + 1);
-        store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+        let (next_layer, next_next_layer) = next_two_moe_layers(arch.block_count, layer_idx);
+        store.hint_layer_routed_ext(layer_idx, &selected_ids, next_layer, next_next_layer);
 
         scratch.aux_b.resize(moe_dim, 0.0);
         scratch.aux_b.fill(0.0);
@@ -3086,6 +3094,14 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     )?;
 
     let top_k = arch.expert_used_count.unwrap_or(8) as usize;
+    let router_n_experts = scratch.router_logits.len();
+    maybe_apply_cache_route_affinity(
+        moe_store,
+        layer_idx,
+        &mut scratch.router_logits,
+        1,
+        router_n_experts,
+    );
     let selected = route_top_k_ex(
         &scratch.router_logits,
         None,
@@ -3096,11 +3112,8 @@ pub(crate) fn forward_gemma4_dual_moe_ffn(
     );
 
     let selected_ids: Vec<u32> = selected.iter().map(|s| s.expert_id).collect();
-    let next_layer = arch
-        .block_count
-        .filter(|&bc| layer_idx + 1 < bc)
-        .map(|_| layer_idx + 1);
-    moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+    let (next_layer, next_next_layer) = next_two_moe_layers(arch.block_count, layer_idx);
+    moe_store.hint_layer_routed_ext(layer_idx, &selected_ids, next_layer, next_next_layer);
 
     scratch.aux_c.resize(hidden_dim, 0.0);
     scratch.aux_c.fill(0.0);
@@ -3367,6 +3380,14 @@ pub(crate) fn forward_general_moe_ffn_batch(
         moe_routing_config(arch, has_exp_probs_b);
     let top_k = arch.expert_used_count.unwrap_or(2) as usize;
 
+    maybe_apply_cache_route_affinity(
+        moe_store,
+        layer_idx,
+        &mut scratch.router_logits,
+        batch_size,
+        n_experts,
+    );
+
     let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
     let mut last_selected = Vec::new();
     for b in 0..batch_size {
@@ -3394,11 +3415,13 @@ pub(crate) fn forward_general_moe_ffn_batch(
         .enumerate()
         .filter_map(|(eid, list)| (!list.is_empty()).then_some(eid as u32))
         .collect();
-    let next_layer = arch
-        .block_count
-        .filter(|&bc| layer_idx + 1 < bc)
-        .map(|_| layer_idx + 1);
-    moe_store.hint_layer_routed(layer_idx, &unique_active_ids, next_layer);
+    let (next_layer, next_next_layer) = next_two_moe_layers(arch.block_count, layer_idx);
+    moe_store.hint_layer_routed_ext(
+        layer_idx,
+        &unique_active_ids,
+        next_layer,
+        next_next_layer,
+    );
 
     scratch.ffn_out.resize(batch_size * hidden_dim, 0.0);
     scratch.ffn_out.fill(0.0);
@@ -3650,6 +3673,14 @@ pub(crate) fn forward_general_moe_ffn(
         moe_routing_config(arch, exp_probs_b.is_some());
 
     let top_k = arch.expert_used_count.unwrap_or(2) as usize;
+    let router_n_experts = scratch.router_logits.len();
+    maybe_apply_cache_route_affinity(
+        moe_store,
+        layer_idx,
+        &mut scratch.router_logits,
+        1,
+        router_n_experts,
+    );
     let selected_experts = route_top_k_ex(
         &scratch.router_logits,
         exp_probs_b,
@@ -3660,11 +3691,8 @@ pub(crate) fn forward_general_moe_ffn(
     );
 
     let selected_ids: Vec<u32> = selected_experts.iter().map(|s| s.expert_id).collect();
-    let next_layer = arch
-        .block_count
-        .filter(|&bc| layer_idx + 1 < bc)
-        .map(|_| layer_idx + 1);
-    moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+    let (next_layer, next_next_layer) = next_two_moe_layers(arch.block_count, layer_idx);
+    moe_store.hint_layer_routed_ext(layer_idx, &selected_ids, next_layer, next_next_layer);
 
     scratch.ffn_out.resize(hidden_dim, 0.0);
     scratch.ffn_out.fill(0.0);

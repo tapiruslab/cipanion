@@ -1,7 +1,82 @@
 //! Mixture-of-Experts (MoE) top-K router and expert weight slice resolution.
 
+use std::sync::OnceLock;
+
 use cipanion_core::{GgmlType, GgufIndex};
-use cipanion_io_streamer::ExpertPayload;
+use cipanion_io_streamer::{ExpertPayload, MoeExpertStore};
+
+/// Returns the optional Colibri `CACHE_ROUTE` resident-expert logit tie-breaking bias
+/// configured via `CIPANION_CACHE_ROUTE_BIAS` (clamped to `[0.0, 0.25]`, default `0.0`).
+#[inline]
+pub fn cache_route_bias() -> f32 {
+    static BIAS: OnceLock<f32> = OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("CIPANION_CACHE_ROUTE_BIAS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.0, 0.25))
+            .unwrap_or(0.0)
+    })
+}
+
+/// Applies soft resident-expert logit affinity (`bias`) so borderline router ties favor experts
+/// already hot in DDR5/VRAM without overriding dominant non-resident experts.
+#[inline]
+pub fn apply_cache_route_affinity(
+    router_logits: &mut [f32],
+    resident_expert_ids: &[u32],
+    bias: f32,
+) {
+    if !bias.is_finite() || bias <= 0.0 {
+        return;
+    }
+    let clamped = bias.clamp(0.0, 0.25);
+    for &eid in resident_expert_ids {
+        if let Some(slot) = router_logits.get_mut(eid as usize) {
+            *slot += clamped;
+        }
+    }
+}
+
+/// Returns the next two lookahead layer indices `(L+1, L+2)` bounded by `block_count`.
+#[inline]
+pub fn next_two_moe_layers(block_count: Option<u32>, layer_idx: u32) -> (Option<u32>, Option<u32>) {
+    let next = block_count
+        .filter(|&bc| layer_idx + 1 < bc)
+        .map(|_| layer_idx + 1);
+    let next_next = block_count
+        .filter(|&bc| layer_idx + 2 < bc)
+        .map(|_| layer_idx + 2);
+    (next, next_next)
+}
+
+/// Applies Colibri `CACHE_ROUTE` affinity across `[batch_size, n_experts]` logits when
+/// `CIPANION_CACHE_ROUTE_BIAS > 0.0`.
+#[inline]
+pub fn maybe_apply_cache_route_affinity(
+    moe_store: &MoeExpertStore,
+    layer_idx: u32,
+    router_logits: &mut [f32],
+    batch_size: usize,
+    n_experts: usize,
+) {
+    let bias = cache_route_bias();
+    if bias <= 0.0 || n_experts == 0 {
+        return;
+    }
+    let resident = moe_store.resident_expert_ids_for_layer(layer_idx);
+    if resident.is_empty() {
+        return;
+    }
+    for b in 0..batch_size {
+        let start = b * n_experts;
+        let end = start + n_experts;
+        if end <= router_logits.len() {
+            apply_cache_route_affinity(&mut router_logits[start..end], &resident, bias);
+        }
+    }
+}
 
 use crate::error::{ComputeError, Result};
 use crate::ops::{sigmoid, softmax_inplace};
@@ -267,4 +342,23 @@ pub fn resolve_expert_ffn_weights<'a>(
         up_bias,
         down_bias,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_route_affinity_breaks_borderline_ties_without_overriding_dominant() {
+        // Expert 0 is slightly behind Expert 1 by 0.03 (borderline tie), while Expert 2 is clearly dominant.
+        let mut logits = vec![1.00f32, 1.03, 2.50, 0.20];
+        // Resident experts in RAM/VRAM: [0, 3]
+        apply_cache_route_affinity(&mut logits, &[0, 3], 0.05);
+
+        let selected = route_top_k(&logits, 2, true);
+        let ids: Vec<u32> = selected.iter().map(|s| s.expert_id).collect();
+        // Dominant Expert 2 stays #1, while resident Expert 0 beats borderline non-resident Expert 1;
+        // Expert 3 (resident but low score 0.25) never overrides dominant candidates.
+        assert_eq!(ids, vec![2, 0]);
+    }
 }

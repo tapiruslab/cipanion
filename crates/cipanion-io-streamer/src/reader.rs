@@ -1,14 +1,18 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cipanion_core::{
     GgufIndex, LayerOffsetMap, LayerTensorRole, TensorInfo, discover_gguf_shards,
 };
 
-use crate::aligned_buf::AlignedBuffer;
+use crate::aligned_buf::{AlignedBuffer, PAGE_ALIGN};
 use crate::error::{Result, StreamError};
+
+/// OS disk sector / page alignment required by unbuffered `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`.
+pub const DIRECT_IO_SECTOR_ALIGN: usize = PAGE_ALIGN;
 
 /// Default threshold for coalescing adjacent tensors into a single NVMe read syscall (256 KiB).
 pub const DEFAULT_MAX_COALESCE_GAP_BYTES: u64 = 256 * 1024;
@@ -367,26 +371,26 @@ impl Drop for MappedFile {
 struct ShardHandle {
     path: PathBuf,
     file: File,
+    direct_file: Option<File>,
     file_size: u64,
     mmap: Option<MappedFile>,
 }
 
-/// Platform-native positioned GGUF file reader with hybrid zero-copy `mmap`, OS page-cache hinting,
+/// Platform-native positioned GGUF file reader with hybrid zero-copy `mmap`, raw unbuffered
+/// NVMe Direct I/O (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT` / `F_NOCACHE`), OS page-cache hinting,
 /// and multi-shard support.
-///
-/// Uses lock-free positioned reads (`FileExt::seek_read` on Windows, `FileExt::read_at` on Unix)
-/// for NVMe streaming (`ThreeTierStreaming`), and optional zero-copy read-only OS `mmap` for
-/// instant cold-start when models fit in RAM/VRAM (`FullRam`/`HybridVramRam`).
 pub struct GgufFileReader {
     shards: Vec<ShardHandle>,
     total_size: u64,
     max_chunk_bytes: usize,
+    direct_io_reads: AtomicU64,
+    direct_io_bytes: AtomicU64,
 }
 
 impl GgufFileReader {
     /// Opens a GGUF file (and any sibling split shards) with OS hints tuned for `pattern`.
     pub fn open<P: AsRef<Path>>(path: P, pattern: AccessPattern) -> Result<Self> {
-        Self::open_with_mmap(path, pattern, false)
+        Self::open_with_options(path, pattern, false, false)
     }
 
     /// Opens a GGUF file (and sibling split shards) with optional read-only OS memory mapping.
@@ -395,13 +399,23 @@ impl GgufFileReader {
         pattern: AccessPattern,
         enable_mmap: bool,
     ) -> Result<Self> {
+        Self::open_with_options(path, pattern, enable_mmap, false)
+    }
+
+    /// Opens a GGUF file (and sibling split shards) with explicit `mmap` and raw Direct NVMe I/O options.
+    pub fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        pattern: AccessPattern,
+        enable_mmap: bool,
+        enable_direct_io: bool,
+    ) -> Result<Self> {
         let shard_paths = discover_gguf_shards(path.as_ref());
-        Self::open_shards_with_mmap(&shard_paths, pattern, enable_mmap)
+        Self::open_shards_with_options(&shard_paths, pattern, enable_mmap, enable_direct_io)
     }
 
     /// Opens an explicit ordered list of GGUF shard paths with OS hints tuned for `pattern`.
     pub fn open_shards<P: AsRef<Path>>(paths: &[P], pattern: AccessPattern) -> Result<Self> {
-        Self::open_shards_with_mmap(paths, pattern, false)
+        Self::open_shards_with_options(paths, pattern, false, false)
     }
 
     /// Opens an explicit ordered list of GGUF shard paths with optional read-only OS memory mapping.
@@ -409,6 +423,16 @@ impl GgufFileReader {
         paths: &[P],
         pattern: AccessPattern,
         enable_mmap: bool,
+    ) -> Result<Self> {
+        Self::open_shards_with_options(paths, pattern, enable_mmap, false)
+    }
+
+    /// Opens an explicit ordered list of GGUF shard paths with explicit `mmap` and Direct I/O flags.
+    pub fn open_shards_with_options<P: AsRef<Path>>(
+        paths: &[P],
+        pattern: AccessPattern,
+        enable_mmap: bool,
+        enable_direct_io: bool,
     ) -> Result<Self> {
         if paths.is_empty() {
             return Err(StreamError::InvalidConfig(
@@ -433,10 +457,16 @@ impl GgufFileReader {
             } else {
                 None
             };
+            let direct_file = if enable_direct_io && mmap.is_none() {
+                try_open_direct_io(&path_buf, pattern)
+            } else {
+                None
+            };
             total_size = total_size.saturating_add(file_size);
             shards.push(ShardHandle {
                 path: path_buf,
                 file,
+                direct_file,
                 file_size,
                 mmap,
             });
@@ -446,7 +476,24 @@ impl GgufFileReader {
             shards,
             total_size,
             max_chunk_bytes: DEFAULT_MAX_READ_CHUNK_BYTES,
+            direct_io_reads: AtomicU64::new(0),
+            direct_io_bytes: AtomicU64::new(0),
         })
+    }
+
+    /// Returns `true` when at least one shard is backed by raw unbuffered Direct NVMe I/O.
+    #[inline]
+    pub fn is_direct_io_active(&self) -> bool {
+        !self.shards.is_empty() && self.shards.iter().any(|s| s.direct_file.is_some())
+    }
+
+    /// Returns `(direct_io_reads, direct_io_bytes)` served via raw unbuffered Direct NVMe I/O.
+    #[inline]
+    pub fn direct_io_stats(&self) -> (u64, u64) {
+        (
+            self.direct_io_reads.load(Ordering::Relaxed),
+            self.direct_io_bytes.load(Ordering::Relaxed),
+        )
     }
 
     /// Returns `true` if every shard is backed by a live read-only OS `mmap` view.
@@ -534,6 +581,18 @@ impl GgufFileReader {
             return Ok(0);
         }
 
+        // Raw unbuffered NVMe Direct I/O path (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT` / `F_NOCACHE`),
+        // bypassing OS page cache on giant 125B–700B cold streams with transparent buffered fallback.
+        if let Some(ref df) = shard.direct_file
+            && let Some(syscalls) = self.try_read_direct_aligned(df, shard.file_size, offset, dst)
+        {
+            self.direct_io_reads
+                .fetch_add(syscalls as u64, Ordering::Relaxed);
+            self.direct_io_bytes
+                .fetch_add(total as u64, Ordering::Relaxed);
+            return Ok(syscalls);
+        }
+
         let mut done = 0usize;
         let mut syscalls = 0usize;
         while done < total {
@@ -559,6 +618,60 @@ impl GgufFileReader {
             }
         }
         Ok(syscalls)
+    }
+
+    /// Executes 4 KiB sector-aligned positioned reads on `direct_file`, returning `None` so
+    /// any unsupported sector boundary or OS quirk falls back cleanly to standard buffered I/O.
+    fn try_read_direct_aligned(
+        &self,
+        direct_file: &File,
+        file_size: u64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<usize> {
+        let total = dst.len();
+        let align = DIRECT_IO_SECTOR_ALIGN as u64;
+        let aligned_start = offset & !(align - 1);
+        let aligned_end = offset.saturating_add(total as u64).next_multiple_of(align);
+        let max_aligned_chunk = self
+            .max_chunk_bytes
+            .max(DIRECT_IO_SECTOR_ALIGN)
+            .next_multiple_of(DIRECT_IO_SECTOR_ALIGN);
+        let total_aligned = usize::try_from(aligned_end.saturating_sub(aligned_start)).ok()?;
+        let buf_cap = total_aligned.min(max_aligned_chunk);
+        let mut scratch = AlignedBuffer::with_capacity_aligned(buf_cap, DIRECT_IO_SECTOR_ALIGN);
+        scratch.resize_len(buf_cap);
+
+        let mut cur_aligned_off = aligned_start;
+        let mut copied = 0usize;
+        let mut syscalls = 0usize;
+        while copied < total {
+            let remaining_aligned =
+                usize::try_from(aligned_end.saturating_sub(cur_aligned_off)).ok()?;
+            let req_len = remaining_aligned
+                .min(buf_cap)
+                .next_multiple_of(DIRECT_IO_SECTOR_ALIGN);
+            let target_buf = &mut scratch.as_mut_slice()[..req_len];
+            let n = match read_at_platform(direct_file, target_buf, cur_aligned_off) {
+                Ok(n) if n > 0 => n,
+                _ => return None,
+            };
+            syscalls += 1;
+            // Short read before physical EOF is unexpected on raw I/O: bail cleanly to buffered path.
+            if n < req_len && cur_aligned_off.saturating_add(n as u64) < file_size {
+                return None;
+            }
+            let lead = usize::try_from(offset.saturating_add(copied as u64).saturating_sub(cur_aligned_off)).ok()?;
+            if lead >= n {
+                return None;
+            }
+            let avail = n - lead;
+            let take = avail.min(total - copied);
+            dst[copied..copied + take].copy_from_slice(&target_buf[lead..lead + take]);
+            copied += take;
+            cur_aligned_off = cur_aligned_off.saturating_add(n as u64);
+        }
+        Some(syscalls)
     }
 
     /// Reads a single tensor directly into `dst` (automatically routing to `tensor.shard_index`).
@@ -655,9 +768,80 @@ fn open_with_pattern(path: &Path, pattern: AccessPattern) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(flag).open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
+fn try_open_direct_io(path: &Path, pattern: AccessPattern) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+
+    let pflag = match pattern {
+        AccessPattern::Sequential => FILE_FLAG_SEQUENTIAL_SCAN,
+        AccessPattern::Random => FILE_FLAG_RANDOM_ACCESS,
+    };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING | pflag)
+        .open(path)
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
 fn open_with_pattern(path: &Path, _pattern: AccessPattern) -> io::Result<File> {
     OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn try_open_direct_io(path: &Path, _pattern: AccessPattern) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECT: i32 = 0x10000;
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+    const O_DIRECT: i32 = 0x20000;
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )))]
+    const O_DIRECT: i32 = 0x4000;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECT)
+        .open(path)
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn open_with_pattern(path: &Path, _pattern: AccessPattern) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn try_open_direct_io(path: &Path, _pattern: AccessPattern) -> Option<File> {
+    use std::os::unix::io::AsRawFd;
+
+    const F_NOCACHE: i32 = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+    if rc == -1 { None } else { Some(file) }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn open_with_pattern(path: &Path, _pattern: AccessPattern) -> io::Result<File> {
+    OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn try_open_direct_io(_path: &Path, _pattern: AccessPattern) -> Option<File> {
+    None
 }
 
 #[cfg(windows)]

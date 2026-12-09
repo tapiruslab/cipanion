@@ -754,7 +754,7 @@ impl CipanionRuntime {
         let prefetcher = LayerPrefetcher::open(&model_path, &index, &layout, prefetch_cfg)?;
 
         let mut hot_profile_path: Option<PathBuf> = None;
-        let (moe_store, moe_vram_budget) = if has_moe_layers {
+        let (mut moe_store, moe_vram_budget) = if has_moe_layers {
             let default_budget: u64 = if plan.moe_cache_budget_bytes > 0 {
                 plan.moe_cache_budget_bytes
             } else {
@@ -805,6 +805,11 @@ impl CipanionRuntime {
         });
         if let Some(cached) = cipanion_compute::load_cached_autotune(&engine) {
             cached.apply_to_engine(&engine);
+        }
+        if let (Some(store), Some(pinner)) =
+            (moe_store.as_mut(), engine.make_pinned_host_ram_pinner())
+        {
+            store.attach_host_ram_pinner(pinner);
         }
 
         let is_deltanet_arch = matches!(

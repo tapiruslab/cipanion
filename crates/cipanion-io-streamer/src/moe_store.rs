@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use cipanion_core::{GgufIndex, LayerTensorRole, ModelLayout};
 use cipanion_scheduler::{ExpertKey, MoeCacheStats, MoeExpertCache};
 
-use crate::aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN};
+use crate::aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN, PAGE_ALIGN};
 use crate::error::{Result, StreamError};
 use crate::moe_profile::{HotExpertProfile, LookaheadExpertPredictor};
 use crate::moe_slice::{ExpertLayoutKind, resolve_expert_slices};
@@ -17,6 +18,11 @@ use crate::reader::{AccessPattern, GgufFileReader, IoHint};
 const MAX_PREFETCH_COMPLETED: usize = 32;
 /// Maximum pending prefetch requests queued ahead of workers.
 const MAX_PREFETCH_QUEUE: usize = 32;
+
+/// Callback registering a 4 KiB page-aligned host expert buffer for zero-copy CUDA PCIe DMA,
+/// returning a RAII guard dropped strictly before the backing `AlignedBuffer` is freed.
+pub type HostRamPinFactory =
+    Arc<dyn Fn(*const u8, usize) -> Option<Box<dyn Any + Send + Sync>> + Send + Sync>;
 
 /// Slice metadata for one tensor inside a cached [`ExpertPayload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +39,8 @@ pub struct ExpertTensorView {
 pub struct ExpertPayload {
     pub key: ExpertKey,
     exact_bytes: u64,
+    // IMPORTANT: `pin_guard` MUST be declared before `buffer` so `cuMemHostUnregister` runs before `dealloc`.
+    pin_guard: Option<Box<dyn Any + Send + Sync>>,
     buffer: AlignedBuffer,
     slices: Vec<ExpertTensorView>,
 }
@@ -53,6 +61,18 @@ impl ExpertPayload {
     #[inline]
     pub fn total_bytes(&self) -> usize {
         self.buffer.len()
+    }
+
+    /// Returns `(ptr, page_aligned_capacity)` of the backing host buffer for pinned DMA registration.
+    #[inline]
+    pub fn raw_buffer_ptr_cap(&self) -> (*const u8, usize) {
+        (self.buffer.as_ptr(), self.buffer.capacity())
+    }
+
+    /// Returns `true` when this payload's host memory is page-locked for zero-copy GPU DMA.
+    #[inline]
+    pub fn is_host_pinned(&self) -> bool {
+        self.pin_guard.is_some()
     }
 
     /// Returns the raw quantized bytes for a specific tensor index within this expert.
@@ -98,6 +118,20 @@ pub struct MoeStoreIoStats {
     pub prefetch_bytes_saved: u64,
     /// Number of hot experts pre-warmed and pinned from a persistent `CIPHOT01` usage profile.
     pub pinned_from_profile: usize,
+    /// `true` when raw unbuffered NVMe Direct I/O (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`) is active.
+    pub direct_io_active: bool,
+    /// Number of NVMe Direct I/O read syscalls completed.
+    pub direct_io_reads: u64,
+    /// Bytes read through raw unbuffered NVMe Direct I/O.
+    pub direct_io_bytes: u64,
+    /// Resident cold/warm experts page-locked in DDR5 RAM (`cuMemHostRegister`) for zero-copy DMA.
+    pub pinned_host_ram_experts: usize,
+    /// Total bytes page-locked in DDR5 RAM for zero-copy GPU DMA.
+    pub pinned_host_ram_bytes: usize,
+    /// `CACHE_ROUTE` verified lookahead routing predictions evaluated.
+    pub route_predictions_total: u64,
+    /// `CACHE_ROUTE` lookahead predictions that accurately matched runtime routing.
+    pub route_predictions_hit: u64,
 }
 
 /// Shared state coordinating background async MoE expert prefetch worker threads.
@@ -121,6 +155,7 @@ impl MoePrefetchPool {
         layout: Arc<ModelLayout>,
         num_workers: usize,
         evict_os_page_cache: bool,
+        enable_direct_io: bool,
     ) -> Option<Self> {
         if num_workers == 0 {
             return None;
@@ -138,7 +173,9 @@ impl MoePrefetchPool {
 
         let mut workers = Vec::with_capacity(num_workers);
         for w_idx in 0..num_workers {
-            let Ok(reader) = GgufFileReader::open(path, AccessPattern::Random) else {
+            let Ok(reader) =
+                GgufFileReader::open_with_options(path, AccessPattern::Random, false, enable_direct_io)
+            else {
                 continue;
             };
             let shared_c = Arc::clone(&shared);
@@ -330,7 +367,8 @@ fn read_expert_payload(
         total_aligned = total_aligned.saturating_add(len);
     }
 
-    let mut buffer = AlignedBuffer::with_capacity(total_aligned);
+    let page_aligned_cap = total_aligned.max(1).next_multiple_of(PAGE_ALIGN);
+    let mut buffer = AlignedBuffer::with_capacity_aligned(page_aligned_cap, PAGE_ALIGN);
     buffer.resize_len(total_aligned);
 
     let start = Instant::now();
@@ -342,7 +380,7 @@ fn read_expert_payload(
                 s.file_offset,
                 &mut raw[view.buf_offset..view.buf_offset + view.byte_len],
             )?;
-            if evict_os_page_cache {
+            if evict_os_page_cache && !reader.is_direct_io_active() {
                 reader.advise_shard(s.shard_index, s.file_offset, s.byte_len, IoHint::DontNeed);
             }
         }
@@ -352,6 +390,7 @@ fn read_expert_payload(
     let payload = ExpertPayload {
         key: ExpertKey::new(layer_index, expert_id),
         exact_bytes: plan.total_bytes,
+        pin_guard: None,
         buffer,
         slices: views,
     };
@@ -385,7 +424,11 @@ pub struct MoeExpertStore {
     prefetch_pool: Option<MoePrefetchPool>,
     /// Transient slot for an expert that exceeded the unpinned cache capacity.
     bypass_slot: Option<ExpertPayload>,
+    /// Optional host-RAM pinning callback registering resident cold/warm experts for zero-copy DMA.
+    host_ram_pinner: Option<HostRamPinFactory>,
     evict_os_page_cache: bool,
+    enable_direct_io: bool,
+    prefetch_workers: usize,
     io_stats: MoeStoreIoStats,
 }
 
@@ -411,14 +454,31 @@ impl MoeExpertStore {
         vram_budget_bytes: u64,
     ) -> Result<Self> {
         let model_path = path.as_ref().to_path_buf();
-        let reader = GgufFileReader::open(&model_path, AccessPattern::Random)?;
+        let enable_direct_io = match std::env::var("CIPANION_DIRECT_IO") {
+            Ok(v) if matches!(v.trim(), "1" | "true" | "yes") => true,
+            Ok(v) if matches!(v.trim(), "0" | "false" | "no") => false,
+            _ => layout.total_weight_bytes > ram_budget_bytes,
+        };
+        let reader = GgufFileReader::open_with_options(
+            &model_path,
+            AccessPattern::Random,
+            false,
+            enable_direct_io,
+        )?;
+        let direct_active = reader.is_direct_io_active();
+        let prefetch_workers = 2usize;
         let prefetch_pool = MoePrefetchPool::spawn(
             &model_path,
             Arc::clone(&index),
             Arc::clone(&layout),
-            2,
+            prefetch_workers,
             true,
+            enable_direct_io,
         );
+        let io_stats = MoeStoreIoStats {
+            direct_io_active: direct_active,
+            ..MoeStoreIoStats::default()
+        };
         Ok(Self {
             model_path,
             reader,
@@ -431,9 +491,86 @@ impl MoeExpertStore {
             predictor: LookaheadExpertPredictor::new(),
             prefetch_pool,
             bypass_slot: None,
+            host_ram_pinner: None,
             evict_os_page_cache: true,
-            io_stats: MoeStoreIoStats::default(),
+            enable_direct_io,
+            prefetch_workers,
+            io_stats,
         })
+    }
+
+    /// Explicitly toggles raw unbuffered NVMe Direct I/O (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`).
+    pub fn with_direct_io(mut self, enabled: bool) -> Result<Self> {
+        self.enable_direct_io = enabled;
+        self.reader = GgufFileReader::open_with_options(
+            &self.model_path,
+            AccessPattern::Random,
+            false,
+            enabled,
+        )?;
+        self.io_stats.direct_io_active = self.reader.is_direct_io_active();
+        self.prefetch_pool = MoePrefetchPool::spawn(
+            &self.model_path,
+            Arc::clone(&self.index),
+            Arc::clone(&self.layout),
+            self.prefetch_workers,
+            self.evict_os_page_cache,
+            enabled,
+        );
+        Ok(self)
+    }
+
+    /// Attaches a zero-copy host-RAM pinner (e.g. CUDA `cuMemHostRegister`) and pins existing
+    /// resident experts immediately so async PCIe DMA bypasses staging copies.
+    pub fn attach_host_ram_pinner(&mut self, pinner: HostRamPinFactory) {
+        self.host_ram_pinner = Some(Arc::clone(&pinner));
+        let mut pinned_experts = 0usize;
+        let mut pinned_bytes = 0usize;
+        for payload in self.payloads.values_mut() {
+            if payload.pin_guard.is_none() {
+                let (ptr, cap) = payload.raw_buffer_ptr_cap();
+                if let Some(g) = pinner(ptr, cap) {
+                    payload.pin_guard = Some(g);
+                }
+            }
+            if payload.pin_guard.is_some() {
+                pinned_experts += 1;
+                pinned_bytes = pinned_bytes.saturating_add(payload.raw_buffer_ptr_cap().1);
+            }
+        }
+        self.io_stats.pinned_host_ram_experts = pinned_experts;
+        self.io_stats.pinned_host_ram_bytes = pinned_bytes;
+    }
+
+    fn try_pin_payload(&mut self, payload: &mut ExpertPayload) {
+        if payload.pin_guard.is_none()
+            && let Some(ref pinner) = self.host_ram_pinner
+        {
+            let (ptr, cap) = payload.raw_buffer_ptr_cap();
+            if let Some(g) = pinner(ptr, cap) {
+                payload.pin_guard = Some(g);
+                self.io_stats.pinned_host_ram_experts =
+                    self.io_stats.pinned_host_ram_experts.saturating_add(1);
+                self.io_stats.pinned_host_ram_bytes =
+                    self.io_stats.pinned_host_ram_bytes.saturating_add(cap);
+            }
+        }
+    }
+
+    fn remove_evicted_payloads(&mut self, evicted: &[ExpertKey]) {
+        for evicted_key in evicted {
+            if let Some(old) = self.payloads.remove(evicted_key) {
+                if old.is_host_pinned() {
+                    self.io_stats.pinned_host_ram_experts =
+                        self.io_stats.pinned_host_ram_experts.saturating_sub(1);
+                    self.io_stats.pinned_host_ram_bytes = self
+                        .io_stats
+                        .pinned_host_ram_bytes
+                        .saturating_sub(old.raw_buffer_ptr_cap().1);
+                }
+            }
+            self.prefetched_unconsumed.remove(evicted_key);
+        }
     }
 
     pub fn with_evict_os_page_cache(mut self, enabled: bool) -> Self {
@@ -446,40 +583,52 @@ impl MoeExpertStore {
 
     /// Reconfigures the number of background async MoE prefetch worker threads (`0` disables async prefetch).
     pub fn with_prefetch_workers(mut self, num_workers: usize) -> Self {
+        self.prefetch_workers = num_workers;
         self.prefetch_pool = MoePrefetchPool::spawn(
             &self.model_path,
             Arc::clone(&self.index),
             Arc::clone(&self.layout),
             num_workers,
             self.evict_os_page_cache,
+            self.enable_direct_io,
         );
         self
     }
 
     /// Advises the async lookahead pool immediately after a MoE layer routes `selected_ids`.
-    ///
-    /// Performs **2-stage lookahead prefetching**:
-    /// 1. **Same-layer exact lookahead (100% accuracy):** immediately enqueues `selected_ids[1..]`
-    ///    so experts 1..K stream from NVMe in parallel while expert 0 executes on GPU/CPU.
-    /// 2. **Cross-layer predictive lookahead:** uses [`LookaheadExpertPredictor`] to enqueue the
-    ///    most likely missing experts for the next MoE layer `next_layer_index`.
     pub fn hint_layer_routed(
         &mut self,
         layer_index: u32,
         selected_ids: &[u32],
         next_layer_index: Option<u32>,
     ) {
+        self.hint_layer_routed_ext(layer_index, selected_ids, next_layer_index, None);
+    }
+
+    /// 2-stage + 2-hop `CACHE_ROUTE` lookahead hint scheduling same-layer remaining experts and
+    /// predicted active experts for `next_layer_index` (`L+1`) and `next_next_layer_index` (`L+2`).
+    pub fn hint_layer_routed_ext(
+        &mut self,
+        layer_index: u32,
+        selected_ids: &[u32],
+        next_layer_index: Option<u32>,
+        next_next_layer_index: Option<u32>,
+    ) {
         if selected_ids.is_empty() {
             return;
         }
         self.drain_completed_prefetches();
 
-        let predicted_next = self.predictor.observe_and_predict(
+        let predicted_next = self.predictor.observe_and_predict_two_hop(
             layer_index,
             selected_ids,
             next_layer_index,
+            next_next_layer_index,
             selected_ids.len().clamp(1, 8),
         );
+        let (hits, total) = self.predictor.prediction_stats();
+        self.io_stats.route_predictions_hit = hits;
+        self.io_stats.route_predictions_total = total;
 
         let Some(ref pool) = self.prefetch_pool else {
             return;
@@ -493,7 +642,7 @@ impl MoeExpertStore {
             }
         }
 
-        // Stage 2: Predicted top-K experts for the upcoming MoE layer.
+        // Stage 2: Predicted top-K experts across L+1 and L+2.
         for key in predicted_next {
             if !self.payloads.contains_key(&key) && pool.enqueue(key) {
                 self.io_stats.prefetch_issued = self.io_stats.prefetch_issued.saturating_add(1);
@@ -501,23 +650,30 @@ impl MoeExpertStore {
         }
     }
 
+    /// Returns expert IDs already resident in RAM/VRAM for `layer_index` (for optional soft `CACHE_ROUTE`).
+    pub fn resident_expert_ids_for_layer(&self, layer_index: u32) -> Vec<u32> {
+        self.payloads
+            .keys()
+            .filter(|k| k.layer_index == layer_index)
+            .map(|k| k.expert_id)
+            .collect()
+    }
+
     /// Admits any completed background async prefetches into the bounded LRU cache.
     fn drain_completed_prefetches(&mut self) {
-        let Some(ref pool) = self.prefetch_pool else {
-            return;
+        let completed = match self.prefetch_pool {
+            Some(ref pool) => pool.drain_completed(),
+            None => return,
         };
-        let completed = pool.drain_completed();
-        for (key, payload, io_dur) in completed {
+        for (key, mut payload, io_dur) in completed {
             if self.payloads.contains_key(&key) {
                 continue;
             }
             let exact = payload.exact_bytes();
             let outcome = self.cache.admit(key, exact);
-            for evicted_key in &outcome.evicted {
-                self.payloads.remove(evicted_key);
-                self.prefetched_unconsumed.remove(evicted_key);
-            }
+            self.remove_evicted_payloads(&outcome.evicted);
             if outcome.admitted {
+                self.try_pin_payload(&mut payload);
                 self.payloads.insert(key, payload);
                 self.prefetched_unconsumed.insert(key);
                 self.io_stats.disk_reads = self.io_stats.disk_reads.saturating_add(1);
@@ -641,7 +797,7 @@ impl MoeExpertStore {
 
         // If a background worker is already reading this exact expert from NVMe, wait for it
         // instead of issuing a duplicate disk read.
-        let (payload, io_duration, from_prefetch) = if let Some(ref pool) = self.prefetch_pool
+        let (mut payload, io_duration, from_prefetch) = if let Some(ref pool) = self.prefetch_pool
             && let Some((p, dur)) = pool.take_or_wait_in_flight(key)
         {
             (p, dur, true)
@@ -669,13 +825,11 @@ impl MoeExpertStore {
         }
 
         let outcome = self.cache.admit(key, exact);
-        for evicted_key in &outcome.evicted {
-            self.payloads.remove(evicted_key);
-            self.prefetched_unconsumed.remove(evicted_key);
-        }
+        self.remove_evicted_payloads(&outcome.evicted);
 
         if outcome.admitted {
             self.bypass_slot = None;
+            self.try_pin_payload(&mut payload);
             self.payloads.insert(key, payload);
             let stored = self
                 .payloads
@@ -743,6 +897,14 @@ impl MoeExpertStore {
 
     #[inline]
     pub fn io_stats(&self) -> MoeStoreIoStats {
-        self.io_stats
+        let mut s = self.io_stats;
+        let (dio_reads, dio_bytes) = self.reader.direct_io_stats();
+        s.direct_io_active = self.reader.is_direct_io_active();
+        s.direct_io_reads = dio_reads;
+        s.direct_io_bytes = dio_bytes;
+        let (hits, total) = self.predictor.prediction_stats();
+        s.route_predictions_hit = hits;
+        s.route_predictions_total = total;
+        s
     }
 }

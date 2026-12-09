@@ -9,7 +9,9 @@ pub mod moe_store;
 pub mod prefetcher;
 pub mod reader;
 
-pub use aligned_buf::{AlignedBuffer, CACHE_LINE_ALIGN, PoolStats, PooledBuffer, StagingBufferPool};
+pub use aligned_buf::{
+    AlignedBuffer, CACHE_LINE_ALIGN, PAGE_ALIGN, PoolStats, PooledBuffer, StagingBufferPool,
+};
 pub use cipanion_core::{LayerOffsetMap, TensorInfo};
 pub use error::{Result, StreamError};
 pub use moe_profile::{
@@ -19,15 +21,16 @@ pub use moe_slice::{
     ExpertLayoutKind, ExpertReadPlan, ExpertTensorSlice, resolve_expert_slices,
 };
 pub use moe_store::{
-    ExpertLoadResult, ExpertPayload, ExpertTensorView, MoeExpertStore, MoeStoreIoStats,
+    ExpertLoadResult, ExpertPayload, ExpertTensorView, HostRamPinFactory, MoeExpertStore,
+    MoeStoreIoStats,
 };
 pub use prefetcher::{
     LayerPrefetcher, LoadedLayer, PrefetchConfig, PrefetchStatus, StreamTelemetry,
 };
 pub use reader::{
     AccessPattern, CoalescedSpan, DEFAULT_MAX_COALESCE_GAP_BYTES, DEFAULT_MAX_READ_CHUNK_BYTES,
-    GgufFileReader, IoHint, LayerReadFilter, LayerReadPlan, ReadMetrics, TensorSlice,
-    build_layer_read_plan,
+    DIRECT_IO_SECTOR_ALIGN, GgufFileReader, IoHint, LayerReadFilter, LayerReadPlan, ReadMetrics,
+    TensorSlice, build_layer_read_plan,
 };
 
 #[cfg(test)]
@@ -665,5 +668,101 @@ mod tests {
         assert_eq!(cold_store.io_stats().pinned_from_profile, pinned);
 
         let _ = std::fs::remove_file(&prof_path);
+    }
+
+    #[test]
+    fn direct_io_reader_handles_unaligned_offsets_and_eof_accurately() {
+        let mut raw = vec![0u8; 10_000]; // deliberately non-multiple of 4096 at EOF
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let tmp = TempFile::create("direct_io_unaligned", &raw);
+        let reader =
+            GgufFileReader::open_with_options(&tmp.path, AccessPattern::Random, false, true)
+                .expect("open direct io reader");
+
+        // 1. Unaligned mid-file read straddling multiple 4 KiB sectors
+        let mut out1 = vec![0u8; 5000];
+        reader.read_exact_at(137, &mut out1).unwrap();
+        assert_eq!(&out1[..], &raw[137..5137]);
+
+        // 2. Unaligned read touching non-sector-aligned EOF
+        let mut out2 = vec![0u8; 1500];
+        reader.read_exact_at(8500, &mut out2).unwrap();
+        assert_eq!(&out2[..], &raw[8500..10_000]);
+
+        if reader.is_direct_io_active() {
+            let (reads, bytes) = reader.direct_io_stats();
+            assert!(reads >= 2 && bytes >= 6500, "direct_io stats: reads={reads} bytes={bytes}");
+        }
+    }
+
+    #[test]
+    fn cache_route_predictor_tracks_two_hop_lookahead_and_hit_rate() {
+        let mut pred = LookaheadExpertPredictor::new();
+        // Warm 1-hop & 2-hop chain across 2 steps: L0=[2,5] -> L1=[4,7] -> L2=[1,3]
+        let _ = pred.observe_and_predict_two_hop(0, &[2, 5], Some(1), Some(2), 4);
+        let _ = pred.observe_and_predict_two_hop(1, &[4, 7], Some(2), None, 4);
+        let _ = pred.observe_and_predict_two_hop(2, &[1, 3], None, None, 4);
+
+        // Next pass: observing L0=[2,5] must predict BOTH L1=[4,7] (1-hop) and L2=[1,3] (2-hop)!
+        let preds = pred.observe_and_predict_two_hop(0, &[2, 5], Some(1), Some(2), 4);
+        assert!(preds.contains(&ExpertKey::new(1, 4)));
+        assert!(preds.contains(&ExpertKey::new(2, 1)));
+
+        // Observing L1=[4,7] verifies the pending prediction and records hits > 0.
+        let _ = pred.observe_and_predict_two_hop(1, &[4, 7], Some(2), None, 4);
+        let (hits, total) = pred.prediction_stats();
+        assert!(hits >= 2 && total >= 2, "expected CACHE_ROUTE hits>=2, got {hits}/{total}");
+    }
+
+    #[test]
+    fn moe_store_invokes_raii_host_ram_pinner_on_admit_and_eviction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = build_synthetic_moe_stacked_gguf(1, 4);
+        let index = Arc::new(GgufIndex::from_file(&tmp.path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+
+        // Budget holds 2 experts cleanly so 3rd/4th trigger eviction + Drop of pin guard.
+        let e0_bytes = resolve_expert_slices(&index, &layout.layers[0], 0, Some(4))
+            .unwrap()
+            .total_bytes;
+        let mut store =
+            MoeExpertStore::open_tiered(&tmp.path, Arc::clone(&index), Arc::clone(&layout), e0_bytes * 2, 0)
+                .unwrap()
+                .with_prefetch_workers(0);
+
+        let active_pins = Arc::new(AtomicUsize::new(0));
+        let total_pins = Arc::new(AtomicUsize::new(0));
+        struct PinRec(Arc<AtomicUsize>);
+        impl Drop for PinRec {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let act_c = Arc::clone(&active_pins);
+        let tot_c = Arc::clone(&total_pins);
+        let pinner: HostRamPinFactory = Arc::new(move |ptr, cap| {
+            assert!(!ptr.is_null() && cap % PAGE_ALIGN == 0);
+            act_c.fetch_add(1, Ordering::SeqCst);
+            tot_c.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(PinRec(Arc::clone(&act_c))))
+        });
+        store.attach_host_ram_pinner(pinner);
+
+        assert!(store.load_expert(0, 0).unwrap().payload.is_host_pinned());
+        assert!(store.load_expert(0, 1).unwrap().payload.is_host_pinned());
+        assert_eq!(active_pins.load(Ordering::SeqCst), 2);
+        assert_eq!(store.io_stats().pinned_host_ram_experts, 2);
+
+        // Loading expert 2 & 3 evicts older experts and drops their pin guards synchronously.
+        assert!(store.load_expert(0, 2).unwrap().payload.is_host_pinned());
+        assert!(store.load_expert(0, 3).unwrap().payload.is_host_pinned());
+        assert_eq!(active_pins.load(Ordering::SeqCst), 2);
+        assert_eq!(total_pins.load(Ordering::SeqCst), 4);
+        assert_eq!(store.io_stats().pinned_host_ram_experts, 2);
+
+        drop(store);
+        assert_eq!(active_pins.load(Ordering::SeqCst), 0, "all RAII host pin guards must unpin on drop");
     }
 }

@@ -10238,7 +10238,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         let (packed_moe_experts, packed_moe_bytes) = cuda.packed_moe_vram_stats();
         let hpc = engine.cuda_hpc_stats().unwrap_or_else(|| cuda.hpc_stats());
         format!(
-            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes},"gpu_kv_mode":{},"graph_captures":{},"graph_launches":{},"argmax_graph_launches":{},"fused_norm_q8":{},"pinned_staging":{},"packed_moe_direct_hits":{},"gpu_count":{},"total_cluster_vram_bytes":{},"nccl_available":{},"cublaslt_available":{},"cublaslt_gemm_launches":{},"tp_size":{},"nccl_comm_active":{}}}"#,
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes},"gpu_kv_mode":{},"graph_captures":{},"graph_launches":{},"argmax_graph_launches":{},"fused_norm_q8":{},"pinned_staging":{},"packed_moe_direct_hits":{},"gpu_count":{},"total_cluster_vram_bytes":{},"nccl_available":{},"cublaslt_available":{},"cublaslt_gemm_launches":{},"tp_size":{},"nccl_comm_active":{},"pinned_host_bank_experts":{},"pinned_host_bank_bytes":{},"zero_copy_dma_hits":{},"zero_copy_dma_bytes":{}}}"#,
             json_string(cuda.device_name()),
             cuda.vram_total_bytes(),
             hits,
@@ -10259,10 +10259,14 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
             hpc.cublaslt_available,
             hpc.cublaslt_gemm_launches,
             hpc.tp_size,
-            hpc.nccl_comm_active
+            hpc.nccl_comm_active,
+            hpc.pinned_host_bank_experts,
+            hpc.pinned_host_bank_bytes,
+            hpc.zero_copy_dma_hits,
+            hpc.zero_copy_dma_bytes
         )
     } else {
-        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0,"gpu_kv_mode":"none","graph_captures":0,"graph_launches":0,"argmax_graph_launches":0,"fused_norm_q8":false,"pinned_staging":false,"packed_moe_direct_hits":0,"gpu_count":0,"total_cluster_vram_bytes":0,"nccl_available":false,"cublaslt_available":false,"cublaslt_gemm_launches":0,"tp_size":1,"nccl_comm_active":false}"#.to_owned()
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0,"gpu_kv_mode":"none","graph_captures":0,"graph_launches":0,"argmax_graph_launches":0,"fused_norm_q8":false,"pinned_staging":false,"packed_moe_direct_hits":0,"gpu_count":0,"total_cluster_vram_bytes":0,"nccl_available":false,"cublaslt_available":false,"cublaslt_gemm_launches":0,"tp_size":1,"nccl_comm_active":false,"pinned_host_bank_experts":0,"pinned_host_bank_bytes":0,"zero_copy_dma_hits":0,"zero_copy_dma_bytes":0}"#.to_owned()
     };
 
     let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {
@@ -10313,7 +10317,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let rkv = rt.radix_kv_stats();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"size_bytes":{model_size_bytes},"is_moe":{is_moe},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"size_bytes":{model_size_bytes},"is_moe":{is_moe},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{},"moe_direct_io_active":{},"moe_direct_io_reads":{},"moe_direct_io_bytes":{},"moe_pinned_host_ram_experts":{},"moe_pinned_host_ram_bytes":{},"moe_route_predictions_total":{},"moe_route_predictions_hit":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -10361,6 +10365,13 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         rkv.disk_swapped_bytes,
         rkv.disk_swap_reads,
         rkv.disk_swap_writes,
+        moe_io.direct_io_active,
+        moe_io.direct_io_reads,
+        moe_io.direct_io_bytes,
+        moe_io.pinned_host_ram_experts,
+        moe_io.pinned_host_ram_bytes,
+        moe_io.route_predictions_total,
+        moe_io.route_predictions_hit,
     )
 }
 
@@ -10403,10 +10414,34 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
     let (vram_hits, vram_misses, vram_bytes) = engine
         .cuda_accelerator()
         .map_or((0, 0, 0), |c| c.vram_cache_stats());
-    let (cublaslt_launches, tp_size, nccl_active) = engine.cuda_hpc_stats().map_or(
-        (0, engine.tensor_parallel_size(), 0u8),
-        |h| (h.cublaslt_gemm_launches, h.tp_size, u8::from(h.nccl_comm_active)),
+    let (
+        cublaslt_launches,
+        tp_size,
+        nccl_active,
+        pinned_host_experts,
+        pinned_host_bytes,
+        zero_copy_hits,
+        zero_copy_bytes,
+    ) = engine.cuda_hpc_stats().map_or(
+        (0, engine.tensor_parallel_size(), 0u8, 0, 0, 0, 0),
+        |h| {
+            (
+                h.cublaslt_gemm_launches,
+                h.tp_size,
+                u8::from(h.nccl_comm_active),
+                h.pinned_host_bank_experts,
+                h.pinned_host_bank_bytes,
+                h.zero_copy_dma_hits,
+                h.zero_copy_dma_bytes,
+            )
+        },
     );
+    let moe_io = rt.moe_io_stats().unwrap_or_default();
+    let direct_io_active = u8::from(moe_io.direct_io_active);
+    let moe_direct_reads = moe_io.direct_io_reads;
+    let moe_direct_bytes = moe_io.direct_io_bytes;
+    let moe_pred_total = moe_io.route_predictions_total;
+    let moe_pred_hit = moe_io.route_predictions_hit;
 
     format!(
         "# HELP cipanion_up Engine readiness status (1 = ready).\n\
@@ -10459,7 +10494,34 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
          cipanion_tensor_parallel_size {tp_size}\n\
          # HELP cipanion_nccl_comm_active Whether NCCL P2P AllReduce clique is active (1/0).\n\
          # TYPE cipanion_nccl_comm_active gauge\n\
-         cipanion_nccl_comm_active {nccl_active}\n",
+         cipanion_nccl_comm_active {nccl_active}\n\
+         # HELP cipanion_cuda_pinned_host_bank_experts Number of page-locked DDR5 MoE expert buffers registered with CUDA.\n\
+         # TYPE cipanion_cuda_pinned_host_bank_experts gauge\n\
+         cipanion_cuda_pinned_host_bank_experts {pinned_host_experts}\n\
+         # HELP cipanion_cuda_pinned_host_bank_bytes Total bytes page-locked in CUDA PinnedHostBank for zero-copy PCIe DMA.\n\
+         # TYPE cipanion_cuda_pinned_host_bank_bytes gauge\n\
+         cipanion_cuda_pinned_host_bank_bytes {pinned_host_bytes}\n\
+         # HELP cipanion_cuda_zero_copy_dma_hits_total Zero-copy PCIe DMA transfers bypassing CPU staging.\n\
+         # TYPE cipanion_cuda_zero_copy_dma_hits_total counter\n\
+         cipanion_cuda_zero_copy_dma_hits_total {zero_copy_hits}\n\
+         # HELP cipanion_cuda_zero_copy_dma_bytes_total Total weight bytes transferred via zero-copy PCIe DMA.\n\
+         # TYPE cipanion_cuda_zero_copy_dma_bytes_total counter\n\
+         cipanion_cuda_zero_copy_dma_bytes_total {zero_copy_bytes}\n\
+         # HELP cipanion_moe_direct_io_active Whether unbuffered direct NVMe I/O is active for MoE streaming (1/0).\n\
+         # TYPE cipanion_moe_direct_io_active gauge\n\
+         cipanion_moe_direct_io_active {direct_io_active}\n\
+         # HELP cipanion_moe_direct_io_reads_total Unbuffered direct NVMe read operations executed.\n\
+         # TYPE cipanion_moe_direct_io_reads_total counter\n\
+         cipanion_moe_direct_io_reads_total {moe_direct_reads}\n\
+         # HELP cipanion_moe_direct_io_bytes_total Total unaligned-trimmed logical bytes satisfied via direct NVMe reads.\n\
+         # TYPE cipanion_moe_direct_io_bytes_total counter\n\
+         cipanion_moe_direct_io_bytes_total {moe_direct_bytes}\n\
+         # HELP cipanion_moe_route_predictions_total Total 2-hop CACHE_ROUTE expert prefetch predictions issued.\n\
+         # TYPE cipanion_moe_route_predictions_total counter\n\
+         cipanion_moe_route_predictions_total {moe_pred_total}\n\
+         # HELP cipanion_moe_route_predictions_hit_total CACHE_ROUTE predictions confirmed by subsequent MoE router selection.\n\
+         # TYPE cipanion_moe_route_predictions_hit_total counter\n\
+         cipanion_moe_route_predictions_hit_total {moe_pred_hit}\n",
         u8::from(generating),
         ct.matvec_calls,
         ct.flash_attn_calls,

@@ -8527,6 +8527,196 @@ pub struct CudaHpcStats {
     pub cublaslt_gemm_launches: u64,
     pub tp_size: usize,
     pub nccl_comm_active: bool,
+    pub pinned_host_bank_experts: usize,
+    pub pinned_host_bank_bytes: usize,
+    pub zero_copy_dma_hits: u64,
+    pub zero_copy_dma_bytes: u64,
+}
+
+const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x01;
+
+#[derive(Default)]
+struct PinnedHostBankState {
+    context_alive: bool,
+    ranges: Vec<(usize, usize)>,
+    total_bytes: usize,
+}
+
+struct PinnedHostBank {
+    context: CUcontext,
+    cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
+    cu_mem_host_register: Option<unsafe extern "C" fn(*mut c_void, usize, u32) -> CUresult>,
+    cu_mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    state: Mutex<PinnedHostBankState>,
+    zero_copy_hits: AtomicU64,
+    zero_copy_bytes: AtomicU64,
+}
+
+// SAFETY: Accesses to `context` are guarded by `state` mutex (`context_alive`) and `cu_ctx_set_current`.
+unsafe impl Send for PinnedHostBank {}
+unsafe impl Sync for PinnedHostBank {}
+
+impl PinnedHostBank {
+    fn new(
+        context: CUcontext,
+        cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
+        cu_mem_host_register: Option<unsafe extern "C" fn(*mut c_void, usize, u32) -> CUresult>,
+        cu_mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            context,
+            cu_ctx_set_current,
+            cu_mem_host_register,
+            cu_mem_host_unregister,
+            state: Mutex::new(PinnedHostBankState {
+                context_alive: true,
+                ranges: Vec::new(),
+                total_bytes: 0,
+            }),
+            zero_copy_hits: AtomicU64::new(0),
+            zero_copy_bytes: AtomicU64::new(0),
+        })
+    }
+
+    fn register(self: &Arc<Self>, ptr: *const u8, len: usize) -> Option<PinnedHostRamGuard> {
+        if ptr.is_null() || len == 0 {
+            return None;
+        }
+        let reg = self.cu_mem_host_register?;
+        let _unreg = self.cu_mem_host_unregister?;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !st.context_alive {
+            return None;
+        }
+        let addr = ptr as usize;
+        if st.ranges.iter().any(|&(b, c)| addr >= b && addr < b.saturating_add(c)) {
+            return None;
+        }
+        unsafe {
+            let _ = (self.cu_ctx_set_current)(self.context);
+            let mut res = reg(ptr as *mut c_void, len, CU_MEMHOSTREGISTER_PORTABLE);
+            if res != CUDA_SUCCESS {
+                res = reg(ptr as *mut c_void, len, 0);
+            }
+            if res != CUDA_SUCCESS {
+                return None;
+            }
+        }
+        st.ranges.push((addr, len));
+        st.total_bytes = st.total_bytes.saturating_add(len);
+        Some(PinnedHostRamGuard {
+            bank: Arc::clone(self),
+            ptr: addr,
+            len,
+        })
+    }
+
+    fn unregister(&self, ptr: usize, len: usize) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(pos) = st.ranges.iter().position(|&(b, c)| b == ptr && c == len) else {
+            return;
+        };
+        st.ranges.swap_remove(pos);
+        st.total_bytes = st.total_bytes.saturating_sub(len);
+        if st.context_alive
+            && let Some(unreg) = self.cu_mem_host_unregister
+        {
+            unsafe {
+                let _ = (self.cu_ctx_set_current)(self.context);
+                let _ = unreg(ptr as *mut c_void);
+            }
+        }
+    }
+
+    fn unregister_all_on_ctx_drop(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !st.context_alive {
+            return;
+        }
+        let drained = std::mem::take(&mut st.ranges);
+        st.total_bytes = 0;
+        st.context_alive = false;
+        if let Some(unreg) = self.cu_mem_host_unregister {
+            unsafe {
+                let _ = (self.cu_ctx_set_current)(self.context);
+                for (addr, _len) in drained {
+                    let _ = unreg(addr as *mut c_void);
+                }
+            }
+        }
+    }
+
+    fn contains_range(&self, ptr: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = ptr.saturating_add(len);
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.context_alive
+            && st
+                .ranges
+                .iter()
+                .any(|&(base, cap)| ptr >= base && end <= base.saturating_add(cap))
+    }
+
+    #[inline]
+    fn record_zero_copy_hit(&self, bytes: usize) {
+        self.zero_copy_hits.fetch_add(1, Ordering::Relaxed);
+        self.zero_copy_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn stats(&self) -> (usize, usize, u64, u64) {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            st.ranges.len(),
+            st.total_bytes,
+            self.zero_copy_hits.load(Ordering::Relaxed),
+            self.zero_copy_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// RAII guard unregistering a page-locked DDR5 host RAM expert buffer before deallocation.
+pub struct PinnedHostRamGuard {
+    bank: Arc<PinnedHostBank>,
+    ptr: usize,
+    len: usize,
+}
+
+impl PinnedHostRamGuard {
+    /// Base host pointer registered via `cuMemHostRegister`.
+    #[inline]
+    pub const fn ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    /// Page-locked byte capacity registered with CUDA.
+    #[inline]
+    pub const fn byte_len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for PinnedHostRamGuard {
+    fn drop(&mut self) {
+        self.bank.unregister(self.ptr, self.len);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -8745,6 +8935,7 @@ struct DeviceWorkspace {
     d_kv_v: CUdeviceptr,
     kv_v_cap: usize,
     resident: GpuResidentState,
+    pinned_bank: Option<Arc<PinnedHostBank>>,
 }
 
 impl Default for DeviceWorkspace {
@@ -8781,6 +8972,7 @@ impl Default for DeviceWorkspace {
             d_kv_v: 0,
             kv_v_cap: 0,
             resident: GpuResidentState::default(),
+            pinned_bank: None,
         }
     }
 }
@@ -9118,6 +9310,7 @@ pub struct CudaAccelerator {
     dispatch_tc_min_batch: AtomicUsize,
     dispatch_tc_strip_mib: AtomicUsize,
     cublaslt_gemm_launches: AtomicU64,
+    pinned_bank: Arc<PinnedHostBank>,
     workspace: Mutex<DeviceWorkspace>,
 }
 
@@ -9318,6 +9511,13 @@ impl CudaAccelerator {
                 .map(|p| std::mem::transmute(p));
             let cu_mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> CUresult> =
                 get_symbol(lib, b"cuMemFreeHost\0").map(|p| std::mem::transmute(p));
+            let cu_mem_host_register: Option<
+                unsafe extern "C" fn(*mut c_void, usize, u32) -> CUresult,
+            > = get_symbol(lib, b"cuMemHostRegister_v2\0")
+                .or_else(|| get_symbol(lib, b"cuMemHostRegister\0"))
+                .map(|p| std::mem::transmute(p));
+            let cu_mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult> =
+                get_symbol(lib, b"cuMemHostUnregister\0").map(|p| std::mem::transmute(p));
             let cu_event_create: Option<unsafe extern "C" fn(*mut *mut c_void, u32) -> CUresult> =
                 get_symbol(lib, b"cuEventCreate\0").map(|p| std::mem::transmute(p));
             let cu_event_record: Option<unsafe extern "C" fn(*mut c_void, CUstream) -> CUresult> =
@@ -10267,10 +10467,17 @@ impl CudaAccelerator {
             } else {
                 ((total_mem as f64) * 0.72) as usize
             };
+            let pinned_bank = PinnedHostBank::new(
+                context,
+                cu_ctx_set_current,
+                cu_mem_host_register,
+                cu_mem_host_unregister,
+            );
             let workspace = DeviceWorkspace {
                 stream,
                 copy_stream,
                 vram_cache_budget,
+                pinned_bank: Some(Arc::clone(&pinned_bank)),
                 ..DeviceWorkspace::default()
             };
 
@@ -10435,6 +10642,7 @@ impl CudaAccelerator {
                 dispatch_tc_min_batch: AtomicUsize::new(32),
                 dispatch_tc_strip_mib: AtomicUsize::new(32),
                 cublaslt_gemm_launches: AtomicU64::new(0),
+                pinned_bank,
                 workspace: Mutex::new(workspace),
             })
         }
@@ -10944,6 +11152,12 @@ impl CudaAccelerator {
     pub fn hpc_stats(&self) -> CudaHpcStats {
         let devices = Self::enumerate_devices();
         let total_cluster_vram_bytes: u64 = devices.iter().map(|d| d.total_vram_bytes).sum();
+        let (
+            pinned_host_bank_experts,
+            pinned_host_bank_bytes,
+            zero_copy_dma_hits,
+            zero_copy_dma_bytes,
+        ) = self.pinned_bank.stats();
         let ws = self
             .workspace
             .lock()
@@ -10966,7 +11180,31 @@ impl CudaAccelerator {
             cublaslt_gemm_launches: self.cublaslt_gemm_launches.load(Ordering::Relaxed),
             tp_size: 1,
             nccl_comm_active: false,
+            pinned_host_bank_experts,
+            pinned_host_bank_bytes,
+            zero_copy_dma_hits,
+            zero_copy_dma_bytes,
         }
+    }
+
+    /// Page-locks a host DDR5 buffer (`ptr`, `byte_len`) via `cuMemHostRegister_v2` so async PCIe
+    /// DMA transfers directly from host RAM without CPU bounce copies. Returns `None` if unsupported.
+    pub fn register_pinned_host_buffer(
+        &self,
+        ptr: *const u8,
+        byte_len: usize,
+    ) -> Option<PinnedHostRamGuard> {
+        self.pinned_bank.register(ptr, byte_len)
+    }
+
+    /// Creates a type-erased RAII pinner closure compatible with
+    /// `MoeExpertStore::attach_host_ram_pinner` for zero-copy host expert bank pinning.
+    pub fn make_pinned_host_ram_pinner(&self) -> cipanion_io_streamer::HostRamPinFactory {
+        let bank = Arc::clone(&self.pinned_bank);
+        Arc::new(move |ptr, len| {
+            bank.register(ptr, len)
+                .map(|g| Box::new(g) as Box<dyn std::any::Any + Send + Sync>)
+        })
     }
 
     /// Returns `(vram_cache_hits, vram_cache_misses, vram_resident_bytes)`.
@@ -20779,6 +21017,72 @@ impl CudaAccelerator {
         }
     }
 
+    unsafe fn enqueue_scratch_htod_dma(
+        fns: &CudaDriverFns,
+        ws: &mut DeviceWorkspace,
+        slot: usize,
+        src_ptr: *const c_void,
+        w_bytes: usize,
+        mark_staging_in_flight: bool,
+    ) -> Result<bool> {
+        unsafe {
+            let (Some(ev_create), Some(ev_rec)) = (fns.cu_event_create, fns.cu_event_record) else {
+                return Ok(false);
+            };
+            if ws.w_scratch_events[slot].is_null() {
+                let mut ev = std::ptr::null_mut();
+                // CU_EVENT_DISABLE_TIMING = 0x2 for lowest overhead
+                if ev_create(&mut ev, 0x2) == CUDA_SUCCESS {
+                    ws.w_scratch_events[slot] = ev;
+                }
+            }
+            if ws.w_scratch_events[slot].is_null() {
+                return Ok(false);
+            }
+            let async_dma = !ws.copy_stream.is_null()
+                && !ws.resident.capturing_full_graph
+                && fns.cu_stream_wait_event.is_some();
+            if async_dma {
+                let wait_ev = fns.cu_stream_wait_event.unwrap();
+                if !ws.w_compute_events[slot].is_null() {
+                    let _ = wait_ev(ws.copy_stream, ws.w_compute_events[slot], 0);
+                }
+                if (fns.cu_memcpy_htod_async)(
+                    ws.d_w_scratch[slot],
+                    src_ptr,
+                    w_bytes,
+                    ws.copy_stream,
+                ) != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemcpyHtoDAsync d_w_scratch (copy_stream) failed",
+                    ));
+                }
+                let _ = ev_rec(ws.w_scratch_events[slot], ws.copy_stream);
+                let _ = wait_ev(ws.stream, ws.w_scratch_events[slot], 0);
+            } else {
+                if !ws.w_compute_events[slot].is_null()
+                    && !ws.resident.capturing_full_graph
+                    && let Some(wait_ev) = fns.cu_stream_wait_event
+                {
+                    let _ = wait_ev(ws.stream, ws.w_compute_events[slot], 0);
+                }
+                if (fns.cu_memcpy_htod_async)(ws.d_w_scratch[slot], src_ptr, w_bytes, ws.stream)
+                    != CUDA_SUCCESS
+                {
+                    return Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemcpyHtoDAsync d_w_scratch (pinned) failed",
+                    ));
+                }
+                let _ = ev_rec(ws.w_scratch_events[slot], ws.stream);
+            }
+            if mark_staging_in_flight {
+                ws.w_pinned_in_flight[slot] = true;
+            }
+            Ok(true)
+        }
+    }
+
     unsafe fn upload_scratch_w(
         fns: &CudaDriverFns,
         ws: &mut DeviceWorkspace,
@@ -20830,90 +21134,54 @@ impl CudaAccelerator {
                 ws.w_scratch_cap[slot] = alloc_len;
             }
 
-            // Use double-buffered page-locked (pinned) host staging + async copy stream DMA
-            // so PCIe weight HtoD overlaps behind compute kernels executing on the alternate slot.
+            // Use Zero-Copy Pinned Host Bank (cuMemHostRegister) when available, falling back
+            // to double-buffered pinned host staging + async copy stream DMA.
             const MAX_PINNED_STAGING: usize = 64 * 1024 * 1024;
             let mut src_ptr = weight_bytes.as_ptr() as *const c_void;
             let mut used_pinned = false;
-            if w_bytes <= MAX_PINNED_STAGING
-                && let (Some(alloc_h), Some(free_h), Some(ev_create), Some(ev_rec), Some(ev_sync)) = (
+            let is_bank_pinned = ws
+                .pinned_bank
+                .as_ref()
+                .is_some_and(|bank| bank.contains_range(weight_bytes.as_ptr() as usize, w_bytes));
+            if is_bank_pinned {
+                used_pinned =
+                    Self::enqueue_scratch_htod_dma(fns, ws, slot, src_ptr, w_bytes, false)?;
+                if let Some(ref bank) = ws.pinned_bank {
+                    bank.record_zero_copy_hit(w_bytes);
+                }
+            } else if w_bytes <= MAX_PINNED_STAGING
+                && let (Some(alloc_h), Some(free_h), Some(ev_sync)) = (
                     fns.cu_mem_alloc_host,
                     fns.cu_mem_free_host,
-                    fns.cu_event_create,
-                    fns.cu_event_record,
                     fns.cu_event_synchronize,
                 )
             {
-                if ws.w_scratch_events[slot].is_null() {
-                    let mut ev = std::ptr::null_mut();
-                    // CU_EVENT_DISABLE_TIMING = 0x2 for lowest overhead
-                    if ev_create(&mut ev, 0x2) == CUDA_SUCCESS {
-                        ws.w_scratch_events[slot] = ev;
+                if ws.w_pinned_in_flight[slot] && !ws.w_scratch_events[slot].is_null() {
+                    let _ = ev_sync(ws.w_scratch_events[slot]);
+                    ws.w_pinned_in_flight[slot] = false;
+                }
+                if ws.h_w_pinned_cap[slot] < w_bytes {
+                    if !ws.h_w_pinned[slot].is_null() {
+                        let _ = free_h(ws.h_w_pinned[slot] as *mut c_void);
+                        ws.h_w_pinned[slot] = std::ptr::null_mut();
+                        ws.h_w_pinned_cap[slot] = 0;
+                    }
+                    let pin_len = w_bytes.next_multiple_of(65_536).min(MAX_PINNED_STAGING);
+                    let mut p = std::ptr::null_mut();
+                    if alloc_h(&mut p, pin_len) == CUDA_SUCCESS && !p.is_null() {
+                        ws.h_w_pinned[slot] = p as *mut u8;
+                        ws.h_w_pinned_cap[slot] = pin_len;
                     }
                 }
-                if !ws.w_scratch_events[slot].is_null() {
-                    if ws.w_pinned_in_flight[slot] {
-                        let _ = ev_sync(ws.w_scratch_events[slot]);
-                        ws.w_pinned_in_flight[slot] = false;
-                    }
-                    if ws.h_w_pinned_cap[slot] < w_bytes {
-                        if !ws.h_w_pinned[slot].is_null() {
-                            let _ = free_h(ws.h_w_pinned[slot] as *mut c_void);
-                            ws.h_w_pinned[slot] = std::ptr::null_mut();
-                            ws.h_w_pinned_cap[slot] = 0;
-                        }
-                        let pin_len = w_bytes.next_multiple_of(65_536).min(MAX_PINNED_STAGING);
-                        let mut p = std::ptr::null_mut();
-                        if alloc_h(&mut p, pin_len) == CUDA_SUCCESS && !p.is_null() {
-                            ws.h_w_pinned[slot] = p as *mut u8;
-                            ws.h_w_pinned_cap[slot] = pin_len;
-                        }
-                    }
-                    if !ws.h_w_pinned[slot].is_null() && ws.h_w_pinned_cap[slot] >= w_bytes {
-                        std::ptr::copy_nonoverlapping(
-                            weight_bytes.as_ptr(),
-                            ws.h_w_pinned[slot],
-                            w_bytes,
-                        );
-                        src_ptr = ws.h_w_pinned[slot] as *const c_void;
-                        used_pinned = true;
-                        let async_dma = !ws.copy_stream.is_null()
-                            && !ws.resident.capturing_full_graph
-                            && fns.cu_stream_wait_event.is_some();
-                        if async_dma {
-                            let wait_ev = fns.cu_stream_wait_event.unwrap();
-                            if !ws.w_compute_events[slot].is_null() {
-                                let _ = wait_ev(ws.copy_stream, ws.w_compute_events[slot], 0);
-                            }
-                            if (fns.cu_memcpy_htod_async)(
-                                ws.d_w_scratch[slot],
-                                src_ptr,
-                                w_bytes,
-                                ws.copy_stream,
-                            ) != CUDA_SUCCESS
-                            {
-                                return Err(ComputeError::InvalidConfig(
-                                    "CUDA cuMemcpyHtoDAsync d_w_scratch (copy_stream) failed",
-                                ));
-                            }
-                            let _ = ev_rec(ws.w_scratch_events[slot], ws.copy_stream);
-                            let _ = wait_ev(ws.stream, ws.w_scratch_events[slot], 0);
-                        } else {
-                            if (fns.cu_memcpy_htod_async)(
-                                ws.d_w_scratch[slot],
-                                src_ptr,
-                                w_bytes,
-                                ws.stream,
-                            ) != CUDA_SUCCESS
-                            {
-                                return Err(ComputeError::InvalidConfig(
-                                    "CUDA cuMemcpyHtoDAsync d_w_scratch (pinned) failed",
-                                ));
-                            }
-                            let _ = ev_rec(ws.w_scratch_events[slot], ws.stream);
-                        }
-                        ws.w_pinned_in_flight[slot] = true;
-                    }
+                if !ws.h_w_pinned[slot].is_null() && ws.h_w_pinned_cap[slot] >= w_bytes {
+                    std::ptr::copy_nonoverlapping(
+                        weight_bytes.as_ptr(),
+                        ws.h_w_pinned[slot],
+                        w_bytes,
+                    );
+                    src_ptr = ws.h_w_pinned[slot] as *const c_void;
+                    used_pinned =
+                        Self::enqueue_scratch_htod_dma(fns, ws, slot, src_ptr, w_bytes, true)?;
                 }
             }
 
@@ -21111,6 +21379,7 @@ impl Drop for CudaAccelerator {
                     let _ = (self.fns.cu_stream_destroy)(ws.stream);
                     ws.stream = std::ptr::null_mut();
                 }
+                self.pinned_bank.unregister_all_on_ctx_drop();
                 if !self.module_quant_fast.is_null()
                     && let Some(unload) = self.fns.cu_module_unload
                 {

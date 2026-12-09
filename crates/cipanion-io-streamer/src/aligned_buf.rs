@@ -8,6 +8,10 @@ use std::sync::{Arc, Condvar, Mutex};
 /// 64-byte alignment matching CPU cache lines, AVX-512 SIMD loads, and GPU staging transfers.
 pub const CACHE_LINE_ALIGN: usize = 64;
 
+/// 4 KiB OS page / NVMe sector alignment for raw `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` I/O
+/// and zero-copy CUDA pinned host RAM registration (`cuMemHostRegister`).
+pub const PAGE_ALIGN: usize = 4096;
+
 /// Cache-line-aligned heap buffer designed for zero-churn NVMe-to-RAM streaming.
 ///
 /// All bytes up to `capacity` are zero-initialized on allocation so resizing logical `len`

@@ -45,7 +45,8 @@ pub use cuda::{
     CIPANION_CUDA_PTX, CudaAccelerator, CudaDeviceInfo, CudaDispatchConfig, CudaHpcStats,
     CudaMultiGpuPool, GpuDeltaNetLayerParams, GpuDeltaNetMoeRouterParams, GpuDenseLayerParams,
     GpuKvMode, GpuLmHeadParams, GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef,
-    MultiGpuLayerPartition, compute_self_healing_vram_budget, compute_vram_layer_splits,
+    MultiGpuLayerPartition, PinnedHostRamGuard, compute_self_healing_vram_budget,
+    compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtMatmulAlgo, CublasLtMatmulHeuristicResult, CublasLtProbe,
@@ -74,7 +75,8 @@ pub use kv_cache::{
 pub use lora::{LoraAdapter, LoraAdapterStack, LoraLayerPair};
 pub use moe::{
     ExpertFfnWeights, ExpertGatingFunc, ExpertMatrixView, ExpertVectorView, SelectedExpert,
-    resolve_expert_ffn_weights, route_top_k, route_top_k_ex,
+    apply_cache_route_affinity, cache_route_bias, resolve_expert_ffn_weights, route_top_k,
+    route_top_k_ex,
 };
 pub use ops::{
     RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_delta_inplace,
@@ -3967,5 +3969,102 @@ mod tests {
 
         prefetcher.release_layer(loaded, false).unwrap();
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cuda_zero_copy_pinned_host_expert_bank_dma_parity() {
+        let cuda = match CudaAccelerator::try_init_diagnostic() {
+            Ok(c) => c,
+            Err(e) if e.contains("load_cuda_library") || e.contains("cuInit") => return,
+            Err(e) => panic!("CUDA driver present but PTX JIT init failed: {e}"),
+        };
+
+        let n_rows = 64usize;
+        let n_cols = 512usize;
+        let batch_size = 12usize;
+        let stride = row_byte_size(GgmlType::Q4_K, n_cols).unwrap();
+        let weight_bytes_len = n_rows * stride;
+
+        let mut aligned = cipanion_io_streamer::AlignedBuffer::with_capacity_aligned(
+            weight_bytes_len,
+            cipanion_io_streamer::PAGE_ALIGN,
+        );
+        aligned.resize_len(weight_bytes_len);
+        for r in 0..n_rows {
+            let row = &mut aligned.as_mut_slice()[r * stride..(r + 1) * stride];
+            for (b, blk) in row.chunks_exact_mut(144).enumerate() {
+                blk[0..2].copy_from_slice(&f32_to_f16(0.02 + 0.001 * r as f32).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.01 + 0.0005 * b as f32).to_le_bytes());
+                for (i, byte) in blk[4..16].iter_mut().enumerate() {
+                    *byte = ((i * 17 + r * 9 + b * 5 + 11) & 0xFF) as u8;
+                }
+                for (i, byte) in blk[16..144].iter_mut().enumerate() {
+                    *byte = ((i * 29 + r * 13 + b * 7) & 0xFF) as u8;
+                }
+            }
+        }
+
+        let x_batch: Vec<f32> = (0..batch_size * n_cols)
+            .map(|i| (((i * 31) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let mut ref_out = vec![0.0f32; batch_size * n_rows];
+        for b in 0..batch_size {
+            let x = &x_batch[b * n_cols..(b + 1) * n_cols];
+            for r in 0..n_rows {
+                ref_out[b * n_rows + r] =
+                    vec_dot_row(&aligned.as_slice()[r * stride..(r + 1) * stride], GgmlType::Q4_K, x)
+                        .unwrap();
+            }
+        }
+
+        let pinner = cuda.make_pinned_host_ram_pinner();
+        let (ptr, cap) = (aligned.as_slice().as_ptr(), aligned.capacity());
+        let guard = pinner(ptr, cap).expect("cuMemHostRegister should pin page-aligned DDR5 buffer");
+
+        let stats_pinned = cuda.hpc_stats();
+        assert_eq!(stats_pinned.pinned_host_bank_experts, 1);
+        assert!(stats_pinned.pinned_host_bank_bytes >= weight_bytes_len);
+
+        let mut gpu_out = vec![0.0f32; batch_size * n_rows];
+        cuda.test_tc_quantized_matmul(
+            aligned.as_slice(),
+            GgmlType::Q4_K,
+            n_rows,
+            n_cols,
+            &x_batch,
+            batch_size,
+            &mut gpu_out,
+        )
+        .unwrap();
+
+        let max_diff = ref_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Zero-copy DMA matmul parity diff={max_diff}");
+
+        let stats_dma = cuda.hpc_stats();
+        assert!(
+            stats_dma.zero_copy_dma_hits >= 1,
+            "expected zero_copy_dma_hits >= 1, got {}",
+            stats_dma.zero_copy_dma_hits
+        );
+        assert!(
+            stats_dma.zero_copy_dma_bytes >= weight_bytes_len as u64,
+            "expected zero_copy_dma_bytes >= {}, got {}",
+            weight_bytes_len,
+            stats_dma.zero_copy_dma_bytes
+        );
+
+        drop(guard);
+        let stats_unpinned = cuda.hpc_stats();
+        assert_eq!(stats_unpinned.pinned_host_bank_experts, 0);
+        assert_eq!(stats_unpinned.pinned_host_bank_bytes, 0);
+
+        // Verify RAII drop safety if CudaAccelerator drops before PinnedHostRamGuard.
+        let orphan_guard = pinner(ptr, cap).expect("re-pinning page-aligned buffer should succeed");
+        drop(cuda);
+        drop(orphan_guard);
     }
 }

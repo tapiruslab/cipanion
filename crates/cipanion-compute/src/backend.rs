@@ -788,6 +788,13 @@ impl ComputeEngine {
         })
     }
 
+    /// Returns a page-locking RAII factory backed by the active CUDA context's `PinnedHostBank`
+    /// so `MoeExpertStore` can lock DDR5 expert buffers for zero-copy PCIe DMA.
+    pub fn make_pinned_host_ram_pinner(&self) -> Option<cipanion_io_streamer::HostRamPinFactory> {
+        self.cuda_accelerator()
+            .map(|c| c.make_pinned_host_ram_pinner())
+    }
+
     /// Configured Tensor Parallel rank count (`1` = single-rank, `>= 2` = multi-GPU / multi-rank TP).
     #[inline]
     pub const fn tensor_parallel_size(&self) -> usize {

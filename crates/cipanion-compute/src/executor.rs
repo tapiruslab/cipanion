@@ -25,7 +25,10 @@ use crate::engines::{
 use crate::error::{ComputeError, Result};
 use crate::kv_cache::KvCache;
 use crate::lora::LoraAdapterStack;
-use crate::moe::{ExpertGatingFunc, SelectedExpert, resolve_expert_ffn_weights, route_top_k_ex};
+use crate::moe::{
+    ExpertGatingFunc, SelectedExpert, maybe_apply_cache_route_affinity, next_two_moe_layers,
+    resolve_expert_ffn_weights, route_top_k_ex,
+};
 use crate::ops::{
     RopeStyle, add_assign, apply_rope_yarn_inplace, geglu_inplace, rms_norm,
     rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, sigmoid, softcap_logits_inplace,
@@ -2636,10 +2639,15 @@ pub fn forward_layer_gpu_resident_moe(
         ));
     }
     let top_k = arch.expert_used_count.unwrap_or(2) as usize;
-    let next_layer = arch
-        .block_count
-        .filter(|&bc| layer_idx + 1 < bc)
-        .map(|_| layer_idx + 1);
+    let (next_layer, next_next_layer) = next_two_moe_layers(arch.block_count, layer_idx);
+
+    maybe_apply_cache_route_affinity(
+        moe_store,
+        layer_idx,
+        &mut scratch.router_logits,
+        batch_size,
+        n_experts,
+    );
 
     let mut hits = 0usize;
     let mut misses = 0usize;
@@ -2665,7 +2673,7 @@ pub fn forward_layer_gpu_resident_moe(
             weight_scale,
         );
         let selected_ids: Vec<u32> = sel_list.iter().map(|s| s.expert_id).collect();
-        moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
+        moe_store.hint_layer_routed_ext(layer_idx, &selected_ids, next_layer, next_next_layer);
         for sel in &sel_list {
             let w_arr = [sel.weight];
             if engine.gpu_try_accumulate_packed_moe_expert_resident(
@@ -2773,7 +2781,12 @@ pub fn forward_layer_gpu_resident_moe(
             .enumerate()
             .filter_map(|(eid, list)| (!list.is_empty()).then_some(eid as u32))
             .collect();
-        moe_store.hint_layer_routed(layer_idx, &unique_active_ids, next_layer);
+        moe_store.hint_layer_routed_ext(
+            layer_idx,
+            &unique_active_ids,
+            next_layer,
+            next_next_layer,
+        );
 
         let mut tok_ids: Vec<u32> = Vec::new();
         let mut weights_buf: Vec<f32> = Vec::new();
