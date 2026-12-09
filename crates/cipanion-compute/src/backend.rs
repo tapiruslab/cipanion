@@ -92,16 +92,30 @@ pub struct ComputeConfig {
     pub use_gpu: bool,
     /// Minimum multiply-add element count (`n_rows * n_cols`) before offloading to GPU.
     pub gpu_min_ops: usize,
+    /// Tensor Parallel rank count (`1` = disabled, `2`/`4`/`8` = multi-GPU/NUMA TP, `0` = auto all GPUs power-of-2).
+    pub tp_size: usize,
+    /// Enable NCCL NVLink/PCIe P2P AllReduce when multi-GPU Tensor Parallelism is active (`tp_size >= 2`).
+    pub tp_use_nccl: bool,
 }
 
 impl Default for ComputeConfig {
     fn default() -> Self {
+        let tp_size = match std::env::var("CIPANION_TP_SIZE") {
+            Ok(v) if v.trim().eq_ignore_ascii_case("auto") => 0,
+            Ok(v) => v.trim().parse::<usize>().unwrap_or(1).max(1),
+            Err(_) => 1,
+        };
+        let tp_use_nccl = !std::env::var("CIPANION_TP_NCCL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "no"));
         Self {
             num_threads: 0,
             decode_threads: 0,
             parallel_min_ops: 32_768,
             use_gpu: true,
             gpu_min_ops: 32_768,
+            tp_size,
+            tp_use_nccl,
         }
     }
 }
@@ -494,6 +508,7 @@ pub struct ComputeEngine {
     parallel_min_ops: usize,
     use_gpu: bool,
     gpu_min_ops: usize,
+    tp_size: usize,
     simd_isa: SimdIsa,
     pool: Option<PersistentWorkerPool>,
     cuda_pool: Option<CudaMultiGpuPool>,
@@ -505,7 +520,10 @@ pub struct ComputeEngine {
     total_flops: AtomicU64,
     total_matvec_ns: AtomicU64,
     autotune_profile: Mutex<Option<crate::autotune::AutoTuneProfile>>,
+    tp_col_shard_cache: Mutex<TpColShardCache>,
 }
+
+type TpColShardCache = std::collections::HashMap<(usize, usize, usize), std::sync::Arc<Vec<u8>>>;
 
 impl ComputeEngine {
     /// Creates a new compute engine using `cfg`, initializes the persistent worker thread pool,
@@ -537,10 +555,25 @@ impl ComputeEngine {
             None
         };
 
-        let cuda_pool = if cfg.use_gpu {
+        let mut cuda_pool = if cfg.use_gpu {
             CudaAccelerator::try_init().map(CudaMultiGpuPool::from_primary_and_probe_extras)
         } else {
             None
+        };
+        let requested_tp = if cfg.tp_size == 0 {
+            let devs = cuda_pool.as_ref().map_or(1, |p| p.device_count());
+            let mut pow2 = 1usize;
+            while pow2 * 2 <= devs {
+                pow2 *= 2;
+            }
+            pow2
+        } else {
+            cfg.tp_size.max(1)
+        };
+        let tp_size = if let Some(ref mut cpool) = cuda_pool {
+            cpool.configure_tensor_parallel(requested_tp, cfg.tp_use_nccl)
+        } else {
+            requested_tp
         };
         let rocm = if cfg.use_gpu && cuda_pool.is_none() {
             RocmAccelerator::try_init()
@@ -566,6 +599,7 @@ impl ComputeEngine {
             parallel_min_ops: cfg.parallel_min_ops,
             use_gpu: cfg.use_gpu,
             gpu_min_ops: cfg.gpu_min_ops,
+            tp_size,
             simd_isa: SimdIsa::detect(),
             pool,
             cuda_pool,
@@ -577,6 +611,7 @@ impl ComputeEngine {
             total_flops: AtomicU64::new(0),
             total_matvec_ns: AtomicU64::new(0),
             autotune_profile: Mutex::new(None),
+            tp_col_shard_cache: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -745,7 +780,188 @@ impl ComputeEngine {
 
     /// Returns active GPU-resident / HPC runtime telemetry when CUDA is initialized.
     pub fn cuda_hpc_stats(&self) -> Option<crate::cuda::CudaHpcStats> {
-        self.cuda_accelerator().map(|c| c.hpc_stats())
+        self.cuda_accelerator().map(|c| {
+            let mut s = c.hpc_stats();
+            s.tp_size = self.tp_size;
+            s.nccl_comm_active = self.nccl_comm_active();
+            s
+        })
+    }
+
+    /// Configured Tensor Parallel rank count (`1` = single-rank, `>= 2` = multi-GPU / multi-rank TP).
+    #[inline]
+    pub const fn tensor_parallel_size(&self) -> usize {
+        self.tp_size
+    }
+
+    /// Returns `true` when multi-GPU `NcclCommunicator` P2P AllReduce is active.
+    #[inline]
+    pub fn nccl_comm_active(&self) -> bool {
+        self.cuda_pool
+            .as_ref()
+            .is_some_and(|p| p.nccl_comm_active())
+    }
+
+    /// Column-Parallel quantized matrix multiplication across `tp_size` GPUs (or CPU workers),
+    /// returning one `[batch, n_rows / tp_size]` output vector per rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tp_column_parallel_matmul(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x_batch: &[f32],
+        batch_size: usize,
+        tp_size: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if let Some(ref cpool) = self.cuda_pool
+            && cpool.device_count() >= tp_size
+            && tp_size >= 2
+        {
+            return cpool.tp_column_parallel_matmul(
+                crate::cuda::GpuMatrixRef {
+                    bytes: weight_bytes,
+                    ggml_type: weight_type,
+                    n_rows,
+                    n_cols,
+                },
+                x_batch,
+                batch_size,
+                tp_size,
+            );
+        }
+        if tp_size == 0 || n_rows % tp_size != 0 {
+            return Err(ComputeError::InvalidConfig(
+                "ComputeEngine::tp_column_parallel_matmul invalid tp_size or row alignment",
+            ));
+        }
+        let local_out = n_rows / tp_size;
+        let res: Result<Vec<Vec<f32>>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(tp_size);
+            for rank in 0..tp_size {
+                handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                    let row_shard = crate::distributed::slice_quantized_rows(
+                        weight_bytes,
+                        weight_type,
+                        n_rows,
+                        n_cols,
+                        rank * local_out,
+                        local_out,
+                    )?;
+                    let mut out = vec![0.0f32; batch_size * local_out];
+                    let stride = crate::quant::row_byte_size(weight_type, n_cols)?;
+                    for b in 0..batch_size {
+                        let x = &x_batch[b * n_cols..(b + 1) * n_cols];
+                        let y = &mut out[b * local_out..(b + 1) * local_out];
+                        for r in 0..local_out {
+                            y[r] = crate::quant::vec_dot_row(
+                                &row_shard[r * stride..(r + 1) * stride],
+                                weight_type,
+                                x,
+                            )?;
+                        }
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("CPU TP column rank panicked"))
+                .collect()
+        });
+        res
+    }
+
+    /// Row-Parallel quantized matrix multiplication across `tp_size` GPUs (or CPU workers) +
+    /// AllReduce sum returning `[batch, n_rows]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tp_row_parallel_matmul_allreduce(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        rank_inputs: &[Vec<f32>],
+        batch_size: usize,
+        tp_size: usize,
+    ) -> Result<Vec<f32>> {
+        if let Some(ref cpool) = self.cuda_pool
+            && cpool.device_count() >= tp_size
+            && tp_size >= 2
+        {
+            return cpool.tp_row_parallel_matmul_allreduce(
+                crate::cuda::GpuMatrixRef {
+                    bytes: weight_bytes,
+                    ggml_type: weight_type,
+                    n_rows,
+                    n_cols,
+                },
+                rank_inputs,
+                batch_size,
+                tp_size,
+            );
+        }
+        if tp_size == 0 || n_cols % tp_size != 0 || rank_inputs.len() != tp_size {
+            return Err(ComputeError::InvalidConfig(
+                "ComputeEngine::tp_row_parallel_matmul_allreduce invalid tp_size or rank_inputs",
+            ));
+        }
+        let local_in = n_cols / tp_size;
+        let weight_addr = weight_bytes.as_ptr() as usize;
+        let mut shards: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(tp_size);
+        {
+            let mut cache = self
+                .tp_col_shard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for rank in 0..tp_size {
+                let key = (weight_addr, rank, tp_size);
+                if let Some(hit) = cache.get(&key) {
+                    shards.push(std::sync::Arc::clone(hit));
+                } else {
+                    let s = std::sync::Arc::new(crate::distributed::slice_quantized_cols(
+                        weight_bytes,
+                        weight_type,
+                        n_rows,
+                        n_cols,
+                        rank * local_in,
+                        local_in,
+                    )?);
+                    if cache.len() < 4096 {
+                        cache.insert(key, std::sync::Arc::clone(&s));
+                    }
+                    shards.push(s);
+                }
+            }
+        }
+        let partials: Result<Vec<Vec<f32>>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(tp_size);
+            for (rank, x_local) in rank_inputs.iter().enumerate() {
+                let shard_ref = shards[rank].as_slice();
+                handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                    let mut out = vec![0.0f32; batch_size * n_rows];
+                    let stride = crate::quant::row_byte_size(weight_type, local_in)?;
+                    for b in 0..batch_size {
+                        let x = &x_local[b * local_in..(b + 1) * local_in];
+                        let y = &mut out[b * n_rows..(b + 1) * n_rows];
+                        for r in 0..n_rows {
+                            y[r] = crate::quant::vec_dot_row(
+                                &shard_ref[r * stride..(r + 1) * stride],
+                                weight_type,
+                                x,
+                            )?;
+                        }
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("CPU TP row rank panicked"))
+                .collect()
+        });
+        crate::distributed::all_reduce_sum_f32(&partials?)
     }
 
     /// Unpins and frees a previously pinned packed MoE VRAM slab.

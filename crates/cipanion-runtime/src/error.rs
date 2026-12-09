@@ -18,6 +18,7 @@ pub enum RuntimeError {
     Tokenizer(String),
     Json(String),
     Http(String),
+    Overloaded(String),
 }
 
 impl fmt::Display for RuntimeError {
@@ -33,6 +34,7 @@ impl fmt::Display for RuntimeError {
             Self::Tokenizer(msg) => write!(f, "tokenizer error: {msg}"),
             Self::Json(msg) => write!(f, "JSON parse error: {msg}"),
             Self::Http(msg) => write!(f, "HTTP server error: {msg}"),
+            Self::Overloaded(msg) => write!(f, "server overloaded: {msg}"),
         }
     }
 }

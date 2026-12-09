@@ -2,6 +2,7 @@
 
 pub mod advisor;
 pub mod agent_connect;
+pub mod cluster;
 pub mod continuous_batch;
 pub(crate) mod dflash;
 pub mod emeans;
@@ -51,6 +52,10 @@ pub use advisor::{
 pub use agent_connect::{
     AgentConnectResult, AgentStatus, CodingAgentKind, connect_agent, detect_agent_status,
     detect_installed_agents, disconnect_agent, format_agents_status_json,
+};
+pub use cluster::{
+    ClusterRouter, ClusterRouterConfig, ClusterSupervisor, ClusterTelemetry, ReplicaBackend,
+    StressConfig, StressReport, run_http_stress_test, serve_cluster_on_listener,
 };
 pub use continuous_batch::{
     BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
@@ -4833,6 +4838,7 @@ mod tests {
             audit_log: None,
             max_loaded_models: 2,
             num_parallel: 2,
+            ..ServerConfig::default()
         };
         let handle = std::thread::spawn(move || {
             let _ = serve_on_listener_optional(

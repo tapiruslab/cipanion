@@ -51,6 +51,7 @@ pub struct ContinuousBatchTelemetrySnapshot {
     pub paged_kv_blocks_used: usize,
     pub paged_kv_blocks_total: usize,
     pub paged_kv_prefix_hits: u64,
+    pub rejected_requests: u64,
 }
 
 /// Shared atomic telemetry updated across every iteration of the continuous batcher.
@@ -63,6 +64,7 @@ pub struct ContinuousBatchTelemetry {
     pub paged_kv_blocks_used: AtomicUsize,
     pub paged_kv_blocks_total: AtomicUsize,
     pub paged_kv_prefix_hits: AtomicU64,
+    pub rejected_requests: AtomicU64,
 }
 
 impl ContinuousBatchTelemetry {
@@ -75,6 +77,7 @@ impl ContinuousBatchTelemetry {
             paged_kv_blocks_used: self.paged_kv_blocks_used.load(Ordering::Relaxed),
             paged_kv_blocks_total: self.paged_kv_blocks_total.load(Ordering::Relaxed),
             paged_kv_prefix_hits: self.paged_kv_prefix_hits.load(Ordering::Relaxed),
+            rejected_requests: self.rejected_requests.load(Ordering::Relaxed),
         }
     }
 }
@@ -82,6 +85,7 @@ impl ContinuousBatchTelemetry {
 /// Thread-safe FIFO ingress queue enabling mid-decode admission into a running batch loop.
 pub struct ContinuousBatchQueue {
     waiting: Mutex<VecDeque<ContinuousBatchRequest>>,
+    max_queue_depth: usize,
     pub telemetry: Arc<ContinuousBatchTelemetry>,
 }
 
@@ -97,8 +101,16 @@ impl ContinuousBatchQueue {
     }
 
     pub fn with_telemetry(telemetry: Arc<ContinuousBatchTelemetry>) -> Self {
+        Self::with_telemetry_and_limit(telemetry, 0)
+    }
+
+    pub fn with_telemetry_and_limit(
+        telemetry: Arc<ContinuousBatchTelemetry>,
+        max_queue_depth: usize,
+    ) -> Self {
         Self {
             waiting: Mutex::new(VecDeque::new()),
+            max_queue_depth,
             telemetry,
         }
     }
@@ -107,6 +119,21 @@ impl ContinuousBatchQueue {
         let mut q = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(req);
         self.telemetry.waiting_requests.store(q.len(), Ordering::Relaxed);
+    }
+
+    /// Attempts to enqueue `req`, enforcing `max_queue_depth` when non-zero for 503 backpressure.
+    pub fn try_push(
+        &self,
+        req: ContinuousBatchRequest,
+    ) -> std::result::Result<(), Box<ContinuousBatchRequest>> {
+        let mut q = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.max_queue_depth > 0 && q.len() >= self.max_queue_depth {
+            self.telemetry.rejected_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(Box::new(req));
+        }
+        q.push_back(req);
+        self.telemetry.waiting_requests.store(q.len(), Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn pop_up_to(&self, limit: usize) -> Vec<ContinuousBatchRequest> {
@@ -1188,5 +1215,33 @@ impl CipanionRuntime {
 
         self.total_tokens_processed = self.total_tokens_processed.saturating_add(total_processed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_batch_queue_enforces_limit_and_tracks_rejections() {
+        let tel = Arc::new(ContinuousBatchTelemetry::default());
+        let q = ContinuousBatchQueue::with_telemetry_and_limit(Arc::clone(&tel), 2);
+        let mk_req = || {
+            let (tx, _rx) = mpsc::channel();
+            ContinuousBatchRequest {
+                prompt_text: Some("hi".to_owned()),
+                chat_messages: None,
+                params: GenerationParams::default(),
+                tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+            }
+        };
+        assert!(q.try_push(mk_req()).is_ok());
+        assert!(q.try_push(mk_req()).is_ok());
+        assert!(q.try_push(mk_req()).is_err());
+        assert_eq!(q.len(), 2);
+        let snap = tel.snapshot();
+        assert_eq!(snap.waiting_requests, 2);
+        assert_eq!(snap.rejected_requests, 1);
     }
 }

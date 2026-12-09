@@ -12,12 +12,12 @@
 //!   `GET /api/studio/memory*`, `GET /metrics`, `GET /health`
 //! - Optional Bearer / `x-api-key` authentication (`CIPANION_API_KEY` or `--api-key`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cipanion_compute::{ComputeConfig, ComputeEngine, KvCachePrecision, SimdIsa, load_or_run_autotune};
@@ -149,6 +149,12 @@ pub struct ServerConfig {
     pub max_loaded_models: usize,
     /// Maximum concurrent parallel serving slots (`CIPANION_NUM_PARALLEL`).
     pub num_parallel: usize,
+    /// Maximum OS worker threads in the bounded HTTP server pool (`CIPANION_MAX_HTTP_WORKERS`).
+    pub max_http_workers: usize,
+    /// Maximum queued accepted TCP sockets waiting for a worker thread (`CIPANION_MAX_PENDING_CONNS`).
+    pub max_pending_connections: usize,
+    /// Maximum waiting inference requests per continuous-batch queue (`CIPANION_MAX_QUEUE_DEPTH`).
+    pub max_queue_depth: usize,
 }
 
 impl Default for ServerConfig {
@@ -175,6 +181,18 @@ impl Default for ServerConfig {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(4);
+        let max_http_workers = std::env::var("CIPANION_MAX_HTTP_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(128);
+        let max_pending_connections = std::env::var("CIPANION_MAX_PENDING_CONNS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1024);
+        let max_queue_depth = std::env::var("CIPANION_MAX_QUEUE_DEPTH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(512);
         Self {
             host: "127.0.0.1".to_owned(),
             port: 11434,
@@ -184,6 +202,9 @@ impl Default for ServerConfig {
             audit_log,
             max_loaded_models,
             num_parallel,
+            max_http_workers,
+            max_pending_connections,
+            max_queue_depth,
         }
     }
 }
@@ -543,6 +564,7 @@ pub fn serve_on_listener(
         .unwrap_or_else(|_| (config.host.clone(), config.port));
     let auth_required = config.api_key.is_some() || config.rbac_file.is_some();
     let (rbac, audit) = build_rbac_and_audit(&config);
+    let http_pool_stats = Arc::new(HttpPoolStats::default());
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Fixed(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
@@ -576,9 +598,11 @@ pub fn serve_on_listener(
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
         vision_bridge_cache: Mutex::new(HashMap::new()),
+        http_pool_stats: Arc::clone(&http_pool_stats),
+        max_queue_depth: config.max_queue_depth.clamp(8, 8192),
     });
 
-    run_accept_loop(listener, shared, config, shutdown)
+    run_accept_loop(listener, shared, http_pool_stats, config, shutdown)
 }
 
 /// Runs the HTTP accept loop with a hot-swappable / optional [`CipanionRuntime`] slot.
@@ -666,6 +690,7 @@ pub fn serve_on_listener_optional_with_backends(
         .unwrap_or_else(|_| (config.host.clone(), config.port));
     let auth_required = config.api_key.is_some() || config.rbac_file.is_some();
     let (rbac, audit) = build_rbac_and_audit(&config);
+    let http_pool_stats = Arc::new(HttpPoolStats::default());
     let shared = Arc::new(ServerShared {
         slot: RuntimeSlot::Optional(runtime),
         pool: MultiModelPool::new(config.max_loaded_models, config.num_parallel),
@@ -697,28 +722,86 @@ pub fn serve_on_listener_optional_with_backends(
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
         vision_bridge_cache: Mutex::new(HashMap::new()),
+        http_pool_stats: Arc::clone(&http_pool_stats),
+        max_queue_depth: config.max_queue_depth.clamp(8, 8192),
     });
 
-    run_accept_loop(listener, shared, config, shutdown)
+    run_accept_loop(listener, shared, http_pool_stats, config, shutdown)
 }
 
-fn spawn_http_client(
-    mut stream: TcpStream,
-    shared: &Arc<ServerShared>,
+#[derive(Default)]
+struct HttpPoolStats {
+    spawned_workers: AtomicUsize,
+    active_workers: AtomicUsize,
+    peak_active_workers: AtomicUsize,
+    queued_conns: AtomicUsize,
+    total_accepted: AtomicU64,
+    rejected_503: AtomicU64,
+}
+
+impl HttpPoolStats {
+    #[inline]
+    fn record_peak(&self, active: usize) {
+        let mut prev = self.peak_active_workers.load(Ordering::Relaxed);
+        while active > prev {
+            match self.peak_active_workers.compare_exchange_weak(
+                prev,
+                active,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+}
+
+struct HttpWorkerItem {
+    stream: TcpStream,
+    shared: Arc<ServerShared>,
     read_timeout: Option<Duration>,
-) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(read_timeout);
-    let shared_clone = Arc::clone(shared);
-    std::thread::spawn(move || {
+}
+
+struct HttpWorkerPool {
+    queue: Mutex<VecDeque<HttpWorkerItem>>,
+    cv: Condvar,
+    shutdown: AtomicBool,
+    max_workers: usize,
+    max_pending: usize,
+    stats: Arc<HttpPoolStats>,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl HttpWorkerPool {
+    fn new(max_workers: usize, max_pending: usize, stats: Arc<HttpPoolStats>) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::with_capacity(max_pending.min(1024))),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            max_workers: max_workers.clamp(8, 1024),
+            max_pending: max_pending.clamp(16, 8192),
+            stats,
+            handles: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn run_one(mut stream: TcpStream, shared: &Arc<ServerShared>, read_timeout: Option<Duration>) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(read_timeout);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Err(err) = handle_connection(&mut stream, &shared_clone) {
-                eprintln!("[cipanion server] connection error: {err}");
+            if let Err(err) = handle_connection(&mut stream, shared) {
+                match err {
+                    RuntimeError::Overloaded(msg) => {
+                        let _ = write_overloaded_response(&mut stream, &msg);
+                    }
+                    other => eprintln!("[cipanion server] connection error: {other}"),
+                }
             }
         }));
         if res.is_err() {
-            shared_clone.generating.store(false, Ordering::Relaxed);
+            shared.generating.store(false, Ordering::Relaxed);
             let _ = write_json_response(
                 &mut stream,
                 500,
@@ -726,16 +809,121 @@ fn spawn_http_client(
                 r#"{"error":{"message":"internal request handler recovered from an unexpected panic; runtime cache reset cleanly","type":"server_error"}}"#,
             );
         }
-    });
+    }
+
+    fn spawn_worker(self: &Arc<Self>, id: usize) {
+        let pool_ref = Arc::clone(self);
+        let builder = std::thread::Builder::new()
+            .name(format!("cipanion-http-{id}"))
+            .stack_size(1024 * 1024);
+        match builder.spawn(move || {
+            loop {
+                let item = {
+                    let mut q = pool_ref.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() && !pool_ref.shutdown.load(Ordering::Relaxed) {
+                        q = pool_ref.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let popped = q.pop_front();
+                    pool_ref.stats.queued_conns.store(q.len(), Ordering::Relaxed);
+                    popped
+                };
+                let Some(item) = item else {
+                    if pool_ref.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
+                };
+                let active_now = pool_ref.stats.active_workers.fetch_add(1, Ordering::Relaxed) + 1;
+                pool_ref.stats.record_peak(active_now);
+                Self::run_one(item.stream, &item.shared, item.read_timeout);
+                pool_ref.stats.active_workers.fetch_sub(1, Ordering::Relaxed);
+            }
+        }) {
+            Ok(handle) => {
+                if let Ok(mut hs) = self.handles.lock() {
+                    hs.push(handle);
+                }
+            }
+            Err(err) => {
+                self.stats.spawned_workers.fetch_sub(1, Ordering::Relaxed);
+                eprintln!("[cipanion server] failed to spawn HTTP worker #{id}: {err}");
+            }
+        }
+    }
+
+    fn submit(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        shared: &Arc<ServerShared>,
+        read_timeout: Option<Duration>,
+    ) {
+        let (queued_len, need_spawn_id) = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= self.max_pending {
+                drop(q);
+                self.stats.rejected_503.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                let _ = write_overloaded_response(
+                    &mut stream,
+                    "HTTP connection queue full; please retry shortly",
+                );
+                return;
+            }
+            q.push_back(HttpWorkerItem {
+                stream,
+                shared: Arc::clone(shared),
+                read_timeout,
+            });
+            let qlen = q.len();
+            self.stats.queued_conns.store(qlen, Ordering::Relaxed);
+            self.stats.total_accepted.fetch_add(1, Ordering::Relaxed);
+            let active = self.stats.active_workers.load(Ordering::Relaxed);
+            let spawned = self.stats.spawned_workers.load(Ordering::Relaxed);
+            let spawn_id = if spawned < self.max_workers && active.saturating_add(qlen) > spawned {
+                let prev = self.stats.spawned_workers.fetch_add(1, Ordering::Relaxed);
+                if prev < self.max_workers {
+                    Some(prev)
+                } else {
+                    self.stats.spawned_workers.fetch_sub(1, Ordering::Relaxed);
+                    None
+                }
+            } else {
+                None
+            };
+            (qlen, spawn_id)
+        };
+        let _ = queued_len;
+        if let Some(id) = need_spawn_id {
+            self.spawn_worker(id);
+        }
+        self.cv.notify_one();
+    }
+
+    fn shutdown_and_join(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+        if let Ok(mut hs) = self.handles.lock() {
+            for h in hs.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 fn run_accept_loop(
     listener: TcpListener,
     shared: Arc<ServerShared>,
+    http_pool_stats: Arc<HttpPoolStats>,
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
+    let http_pool = HttpWorkerPool::new(
+        config.max_http_workers,
+        config.max_pending_connections,
+        http_pool_stats,
+    );
     let mut last_reap = std::time::Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -744,20 +932,28 @@ fn run_accept_loop(
             last_reap = std::time::Instant::now();
         }
         let mut accepted = false;
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                accepted = true;
-                spawn_http_client(stream, &shared, config.read_timeout);
+        for _ in 0..128 {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    accepted = true;
+                    http_pool.submit(stream, &shared, config.read_timeout);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    http_pool.shutdown_and_join();
+                    return Err(RuntimeError::Io(e));
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(RuntimeError::Io(e)),
         }
         let lan_streams = if let Ok(guard) = shared.lan_listeners.lock() {
             let mut accepted_list = Vec::new();
             for (_, lan_l) in guard.iter() {
-                if let Ok((stream, _peer)) = lan_l.accept() {
-                    accepted_list.push(stream);
+                for _ in 0..32 {
+                    match lan_l.accept() {
+                        Ok((stream, _peer)) => accepted_list.push(stream),
+                        Err(_) => break,
+                    }
                 }
             }
             accepted_list
@@ -766,13 +962,14 @@ fn run_accept_loop(
         };
         for stream in lan_streams {
             accepted = true;
-            spawn_http_client(stream, &shared, config.read_timeout);
+            http_pool.submit(stream, &shared, config.read_timeout);
         }
         if !accepted {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_micros(500));
         }
     }
 
+    http_pool.shutdown_and_join();
     Ok(())
 }
 
@@ -884,6 +1081,8 @@ struct ServerShared {
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
     vision_bridge_cache: Mutex<HashMap<u64, (String, String)>>,
+    http_pool_stats: Arc<HttpPoolStats>,
+    max_queue_depth: usize,
 }
 
 impl ServerShared {
@@ -1431,19 +1630,28 @@ impl ServerShared {
                     .queues
                     .entry(model_key.clone())
                     .or_insert_with(|| {
-                        Arc::new(ContinuousBatchQueue::with_telemetry(Arc::clone(
-                            &self.batcher.telemetry,
-                        )))
+                        Arc::new(ContinuousBatchQueue::with_telemetry_and_limit(
+                            Arc::clone(&self.batcher.telemetry),
+                            self.max_queue_depth,
+                        ))
                     })
                     .clone();
                 let (tx, rx) = mpsc::channel();
-                queue.push(ContinuousBatchRequest {
-                    prompt_text,
-                    chat_messages,
-                    params,
-                    tx,
-                    cancel,
-                });
+                if queue
+                    .try_push(ContinuousBatchRequest {
+                        prompt_text,
+                        chat_messages,
+                        params,
+                        tx,
+                        cancel,
+                    })
+                    .is_err()
+                {
+                    return Err(RuntimeError::Overloaded(format!(
+                        "inference batch queue full ({} waiting); retry shortly",
+                        self.max_queue_depth
+                    )));
+                }
                 return Ok(Some((model_id, rx)));
             }
         }
@@ -1479,12 +1687,18 @@ impl ServerShared {
                 .queues
                 .entry(model_key.clone())
                 .or_insert_with(|| {
-                    Arc::new(ContinuousBatchQueue::with_telemetry(Arc::clone(
-                        &self.batcher.telemetry,
-                    )))
+                    Arc::new(ContinuousBatchQueue::with_telemetry_and_limit(
+                        Arc::clone(&self.batcher.telemetry),
+                        self.max_queue_depth,
+                    ))
                 })
                 .clone();
-            q.push(batch_req);
+            if q.try_push(batch_req).is_err() {
+                return Err(RuntimeError::Overloaded(format!(
+                    "inference batch queue full ({} waiting); retry shortly",
+                    self.max_queue_depth
+                )));
+            }
             let spawn = st.active_models.insert(model_key.clone());
             st.active_model_ids.insert(model_key.clone(), model_id.clone());
             (q, spawn)
@@ -1863,8 +2077,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             let pool_t = shared.pool.telemetry();
             let total_loaded = shared.total_loaded_models();
             let cb_t = shared.batcher.telemetry_snapshot();
+            let http_active = shared.http_pool_stats.active_workers.load(Ordering::Relaxed);
+            let http_peak = shared.http_pool_stats.peak_active_workers.load(Ordering::Relaxed);
+            let http_queued = shared.http_pool_stats.queued_conns.load(Ordering::Relaxed);
+            let http_503 = shared.http_pool_stats.rejected_503.load(Ordering::Relaxed);
             let body = format!(
-                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{},"batcher_runs":{},"batcher_requests":{}}},"continuous_batch":{{"active_slots":{},"waiting_requests":{},"total_batches":{},"total_requests":{},"paged_kv_blocks_used":{},"paged_kv_blocks_total":{},"paged_kv_prefix_hits":{}}},"audit_enabled":{}}}"#,
+                r#"{{"governance":{},"pool":{{"max_loaded_models":{},"loaded_models":{},"num_parallel":{},"active_slots":{},"total_evictions":{},"batcher_runs":{},"batcher_requests":{}}},"continuous_batch":{{"active_slots":{},"waiting_requests":{},"total_batches":{},"total_requests":{},"paged_kv_blocks_used":{},"paged_kv_blocks_total":{},"paged_kv_prefix_hits":{},"rejected_requests":{}}},"http_pool":{{"active_workers":{},"peak_active_workers":{},"queued_connections":{},"rejected_503":{}}},"audit_enabled":{}}}"#,
                 shared.rbac.format_status_json(),
                 pool_t.max_loaded_models,
                 total_loaded,
@@ -1880,6 +2098,11 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 cb_t.paged_kv_blocks_used,
                 cb_t.paged_kv_blocks_total,
                 cb_t.paged_kv_prefix_hits,
+                cb_t.rejected_requests,
+                http_active,
+                http_peak,
+                http_queued,
+                http_503,
                 shared.audit.is_some(),
             );
             write_json_response(stream, 200, "OK", &body)?;
@@ -2273,6 +2496,7 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
             };
             let tap_tel = shared.tap_engine.telemetry();
             let cb_t = shared.batcher.telemetry_snapshot();
+            let hp = &shared.http_pool_stats;
             body.push_str(&format!(
                 "cipanion_tap_requests_total {}\ncipanion_tap_questions_total {}\ncipanion_tap_avg_latency_us {:.2}\n\
                  cipanion_continuous_batch_active_slots {}\n\
@@ -2281,7 +2505,13 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                  cipanion_continuous_batch_requests_total {}\n\
                  cipanion_paged_kv_blocks_used {}\n\
                  cipanion_paged_kv_blocks_total {}\n\
-                 cipanion_paged_kv_prefix_hits_total {}\n",
+                 cipanion_paged_kv_prefix_hits_total {}\n\
+                 cipanion_batch_queue_rejected_total {}\n\
+                 cipanion_http_workers_active {}\n\
+                 cipanion_http_workers_peak {}\n\
+                 cipanion_http_connections_queued {}\n\
+                 cipanion_http_503_rejected_total {}\n\
+                 cipanion_num_parallel_limit {}\n",
                 tap_tel.total_requests,
                 tap_tel.total_questions,
                 tap_tel.avg_latency_us,
@@ -2292,6 +2522,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                 cb_t.paged_kv_blocks_used,
                 cb_t.paged_kv_blocks_total,
                 cb_t.paged_kv_prefix_hits,
+                cb_t.rejected_requests,
+                hp.active_workers.load(Ordering::Relaxed),
+                hp.peak_active_workers.load(Ordering::Relaxed),
+                hp.queued_conns.load(Ordering::Relaxed),
+                hp.rejected_503.load(Ordering::Relaxed),
+                shared.pool.num_parallel(),
             ));
             write_text_response(
                 stream,
@@ -3102,6 +3338,9 @@ fn handle_completions(
                     r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
                 )?;
             }
+            Err(RuntimeError::Overloaded(msg)) => {
+                write_overloaded_response(stream, &msg)?;
+            }
             Err(RuntimeError::Http(msg)) => {
                 write_json_response(
                     stream,
@@ -3172,6 +3411,9 @@ fn handle_completions(
                     "Bad Request",
                     r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
                 )?;
+            }
+            Err(RuntimeError::Overloaded(msg)) => {
+                write_overloaded_response(stream, &msg)?;
             }
             Err(RuntimeError::Http(msg)) => {
                 write_json_response(
@@ -3495,6 +3737,9 @@ fn handle_chat_completions(
                     r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
                 )?;
             }
+            Err(RuntimeError::Overloaded(msg)) => {
+                write_overloaded_response(stream, &msg)?;
+            }
             Err(RuntimeError::Http(msg)) => {
                 write_json_response(
                     stream,
@@ -3641,6 +3886,9 @@ fn handle_chat_completions(
                     "Bad Request",
                     r#"{"error":{"message":"no model loaded yet; load or download a GGUF model in Cipanion Studio first","type":"invalid_request_error"}}"#,
                 )?;
+            }
+            Err(RuntimeError::Overloaded(msg)) => {
+                write_overloaded_response(stream, &msg)?;
             }
             Err(RuntimeError::Http(msg)) => {
                 write_json_response(
@@ -9988,9 +10236,9 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         let gpu_kv = cuda.gpu_resident_kv_bytes();
         let dcfg = cuda.dispatch_config();
         let (packed_moe_experts, packed_moe_bytes) = cuda.packed_moe_vram_stats();
-        let hpc = cuda.hpc_stats();
+        let hpc = engine.cuda_hpc_stats().unwrap_or_else(|| cuda.hpc_stats());
         format!(
-            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes},"gpu_kv_mode":{},"graph_captures":{},"graph_launches":{},"argmax_graph_launches":{},"fused_norm_q8":{},"pinned_staging":{},"packed_moe_direct_hits":{},"gpu_count":{},"total_cluster_vram_bytes":{},"nccl_available":{},"cublaslt_available":{}}}"#,
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes},"gpu_kv_mode":{},"graph_captures":{},"graph_launches":{},"argmax_graph_launches":{},"fused_norm_q8":{},"pinned_staging":{},"packed_moe_direct_hits":{},"gpu_count":{},"total_cluster_vram_bytes":{},"nccl_available":{},"cublaslt_available":{},"cublaslt_gemm_launches":{},"tp_size":{},"nccl_comm_active":{}}}"#,
             json_string(cuda.device_name()),
             cuda.vram_total_bytes(),
             hits,
@@ -10008,10 +10256,13 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
             hpc.gpu_count,
             hpc.total_cluster_vram_bytes,
             hpc.nccl_available,
-            hpc.cublaslt_available
+            hpc.cublaslt_available,
+            hpc.cublaslt_gemm_launches,
+            hpc.tp_size,
+            hpc.nccl_comm_active
         )
     } else {
-        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0,"gpu_kv_mode":"none","graph_captures":0,"graph_launches":0,"argmax_graph_launches":0,"fused_norm_q8":false,"pinned_staging":false,"packed_moe_direct_hits":0,"gpu_count":0,"total_cluster_vram_bytes":0,"nccl_available":false,"cublaslt_available":false}"#.to_owned()
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0,"gpu_kv_mode":"none","graph_captures":0,"graph_launches":0,"argmax_graph_launches":0,"fused_norm_q8":false,"pinned_staging":false,"packed_moe_direct_hits":0,"gpu_count":0,"total_cluster_vram_bytes":0,"nccl_available":false,"cublaslt_available":false,"cublaslt_gemm_launches":0,"tp_size":1,"nccl_comm_active":false}"#.to_owned()
     };
 
     let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {
@@ -10152,6 +10403,10 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
     let (vram_hits, vram_misses, vram_bytes) = engine
         .cuda_accelerator()
         .map_or((0, 0, 0), |c| c.vram_cache_stats());
+    let (cublaslt_launches, tp_size, nccl_active) = engine.cuda_hpc_stats().map_or(
+        (0, engine.tensor_parallel_size(), 0u8),
+        |h| (h.cublaslt_gemm_launches, h.tp_size, u8::from(h.nccl_comm_active)),
+    );
 
     format!(
         "# HELP cipanion_up Engine readiness status (1 = ready).\n\
@@ -10195,7 +10450,16 @@ fn format_prometheus_metrics(rt: &CipanionRuntime, generating: bool) -> String {
          cipanion_vram_cache_misses_total {vram_misses}\n\
          # HELP cipanion_vram_cache_bytes Bytes pinned in CUDA resident VRAM weight cache.\n\
          # TYPE cipanion_vram_cache_bytes gauge\n\
-         cipanion_vram_cache_bytes {vram_bytes}\n",
+         cipanion_vram_cache_bytes {vram_bytes}\n\
+         # HELP cipanion_cuda_cublaslt_gemm_launches_total Batched cublasLt Tensor Core GEMM launches.\n\
+         # TYPE cipanion_cuda_cublaslt_gemm_launches_total counter\n\
+         cipanion_cuda_cublaslt_gemm_launches_total {cublaslt_launches}\n\
+         # HELP cipanion_tensor_parallel_size Active multi-GPU Tensor Parallelism degree.\n\
+         # TYPE cipanion_tensor_parallel_size gauge\n\
+         cipanion_tensor_parallel_size {tp_size}\n\
+         # HELP cipanion_nccl_comm_active Whether NCCL P2P AllReduce clique is active (1/0).\n\
+         # TYPE cipanion_nccl_comm_active gauge\n\
+         cipanion_nccl_comm_active {nccl_active}\n",
         u8::from(generating),
         ct.matvec_calls,
         ct.flash_attn_calls,
@@ -10303,6 +10567,27 @@ fn write_json_response(
     record_http_status(status_code);
     let resp = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn write_overloaded_response(stream: &mut TcpStream, message: &str) -> io::Result<()> {
+    record_http_status(503);
+    let body = format!(
+        r#"{{"error":{{"message":{},"type":"server_overloaded","code":"service_unavailable"}}}}"#,
+        json_string(message)
+    );
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\n\
+         Retry-After: 1\r\n\
          Content-Type: application/json\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Private-Network: true\r\n\
@@ -11073,6 +11358,7 @@ mod tests {
             audit_log: None,
             max_loaded_models: 2,
             num_parallel: 4,
+            ..ServerConfig::default()
         };
         let handle = std::thread::spawn(move || {
             let _ = serve_on_listener_optional(
@@ -11133,6 +11419,7 @@ mod tests {
             audit_log: None,
             max_loaded_models: 2,
             num_parallel: 4,
+            ..ServerConfig::default()
         };
         let handle = std::thread::spawn(move || {
             let _ = serve_on_listener_optional(
@@ -11305,6 +11592,7 @@ mod tests {
             audit_log: None,
             max_loaded_models: 2,
             num_parallel: 4,
+            ..ServerConfig::default()
         };
         let handle = std::thread::spawn(move || {
             let _ = serve_on_listener_optional(
@@ -11413,5 +11701,139 @@ mod tests {
         let h3 = fnv1a_hash64(b"data:image/png;base64,AAB");
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn stress_test_1000_concurrent_http_bounded_pool_and_backpressure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            read_timeout: Some(Duration::from_secs(10)),
+            api_key: None,
+            rbac_file: None,
+            audit_log: None,
+            max_loaded_models: 2,
+            num_parallel: 256,
+            max_http_workers: 64,
+            max_pending_connections: 1024,
+            max_queue_depth: 512,
+        };
+        let srv_handle = std::thread::spawn(move || {
+            let _ = serve_on_listener_optional(
+                listener,
+                Arc::new(Mutex::new(None)),
+                RuntimeProfile::Balanced,
+                cfg,
+                shutdown_srv,
+            );
+        });
+
+        // Wait until listener responds on /health before launching 1,000 concurrent connections.
+        for _ in 0..40 {
+            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                if buf.starts_with("HTTP/1.1 200") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        const TOTAL: usize = 1000;
+        let barrier = Arc::new(std::sync::Barrier::new(TOTAL));
+        let ok_200 = Arc::new(AtomicUsize::new(0));
+        let backpressure_503 = Arc::new(AtomicUsize::new(0));
+        let transport_err = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..TOTAL {
+                let b = Arc::clone(&barrier);
+                let ok_c = Arc::clone(&ok_200);
+                let rj_c = Arc::clone(&backpressure_503);
+                let er_c = Arc::clone(&transport_err);
+                scope.spawn(move || {
+                    b.wait();
+                    let mut resp = String::new();
+                    let mut connected = false;
+                    for attempt in 0..6 {
+                        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                            if stream
+                                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                                .is_ok()
+                                && stream.read_to_string(&mut resp).is_ok()
+                                && !resp.is_empty()
+                            {
+                                connected = true;
+                                break;
+                            }
+                        }
+                        if attempt < 5 {
+                            std::thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+                        }
+                    }
+                    if !connected {
+                        er_c.fetch_add(1, Ordering::Relaxed);
+                    } else if resp.starts_with("HTTP/1.1 200") {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                    } else if resp.starts_with("HTTP/1.1 503") {
+                        rj_c.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        er_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        let c_ok = ok_200.load(Ordering::Relaxed);
+        let c_503 = backpressure_503.load(Ordering::Relaxed);
+        let c_err = transport_err.load(Ordering::Relaxed);
+        assert_eq!(c_err, 0, "unexpected transport errors during 1000-conn burst");
+        assert_eq!(c_ok + c_503, TOTAL, "ok={c_ok} 503={c_503} err={c_err}");
+
+        // Verify post-burst health and bounded HTTP pool metrics (peak <= max_http_workers = 64, active == 0).
+        std::thread::sleep(Duration::from_millis(50));
+        let mut s = TcpStream::connect(addr).expect("post-burst /v1/admin/governance");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        s.write_all(b"GET /v1/admin/governance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut gov = String::new();
+        s.read_to_string(&mut gov).unwrap();
+        assert!(gov.starts_with("HTTP/1.1 200"), "gov={gov}");
+        let json_part = gov.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed = parse_json(json_part).expect("valid governance JSON");
+        let peak_workers = parsed
+            .get("http_pool")
+            .and_then(|hp| hp.get("peak_active_workers"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(999);
+        let active_workers = parsed
+            .get("http_pool")
+            .and_then(|hp| hp.get("active_workers"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(999);
+        let num_parallel = parsed
+            .get("pool")
+            .and_then(|p| p.get("num_parallel"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        assert!(
+            (1..=64).contains(&peak_workers),
+            "bounded worker pool exceeded 64 threads: peak={peak_workers}"
+        );
+        assert!(active_workers <= 1, "expected <= 1 active worker (this governance request), got {active_workers}");
+        assert_eq!(num_parallel, 256);
+        eprintln!(
+            "[1000-conn HTTP bounded pool] ok_200={c_ok}, backpressure_503={c_503}, peak_workers={peak_workers}/64, num_parallel={num_parallel}"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
     }
 }

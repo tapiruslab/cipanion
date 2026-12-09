@@ -8,21 +8,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG,
+    ComputeConfig, ComputeEngine, CudaAccelerator, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG,
     default_autotune_path, f32_to_f16, load_or_run_autotune, quantize_f32_to_q4_0,
     quantize_f32_to_q8_0, row_byte_size,
 };
 use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
-    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, CodingAgentKind, DownloadManager,
-    EDITION_NAME, GenerationParams, LocalJsonMemoryBank, McpHostBridge, Modelfile,
-    MultimodalMessage, RuntimeConfig, RuntimeProfile, SamplingParams, ServerConfig,
-    StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine, TapisaurusClientConfig,
-    TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore, check_for_updates_live,
-    connect_agent, delete_model_alias, detect_installed_agents, disconnect_agent,
-    is_update_check_disabled, json_string, list_model_aliases, models_dir, offload_local_model,
-    resolve_local_model_spec, run_mcp_stdio_loop, save_model_alias, scan_local_models,
+    CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, ClusterRouterConfig, ClusterSupervisor,
+    CodingAgentKind, DownloadManager, EDITION_NAME, GenerationParams, LocalJsonMemoryBank,
+    McpHostBridge, Modelfile, MultimodalMessage, RuntimeConfig, RuntimeProfile, SamplingParams,
+    ServerConfig, StressConfig, StudioMemoryBackend, StudioProjectRagBackend, TapSystemOneEngine,
+    TapisaurusClientConfig, TapisaurusRemoteMemoryBank, TapisaurusRemoteProjectRagStore,
+    check_for_updates_live, connect_agent, delete_model_alias, detect_installed_agents,
+    disconnect_agent, is_update_check_disabled, json_string, list_model_aliases, models_dir,
+    offload_local_model, resolve_local_model_spec, run_http_stress_test, run_mcp_stdio_loop,
+    save_model_alias, scan_local_models, serve_cluster_on_listener,
     serve_http_optional_with_backends, trigger_self_update,
 };
 use cipanion_scheduler::{HardwareProfile, SchedulerConfig, plan_execution};
@@ -228,6 +229,20 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("cluster") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_cluster(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("stress") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_stress(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("--version") | Some("-V") => {
             if EDITION_NAME == "standard" {
                 println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
@@ -276,8 +291,12 @@ fn main() {
             println!("                                                    Interactive multi-turn chat REPL with KV reuse");
             println!("  cipanion ui [<model>] [--app|--tab] [--profile eco|balanced|hpc] [--port 11434] [--api-key KEY]");
             println!("                                                    Launch Cipanion Studio in a standalone app window (or --tab for browser tab)");
-            println!("  cipanion serve [<model>] [--tapisaurus-url URL] [--tapisaurus-token JWT] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N]");
+            println!("  cipanion serve [<model>] [--tapisaurus-url URL] [--tapisaurus-token JWT] [--rbac-file F] [--audit-log F] [--max-loaded-models N] [--parallel N] [--max-workers N] [--max-queue N] [--max-pending-conns N] [--tp-size N|auto] [--gpu N]");
             println!("                                                    Start Enterprise AI Gateway (OpenAI + Anthropic + Ollama + TAP System-1 + TapisaurusDB)");
+            println!("  cipanion cluster [<model>] [--backends H:P,...] [--gpus auto|0,1,...] [--replicas N] [--tp-size N] [--port 11434] [--host 0.0.0.0] [--parallel 64] [--max-workers 256] [--profile hpc]");
+            println!("                                                    Launch Multi-GPU Prefix-Aware Cluster Router & GPU-pinned replicas");
+            println!("  cipanion stress [--url http://127.0.0.1:11434] [--concurrency 1000] [--requests 1000] [--endpoint /health|/v1/chat/completions] [--prompt \"...\"] [--max-tokens 16] [--api-key KEY]");
+            println!("                                                    Run synchronized concurrent HTTP/LLM load & latency (p50/p95/p99, tok/s) stress test");
             println!("  cipanion systemone [--state S --questions JSON | --file F | --route PROMPT | --bench N]");
             println!("                                                    Run sub-ms TAP System-1 decisions (JEV & Laya wire-compatible)");
             println!("  cipanion launch <claude|codex|opencode> [<model.gguf>] [--profile ...] [--port 11434] [-- <agent args>]");
@@ -2560,7 +2579,49 @@ fn cmd_serve(
             }
             "--parallel" => {
                 if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
-                    srv_cfg.num_parallel = val.max(1);
+                    srv_cfg.num_parallel = val.clamp(1, 512);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-workers" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    srv_cfg.max_http_workers = val.clamp(8, 1024);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-queue" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    srv_cfg.max_queue_depth = val.clamp(8, 8192);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-pending-conns" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    srv_cfg.max_pending_connections = val.clamp(16, 8192);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--tp-size" => {
+                if let Some(val) = flags.get(i + 1) {
+                    if val.trim().eq_ignore_ascii_case("auto") {
+                        rt_cfg.tp_size = 0;
+                    } else if let Ok(n) = val.trim().parse::<usize>() {
+                        rt_cfg.tp_size = n.max(1);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--gpu" => {
+                if let Some(val) = flags.get(i + 1).and_then(|s| s.trim().parse::<i32>().ok())
+                    && val >= 0
+                {
+                    // SAFETY: `cmd_serve` flag parsing runs single-threaded before server workers spawn.
+                    unsafe { env::set_var("CIPANION_CUDA_DEVICE", val.to_string()) };
                     i += 2;
                     continue;
                 }
@@ -4149,6 +4210,237 @@ fn cmd_advise(args: &[String]) -> std::result::Result<(), String> {
             println!("    - {} ({})", d.name, d.path);
         }
     }
+    Ok(())
+}
+
+fn cmd_cluster(args: &[String]) -> cipanion_runtime::Result<()> {
+    let mut model_spec: Option<String> = None;
+    let mut host = "127.0.0.1".to_owned();
+    let mut port: u16 = 11434;
+    let mut backends_arg: Vec<String> = Vec::new();
+    let mut gpus_arg: Option<Vec<i32>> = None;
+    let mut replicas_opt: Option<usize> = None;
+    let mut tp_size: usize = 1;
+    let mut num_parallel: usize = 64;
+    let mut max_workers: usize = 256;
+    let mut max_pending: usize = 2048;
+    let mut profile = "hpc".to_owned();
+    let mut api_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                if let Ok(p) = args[i + 1].parse::<u16>() {
+                    port = p;
+                }
+                i += 2;
+            }
+            "--backends" if i + 1 < args.len() => {
+                for item in args[i + 1].split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        backends_arg.push(t.to_owned());
+                    }
+                }
+                i += 2;
+            }
+            "--gpus" if i + 1 < args.len() => {
+                let raw = args[i + 1].trim();
+                if !raw.eq_ignore_ascii_case("auto") {
+                    let parsed: Vec<i32> = raw
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<i32>().ok())
+                        .collect();
+                    if !parsed.is_empty() {
+                        gpus_arg = Some(parsed);
+                    }
+                }
+                i += 2;
+            }
+            "--replicas" if i + 1 < args.len() => {
+                if let Ok(r) = args[i + 1].parse::<usize>() {
+                    replicas_opt = Some(r.max(1));
+                }
+                i += 2;
+            }
+            "--tp-size" if i + 1 < args.len() => {
+                if let Ok(t) = args[i + 1].parse::<usize>() {
+                    tp_size = t.max(1);
+                }
+                i += 2;
+            }
+            "--parallel" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    num_parallel = n.clamp(1, 512);
+                }
+                i += 2;
+            }
+            "--max-workers" if i + 1 < args.len() => {
+                if let Ok(w) = args[i + 1].parse::<usize>() {
+                    max_workers = w.clamp(8, 1024);
+                }
+                i += 2;
+            }
+            "--max-pending-conns" if i + 1 < args.len() => {
+                if let Ok(m) = args[i + 1].parse::<usize>() {
+                    max_pending = m.clamp(16, 8192);
+                }
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1].clone();
+                i += 2;
+            }
+            "--api-key" if i + 1 < args.len() => {
+                api_key = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if !other.starts_with('-') && model_spec.is_none() => {
+                model_spec = Some(other.to_owned());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let _supervisor = if backends_arg.is_empty() {
+        let gpu_ordinals = gpus_arg.unwrap_or_else(|| {
+            let devs = CudaAccelerator::enumerate_devices();
+            if devs.is_empty() {
+                Vec::new()
+            } else {
+                (0..devs.len() as i32).collect()
+            }
+        });
+        let replica_count = replicas_opt.unwrap_or_else(|| {
+            if gpu_ordinals.is_empty() {
+                2
+            } else {
+                (gpu_ordinals.len() / tp_size.max(1)).max(1)
+            }
+        });
+        let exe = env::current_exe().map_err(cipanion_runtime::RuntimeError::Io)?;
+        let first_backend_port = port.saturating_add(100);
+        println!(
+            "Spawning {replica_count} GPU-pinned Cipanion replica(s) (TP={tp_size}, GPUs={gpu_ordinals:?}, parallel={num_parallel}/replica)..."
+        );
+        let sup = ClusterSupervisor::spawn_replicas(
+            &exe,
+            model_spec.as_deref(),
+            &gpu_ordinals,
+            tp_size,
+            replica_count,
+            first_backend_port,
+            num_parallel,
+            max_workers,
+            &profile,
+            api_key.as_deref(),
+        )?;
+        backends_arg = sup.backends.clone();
+        Some(sup)
+    } else {
+        None
+    };
+
+    let bind_addr = format!("{host}:{port}");
+    let listener = std::net::TcpListener::bind(&bind_addr)?;
+    println!("Cipanion Multi-GPU Cluster Router listening on http://{bind_addr}");
+    println!("  Backends: {}", backends_arg.join(", "));
+    println!("  Cluster Status: http://{bind_addr}/v1/cluster/status");
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    serve_cluster_on_listener(
+        listener,
+        ClusterRouterConfig {
+            host,
+            port,
+            backends: backends_arg,
+            max_http_workers: max_workers,
+            max_pending_connections: max_pending,
+            ..ClusterRouterConfig::default()
+        },
+        shutdown,
+    )
+}
+
+fn cmd_stress(args: &[String]) -> cipanion_runtime::Result<()> {
+    let mut cfg = StressConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" if i + 1 < args.len() => {
+                cfg.base_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--concurrency" | "-c" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    cfg.concurrency = v.max(1);
+                }
+                i += 2;
+            }
+            "--requests" | "-n" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    cfg.total_requests = v.max(1);
+                }
+                i += 2;
+            }
+            "--endpoint" if i + 1 < args.len() => {
+                cfg.endpoint = args[i + 1].clone();
+                i += 2;
+            }
+            "--prompt" if i + 1 < args.len() => {
+                cfg.prompt = args[i + 1].clone();
+                i += 2;
+            }
+            "--max-tokens" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    cfg.max_tokens = v.max(1);
+                }
+                i += 2;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    cfg.timeout_ms = v.max(1000);
+                }
+                i += 2;
+            }
+            "--api-key" if i + 1 < args.len() => {
+                cfg.api_key = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    println!(
+        "Running synchronized Cipanion stress test: {} total requests @ {} concurrent connections -> {}{}",
+        cfg.total_requests, cfg.concurrency, cfg.base_url, cfg.endpoint
+    );
+    let rep = run_http_stress_test(&cfg)?;
+    println!("Cipanion Stress Benchmark Results:");
+    println!(
+        "  Status Counts : 200 OK = {}, 503 Backpressure = {}, Other = {}, Transport Errors = {}",
+        rep.ok_200, rep.rejected_503, rep.other_http, rep.transport_errors
+    );
+    println!(
+        "  Latency (ms)  : p50 = {:.2} ms | p95 = {:.2} ms | p99 = {:.2} ms | max = {:.2} ms",
+        rep.p50_ms, rep.p95_ms, rep.p99_ms, rep.max_ms
+    );
+    println!(
+        "  Throughput    : {:.1} req/s | {:.1} agg tok/s ({} completion tokens in {:.1} ms)",
+        rep.req_per_sec,
+        rep.aggregate_tok_per_sec,
+        rep.total_completion_tokens,
+        rep.total_duration_ms
+    );
     Ok(())
 }
 

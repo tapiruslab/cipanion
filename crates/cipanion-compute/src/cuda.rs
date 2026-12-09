@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cipanion_core::GgmlType;
@@ -8524,6 +8524,24 @@ pub struct CudaHpcStats {
     pub total_cluster_vram_bytes: u64,
     pub nccl_available: bool,
     pub cublaslt_available: bool,
+    pub cublaslt_gemm_launches: u64,
+    pub tp_size: usize,
+    pub nccl_comm_active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CublasLtCallCtx {
+    handle: *mut c_void,
+    d_ws: CUdeviceptr,
+    ws_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TcGemmCtx {
+    d_tc_x_f16: CUdeviceptr,
+    d_tc_w_f16: CUdeviceptr,
+    tc_w_cap: usize,
+    cublaslt: Option<CublasLtCallCtx>,
 }
 
 #[derive(Default)]
@@ -8573,11 +8591,16 @@ struct GpuResidentState {
     up_cap: usize,
     d_logits: CUdeviceptr,
     logits_cap: usize,
-    /// Compact Tensor Core WMMA prefill scratch buffers (FP16 activations + tiled FP16 weight strip).
+    /// Compact Tensor Core WMMA / `cublasLt` prefill scratch buffers (FP16 activations + tiled FP16 weight strip).
     d_tc_x_f16: CUdeviceptr,
     tc_x_f16_cap: usize,
     d_tc_w_f16: CUdeviceptr,
     tc_w_f16_cap: usize,
+    /// Persistent `cublasLtHandle_t` + scratch workspace for Tensor Core batched GEMM acceleration.
+    cublaslt_handle: *mut c_void,
+    cublaslt_init_attempted: bool,
+    d_cublaslt_ws: CUdeviceptr,
+    cublaslt_ws_cap: usize,
     /// Compact Q8_1 quantized single-token activation scratch buffer for dp4a decode matvecs.
     d_x_q8_1: CUdeviceptr,
     x_q8_1_cap: usize,
@@ -9094,6 +9117,7 @@ pub struct CudaAccelerator {
     dispatch_prefer_dp4a: AtomicBool,
     dispatch_tc_min_batch: AtomicUsize,
     dispatch_tc_strip_mib: AtomicUsize,
+    cublaslt_gemm_launches: AtomicU64,
     workspace: Mutex<DeviceWorkspace>,
 }
 
@@ -9102,15 +9126,21 @@ unsafe impl Send for CudaAccelerator {}
 unsafe impl Sync for CudaAccelerator {}
 
 impl CudaAccelerator {
-    /// Attempts to dynamically load `nvcuda.dll` / `libcuda.so.1`, initialize CUDA device 0,
-    /// and JIT-compile [`CIPANION_CUDA_PTX`]. Returns `None` on systems without an NVIDIA GPU.
+    /// Attempts to dynamically load `nvcuda.dll` / `libcuda.so.1`, initialize the configured CUDA
+    /// device (`CIPANION_CUDA_DEVICE`, defaulting to 0), and JIT-compile [`CIPANION_CUDA_PTX`].
+    /// Returns `None` on systems without an NVIDIA GPU.
     pub fn try_init() -> Option<Self> {
         Self::try_init_diagnostic().ok()
     }
 
     /// Detailed diagnostic variant of [`Self::try_init`] returning the exact stage and `CUresult` on failure.
     pub fn try_init_diagnostic() -> std::result::Result<Self, String> {
-        Self::try_init_device_diagnostic(0)
+        let ordinal = std::env::var("CIPANION_CUDA_DEVICE")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&d| d >= 0)
+            .unwrap_or(0);
+        Self::try_init_device_diagnostic(ordinal)
     }
 
     /// Enumerates all discovered CUDA GPUs (`ordinal`, `name`, `total_vram_bytes`).
@@ -10404,6 +10434,7 @@ impl CudaAccelerator {
                 dispatch_prefer_dp4a: AtomicBool::new(true),
                 dispatch_tc_min_batch: AtomicUsize::new(32),
                 dispatch_tc_strip_mib: AtomicUsize::new(32),
+                cublaslt_gemm_launches: AtomicU64::new(0),
                 workspace: Mutex::new(workspace),
             })
         }
@@ -10932,6 +10963,9 @@ impl CudaAccelerator {
             total_cluster_vram_bytes: total_cluster_vram_bytes.max(self.vram_total_bytes),
             nccl_available: crate::distributed::NcclProbe::probe().is_some(),
             cublaslt_available: crate::distributed::CublasLtProbe::probe().is_some(),
+            cublaslt_gemm_launches: self.cublaslt_gemm_launches.load(Ordering::Relaxed),
+            tp_size: 1,
+            nccl_comm_active: false,
         }
     }
 
@@ -11344,37 +11378,10 @@ impl CudaAccelerator {
                 ws.y_cap = alloc_len;
             }
 
-            let tc_bufs = if batch_size >= 16 && n_cols % 16 == 0 {
-                let tc_x_bytes = (batch_size & !15).saturating_mul(n_cols).saturating_mul(2);
-                #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
+            let tc_bufs = {
                 let stream = ws.stream;
                 let res = &mut ws.resident;
-                let ok_x = Self::ensure_device_buf(
-                    &self.fns,
-                    stream,
-                    &mut res.d_tc_x_f16,
-                    &mut res.tc_x_f16_cap,
-                    tc_x_bytes,
-                    4096,
-                )
-                .is_ok();
-                let ok_w = ok_x
-                    && Self::ensure_device_buf(
-                        &self.fns,
-                        stream,
-                        &mut res.d_tc_w_f16,
-                        &mut res.tc_w_f16_cap,
-                        TC_W_STRIP_BYTES,
-                        65_536,
-                    )
-                    .is_ok();
-                if ok_w {
-                    Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                } else {
-                    None
-                }
-            } else {
-                None
+                self.prepare_tc_gemm_ctx(stream, res, batch_size, n_cols)
             };
 
             if (self.fns.cu_memcpy_htod_async)(
@@ -13834,37 +13841,8 @@ impl CudaAccelerator {
                 let kv_scale_off = (kv_base_offset * kv_mode.scale_bytes_per_pos(kv_dim)) as u64;
                 let kv_ks = if kv_mode.is_quantized() { res.kv_k_scales[p.layer_idx] + kv_scale_off } else { 0 };
                 let kv_vs = if kv_mode.is_quantized() { res.kv_v_scales[p.layer_idx] + kv_scale_off } else { 0 };
-                let tc_bufs = if b >= 16 {
-                    let max_k = h.max(q_dim).max(ffn_dim);
-                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
-                    let ok_x = Self::ensure_device_buf(
-                        &self.fns,
-                        stream,
-                        &mut res.d_tc_x_f16,
-                        &mut res.tc_x_f16_cap,
-                        tc_x_bytes,
-                        4096,
-                    )
-                    .is_ok();
-                    let ok_w = ok_x
-                        && Self::ensure_device_buf(
-                            &self.fns,
-                            stream,
-                            &mut res.d_tc_w_f16,
-                            &mut res.tc_w_f16_cap,
-                            TC_W_STRIP_BYTES,
-                            65_536,
-                        )
-                        .is_ok();
-                    if ok_w {
-                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let max_k = h.max(q_dim).max(ffn_dim);
+                let tc_bufs = self.prepare_tc_gemm_ctx(stream, res, b, max_k);
                 let d_x_q8 = if b == 1 {
                     let max_k = h.max(q_dim).max(ffn_dim);
                     let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
@@ -15468,20 +15446,7 @@ impl CudaAccelerator {
                 Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_tmp, &mut res.dn_tmp_cap, tmp_bytes, 4096)?;
 
                 let max_k = h.max(conv_dim).max(value_dim).max(ffn_dim);
-                let tc_bufs = if b >= 16 {
-                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
-                    if tc_x_bytes > 0
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
-                    {
-                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let tc_bufs = self.prepare_tc_gemm_ctx(stream, res, b, max_k);
                 let d_x_q8 = if b == 1 {
                     let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
                     if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
@@ -15994,20 +15959,7 @@ impl CudaAccelerator {
                 let kv_ks = if kv_mode.is_quantized() { res.kv_k_scales[p.layer_idx] } else { 0 };
                 let kv_vs = if kv_mode.is_quantized() { res.kv_v_scales[p.layer_idx] } else { 0 };
                 let max_k = h.max(q_dim);
-                let tc_bufs = if b >= 16 {
-                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
-                    if tc_x_bytes > 0
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
-                    {
-                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let tc_bufs = self.prepare_tc_gemm_ctx(stream, res, b, max_k);
                 let d_x_q8 = if b == 1 {
                     let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
                     if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
@@ -16445,20 +16397,7 @@ impl CudaAccelerator {
                 Self::ensure_device_buf(&self.fns, stream, &mut res.d_dn_tmp, &mut res.dn_tmp_cap, tmp_bytes, 4096)?;
 
                 let max_k = h.max(conv_dim).max(value_dim);
-                let tc_bufs = if b >= 16 {
-                    let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
-                    if tc_x_bytes > 0
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
-                        && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
-                    {
-                        Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let tc_bufs = self.prepare_tc_gemm_ctx(stream, res, b, max_k);
                 let d_x_q8 = if b == 1 {
                     let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
                     if Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256).is_ok() {
@@ -17047,20 +16986,7 @@ impl CudaAccelerator {
                 }
             }
             let max_k = hidden_dim.max(ffn_dim);
-            let tc_bufs = if k_tok >= 16 {
-                let tc_x_bytes = (k_tok & !15).saturating_mul(max_k).saturating_mul(2);
-                #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
-                if tc_x_bytes > 0
-                    && unsafe { Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096) }.is_ok()
-                    && unsafe { Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096) }.is_ok()
-                {
-                    Some((res.d_tc_x_f16, res.d_tc_w_f16, res.tc_w_f16_cap))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let tc_bufs = self.prepare_tc_gemm_ctx(stream, res, k_tok, max_k);
             let d_x_q8 = if k_tok == 1 {
                 let q8_bytes = max_k.div_ceil(32).saturating_mul(36).max(36);
                 if unsafe { Self::ensure_device_buf(&self.fns, stream, &mut res.d_x_q8_1, &mut res.x_q8_1_cap, q8_bytes, 256) }.is_ok() {
@@ -17923,7 +17849,12 @@ impl CudaAccelerator {
                 n_rows,
                 n_cols,
                 batch_size,
-                Some((d_tc_x, d_tc_w, tc_w_cap)),
+                Some(TcGemmCtx {
+                    d_tc_x_f16: d_tc_x,
+                    d_tc_w_f16: d_tc_w,
+                    tc_w_cap,
+                    cublaslt: None,
+                }),
             )?;
             let _ = (self.fns.cu_memcpy_dtoh_async)(out_batch.as_mut_ptr() as *mut c_void, d_y, y_bytes, stream);
             let _ = (self.fns.cu_stream_synchronize)(stream);
@@ -18320,6 +18251,110 @@ impl CudaAccelerator {
         Ok(())
     }
 
+    fn prepare_tc_gemm_ctx(
+        &self,
+        stream: CUstream,
+        res: &mut GpuResidentState,
+        batch_len: usize,
+        max_k: usize,
+    ) -> Option<TcGemmCtx> {
+        if batch_len < 8 || max_k == 0 {
+            return None;
+        }
+        if !res.cublaslt_init_attempted {
+            res.cublaslt_init_attempted = true;
+            if let Some(lt) = crate::distributed::CublasLtProbe::probe()
+                && let Ok(handle) = unsafe { lt.create_handle() }
+            {
+                res.cublaslt_handle = handle;
+            }
+        }
+        let cublaslt = if !res.cublaslt_handle.is_null() {
+            if res.cublaslt_ws_cap == 0 {
+                let mut alloc_ok = unsafe {
+                    Self::ensure_device_buf(
+                        &self.fns,
+                        stream,
+                        &mut res.d_cublaslt_ws,
+                        &mut res.cublaslt_ws_cap,
+                        32 * 1024 * 1024,
+                        65_536,
+                    )
+                }
+                .is_ok();
+                if !alloc_ok {
+                    alloc_ok = unsafe {
+                        Self::ensure_device_buf(
+                            &self.fns,
+                            stream,
+                            &mut res.d_cublaslt_ws,
+                            &mut res.cublaslt_ws_cap,
+                            8 * 1024 * 1024,
+                            65_536,
+                        )
+                    }
+                    .is_ok();
+                }
+                let _ = alloc_ok;
+            }
+            Some(CublasLtCallCtx {
+                handle: res.cublaslt_handle,
+                d_ws: res.d_cublaslt_ws,
+                ws_bytes: res.cublaslt_ws_cap,
+            })
+        } else {
+            None
+        };
+
+        if cublaslt.is_none() && (batch_len < 16 || max_k % 16 != 0) {
+            return None;
+        }
+        let tc_rows = if cublaslt.is_some() {
+            batch_len
+        } else {
+            batch_len & !15
+        };
+        if tc_rows == 0 {
+            return None;
+        }
+        let tc_x_bytes = tc_rows.saturating_mul(max_k).saturating_mul(2);
+        #[allow(non_snake_case)]
+        let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
+        let ok_x = unsafe {
+            Self::ensure_device_buf(
+                &self.fns,
+                stream,
+                &mut res.d_tc_x_f16,
+                &mut res.tc_x_f16_cap,
+                tc_x_bytes,
+                4096,
+            )
+        }
+        .is_ok();
+        let ok_w = ok_x
+            && unsafe {
+                Self::ensure_device_buf(
+                    &self.fns,
+                    stream,
+                    &mut res.d_tc_w_f16,
+                    &mut res.tc_w_f16_cap,
+                    TC_W_STRIP_BYTES,
+                    65_536,
+                )
+            }
+            .is_ok();
+        if ok_w {
+            Some(TcGemmCtx {
+                d_tc_x_f16: res.d_tc_x_f16,
+                d_tc_w_f16: res.d_tc_w_f16,
+                tc_w_cap: res.tc_w_f16_cap,
+                cublaslt,
+            })
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_device_matmul(
         &self,
@@ -18331,7 +18366,7 @@ impl CudaAccelerator {
         n_rows: usize,
         n_cols: usize,
         batch_size: usize,
-        tc_bufs: Option<(CUdeviceptr, CUdeviceptr, usize)>,
+        tc_bufs: Option<TcGemmCtx>,
     ) -> Result<()> {
         let _ = unsafe {
             self.launch_device_matmul_ex(
@@ -18362,7 +18397,7 @@ impl CudaAccelerator {
         n_rows: usize,
         n_cols: usize,
         batch_size: usize,
-        tc_bufs: Option<(CUdeviceptr, CUdeviceptr, usize)>,
+        tc_bufs: Option<TcGemmCtx>,
         reuse_x_f16: bool,
         d_x_q8_1: Option<CUdeviceptr>,
     ) -> Result<bool> {
@@ -18466,16 +18501,207 @@ impl CudaAccelerator {
 
         let mut b = 0usize;
         unsafe {
-            // Hardware Tensor Core WMMA m16n16k16 prefill fast-path for F16, K/IQ/MXFP4 quantizations!
-            // Dequantizes compact row strips (<= 32 MiB) into FP16 VRAM and runs Tensor Core GEMM
-            // (~5-10x faster prompt prefill than scalar FP32 matmul on Turing/Ampere/Ada/Blackwell).
-            if let Some((d_tc_x_f16, d_tc_w_f16, tc_w_cap)) = tc_bufs
+            // Hardware Tensor Core batched GEMM (`cublasLt` first for arbitrary M >= 8, then WMMA m16n16k16 PTX fallback).
+            // Dequantizes compact row strips (<= 32 MiB) into FP16 VRAM and executes Tensor Core GEMM
+            // (~5-15x faster multi-user batched decode & prompt prefill on datacenter & consumer GPUs).
+            if let Some(tc) = tc_bufs
+                && batch_size >= 8
+                && let Some(lt_ctx) = tc.cublaslt
+                && let Some(lt) = crate::distributed::CublasLtProbe::probe()
+            {
+                let lt_spec: Option<(Option<CUfunction>, usize, usize, bool)> = match weight_type {
+                    GgmlType::F16 => Some((None, 1, n_cols * 2, false)),
+                    GgmlType::BF16 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_bf16_to_f16), 32, n_cols * 2, false))
+                    }
+                    GgmlType::Q4_0 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_q4_0_to_f16), 32, (n_cols / 32) * 18, false))
+                    }
+                    GgmlType::Q5_0 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_q5_0_to_f16), 32, (n_cols / 32) * 22, false))
+                    }
+                    GgmlType::IQ4_NL if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_iq4_nl_to_f16), 32, (n_cols / 32) * 18, false))
+                    }
+                    GgmlType::Q4_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144, false))
+                    }
+                    GgmlType::Q5_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q5_k_to_f16), 256, (n_cols / 256) * 176, false))
+                    }
+                    GgmlType::Q6_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210, false))
+                    }
+                    GgmlType::Q8_0 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34, false))
+                    }
+                    GgmlType::Q2_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q2_k_to_f16), 256, (n_cols / 256) * 84, false))
+                    }
+                    GgmlType::Q3_K if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_q3_k_to_f16), 256, (n_cols / 256) * 110, false))
+                    }
+                    GgmlType::IQ4_XS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq4_xs_to_f16), 256, (n_cols / 256) * 136, false))
+                    }
+                    GgmlType::MXFP4 if n_cols % 32 == 0 => {
+                        Some((Some(self.fn_dequant_mxfp4_to_f16), 32, (n_cols / 32) * 17, false))
+                    }
+                    GgmlType::IQ2_XXS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_xxs_to_f16), 256, (n_cols / 256) * 66, true))
+                    }
+                    GgmlType::IQ2_XS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_xs_to_f16), 256, (n_cols / 256) * 74, true))
+                    }
+                    GgmlType::IQ2_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq2_s_to_f16), 256, (n_cols / 256) * 82, true))
+                    }
+                    GgmlType::IQ3_XXS if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq3_xxs_to_f16), 256, (n_cols / 256) * 98, true))
+                    }
+                    GgmlType::IQ3_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq3_s_to_f16), 256, (n_cols / 256) * 110, true))
+                    }
+                    GgmlType::IQ1_S if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq1_s_to_f16), 256, (n_cols / 256) * 50, true))
+                    }
+                    GgmlType::IQ1_M if n_cols % 256 == 0 => {
+                        Some((Some(self.fn_dequant_iq1_m_to_f16), 256, (n_cols / 256) * 56, true))
+                    }
+                    _ => None,
+                };
+                if let Some((dequant_fn, blk_elems, src_row_bytes, dq_needs_tables)) = lt_spec {
+                    let f16_row_bytes = n_cols * 2;
+                    let max_strip_rows = (tc.tc_w_cap / f16_row_bytes.max(1)).min(n_rows);
+                    if dequant_fn.is_none() || max_strip_rows >= 1 {
+                        if !reuse_x_f16 {
+                            let n_x = (batch_size * n_cols) as u32;
+                            let mut a_src = d_x;
+                            let mut a_dst = tc.d_tc_x_f16;
+                            let mut a_nx = n_x;
+                            let mut cvt_params: [*mut c_void; 3] = [
+                                (&mut a_src as *mut CUdeviceptr) as *mut c_void,
+                                (&mut a_dst as *mut CUdeviceptr) as *mut c_void,
+                                (&mut a_nx as *mut u32) as *mut c_void,
+                            ];
+                            if (self.fns.cu_launch_kernel)(
+                                self.fn_f32_to_f16,
+                                n_x.div_ceil(256).max(1),
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                cvt_params.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            ) == CUDA_SUCCESS
+                            {
+                                used_tc_x = true;
+                            }
+                        } else {
+                            used_tc_x = true;
+                        }
+                        if used_tc_x {
+                            let mut lt_ok = true;
+                            if let Some(dq_fn) = dequant_fn {
+                                let blks_per_row = n_cols / blk_elems;
+                                let mut row_start = 0usize;
+                                while row_start < n_rows {
+                                    let strip_rows = (n_rows - row_start).min(max_strip_rows);
+                                    let total_blks = (strip_rows * blks_per_row) as u32;
+                                    let mut a_dq_src = d_w + (row_start * src_row_bytes) as u64;
+                                    let mut a_dq_dst = tc.d_tc_w_f16;
+                                    let mut a_dq_blks = total_blks;
+                                    let mut a_dq_tbl = self.d_iq_tables;
+                                    let mut dq_params_3: [*mut c_void; 3] = [
+                                        (&mut a_dq_src as *mut CUdeviceptr) as *mut c_void,
+                                        (&mut a_dq_dst as *mut CUdeviceptr) as *mut c_void,
+                                        (&mut a_dq_blks as *mut u32) as *mut c_void,
+                                    ];
+                                    let mut dq_params_4: [*mut c_void; 4] = [
+                                        (&mut a_dq_src as *mut CUdeviceptr) as *mut c_void,
+                                        (&mut a_dq_dst as *mut CUdeviceptr) as *mut c_void,
+                                        (&mut a_dq_blks as *mut u32) as *mut c_void,
+                                        (&mut a_dq_tbl as *mut CUdeviceptr) as *mut c_void,
+                                    ];
+                                    let dq_param_ptr = if dq_needs_tables {
+                                        dq_params_4.as_mut_ptr()
+                                    } else {
+                                        dq_params_3.as_mut_ptr()
+                                    };
+                                    if (self.fns.cu_launch_kernel)(
+                                        dq_fn,
+                                        total_blks.div_ceil(4).max(1),
+                                        1,
+                                        1,
+                                        128,
+                                        1,
+                                        1,
+                                        0,
+                                        stream,
+                                        dq_param_ptr,
+                                        std::ptr::null_mut(),
+                                    ) != CUDA_SUCCESS
+                                        || lt
+                                            .gemm_f16_tn_f32_out(
+                                                lt_ctx.handle,
+                                                stream,
+                                                tc.d_tc_w_f16,
+                                                tc.d_tc_x_f16,
+                                                d_y + (row_start * 4) as u64,
+                                                batch_size,
+                                                strip_rows,
+                                                n_cols,
+                                                n_rows,
+                                                lt_ctx.d_ws,
+                                                lt_ctx.ws_bytes,
+                                            )
+                                            .is_err()
+                                    {
+                                        lt_ok = false;
+                                        break;
+                                    }
+                                    row_start += strip_rows;
+                                }
+                            } else if lt
+                                .gemm_f16_tn_f32_out(
+                                    lt_ctx.handle,
+                                    stream,
+                                    d_w,
+                                    tc.d_tc_x_f16,
+                                    d_y,
+                                    batch_size,
+                                    n_rows,
+                                    n_cols,
+                                    n_rows,
+                                    lt_ctx.d_ws,
+                                    lt_ctx.ws_bytes,
+                                )
+                                .is_err()
+                            {
+                                lt_ok = false;
+                            }
+                            if lt_ok {
+                                self.cublaslt_gemm_launches.fetch_add(1, Ordering::Relaxed);
+                                b = batch_size;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if b < batch_size
+                && let Some(tc) = tc_bufs
                 && batch_size >= 16
                 && n_rows >= 16
                 && n_rows % 16 == 0
                 && n_cols >= 16
                 && n_cols % 16 == 0
             {
+                let (d_tc_x_f16, d_tc_w_f16, tc_w_cap) =
+                    (tc.d_tc_x_f16, tc.d_tc_w_f16, tc.tc_w_cap);
                 let tc_min_batch = self.tc_min_batch();
                 let dequant_spec: Option<(Option<CUfunction>, usize, usize, bool)> = match weight_type {
                     GgmlType::F16 => Some((None, 1, n_cols * 2, false)),
@@ -20762,6 +20988,7 @@ impl Drop for CudaAccelerator {
                         &mut res.d_argmax_tok,
                         &mut res.d_tc_x_f16,
                         &mut res.d_tc_w_f16,
+                        &mut res.d_cublaslt_ws,
                         &mut res.d_x_q8_1,
                         &mut res.d_fa_partial,
                         &mut res.d_block_tables,
@@ -20812,6 +21039,12 @@ impl Drop for CudaAccelerator {
                         if ptr != 0 {
                             let _ = (self.fns.cu_mem_free)(ptr);
                         }
+                    }
+                    if !res.cublaslt_handle.is_null() {
+                        if let Some(lt) = crate::distributed::CublasLtProbe::probe() {
+                            lt.destroy_handle(res.cublaslt_handle);
+                        }
+                        res.cublaslt_handle = std::ptr::null_mut();
                     }
                 }
                 for (_, entry) in ws.vram_cache.drain() {
@@ -20921,40 +21154,119 @@ pub struct MultiGpuLayerPartition {
     pub end_layer: usize,
 }
 
-/// Multi-GPU NVIDIA CUDA Pipeline Pool spanning all discovered GPUs (`0..N`) with
-/// VRAM-proportional transformer layer partitioning.
+type CudaTpColShardCache = HashMap<(usize, usize, usize), Arc<Vec<u8>>>;
+
+/// Multi-GPU NVIDIA CUDA Pipeline & Tensor-Parallel Pool spanning all discovered GPUs (`0..N`)
+/// with VRAM-proportional layer partitioning and optional NCCL NVLink/PCIe AllReduce.
 pub struct CudaMultiGpuPool {
     devices: Vec<CudaAccelerator>,
+    ordinals: Vec<i32>,
+    tp_size: usize,
+    nccl: Option<Arc<crate::distributed::NcclCommunicator>>,
+    tp_col_shard_cache: Mutex<CudaTpColShardCache>,
 }
 
 impl CudaMultiGpuPool {
     /// Enumerates and initializes every available NVIDIA CUDA device (`0..N`).
     pub fn try_init() -> Option<Self> {
+        if let Some(pinned) = std::env::var("CIPANION_CUDA_DEVICE")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&d| d >= 0)
+        {
+            let acc = CudaAccelerator::try_init_device_diagnostic(pinned).ok()?;
+            return Some(Self {
+                devices: vec![acc],
+                ordinals: vec![pinned],
+                tp_size: 1,
+                nccl: None,
+                tp_col_shard_cache: Mutex::new(HashMap::new()),
+            });
+        }
         let mut devices = Vec::new();
+        let mut ordinals = Vec::new();
         for ord in 0..16i32 {
             match CudaAccelerator::try_init_device_diagnostic(ord) {
-                Ok(acc) => devices.push(acc),
+                Ok(acc) => {
+                    devices.push(acc);
+                    ordinals.push(ord);
+                }
                 Err(_) => break,
             }
         }
         if devices.is_empty() {
             None
         } else {
-            Some(Self { devices })
+            Some(Self {
+                devices,
+                ordinals,
+                tp_size: 1,
+                nccl: None,
+                tp_col_shard_cache: Mutex::new(HashMap::new()),
+            })
         }
     }
 
-    /// Wraps an already-initialized primary GPU `0` and appends any additional CUDA GPUs (`1..N`)
-    /// without creating a duplicate context on device `0`.
+    /// Wraps an already-initialized primary GPU and appends any additional CUDA GPUs (`1..N`)
+    /// unless `CIPANION_CUDA_DEVICE` explicitly pins this process to one GPU replica.
     pub fn from_primary_and_probe_extras(primary: CudaAccelerator) -> Self {
+        if let Some(pinned) = std::env::var("CIPANION_CUDA_DEVICE")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&d| d >= 0)
+        {
+            return Self {
+                devices: vec![primary],
+                ordinals: vec![pinned],
+                tp_size: 1,
+                nccl: None,
+                tp_col_shard_cache: Mutex::new(HashMap::new()),
+            };
+        }
         let mut devices = vec![primary];
+        let mut ordinals = vec![0];
         for ord in 1..16i32 {
             match CudaAccelerator::try_init_device_diagnostic(ord) {
-                Ok(acc) => devices.push(acc),
+                Ok(acc) => {
+                    devices.push(acc);
+                    ordinals.push(ord);
+                }
                 Err(_) => break,
             }
         }
-        Self { devices }
+        Self {
+            devices,
+            ordinals,
+            tp_size: 1,
+            nccl: None,
+            tp_col_shard_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Configures active Tensor Parallel degree (`1..=device_count()`) and initializes an
+    /// `NcclCommunicator` clique when `tp_size >= 2 && use_nccl` and `libnccl` is available.
+    pub fn configure_tensor_parallel(&mut self, requested_tp: usize, use_nccl: bool) -> usize {
+        let max_tp = self.devices.len().max(1);
+        let eff = requested_tp.max(1).min(max_tp);
+        self.tp_size = eff;
+        if eff >= 2 && use_nccl {
+            self.nccl = crate::distributed::NcclCommunicator::init_all(&self.ordinals[..eff])
+                .ok()
+                .map(Arc::new);
+        } else {
+            self.nccl = None;
+        }
+        eff
+    }
+
+    #[inline]
+    pub fn tp_size(&self) -> usize {
+        self.tp_size
+    }
+
+    #[inline]
+    pub fn nccl_comm_active(&self) -> bool {
+        self.nccl.is_some()
     }
 
     pub fn device_count(&self) -> usize {
@@ -20967,6 +21279,215 @@ impl CudaMultiGpuPool {
 
     pub fn devices(&self) -> &[CudaAccelerator] {
         &self.devices
+    }
+
+    /// Column-Parallel matrix multiply across `tp_size` CUDA GPUs using zero-copy row shards.
+    pub fn tp_column_parallel_matmul(
+        &self,
+        weight: GpuMatrixRef<'_>,
+        x_batch: &[f32],
+        batch: usize,
+        tp_size: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if tp_size == 0 || tp_size > self.devices.len() || weight.n_rows % tp_size != 0 {
+            return Err(ComputeError::InvalidConfig(
+                "CudaMultiGpuPool::tp_column_parallel_matmul invalid tp_size or row alignment",
+            ));
+        }
+        let local_out = weight.n_rows / tp_size;
+        let partials: Vec<Result<Vec<f32>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(tp_size);
+            for rank in 0..tp_size {
+                let dev = &self.devices[rank];
+                handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                    let row_shard = crate::distributed::slice_quantized_rows(
+                        weight.bytes,
+                        weight.ggml_type,
+                        weight.n_rows,
+                        weight.n_cols,
+                        rank * local_out,
+                        local_out,
+                    )?;
+                    let mut out = vec![0.0f32; batch * local_out];
+                    dev.matmul(
+                        row_shard,
+                        weight.ggml_type,
+                        local_out,
+                        weight.n_cols,
+                        x_batch,
+                        batch,
+                        &mut out,
+                    )?;
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("CUDA TP column rank thread panicked"))
+                .collect()
+        });
+        partials.into_iter().collect()
+    }
+
+    /// Row-Parallel matrix multiply across `tp_size` CUDA GPUs + NCCL/host AllReduce sum.
+    pub fn tp_row_parallel_matmul_allreduce(
+        &self,
+        weight: GpuMatrixRef<'_>,
+        rank_inputs: &[Vec<f32>],
+        batch: usize,
+        tp_size: usize,
+    ) -> Result<Vec<f32>> {
+        if tp_size == 0
+            || tp_size > self.devices.len()
+            || weight.n_cols % tp_size != 0
+            || rank_inputs.len() != tp_size
+        {
+            return Err(ComputeError::InvalidConfig(
+                "CudaMultiGpuPool::tp_row_parallel_matmul_allreduce invalid tp_size or rank_inputs",
+            ));
+        }
+        let local_in = weight.n_cols / tp_size;
+        let weight_addr = weight.bytes.as_ptr() as usize;
+
+        let mut cached_shards: Vec<Arc<Vec<u8>>> = Vec::with_capacity(tp_size);
+        {
+            let mut cache = self
+                .tp_col_shard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for rank in 0..tp_size {
+                let key = (weight_addr, rank, tp_size);
+                if let Some(existing) = cache.get(&key) {
+                    cached_shards.push(Arc::clone(existing));
+                } else {
+                    let extracted = Arc::new(crate::distributed::slice_quantized_cols(
+                        weight.bytes,
+                        weight.ggml_type,
+                        weight.n_rows,
+                        weight.n_cols,
+                        rank * local_in,
+                        local_in,
+                    )?);
+                    if cache.len() < 4096 {
+                        cache.insert(key, Arc::clone(&extracted));
+                    }
+                    cached_shards.push(extracted);
+                }
+            }
+        }
+
+        let partials_res: Result<Vec<Vec<f32>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(tp_size);
+            for (rank, (x_local, shard)) in
+                rank_inputs.iter().zip(cached_shards.iter()).enumerate()
+            {
+                let dev = &self.devices[rank];
+                let shard_ref = shard.as_slice();
+                handles.push(s.spawn(move || -> Result<Vec<f32>> {
+                    let mut out = vec![0.0f32; batch * weight.n_rows];
+                    dev.matmul(
+                        shard_ref,
+                        weight.ggml_type,
+                        weight.n_rows,
+                        local_in,
+                        x_local,
+                        batch,
+                        &mut out,
+                    )?;
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("CUDA TP row rank thread panicked"))
+                .collect::<Result<Vec<Vec<f32>>>>()
+        });
+        let partials = partials_res?;
+
+        if let Some(ref nccl) = self.nccl
+            && nccl.rank_count() == tp_size
+            && let Some(reduced) = self.try_nccl_allreduce_partials(nccl, &partials)
+        {
+            return Ok(reduced);
+        }
+        crate::distributed::all_reduce_sum_f32(&partials)
+    }
+
+    fn try_nccl_allreduce_partials(
+        &self,
+        nccl: &crate::distributed::NcclCommunicator,
+        partials: &[Vec<f32>],
+    ) -> Option<Vec<f32>> {
+        let count = partials.first()?.len();
+        if count == 0 || partials.len() != nccl.rank_count() {
+            return None;
+        }
+        let bytes = count * std::mem::size_of::<f32>();
+        let mut d_ptrs = vec![0u64; partials.len()];
+        let mut streams: Vec<*mut c_void> = vec![std::ptr::null_mut(); partials.len()];
+        let mut guards = Vec::with_capacity(partials.len());
+        for (r, p) in partials.iter().enumerate() {
+            let dev = &self.devices[r];
+            let ws = dev.workspace.lock().ok()?;
+            unsafe {
+                if (dev.fns.cu_ctx_set_current)(dev.context) != CUDA_SUCCESS {
+                    return None;
+                }
+                let mut ptr: CUdeviceptr = 0;
+                if (dev.fns.cu_mem_alloc)(&mut ptr, bytes) != CUDA_SUCCESS {
+                    for (pr, old_p) in d_ptrs.iter().enumerate() {
+                        if *old_p != 0 {
+                            let _ = (self.devices[pr].fns.cu_ctx_set_current)(self.devices[pr].context);
+                            let _ = (self.devices[pr].fns.cu_mem_free)(*old_p);
+                        }
+                    }
+                    return None;
+                }
+                d_ptrs[r] = ptr;
+                streams[r] = ws.stream;
+                if (dev.fns.cu_memcpy_htod_async)(ptr, p.as_ptr() as *const c_void, bytes, ws.stream)
+                    != CUDA_SUCCESS
+                {
+                    for (pr, old_p) in d_ptrs.iter().enumerate() {
+                        if *old_p != 0 {
+                            let _ = (self.devices[pr].fns.cu_ctx_set_current)(self.devices[pr].context);
+                            let _ = (self.devices[pr].fns.cu_mem_free)(*old_p);
+                        }
+                    }
+                    return None;
+                }
+            }
+            guards.push(ws);
+        }
+        let reduce_ok =
+            unsafe { nccl.all_reduce_sum_f32_device(&d_ptrs, count, &streams) }.is_ok();
+        let mut out = vec![0.0f32; count];
+        let copy_ok = if reduce_ok {
+            let dev0 = &self.devices[0];
+            unsafe {
+                (dev0.fns.cu_ctx_set_current)(dev0.context) == CUDA_SUCCESS
+                    && (dev0.fns.cu_memcpy_dtoh_async)(
+                        out.as_mut_ptr() as *mut c_void,
+                        d_ptrs[0],
+                        bytes,
+                        guards[0].stream,
+                    ) == CUDA_SUCCESS
+                    && (dev0.fns.cu_stream_synchronize)(guards[0].stream) == CUDA_SUCCESS
+            }
+        } else {
+            false
+        };
+        for (r, &ptr) in d_ptrs.iter().enumerate() {
+            if ptr != 0 {
+                let dev = &self.devices[r];
+                unsafe {
+                    let _ = (dev.fns.cu_ctx_set_current)(dev.context);
+                    let _ = (dev.fns.cu_mem_free)(ptr);
+                }
+            }
+        }
+        drop(guards);
+        if copy_ok { Some(out) } else { None }
     }
 
     /// Computes a VRAM-proportional contiguous layer pipeline split across all GPUs.

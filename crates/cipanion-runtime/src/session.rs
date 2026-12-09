@@ -141,6 +141,8 @@ pub struct RuntimeConfig {
     pub use_gpu: bool,
     /// Minimum multiply-add element count (`n_rows * n_cols`) before GPU offload.
     pub gpu_min_ops: usize,
+    /// Multi-GPU / multi-rank Tensor Parallel degree (`1` = disabled, `0` = auto all GPUs power-of-2).
+    pub tp_size: usize,
     /// Optional override for staging ring buffer slots (`None` follows [`ExecutionPlan`]).
     pub ring_slots: Option<usize>,
     /// Background NVMe I/O worker threads (clamped to `1..=8`).
@@ -190,6 +192,7 @@ impl RuntimeConfig {
                     decode_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
+                    tp_size: ComputeConfig::default().tp_size,
                     ring_slots: Some(1),
                     io_workers: 1,
                     moe_cache_bytes: None,
@@ -218,6 +221,7 @@ impl RuntimeConfig {
                     decode_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
+                    tp_size: ComputeConfig::default().tp_size,
                     ring_slots: None,
                     io_workers: 2,
                     moe_cache_bytes: None,
@@ -239,6 +243,7 @@ impl RuntimeConfig {
                 decode_threads: 0,
                 use_gpu: true,
                 gpu_min_ops: 32_768,
+                tp_size: ComputeConfig::default().tp_size,
                 ring_slots: None,
                 io_workers: 2,
                 moe_cache_bytes: None,
@@ -266,6 +271,7 @@ impl RuntimeConfig {
                     decode_threads: 0,
                     use_gpu: true,
                     gpu_min_ops: 32_768,
+                    tp_size: ComputeConfig::default().tp_size,
                     ring_slots: None,
                     io_workers: 4,
                     moe_cache_bytes: None,
@@ -794,6 +800,7 @@ impl CipanionRuntime {
             decode_threads: config.decode_threads,
             use_gpu: config.use_gpu,
             gpu_min_ops: config.gpu_min_ops,
+            tp_size: config.tp_size,
             ..ComputeConfig::default()
         });
         if let Some(cached) = cipanion_compute::load_cached_autotune(&engine) {

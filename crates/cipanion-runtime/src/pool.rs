@@ -4,7 +4,7 @@
 //! 1. **Multi-Model Co-Residency**: keeps up to `max_loaded_models` (default 2, e.g., primary chat LLM
 //!    and dedicated embedding model, or two LLMs) resident in memory simultaneously with per-model
 //!    mutex granularity so requests targeting different models run concurrently without evicting each other.
-//! 2. **Parallel Slot Coordination**: tracks active inference slots up to `num_parallel` (default 4)
+//! 2. **Parallel Slot Coordination**: tracks active inference slots up to `num_parallel` (default 4, up to 512)
 //!    and exposes continuous-batching metrics for `/api/ps`, `/api/status`, and Prometheus `/metrics`.
 
 use std::collections::HashMap;
@@ -67,7 +67,7 @@ impl MultiModelPool {
     pub fn new(max_loaded_models: usize, num_parallel: usize) -> Self {
         Self {
             max_loaded_models: max_loaded_models.clamp(1, 32),
-            num_parallel: num_parallel.clamp(1, 64),
+            num_parallel: num_parallel.clamp(1, 512),
             entries: Mutex::new(HashMap::new()),
             primary_id: Mutex::new(None),
             active_slots: AtomicUsize::new(0),

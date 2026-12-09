@@ -48,18 +48,21 @@ pub use cuda::{
     MultiGpuLayerPartition, compute_self_healing_vram_budget, compute_vram_layer_splits,
 };
 pub use distributed::{
-    CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
-    TensorParallelConfig, TpShardPlan, all_reduce_sum_f32, tp_column_parallel_matmul_f32,
+    CublasLtHandle, CublasLtMatmulAlgo, CublasLtMatmulHeuristicResult, CublasLtProbe,
+    DistributedCapabilities, NcclCommunicator, NcclHandle, NcclProbe, RankSlice,
+    TensorParallelConfig, TpShardPlan, all_reduce_sum_f32, can_tp_shard_quant,
+    slice_quantized_cols, slice_quantized_rows, tp_column_parallel_matmul_f32,
     tp_row_parallel_matmul_allreduce_f32, tp_swiglu_ffn_f32,
 };
 pub use engines::{forward_bidirectional_layer, rope_scaling_for_arch};
 pub use error::{ComputeError, Result};
 pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
-    can_use_multi_slot_dense_batch, forward_layer, forward_layer_batch, forward_layer_batch_ex,
-    forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
-    forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
-    forward_layer_gpu_resident_paged, forward_layer_multi_slot_batch, forward_lm_head,
+    can_use_multi_slot_dense_batch, can_use_tensor_parallel_layer, forward_layer,
+    forward_layer_batch, forward_layer_batch_ex, forward_layer_ex, forward_layer_gpu_resident,
+    forward_layer_gpu_resident_at_kv_base, forward_layer_gpu_resident_moe,
+    forward_layer_gpu_resident_multi_slot, forward_layer_gpu_resident_paged,
+    forward_layer_multi_slot_batch, forward_layer_tensor_parallel, forward_lm_head,
     forward_lm_head_with_softcap,
 };
 pub use paged_kv::{CowCopyOp, PagedKvBlockManager, PagedSequenceAlloc};
@@ -3826,5 +3829,143 @@ mod tests {
             "budget must recover upward after free VRAM rises instead of collapsing: healed={healed}"
         );
         assert_eq!(compute_self_healing_vram_budget(gib, 0, 3 * gib), 3 * gib);
+    }
+
+    #[test]
+    fn tensor_parallel_layer_matches_single_rank_reference_for_tp2_and_tp4() {
+        let hidden = 64usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = hidden / n_heads; // 16
+        let kv_dim = n_kv_heads * head_dim; // 32
+        let ffn_dim = 128usize;
+
+        let quant_mat_q8 = |rows: usize, cols: usize, seed: u32| -> Vec<u8> {
+            let f = deterministic_f32_matrix(rows, cols, seed);
+            let stride = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+            let mut out = vec![0u8; rows * stride];
+            for r in 0..rows {
+                quantize_f32_to_q8_0(
+                    &f[r * cols..(r + 1) * cols],
+                    &mut out[r * stride..(r + 1) * stride],
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let norm_ones = f32_slice_to_bytes(&vec![1.0f32; hidden]);
+        let tensors: Vec<(&str, Vec<u64>, GgmlType, Vec<u8>)> = vec![
+            ("blk.0.attn_norm.weight", vec![hidden as u64], GgmlType::F32, norm_ones.clone()),
+            ("blk.0.attn_q.weight", vec![hidden as u64, hidden as u64], GgmlType::Q8_0, quant_mat_q8(hidden, hidden, 10)),
+            ("blk.0.attn_k.weight", vec![hidden as u64, kv_dim as u64], GgmlType::Q8_0, quant_mat_q8(kv_dim, hidden, 11)),
+            ("blk.0.attn_v.weight", vec![hidden as u64, kv_dim as u64], GgmlType::Q8_0, quant_mat_q8(kv_dim, hidden, 12)),
+            ("blk.0.attn_output.weight", vec![hidden as u64, hidden as u64], GgmlType::Q8_0, quant_mat_q8(hidden, hidden, 13)),
+            ("blk.0.ffn_norm.weight", vec![hidden as u64], GgmlType::F32, norm_ones),
+            ("blk.0.ffn_gate.weight", vec![hidden as u64, ffn_dim as u64], GgmlType::Q8_0, quant_mat_q8(ffn_dim, hidden, 21)),
+            ("blk.0.ffn_up.weight", vec![hidden as u64, ffn_dim as u64], GgmlType::Q8_0, quant_mat_q8(ffn_dim, hidden, 22)),
+            ("blk.0.ffn_down.weight", vec![ffn_dim as u64, hidden as u64], GgmlType::Q8_0, quant_mat_q8(hidden, ffn_dim, 23)),
+        ];
+        let tensor_refs: Vec<(&str, &[u64], GgmlType, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, d, t, b)| (*n, d.as_slice(), *t, b.clone()))
+            .collect();
+        let bytes = build_gguf_bytes(
+            "llama",
+            &[
+                ("llama.block_count", 1),
+                ("llama.embedding_length", hidden as u32),
+                ("llama.attention.head_count", n_heads as u32),
+                ("llama.attention.head_count_kv", n_kv_heads as u32),
+                ("llama.feed_forward_length", ffn_dim as u32),
+            ],
+            &[("llama.rope.freq_base", 10_000.0)],
+            &tensor_refs,
+        );
+        let path = temp_gguf_path("tp_layer_parity");
+        fs::write(&path, &bytes).unwrap();
+
+        let index = Arc::new(GgufIndex::from_file(&path, &ParseOptions::default()).unwrap());
+        let layout = Arc::new(ModelLayout::from_gguf(&index));
+        let mut prefetcher =
+            LayerPrefetcher::open(&path, &index, &layout, PrefetchConfig::default()).unwrap();
+        let loaded = prefetcher.take_layer(0).unwrap();
+
+        let run_for_tp = |tp_size: usize| -> (Vec<f32>, Vec<f32>) {
+            let engine = ComputeEngine::new(ComputeConfig {
+                use_gpu: false,
+                tp_size,
+                ..ComputeConfig::default()
+            });
+            assert_eq!(engine.tensor_parallel_size(), tp_size);
+            let mut kv_single = KvCache::new(KvCacheConfig {
+                n_layers: 1,
+                n_kv_heads,
+                head_dim,
+                max_seq_len: 8,
+                precision: KvCachePrecision::F32,
+            })
+            .unwrap();
+            let mut scratch = TransformerScratch::for_arch(&layout.arch, 8);
+            let mut h_tok: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.13).sin() * 0.7).collect();
+            forward_layer(
+                &engine,
+                &index,
+                &layout.arch,
+                &loaded,
+                0,
+                &mut h_tok,
+                &mut kv_single,
+                None,
+                &mut scratch,
+            )
+            .unwrap();
+
+            let mut kv_batch = KvCache::new(KvCacheConfig {
+                n_layers: 1,
+                n_kv_heads,
+                head_dim,
+                max_seq_len: 8,
+                precision: KvCachePrecision::F32,
+            })
+            .unwrap();
+            let mut h_batch: Vec<f32> = (0..3 * hidden)
+                .map(|i| ((i as f32) * 0.11).cos() * 0.6)
+                .collect();
+            forward_layer_batch(
+                &engine,
+                &index,
+                &layout.arch,
+                &loaded,
+                0,
+                3,
+                &mut h_batch,
+                &mut kv_batch,
+                None,
+                &mut scratch,
+            )
+            .unwrap();
+            (h_tok, h_batch)
+        };
+
+        let (ref_tok, ref_batch) = run_for_tp(1);
+        for tp in [2usize, 4usize] {
+            let (tp_tok, tp_batch) = run_for_tp(tp);
+            let diff_tok = ref_tok
+                .iter()
+                .zip(tp_tok.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let diff_batch = ref_batch
+                .iter()
+                .zip(tp_batch.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff_tok < 1e-4, "TP={tp} single-token parity diff={diff_tok}");
+            assert!(diff_batch < 1e-4, "TP={tp} batched parity diff={diff_batch}");
+        }
+
+        prefetcher.release_layer(loaded, false).unwrap();
+        let _ = fs::remove_file(&path);
     }
 }
