@@ -3536,6 +3536,54 @@
           <div id="updModalStatus" style="font-size:11.5px;color:var(--text-muted);margin-top:8px"></div>
         </div>
 
+        <div class="card" id="voiceSettingsCard">
+          <div class="card-title">
+            <span id="voiceSettingsTitle">Voice &amp; Speech (Offline Whisper STT)</span>
+            <span class="badge" id="voiceSettingsBadge">Checking...</span>
+          </div>
+          <div id="voiceSettingsDesc" style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:10px">
+            Record voice messages offline via the mic button or transcribe dropped audio files completely locally on your device.
+          </div>
+          <div id="voiceSettingsAlert" style="display:none;margin-bottom:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber);color:var(--text);font-size:11.5px;line-height:1.5"></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-bottom:10px">
+            <div class="field" style="margin:0">
+              <label style="font-size:11.5px" for="selVoiceModel"><span id="voiceModelLabel">Whisper Model</span></label>
+              <select id="selVoiceModel" style="width:100%;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                <option value="whisper-tiny">Whisper Tiny (~32 MB · Fast)</option>
+                <option value="whisper-base">Whisper Base (~60 MB · Balanced)</option>
+                <option value="whisper-small" selected>Whisper Small (~181 MiB · Rec BM/EN)</option>
+                <option value="whisper-large-v3-turbo">Whisper Large v3 Turbo (~548 MiB · Pro)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label style="font-size:11.5px" for="selVoiceLang"><span id="voiceLangLabel">Speech Language</span></label>
+              <select id="selVoiceLang" style="width:100%;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                <option value="auto" selected>Auto Detect</option>
+                <option value="ms">Bahasa Melayu (ms)</option>
+                <option value="en">English (en)</option>
+                <option value="id">Bahasa Indonesia (id)</option>
+                <option value="zh">Chinese (zh)</option>
+                <option value="ar">Arabic (ar)</option>
+              </select>
+            </div>
+          </div>
+          <div id="voiceDlWrap" style="display:none;flex-direction:column;gap:6px;margin-bottom:10px;padding:9px 10px;border-radius:var(--radius);background:var(--bg-subtle);border:1px solid var(--border-strong)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px">
+              <strong id="voiceDlTitle" style="font-weight:600">Downloading Whisper...</strong>
+              <span id="voiceDlStats" style="font-family:var(--font-mono);color:var(--text-muted)">0%</span>
+            </div>
+            <div class="dl-progress"><div class="dl-fill" id="voiceDlFill"></div></div>
+            <div>
+              <button class="btn btn-sm" id="btnCancelVoiceDl" type="button">Cancel Download</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-sm btn-emerald" id="btnInstallVoiceModel" type="button">Install Whisper Small (~181 MiB)</button>
+            <button class="btn btn-sm" id="btnOpenVoiceCatalog" type="button">All Voice Models</button>
+            <span id="voiceSettingsHint" style="font-size:11.5px;color:var(--text-muted)"></span>
+          </div>
+        </div>
+
         <div class="card" id="autotuneCard">
           <div class="card-title">
             <span id="autotuneTitle">Kernel Auto-Tuner (SIMD &amp; GPU)</span>
@@ -4862,6 +4910,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           renderHubModal();
           renderAdvisorCard();
         }
+        if ($("engineModal")?.classList.contains("open") && typeof refreshVoiceSettingsCard === "function") {
+          refreshVoiceSettingsCard(false);
+        }
       }
 
       function syncControlsFromState() {
@@ -5374,6 +5425,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           cancelBtn.style.display = dl.active ? "inline-flex" : "none";
           cancelBtn.disabled = dl.status === "cancelling";
         }
+        if (typeof updateVoiceDownloadProgress === "function") updateVoiceDownloadProgress(dl);
       }
 
       let engineWasOnline = false;
@@ -5589,6 +5641,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             updateDownloadBar(d.download);
             if (prevDlActive && !d.download.active && d.download.status === "completed") {
               fetchHubData();
+              if (typeof refreshVoiceSettingsCard === "function") refreshVoiceSettingsCard(false);
             }
           }
           if (!activeChat().messages.length) renderMessages();
@@ -6859,6 +6912,221 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return out;
       }
 
+      const VOICE_MODEL_KEY = "cipanion.voiceModel.v1";
+      const VOICE_LANG_KEY = "cipanion.voiceLang.v1";
+      const VOICE_CATALOG_OPTIONS = [
+        { id: "whisper-tiny", label: "Whisper Tiny", sizeLabel: "~32 MB", noteEn: "Fast", noteBm: "Pantas" },
+        { id: "whisper-base", label: "Whisper Base", sizeLabel: "~60 MB", noteEn: "Balanced", noteBm: "Seimbang" },
+        { id: "whisper-small", label: "Whisper Small", sizeLabel: "~181 MiB", noteEn: "Rec BM/EN", noteBm: "Disyorkan BM/EN" },
+        { id: "whisper-large-v3-turbo", label: "Whisper Large v3 Turbo", sizeLabel: "~548 MiB", noteEn: "Pro", noteBm: "Terbaik" }
+      ];
+      let cachedAudioStatus = null;
+      let voiceDlPollTimer = null;
+
+      function getSavedVoiceModel() {
+        try { return localStorage.getItem(VOICE_MODEL_KEY) || "whisper-small"; } catch (_) { return "whisper-small"; }
+      }
+      function setSavedVoiceModel(id) {
+        try { if (id) localStorage.setItem(VOICE_MODEL_KEY, id); } catch (_) { }
+      }
+      function getSavedVoiceLang() {
+        try { return localStorage.getItem(VOICE_LANG_KEY) || "auto"; } catch (_) { return "auto"; }
+      }
+      function setSavedVoiceLang(lang) {
+        try { if (lang) localStorage.setItem(VOICE_LANG_KEY, lang); } catch (_) { }
+      }
+
+      async function fetchAudioStatus() {
+        try {
+          const res = await fetch("/api/audio/status", { cache: "no-store" });
+          if (!res.ok) return null;
+          const d = await res.json();
+          cachedAudioStatus = d;
+          return d;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function stopVoiceDownloadPoll() {
+        if (voiceDlPollTimer) {
+          clearInterval(voiceDlPollTimer);
+          voiceDlPollTimer = null;
+        }
+      }
+
+      function updateVoiceModelSelectAndButton() {
+        const sel = $("selVoiceModel");
+        const badge = $("voiceSettingsBadge");
+        const btn = $("btnInstallVoiceModel");
+        const hint = $("voiceSettingsHint");
+        const isBm = state.lang === "bm";
+        const installedIds = new Set(
+          Array.isArray(cachedAudioStatus?.local_models)
+            ? cachedAudioStatus.local_models.map(m => String(m.id || "").toLowerCase())
+            : []
+        );
+        if (sel) {
+          Array.from(sel.options).forEach(opt => {
+            const meta = VOICE_CATALOG_OPTIONS.find(v => v.id === opt.value);
+            if (!meta) return;
+            const has = installedIds.has(meta.id);
+            const note = isBm ? meta.noteBm : meta.noteEn;
+            opt.textContent = `${has ? "✓ " : ""}${meta.label} (${meta.sizeLabel} · ${note})`;
+          });
+        }
+        const selectedId = sel ? sel.value : getSavedVoiceModel();
+        const selectedMeta = VOICE_CATALOG_OPTIONS.find(v => v.id === selectedId) || VOICE_CATALOG_OPTIONS[2];
+        const selectedInstalled = installedIds.has(selectedId);
+        const dlActive = !!(statusData?.download?.active && (/(whisper|ggml-)/i.test(statusData.download.filename || "") || voiceDlPollTimer !== null));
+
+        if (badge) {
+          if (!cachedAudioStatus) {
+            badge.textContent = isBm ? "Luar talian" : "Offline";
+            badge.className = "badge";
+          } else if (cachedAudioStatus.available) {
+            badge.textContent = isBm ? "✓ Sedia" : "✓ Ready";
+            badge.className = "badge green";
+          } else {
+            badge.textContent = isBm ? "Belum Dipasang" : "Not Installed";
+            badge.className = "badge amber";
+          }
+        }
+        if (btn) {
+          if (dlActive) {
+            btn.disabled = true;
+            btn.className = "btn btn-sm btn-emerald";
+            btn.textContent = isBm ? `Memuat turun ${selectedMeta.label}...` : `Downloading ${selectedMeta.label}...`;
+          } else if (!cachedAudioStatus) {
+            btn.disabled = true;
+            btn.className = "btn btn-sm";
+            btn.textContent = isBm ? "Sambung Enjin Dahulu" : "Connect Engine First";
+          } else if (selectedInstalled) {
+            btn.disabled = true;
+            btn.className = "btn btn-sm";
+            btn.textContent = isBm ? `✓ ${selectedMeta.label} Dipasang` : `✓ ${selectedMeta.label} Installed`;
+          } else {
+            btn.disabled = false;
+            btn.className = "btn btn-sm btn-emerald";
+            btn.textContent = isBm
+              ? `Pasang ${selectedMeta.label} (${selectedMeta.sizeLabel})`
+              : `Install ${selectedMeta.label} (${selectedMeta.sizeLabel})`;
+          }
+        }
+        if (hint) {
+          if (!cachedAudioStatus) {
+            hint.textContent = isBm ? "Mulakan enjin Cipanion untuk menyemak model suara." : "Start the Cipanion engine to check installed voice models.";
+          } else if (installedIds.size > 0) {
+            const loaded = cachedAudioStatus.loaded_model ? ` • ${isBm ? "Aktif" : "Loaded"}: ${cachedAudioStatus.loaded_model}` : "";
+            hint.textContent = isBm
+              ? `${installedIds.size} model Whisper sedia pada SSD${loaded}.`
+              : `${installedIds.size} Whisper model(s) ready on SSD${loaded}.`;
+          } else {
+            hint.textContent = isBm
+              ? "Disyorkan: Whisper Small (~181 MiB) untuk BM & Inggeris."
+              : "Recommended: Whisper Small (~181 MiB) for BM & English.";
+          }
+        }
+      }
+
+      function updateVoiceDownloadProgress(dl) {
+        const wrap = $("voiceDlWrap");
+        if (!wrap) return;
+        const isVoiceDl = !!(dl && (/(whisper|ggml-)/i.test(dl.filename || "") || voiceDlPollTimer !== null));
+        if (!isVoiceDl || (!dl.active && dl.status !== "downloading" && dl.status !== "cancelling" && dl.status !== "error")) {
+          wrap.style.display = "none";
+          if (dl && !dl.active && dl.status !== "downloading" && dl.status !== "cancelling") {
+            stopVoiceDownloadPoll();
+          }
+          updateVoiceModelSelectAndButton();
+          return;
+        }
+        wrap.style.display = "flex";
+        const isBm = state.lang === "bm";
+        const pct = dl.total_bytes > 0 ? Math.min(100, Math.round(dl.downloaded_bytes / dl.total_bytes * 100)) : 0;
+        if ($("voiceDlTitle")) {
+          $("voiceDlTitle").textContent = dl.status === "error"
+            ? (isBm ? `Ralat muat turun: ${dl.error || dl.filename}` : `Download error: ${dl.error || dl.filename}`)
+            : (dl.status === "cancelling"
+              ? (isBm ? `Membatalkan ${dl.filename}...` : `Cancelling ${dl.filename}...`)
+              : (isBm ? `Memuat turun ${dl.filename}...` : `Downloading ${dl.filename}...`));
+        }
+        if ($("voiceDlStats")) $("voiceDlStats").textContent = `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)} (${pct}%)`;
+        if ($("voiceDlFill")) $("voiceDlFill").style.width = pct + "%";
+        const cancelBtn = $("btnCancelVoiceDl");
+        if (cancelBtn) {
+          cancelBtn.style.display = dl.active ? "inline-flex" : "none";
+          cancelBtn.disabled = dl.status === "cancelling";
+          cancelBtn.textContent = isBm ? "Batal Muat Turun" : "Cancel Download";
+        }
+        if (!dl.active) stopVoiceDownloadPoll();
+        updateVoiceModelSelectAndButton();
+      }
+
+      async function refreshVoiceSettingsCard(showMicPrompt = false) {
+        const isBm = state.lang === "bm";
+        if ($("voiceSettingsTitle")) $("voiceSettingsTitle").textContent = isBm ? "Suara & Pertuturan (Whisper STT Luar Talian)" : "Voice & Speech (Offline Whisper STT)";
+        if ($("voiceSettingsDesc")) $("voiceSettingsDesc").textContent = isBm
+          ? "Rakam mesej suara melalui butang mikrofon atau transkripsikan fail audio secara luar talian sepenuhnya pada peranti anda."
+          : "Record voice messages offline via the mic button or transcribe dropped audio files completely locally on your device.";
+        if ($("voiceModelLabel")) $("voiceModelLabel").textContent = isBm ? "Model Whisper" : "Whisper Model";
+        if ($("voiceLangLabel")) $("voiceLangLabel").textContent = isBm ? "Bahasa Pertuturan" : "Speech Language";
+        if ($("btnOpenVoiceCatalog")) $("btnOpenVoiceCatalog").textContent = isBm ? "Semua Model Suara" : "All Voice Models";
+
+        const langSel = $("selVoiceLang");
+        if (langSel) {
+          const savedLang = getSavedVoiceLang();
+          if (Array.from(langSel.options).some(o => o.value === savedLang)) langSel.value = savedLang;
+          if (langSel.options[0]) langSel.options[0].textContent = isBm ? "Kesan Automatik" : "Auto Detect";
+        }
+
+        const st = await fetchAudioStatus();
+        const sel = $("selVoiceModel");
+        if (sel) {
+          const saved = getSavedVoiceModel();
+          const locals = Array.isArray(st?.local_models) ? st.local_models : [];
+          if (locals.length > 0 && !locals.some(m => m.id === saved)) {
+            const preferred = locals.find(m => m.id === "whisper-small") || locals[locals.length - 1];
+            if (preferred?.id) {
+              setSavedVoiceModel(preferred.id);
+              sel.value = preferred.id;
+            }
+          } else if (Array.from(sel.options).some(o => o.value === saved)) {
+            sel.value = saved;
+          }
+        }
+        const alertEl = $("voiceSettingsAlert");
+        if (alertEl) {
+          if (showMicPrompt && st && !st.available) {
+            alertEl.style.display = "block";
+            alertEl.innerHTML = isBm
+              ? "<strong>Model suara belum dipasang.</strong> Pilih model Whisper di bawah dan klik butang hijau untuk memasang dalam 1 klik, kemudian klik ikon mikrofon semula."
+              : "<strong>No voice model installed yet.</strong> Choose a Whisper model below and click the green install button (1-click), then tap the mic icon again.";
+          } else {
+            alertEl.style.display = "none";
+          }
+        }
+        updateVoiceDownloadProgress(statusData?.download);
+        updateVoiceModelSelectAndButton();
+      }
+
+      async function openVoiceSettingsFlow(showMicPrompt = true) {
+        openEngineModal();
+        await refreshVoiceSettingsCard(showMicPrompt);
+        const card = $("voiceSettingsCard");
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          const prevBorder = card.style.borderColor;
+          const prevShadow = card.style.boxShadow;
+          card.style.borderColor = "var(--amber)";
+          card.style.boxShadow = "0 0 0 3px var(--amber-soft)";
+          setTimeout(() => {
+            card.style.borderColor = prevBorder;
+            card.style.boxShadow = prevShadow;
+          }, 1800);
+        }
+      }
+
       async function transcribeAudioFileOrBlob(blob, filename) {
         const micBtn = $("btnMic");
         const promptEl = $("promptInput");
@@ -6882,25 +7150,23 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               }
             }
           }
-          const res = await fetch(`${getEngineBase()}/v1/audio/transcriptions`, {
+          const savedModel = getSavedVoiceModel();
+          const hasSavedInstalled = Array.isArray(cachedAudioStatus?.local_models) && cachedAudioStatus.local_models.some(m => m.id === savedModel);
+          const payload = {
+            audio_base64: arrayBufferToBase64(buf),
+            filename: outName,
+            language: getSavedVoiceLang() || "auto"
+          };
+          if (hasSavedInstalled) payload.model = savedModel;
+          const res = await fetch("/v1/audio/transcriptions", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              audio_base64: arrayBufferToBase64(buf),
-              filename: outName,
-              language: state.lang === "bm" ? "ms" : "auto"
-            })
+            body: JSON.stringify(payload)
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
             if (data?.error?.code === "whisper_model_missing") {
-              const msg = state.lang === "bm"
-                ? "Model Whisper STT belum dipasang lagi. Muat turun Whisper Small (~181 MiB) dengan 1 klik sekarang?"
-                : "No local Whisper STT model is installed yet. Download Whisper Small (~181 MiB) in 1 click now?";
-              if (window.confirm(msg)) {
-                openHubModal("audio");
-                startCatalogDownload("whisper-small");
-              }
+              await openVoiceSettingsFlow(true);
               return;
             }
             throw new Error(data?.error?.message || `HTTP ${res.status}`);
@@ -6926,6 +7192,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const micBtn = $("btnMic");
         if (activeMicRecorder && activeMicRecorder.state === "recording") {
           try { activeMicRecorder.stop(); } catch (_) { }
+          return;
+        }
+        const st = await fetchAudioStatus();
+        if (!st) {
+          openEngineModal();
+          return;
+        }
+        if (!st.available) {
+          await openVoiceSettingsFlow(true);
           return;
         }
         if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
@@ -10544,6 +10819,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         refreshPwaUiState();
         renderSavedNodes();
         refreshPhonePairInfo();
+        refreshVoiceSettingsCard(false);
         refreshAutotuneCard();
         $("engineModal").classList.add("open");
         if (!engineWasOnline) startEngineModalAutoReconnect();
@@ -10722,6 +10998,64 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (st) st.textContent = String(err?.message || err);
         } finally {
           if (btn) btn.disabled = false;
+        }
+      });
+
+      if ($("selVoiceModel")) $("selVoiceModel").addEventListener("change", () => {
+        const id = $("selVoiceModel").value;
+        if (Array.isArray(cachedAudioStatus?.local_models) && cachedAudioStatus.local_models.some(m => m.id === id)) {
+          setSavedVoiceModel(id);
+        }
+        updateVoiceModelSelectAndButton();
+      });
+      if ($("selVoiceLang")) $("selVoiceLang").addEventListener("change", () => {
+        setSavedVoiceLang($("selVoiceLang").value || "auto");
+      });
+      if ($("btnCancelVoiceDl")) $("btnCancelVoiceDl").addEventListener("click", () => {
+        cancelActiveDownload();
+      });
+      if ($("btnOpenVoiceCatalog")) $("btnOpenVoiceCatalog").addEventListener("click", () => {
+        stopEngineModalAutoReconnect();
+        $("engineModal")?.classList.remove("open");
+        openHubModal("audio");
+      });
+      if ($("btnInstallVoiceModel")) $("btnInstallVoiceModel").addEventListener("click", async () => {
+        const btn = $("btnInstallVoiceModel");
+        const modelId = $("selVoiceModel")?.value || "whisper-small";
+        const isBm = state.lang === "bm";
+        const hint = $("voiceSettingsHint");
+        const wrap = $("voiceDlWrap");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = isBm ? "Memulakan..." : "Starting...";
+        }
+        if ($("voiceSettingsAlert")) $("voiceSettingsAlert").style.display = "none";
+        try {
+          const res = await fetch("/api/models/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: modelId })
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(d.error?.message || `HTTP ${res.status}`);
+          setSavedVoiceModel(modelId);
+          if (wrap) wrap.style.display = "flex";
+          if ($("voiceDlTitle")) $("voiceDlTitle").textContent = isBm ? `Memuat turun ${modelId}...` : `Downloading ${modelId}...`;
+          if ($("voiceDlStats")) $("voiceDlStats").textContent = "0%";
+          if ($("voiceDlFill")) $("voiceDlFill").style.width = "0%";
+          stopVoiceDownloadPoll();
+          voiceDlPollTimer = setInterval(async () => {
+            await pollStatus();
+            if (!statusData?.download?.active) {
+              stopVoiceDownloadPoll();
+              await refreshVoiceSettingsCard(false);
+            }
+          }, 900);
+          await pollStatus();
+        } catch (err) {
+          stopVoiceDownloadPoll();
+          if (hint) hint.textContent = (isBm ? "Ralat muat turun: " : "Download error: ") + String(err?.message || err);
+          updateVoiceModelSelectAndButton();
         }
       });
 
