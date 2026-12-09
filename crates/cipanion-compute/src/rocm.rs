@@ -616,6 +616,288 @@ __global__ void cipanion_hip_flash_attn_f16(
     }
 }
 
+__global__ void cipanion_hip_matmul_f32(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    const float* wr = W + (uint64_t)row * (uint64_t)n_cols;
+    const float* xb = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    float acc = 0.0f;
+    for (uint32_t c = threadIdx.x; c < n_cols; c += 64u) acc += wr[c] * xb[c];
+    float total = reduce_block64(acc);
+    if (threadIdx.x == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_f16(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    const uint16_t* wr = W + (uint64_t)row * (uint64_t)n_cols;
+    const float* xb = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    float acc = 0.0f;
+    for (uint32_t c = threadIdx.x; c < n_cols; c += 64u) acc += f16_bits_to_f32(wr[c]) * xb[c];
+    float total = reduce_block64(acc);
+    if (threadIdx.x == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_q8_0(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    uint32_t nb = n_cols >> 5;
+    const uint8_t* wr = W + (uint64_t)row * (uint64_t)nb * 34ull;
+    const float* x_mat = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    float acc = 0.0f;
+    for (uint32_t b = threadIdx.x; b < nb; b += 64u) {
+        const uint8_t* blk = wr + (uint64_t)b * 34ull;
+        float d = f16_bits_to_f32(rd_u16(blk));
+        const int8_t* qs = (const int8_t*)(blk + 2);
+        const float* xb = x_mat + (b << 5);
+        float s = 0.0f;
+        for (uint32_t j = 0; j < 32u; ++j) s += (float)qs[j] * xb[j];
+        acc += s * d;
+    }
+    float total = reduce_block64(acc);
+    if (threadIdx.x == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_q4_0(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    uint32_t nb = n_cols >> 5;
+    const uint8_t* wr = W + (uint64_t)row * (uint64_t)nb * 18ull;
+    const float* x_mat = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    float acc = 0.0f;
+    for (uint32_t b = threadIdx.x; b < nb; b += 64u) {
+        const uint8_t* blk = wr + (uint64_t)b * 18ull;
+        float d = f16_bits_to_f32(rd_u16(blk));
+        const uint8_t* qs = blk + 2;
+        const float* xb = x_mat + (b << 5);
+        float s = 0.0f;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            uint8_t qb = qs[j];
+            s += (float)((int)(qb & 0x0Fu) - 8) * xb[j]
+               + (float)((int)(qb >> 4) - 8) * xb[j + 16u];
+        }
+        acc += s * d;
+    }
+    float total = reduce_block64(acc);
+    if (threadIdx.x == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_q4_k(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    uint32_t nb = n_cols >> 8;
+    const uint8_t* wr = W + (uint64_t)row * (uint64_t)nb * 144ull;
+    const float* x_mat = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    uint32_t tid = threadIdx.x;
+    uint32_t l = tid & 31u;
+    uint32_t ch_half = tid >> 5;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (uint64_t)b * 144ull;
+        float d = f16_bits_to_f32(rd_u16(blk));
+        float dmin = f16_bits_to_f32(rd_u16(blk + 2));
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qs = blk + 16;
+        const float* xb = x_mat + (b << 8);
+        for (uint32_t g = 0; g < 2u; ++g) {
+            uint32_t ch = g * 2u + ch_half;
+            uint32_t sc1, m1, sc2, m2;
+            get_scale_min_k4(ch * 2u, scales, sc1, m1);
+            get_scale_min_k4(ch * 2u + 1u, scales, sc2, m2);
+            uint8_t qb = qs[ch * 32u + l];
+            acc += (d * (float)sc1 * (float)(qb & 0x0Fu) - dmin * (float)m1) * xb[ch * 64u + l]
+                 + (d * (float)sc2 * (float)(qb >> 4) - dmin * (float)m2) * xb[ch * 64u + 32u + l];
+        }
+    }
+    float total = reduce_block64(acc);
+    if (tid == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_q6_k(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    uint32_t nb = n_cols >> 8;
+    const uint8_t* wr = W + (uint64_t)row * (uint64_t)nb * 210ull;
+    const float* x_mat = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    uint32_t tid = threadIdx.x;
+    uint32_t half_idx = tid >> 5;
+    uint32_t l = tid & 31u;
+    uint32_t is = l >> 4;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (uint64_t)b * 210ull;
+        const uint8_t* ql_h = blk + half_idx * 64u;
+        const uint8_t* qh_h = blk + 128u + half_idx * 32u;
+        const int8_t* sc_h = (const int8_t*)(blk + 192u + half_idx * 8u);
+        float d = f16_bits_to_f32(rd_u16(blk + 208));
+        const float* yb = x_mat + (b << 8) + half_idx * 128u;
+        uint8_t qh_b = qh_h[l];
+        uint8_t ql0 = ql_h[l];
+        uint8_t ql1 = ql_h[l + 32u];
+        int q1 = (int)((ql0 & 0x0Fu) | ((qh_b & 3u) << 4)) - 32;
+        int q2 = (int)((ql1 & 0x0Fu) | (((qh_b >> 2) & 3u) << 4)) - 32;
+        int q3 = (int)((ql0 >> 4) | (((qh_b >> 4) & 3u) << 4)) - 32;
+        int q4 = (int)((ql1 >> 4) | (((qh_b >> 6) & 3u) << 4)) - 32;
+        float s = (float)sc_h[is] * (float)q1 * yb[l]
+                + (float)sc_h[is + 2u] * (float)q2 * yb[l + 32u]
+                + (float)sc_h[is + 4u] * (float)q3 * yb[l + 64u]
+                + (float)sc_h[is + 6u] * (float)q4 * yb[l + 96u];
+        acc += s * d;
+    }
+    float total = reduce_block64(acc);
+    if (tid == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_matmul_iq4_xs(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t n_rows,
+    uint32_t n_cols,
+    uint32_t batch_size
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t b_idx = blockIdx.y;
+    if (row >= n_rows || b_idx >= batch_size) return;
+    uint32_t nb = n_cols >> 8;
+    const uint8_t* wr = W + (uint64_t)row * (uint64_t)nb * 136ull;
+    const float* x_mat = X + (uint64_t)b_idx * (uint64_t)n_cols;
+    uint32_t tid = threadIdx.x;
+    uint32_t j = tid & 15u;
+    uint32_t ib_base = tid >> 4;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (uint64_t)b * 136ull;
+        float d = f16_bits_to_f32(rd_u16(blk));
+        uint16_t scales_h = rd_u16(blk + 2);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* qs = blk + 8;
+        const float* xb = x_mat + (b << 8);
+        for (uint32_t g = 0; g < 2u; ++g) {
+            uint32_t ib = g * 4u + ib_base;
+            uint32_t ls = ((scales_l[ib >> 1] >> ((ib & 1u) << 2)) & 0x0Fu)
+                        | (((scales_h >> (ib << 1)) & 3u) << 4);
+            float dl = d * (float)((int)ls - 32);
+            uint8_t qb = qs[ib * 16u + j];
+            acc += dl * ((float)KVALUES_IQ4NL[qb & 0x0Fu] * xb[ib * 32u + j]
+                       + (float)KVALUES_IQ4NL[qb >> 4] * xb[ib * 32u + 16u + j]);
+        }
+    }
+    float total = reduce_block64(acc);
+    if (tid == 0) Y[(uint64_t)b_idx * (uint64_t)n_rows + (uint64_t)row] = total;
+}
+
+__global__ void cipanion_hip_rms_norm_f32(
+    const float* __restrict__ X,
+    const float* __restrict__ W,
+    float* __restrict__ OUT,
+    uint32_t dim,
+    float eps
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    const float* xr = X + (uint64_t)row * (uint64_t)dim;
+    float* yr = OUT + (uint64_t)row * (uint64_t)dim;
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 64u) ss += xr[i] * xr[i];
+    float total = reduce_block64(ss);
+    float inv = rsqrtf(total / (float)dim + eps);
+    for (uint32_t i = tid; i < dim; i += 64u) yr[i] = xr[i] * inv * W[i];
+}
+
+__global__ void cipanion_hip_silu_mul_f32(
+    const float* __restrict__ GATE,
+    const float* __restrict__ UP,
+    float* __restrict__ OUT,
+    uint32_t n
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float g = GATE[idx];
+    OUT[idx] = (g / (1.0f + expf(-g))) * UP[idx];
+}
+
+__global__ void cipanion_hip_rope_f32(
+    float* __restrict__ QK,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t pos,
+    float theta
+) {
+    uint32_t h = blockIdx.y;
+    uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t half_d = head_dim >> 1;
+    if (h >= n_heads || pair >= half_d) return;
+    float freq = powf(theta, -(float)(pair * 2u) / (float)head_dim);
+    float angle = (float)pos * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    uint64_t base = (uint64_t)h * (uint64_t)head_dim;
+    float x0 = QK[base + pair];
+    float x1 = QK[base + pair + half_d];
+    QK[base + pair] = x0 * c - x1 * s;
+    QK[base + pair + half_d] = x0 * s + x1 * c;
+}
+
+__global__ void cipanion_hip_add_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ OUT,
+    uint32_t n
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    OUT[idx] = A[idx] + B[idx];
+}
+
 } // extern "C"
 "#;
 
@@ -669,6 +951,7 @@ struct RocmState {
     d_y: *mut c_void,
     d_y_cap: usize,
     weight_cache: HashMap<(usize, u128), *mut c_void>,
+    cached_weight_bytes: usize,
 }
 
 /// Dynamic AMD ROCm/HIP GPU accelerator with persistent VRAM weight cache and `hiprtc` JIT kernels.
@@ -689,6 +972,15 @@ pub struct RocmAccelerator {
     fn_q6_k: HipFunction,
     fn_iq4_nl: HipFunction,
     fn_iq4_xs: HipFunction,
+    fn_matmul_f32: Option<HipFunction>,
+    fn_matmul_f16: Option<HipFunction>,
+    fn_matmul_q8_0: Option<HipFunction>,
+    fn_matmul_q4_0: Option<HipFunction>,
+    fn_matmul_q4_k: Option<HipFunction>,
+    fn_matmul_q6_k: Option<HipFunction>,
+    fn_matmul_iq4_xs: Option<HipFunction>,
+    fn_flash_attn_f32: Option<HipFunction>,
+    fn_flash_attn_f16: Option<HipFunction>,
     state: Mutex<RocmState>,
 }
 
@@ -1062,12 +1354,22 @@ impl RocmAccelerator {
                 fn_q6_k,
                 fn_iq4_nl,
                 fn_iq4_xs,
+                fn_matmul_f32: get_fn(b"cipanion_hip_matmul_f32\0"),
+                fn_matmul_f16: get_fn(b"cipanion_hip_matmul_f16\0"),
+                fn_matmul_q8_0: get_fn(b"cipanion_hip_matmul_q8_0\0"),
+                fn_matmul_q4_0: get_fn(b"cipanion_hip_matmul_q4_0\0"),
+                fn_matmul_q4_k: get_fn(b"cipanion_hip_matmul_q4_k\0"),
+                fn_matmul_q6_k: get_fn(b"cipanion_hip_matmul_q6_k\0"),
+                fn_matmul_iq4_xs: get_fn(b"cipanion_hip_matmul_iq4_xs\0"),
+                fn_flash_attn_f32: get_fn(b"cipanion_hip_flash_attn_f32\0"),
+                fn_flash_attn_f16: get_fn(b"cipanion_hip_flash_attn_f16\0"),
                 state: Mutex::new(RocmState {
                     d_x: std::ptr::null_mut(),
                     d_x_cap: 0,
                     d_y: std::ptr::null_mut(),
                     d_y_cap: 0,
                     weight_cache: HashMap::new(),
+                    cached_weight_bytes: 0,
                 }),
             })
         }
@@ -1186,6 +1488,7 @@ impl RocmAccelerator {
                     return Err(ComputeError::InvalidConfig("hipMemcpy d_w H2D failed"));
                 }
                 st.weight_cache.insert(key, ptr);
+                st.cached_weight_bytes = st.cached_weight_bytes.saturating_add(weight_bytes.len());
                 ptr
             };
 
@@ -1242,6 +1545,351 @@ impl RocmAccelerator {
         }
         Ok(())
     }
+
+    /// Executes batched `Y = W * X^T` across `batch_size` vectors using native 2D HIP kernels
+    /// (`blockIdx.x = row`, `blockIdx.y = batch_idx`) when available, or per-vector fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul(
+        &self,
+        weight_bytes: &[u8],
+        weight_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        x_batch: &[f32],
+        batch_size: usize,
+        out_batch: &mut [f32],
+    ) -> Result<()> {
+        if batch_size == 0 {
+            return Ok(());
+        }
+        if batch_size == 1 {
+            return self.matvec(weight_bytes, weight_type, n_rows, n_cols, x_batch, out_batch);
+        }
+        if !self.supports_type(weight_type) {
+            return Err(ComputeError::UnsupportedQuantType(weight_type));
+        }
+        if x_batch.len() != batch_size * n_cols || out_batch.len() != batch_size * n_rows {
+            return Err(ComputeError::DimensionMismatch {
+                context: "RocmAccelerator::matmul",
+                expected: batch_size * n_rows,
+                actual: out_batch.len(),
+            });
+        }
+        let batched_fn = match weight_type {
+            GgmlType::F32 => self.fn_matmul_f32,
+            GgmlType::F16 => self.fn_matmul_f16,
+            GgmlType::Q8_0 => self.fn_matmul_q8_0,
+            GgmlType::Q4_0 => self.fn_matmul_q4_0,
+            GgmlType::Q4_K => self.fn_matmul_q4_k,
+            GgmlType::Q6_K => self.fn_matmul_q6_k,
+            GgmlType::IQ4_XS => self.fn_matmul_iq4_xs,
+            _ => None,
+        };
+        let Some(func) = batched_fn else {
+            for b in 0..batch_size {
+                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
+                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
+                self.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)?;
+            }
+            return Ok(());
+        };
+
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.hipSetDevice)(self.info.device_index as c_int) != HIP_SUCCESS {
+                return Err(ComputeError::InvalidConfig("hipSetDevice failed"));
+            }
+            let x_bytes = std::mem::size_of_val(x_batch);
+            if st.d_x_cap < x_bytes {
+                if !st.d_x.is_null() {
+                    let _ = (self.fns.hipFree)(st.d_x);
+                    st.d_x = std::ptr::null_mut();
+                    st.d_x_cap = 0;
+                }
+                if (self.fns.hipMalloc)(&mut st.d_x, x_bytes) != HIP_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("hipMalloc d_x failed"));
+                }
+                st.d_x_cap = x_bytes;
+            }
+            let y_bytes = std::mem::size_of_val(out_batch);
+            if st.d_y_cap < y_bytes {
+                if !st.d_y.is_null() {
+                    let _ = (self.fns.hipFree)(st.d_y);
+                    st.d_y = std::ptr::null_mut();
+                    st.d_y_cap = 0;
+                }
+                if (self.fns.hipMalloc)(&mut st.d_y, y_bytes) != HIP_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("hipMalloc d_y failed"));
+                }
+                st.d_y_cap = y_bytes;
+            }
+
+            let key = (weight_bytes.len(), fingerprint_bytes(weight_bytes));
+            let d_w = if let Some(&cached) = st.weight_cache.get(&key) {
+                cached
+            } else {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                if (self.fns.hipMalloc)(&mut ptr, weight_bytes.len().max(4)) != HIP_SUCCESS {
+                    return Err(ComputeError::InvalidConfig("hipMalloc d_w failed"));
+                }
+                if (self.fns.hipMemcpy)(
+                    ptr,
+                    weight_bytes.as_ptr() as *const c_void,
+                    weight_bytes.len(),
+                    HIP_MEMCPY_H2D,
+                ) != HIP_SUCCESS
+                {
+                    let _ = (self.fns.hipFree)(ptr);
+                    return Err(ComputeError::InvalidConfig("hipMemcpy d_w H2D failed"));
+                }
+                st.weight_cache.insert(key, ptr);
+                st.cached_weight_bytes = st.cached_weight_bytes.saturating_add(weight_bytes.len());
+                ptr
+            };
+
+            if (self.fns.hipMemcpy)(
+                st.d_x,
+                x_batch.as_ptr() as *const c_void,
+                x_bytes,
+                HIP_MEMCPY_H2D,
+            ) != HIP_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig("hipMemcpy x_batch H2D failed"));
+            }
+
+            let mut a_w = d_w;
+            let mut a_x = st.d_x;
+            let mut a_y = st.d_y;
+            let mut a_rows = n_rows as u32;
+            let mut a_cols = n_cols as u32;
+            let mut a_batch = batch_size as u32;
+            let mut params: [*mut c_void; 6] = [
+                (&mut a_w as *mut *mut c_void) as *mut c_void,
+                (&mut a_x as *mut *mut c_void) as *mut c_void,
+                (&mut a_y as *mut *mut c_void) as *mut c_void,
+                (&mut a_rows as *mut u32) as *mut c_void,
+                (&mut a_cols as *mut u32) as *mut c_void,
+                (&mut a_batch as *mut u32) as *mut c_void,
+            ];
+            if (self.fns.hipModuleLaunchKernel)(
+                func,
+                n_rows as c_uint,
+                batch_size as c_uint,
+                1,
+                64,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != HIP_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig("hipModuleLaunchKernel matmul failed"));
+            }
+            if (self.fns.hipDeviceSynchronize)() != HIP_SUCCESS {
+                return Err(ComputeError::InvalidConfig("hipDeviceSynchronize failed"));
+            }
+            if (self.fns.hipMemcpy)(
+                out_batch.as_mut_ptr() as *mut c_void,
+                st.d_y,
+                y_bytes,
+                HIP_MEMCPY_D2H,
+            ) != HIP_SUCCESS
+            {
+                return Err(ComputeError::InvalidConfig("hipMemcpy out_batch D2H failed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes GQA Online-Softmax FlashAttention directly on AMD ROCm/HIP (`F32` or `F16` KV cache).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention(
+        &self,
+        is_f16: bool,
+        q: &[f32],
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_t: usize,
+        attend_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if head_dim == 0 || head_dim > 256 || n_heads == 0 || n_kv_heads == 0 {
+            return Err(ComputeError::InvalidConfig(
+                "RocmAccelerator::flash_attention invalid geometry",
+            ));
+        }
+        if q.len() != n_heads * head_dim || out.len() != n_heads * head_dim {
+            return Err(ComputeError::DimensionMismatch {
+                context: "RocmAccelerator::flash_attention",
+                expected: n_heads * head_dim,
+                actual: out.len(),
+            });
+        }
+        let func = if is_f16 {
+            self.fn_flash_attn_f16
+        } else {
+            self.fn_flash_attn_f32
+        }
+        .ok_or(ComputeError::InvalidConfig(
+            "ROCm FlashAttention kernel unavailable",
+        ))?;
+
+        let _guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            if (self.fns.hipSetDevice)(self.info.device_index as c_int) != HIP_SUCCESS {
+                return Err(ComputeError::InvalidConfig("hipSetDevice failed"));
+            }
+            let mut d_q: *mut c_void = std::ptr::null_mut();
+            let mut d_k: *mut c_void = std::ptr::null_mut();
+            let mut d_v: *mut c_void = std::ptr::null_mut();
+            let mut d_o: *mut c_void = std::ptr::null_mut();
+            let q_b = std::mem::size_of_val(q).max(16);
+            let k_b = k_bytes.len().max(16);
+            let v_b = v_bytes.len().max(16);
+            let o_b = std::mem::size_of_val(out).max(16);
+
+            let cleanup = |ptrs: [*mut c_void; 4]| {
+                for p in ptrs {
+                    if !p.is_null() {
+                        let _ = (self.fns.hipFree)(p);
+                    }
+                }
+            };
+            if (self.fns.hipMalloc)(&mut d_q, q_b) != HIP_SUCCESS
+                || (self.fns.hipMalloc)(&mut d_k, k_b) != HIP_SUCCESS
+                || (self.fns.hipMalloc)(&mut d_v, v_b) != HIP_SUCCESS
+                || (self.fns.hipMalloc)(&mut d_o, o_b) != HIP_SUCCESS
+            {
+                cleanup([d_q, d_k, d_v, d_o]);
+                return Err(ComputeError::InvalidConfig("hipMalloc flash_attention failed"));
+            }
+            if (!q.is_empty()
+                && (self.fns.hipMemcpy)(d_q, q.as_ptr() as *const c_void, std::mem::size_of_val(q), HIP_MEMCPY_H2D)
+                    != HIP_SUCCESS)
+                || (!k_bytes.is_empty()
+                    && (self.fns.hipMemcpy)(d_k, k_bytes.as_ptr() as *const c_void, k_bytes.len(), HIP_MEMCPY_H2D)
+                        != HIP_SUCCESS)
+                || (!v_bytes.is_empty()
+                    && (self.fns.hipMemcpy)(d_v, v_bytes.as_ptr() as *const c_void, v_bytes.len(), HIP_MEMCPY_H2D)
+                        != HIP_SUCCESS)
+            {
+                cleanup([d_q, d_k, d_v, d_o]);
+                return Err(ComputeError::InvalidConfig("hipMemcpy flash_attention H2D failed"));
+            }
+
+            let mut a_q = d_q;
+            let mut a_k = d_k;
+            let mut a_v = d_v;
+            let mut a_o = d_o;
+            let mut a_nh = n_heads as u32;
+            let mut a_nkvh = n_kv_heads as u32;
+            let mut a_hd = head_dim as u32;
+            let mut a_st = start_t as u32;
+            let mut a_att = attend_len as u32;
+            let mut a_sc = scale;
+            let mut a_cap = logit_softcap.unwrap_or(0.0);
+            let mut params: [*mut c_void; 11] = [
+                (&mut a_q as *mut *mut c_void) as *mut c_void,
+                (&mut a_k as *mut *mut c_void) as *mut c_void,
+                (&mut a_v as *mut *mut c_void) as *mut c_void,
+                (&mut a_o as *mut *mut c_void) as *mut c_void,
+                (&mut a_nh as *mut u32) as *mut c_void,
+                (&mut a_nkvh as *mut u32) as *mut c_void,
+                (&mut a_hd as *mut u32) as *mut c_void,
+                (&mut a_st as *mut u32) as *mut c_void,
+                (&mut a_att as *mut u32) as *mut c_void,
+                (&mut a_sc as *mut f32) as *mut c_void,
+                (&mut a_cap as *mut f32) as *mut c_void,
+            ];
+            let rc = (self.fns.hipModuleLaunchKernel)(
+                func,
+                n_heads as c_uint,
+                1,
+                1,
+                64,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if rc != HIP_SUCCESS || (self.fns.hipDeviceSynchronize)() != HIP_SUCCESS {
+                cleanup([d_q, d_k, d_v, d_o]);
+                return Err(ComputeError::InvalidConfig("ROCm flash_attention launch failed"));
+            }
+            let copy_rc = (self.fns.hipMemcpy)(
+                out.as_mut_ptr() as *mut c_void,
+                d_o,
+                std::mem::size_of_val(out),
+                HIP_MEMCPY_D2H,
+            );
+            cleanup([d_q, d_k, d_v, d_o]);
+            if copy_rc != HIP_SUCCESS {
+                return Err(ComputeError::InvalidConfig("hipMemcpy flash_attention D2H failed"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-warms a quantized weight matrix into the persistent ROCm VRAM buffer cache.
+    pub fn prewarm_weight(&self, weight_bytes: &[u8]) -> Result<bool> {
+        if weight_bytes.is_empty() {
+            return Ok(false);
+        }
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (weight_bytes.len(), fingerprint_bytes(weight_bytes));
+        if st.weight_cache.contains_key(&key) {
+            return Ok(true);
+        }
+        unsafe {
+            if (self.fns.hipSetDevice)(self.info.device_index as c_int) != HIP_SUCCESS {
+                return Ok(false);
+            }
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            if (self.fns.hipMalloc)(&mut ptr, weight_bytes.len().max(4)) != HIP_SUCCESS {
+                return Ok(false);
+            }
+            if (self.fns.hipMemcpy)(
+                ptr,
+                weight_bytes.as_ptr() as *const c_void,
+                weight_bytes.len(),
+                HIP_MEMCPY_H2D,
+            ) != HIP_SUCCESS
+            {
+                let _ = (self.fns.hipFree)(ptr);
+                return Ok(false);
+            }
+            st.weight_cache.insert(key, ptr);
+            st.cached_weight_bytes = st.cached_weight_bytes.saturating_add(weight_bytes.len());
+            Ok(true)
+        }
+    }
+
+    /// Returns `(cached_tensor_count, cached_bytes)` currently resident in ROCm VRAM cache.
+    pub fn weight_cache_stats(&self) -> (usize, usize) {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (st.weight_cache.len(), st.cached_weight_bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1266,6 +1914,17 @@ mod tests {
             "cipanion_hip_matvec_iq4_xs",
             "cipanion_hip_flash_attn_f32",
             "cipanion_hip_flash_attn_f16",
+            "cipanion_hip_matmul_f32",
+            "cipanion_hip_matmul_f16",
+            "cipanion_hip_matmul_q8_0",
+            "cipanion_hip_matmul_q4_0",
+            "cipanion_hip_matmul_q4_k",
+            "cipanion_hip_matmul_q6_k",
+            "cipanion_hip_matmul_iq4_xs",
+            "cipanion_hip_rms_norm_f32",
+            "cipanion_hip_silu_mul_f32",
+            "cipanion_hip_rope_f32",
+            "cipanion_hip_add_f32",
             "reduce_block64",
         ] {
             assert!(

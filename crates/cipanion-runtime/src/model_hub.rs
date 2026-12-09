@@ -507,6 +507,71 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         tier_en: "Moonshot Frontier 72B SWE • Workstation / 3-Tier NVMe Streaming",
         tier_bm: "Moonshot Frontier 72B SWE • Stesen Kerja / Aliran 3-Tier NVMe",
     },
+    // --- Offline Voice & Lecture Transcription (Whisper STT via POST /v1/audio/transcriptions) ---
+    CatalogModel {
+        id: "whisper-tiny",
+        name: "Whisper Tiny STT",
+        filename: "ggml-tiny-q5_1.bin",
+        category: "audio",
+        architecture: "whisper",
+        params: "39M",
+        quant: "Q5_1",
+        size_bytes: 32_200_000,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+        mmproj_filename: None,
+        mmproj_url: None,
+        mmproj_size_bytes: 0,
+        tier_en: "Ultra-Fast Voice Mic STT • 32 MB instant offline speech-to-text",
+        tier_bm: "Suara Mikrofon Pantas • 32 MB transkripsi suara ke teks tanpa internet",
+    },
+    CatalogModel {
+        id: "whisper-base",
+        name: "Whisper Base STT",
+        filename: "ggml-base-q5_1.bin",
+        category: "audio",
+        architecture: "whisper",
+        params: "74M",
+        quant: "Q5_1",
+        size_bytes: 59_700_000,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
+        mmproj_filename: None,
+        mmproj_url: None,
+        mmproj_size_bytes: 0,
+        tier_en: "Balanced Voice Mic STT • 60 MB crisp dictation on any CPU",
+        tier_bm: "Suara Seimbang • 60 MB imlak jelas pada mana-mana CPU",
+    },
+    CatalogModel {
+        id: "whisper-small",
+        name: "Whisper Small STT (Recommended BM & EN)",
+        filename: "ggml-small-q5_1.bin",
+        category: "audio",
+        architecture: "whisper",
+        params: "244M",
+        quant: "Q5_1",
+        size_bytes: 190_000_000,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+        mmproj_filename: None,
+        mmproj_url: None,
+        mmproj_size_bytes: 0,
+        tier_en: "Offline Lecture & Meeting STT • Accurate Malay, English & multilingual audio",
+        tier_bm: "Transkripsi Kuliah Offline • Tepat untuk Bahasa Melayu, Inggeris & audio panjang",
+    },
+    CatalogModel {
+        id: "whisper-large-v3-turbo",
+        name: "Whisper Large v3 Turbo STT",
+        filename: "ggml-large-v3-turbo-q5_0.bin",
+        category: "audio",
+        architecture: "whisper",
+        params: "809M",
+        quant: "Q5_0",
+        size_bytes: 574_000_000,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        mmproj_filename: None,
+        mmproj_url: None,
+        mmproj_size_bytes: 0,
+        tier_en: "Flagship Multilingual STT • Best accuracy for Bahasa Melayu, Arabic, English & Chinese",
+        tier_bm: "STT Pelbagai Bahasa Terbaik • Paling tepat untuk BM, Arab, Inggeris & Mandarin",
+    },
 ];
 
 /// Returns the default Cipanion local models directory (`~/.cipanion/models` or `CIPANION_MODELS_DIR`).
@@ -694,6 +759,8 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
     let lower = format!("{name} {arch}").to_ascii_lowercase();
     if is_embedding_only_model(name, arch) {
         "Vector Embedding Only • RAG & Search (POST /v1/embeddings)"
+    } else if lower.contains("whisper") {
+        "Offline Speech-to-Text (99+ Langs incl. BM & EN)"
     } else if lower.contains("smolvlm") {
         "Vision Multimodal (SigLIP) • EN Image Q&A & OCR"
     } else if lower.contains("smollm") || size_bytes < 220 * MIB {
@@ -1219,12 +1286,15 @@ pub fn resolve_managed_model_files(
     if !canonical_primary.is_file() {
         return Err("target path is not a regular file".to_owned());
     }
-    let is_gguf = canonical_primary
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
-    if !is_gguf {
-        return Err("only .gguf model files can be offloaded".to_owned());
+    let fname_lower = canonical_primary
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_gguf_or_whisper =
+        fname_lower.ends_with(".gguf") || crate::audio::is_whisper_model_filename(&fname_lower);
+    if !is_gguf_or_whisper {
+        return Err("only .gguf and Whisper .bin model files can be offloaded".to_owned());
     }
 
     let primary_name = canonical_primary
@@ -1914,7 +1984,11 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
             } else {
                 0
             };
-            let embed_penalty = if c.category == "embedding" { -300 } else { 0 };
+            let embed_penalty = if c.category == "embedding" || c.category == "audio" {
+                -300
+            } else {
+                0
+            };
             let rank_score = fit_tier + power_bonus + moe_bonus + embed_penalty;
 
             let item_json = format!(

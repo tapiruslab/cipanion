@@ -426,6 +426,7 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/tap/status"
             | "/api/mcp/servers"
             | "/api/system/advisor"
+            | "/api/audio/status"
     ) {
         return Some(ApiRole::ReadOnly);
     }
@@ -442,6 +443,9 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
                 | "/systemone"
                 | "/mcp"
                 | "/api/mcp/call"
+                | "/api/audio/transcribe"
+                | "/api/studio/extract-document"
+                | "/api/studio/rag/ingest"
         )
     {
         return Some(ApiRole::Inference);

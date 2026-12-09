@@ -762,12 +762,33 @@ impl ComputeEngine {
             .unwrap_or(false)
     }
 
-    /// Pre-warms a 2D weight matrix into VRAM cache without running compute.
+    /// Pre-warms a 2D weight matrix into VRAM / GPU buffer cache (CUDA, ROCm, or Metal).
     pub fn prewarm_weight(&self, w: crate::cuda::GpuMatrixRef<'_>) -> Result<bool> {
-        let Some(cuda) = self.cuda_accelerator() else {
-            return Ok(false);
-        };
-        cuda.prewarm_weight(w)
+        if let Some(cuda) = self.cuda_accelerator() {
+            return cuda.prewarm_weight(w);
+        }
+        if let Some(rocm) = &self.rocm {
+            return rocm.prewarm_weight(w.bytes);
+        }
+        if let Some(metal) = &self.metal {
+            return metal.prewarm_weight(w.bytes);
+        }
+        Ok(false)
+    }
+
+    /// Returns `(cached_tensors, cached_bytes)` across CUDA, ROCm, or Metal weight caches.
+    pub fn gpu_weight_cache_stats(&self) -> (usize, usize) {
+        if let Some(cuda) = self.cuda_accelerator() {
+            let (hits, _misses, bytes) = cuda.vram_cache_stats();
+            return (hits as usize, bytes);
+        }
+        if let Some(rocm) = &self.rocm {
+            return rocm.weight_cache_stats();
+        }
+        if let Some(metal) = &self.metal {
+            return metal.weight_cache_stats();
+        }
+        (0, 0)
     }
 
     /// Pre-warms a 1D F32 vector into VRAM cache without running compute.
@@ -1275,24 +1296,33 @@ impl ComputeEngine {
             && matrix_ops >= self.gpu_min_ops
             && let Some(rocm) = &self.rocm
             && rocm.supports_type(weight_type)
-            && (0..batch_size).all(|b| {
-                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
-                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
-                rocm.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)
-                    .is_ok()
-            })
+            && rocm
+                .matmul(
+                    weight_bytes,
+                    weight_type,
+                    n_rows,
+                    n_cols,
+                    x_batch,
+                    batch_size,
+                    out_batch,
+                )
+                .is_ok()
         {
-            // Dispatched live via AMD ROCm/HIP compute kernel.
+            // Dispatched live via AMD ROCm/HIP 2D batched compute kernel.
         } else if self.use_gpu
             && matrix_ops >= self.gpu_min_ops
             && let Some(metal) = &self.metal
             && metal.supports_type(weight_type)
         {
-            for b in 0..batch_size {
-                let xb = &x_batch[b * n_cols..(b + 1) * n_cols];
-                let ob = &mut out_batch[b * n_rows..(b + 1) * n_rows];
-                metal.matvec(weight_bytes, weight_type, n_rows, n_cols, xb, ob)?;
-            }
+            metal.matmul(
+                weight_bytes,
+                weight_type,
+                n_rows,
+                n_cols,
+                x_batch,
+                batch_size,
+                out_batch,
+            )?;
         } else if self.use_gpu
             && matrix_ops >= self.gpu_min_ops
             && let Some(vk) = &self.vulkan
@@ -1562,6 +1592,43 @@ impl ComputeEngine {
                 | KvCachePrecision::TurboQuant => unreachable!(),
             };
             if gpu_res.is_ok() {
+                self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+
+        // AMD ROCm/HIP GPU FlashAttention (Wavefront-64 online softmax).
+        if self.use_gpu
+            && matches!(cfg.precision, KvCachePrecision::F32 | KvCachePrecision::F16)
+            && cfg.head_dim <= 256
+            && active_len >= 1024
+            && let Some(rocm) = &self.rocm
+            && let (Some(k_bytes), Some(v_bytes)) = (
+                kv_cache.layer_k_bytes(layer_idx, attend_len),
+                kv_cache.layer_v_bytes(layer_idx, attend_len),
+            )
+        {
+            let scale = match attn_scale {
+                Some(s) if s.is_finite() && s > 0.0 => s,
+                _ => 1.0 / (cfg.head_dim.max(1) as f32).sqrt(),
+            };
+            if rocm
+                .flash_attention(
+                    cfg.precision == KvCachePrecision::F16,
+                    q,
+                    k_bytes,
+                    v_bytes,
+                    n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    start_t,
+                    attend_len,
+                    scale,
+                    logit_softcap,
+                    out,
+                )
+                .is_ok()
+            {
                 self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }

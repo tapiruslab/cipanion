@@ -88,8 +88,9 @@ pub use ops::{
 };
 pub use quant::{
     KVALUES_IQ4NL, MXFP4_E2M1_LUT, QuantizedActivationQ8, dequantize_row, dot_f32,
-    is_supported_quant, quantize_f32_to_q4_0, quantize_f32_to_q8_0, row_byte_size,
-    vec_dot_q8_activated, vec_dot_row,
+    is_supported_quant, quantize_f32_to_f16, quantize_f32_to_iq4_xs, quantize_f32_to_q4_0,
+    quantize_f32_to_q4_k, quantize_f32_to_q5_k, quantize_f32_to_q6_k, quantize_f32_to_q8_0,
+    quantize_row, row_byte_size, vec_dot_q8_activated, vec_dot_row,
 };
 pub use recurrent::{
     LayerRecurrentState, RECURRENT_PREFILL_CHUNK_SIZE, RecurrentStateCache,

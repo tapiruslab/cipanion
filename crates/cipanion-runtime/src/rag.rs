@@ -261,6 +261,21 @@ pub trait StudioProjectRagBackend: Send + Sync {
         crate::pdf::extract_pdf_text_with_progress(bytes, on_progress)
     }
 
+    /// Extracts UTF-8 text from raw Office Open XML bytes (`.docx`, `.pptx`, `.xlsx`).
+    fn extract_office_bytes(&self, filename: &str, bytes: &[u8]) -> Result<String> {
+        crate::office::extract_office_text(filename, bytes)
+    }
+
+    /// Extracts UTF-8 text from raw Office Open XML bytes while emitting `(current, total)` progress.
+    fn extract_office_bytes_with_progress(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        on_progress: &dyn Fn(usize, usize),
+    ) -> Result<String> {
+        crate::office::extract_office_text_with_progress(filename, bytes, on_progress)
+    }
+
     /// Ingests a document while emitting live progress callbacks `(phase, detail, cur, tot, pct)`.
     fn ingest_document_with_progress(
         &self,
@@ -1023,11 +1038,14 @@ const SUPPORTED_TEXT_EXTS: &[&str] = &[
     "ps1", "bat", "cmd", "dockerfile", "makefile", "gradle", "log", "tex",
 ];
 
-/// Returns `true` if `path` has a supported text/code/markdown/PDF grounding extension.
+/// Returns `true` if `path` has a supported text/code/markdown/PDF/Office grounding extension.
 pub fn is_supported_grounding_path(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
-        if lower == "pdf" || SUPPORTED_TEXT_EXTS.contains(&lower.as_str()) {
+        if lower == "pdf"
+            || crate::office::is_office_extension(&lower)
+            || SUPPORTED_TEXT_EXTS.contains(&lower.as_str())
+        {
             return true;
         }
     }
@@ -1152,6 +1170,7 @@ fn walk_grounding_dir<F>(
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         let is_pdf = ext_lower == "pdf";
+        let is_office = crate::office::is_office_extension(&ext_lower);
         let is_html = matches!(ext_lower.as_str(), "html" | "htm");
 
         let extracted = if is_pdf {
@@ -1159,6 +1178,20 @@ fn walk_grounding_dir<F>(
                 Some(txt) if is_readable_grounding_text(&txt) => txt,
                 _ => {
                     out.skipped_unsupported += 1;
+                    continue;
+                }
+            }
+        } else if is_office {
+            match fs::read(&path) {
+                Ok(bytes) => match crate::office::extract_office_text(&ext_lower, &bytes) {
+                    Ok(txt) if is_readable_grounding_text(&txt) => txt,
+                    _ => {
+                        out.skipped_unsupported += 1;
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    out.errors.push(format!("{rel}: {e}"));
                     continue;
                 }
             }
@@ -4341,6 +4374,80 @@ Menurut Dr. Zulkifli Al-Bakri, landak termasuk dalam haiwan yang halal untuk dim
                 "query `{q}` must surface attribution metadata chunk even when chunk 0 matched"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_scan_indexes_docx_and_xlsx_office_documents() {
+        fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in entries {
+                let off = buf.len() as u32;
+                let nb = name.as_bytes();
+                let sz = data.len() as u32;
+                buf.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+                buf.extend_from_slice(&20u16.to_le_bytes());
+                buf.extend_from_slice(&0u16.to_le_bytes());
+                buf.extend_from_slice(&0u16.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                buf.extend_from_slice(&0u16.to_le_bytes());
+                buf.extend_from_slice(nb);
+                buf.extend_from_slice(data);
+
+                cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = buf.len() as u32;
+            let cd_sz = cd.len() as u32;
+            let cnt = entries.len() as u16;
+            buf.extend_from_slice(&cd);
+            buf.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0]);
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&cd_sz.to_le_bytes());
+            buf.extend_from_slice(&cd_off.to_le_bytes());
+            buf.extend_from_slice(&[0, 0]);
+            buf
+        }
+
+        let dir = std::env::temp_dir().join(format!("cip_office_{}", generate_studio_id("of")));
+        let _ = fs::create_dir_all(&dir);
+        let docx = stored_zip(&[(
+            "word/document.xml",
+            br#"<w:document><w:body><w:p><w:r><w:t>Syllabus Algoritma dan Struktur Data</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        let xlsx = stored_zip(&[(
+            "xl/worksheets/sheet1.xml",
+            br#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Gred</t></is></c><c r="B1"><v>98</v></c></row></sheetData></worksheet>"#,
+        )]);
+        fs::write(dir.join("syllabus.docx"), docx).unwrap();
+        fs::write(dir.join("markah.xlsx"), xlsx).unwrap();
+
+        let outcome = scan_folder_grounding_files(&dir).unwrap();
+        assert_eq!(outcome.files.len(), 2);
+        assert!(outcome.files.iter().any(|f| f.filename == "syllabus.docx" && f.content.contains("Syllabus Algoritma")));
+        assert!(outcome.files.iter().any(|f| f.filename == "markah.xlsx" && f.content.contains("| Gred | 98 |")));
 
         let _ = fs::remove_dir_all(&dir);
     }

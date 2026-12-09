@@ -598,6 +598,7 @@ pub fn serve_on_listener(
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
         vision_bridge_cache: Mutex::new(HashMap::new()),
+        whisper_cache: Mutex::new(None),
         http_pool_stats: Arc::clone(&http_pool_stats),
         max_queue_depth: config.max_queue_depth.clamp(8, 8192),
     });
@@ -722,6 +723,7 @@ pub fn serve_on_listener_optional_with_backends(
         cached_status_inner: Mutex::new(initial_status),
         cached_metrics: Mutex::new(initial_metrics),
         vision_bridge_cache: Mutex::new(HashMap::new()),
+        whisper_cache: Mutex::new(None),
         http_pool_stats: Arc::clone(&http_pool_stats),
         max_queue_depth: config.max_queue_depth.clamp(8, 8192),
     });
@@ -1081,6 +1083,7 @@ struct ServerShared {
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
     vision_bridge_cache: Mutex<HashMap<u64, (String, String)>>,
+    whisper_cache: Mutex<Option<(PathBuf, Arc<crate::audio::WhisperModel>)>>,
     http_pool_stats: Arc<HttpPoolStats>,
     max_queue_depth: usize,
 }
@@ -1971,6 +1974,8 @@ struct HttpRequest {
     method: String,
     path: String,
     body: String,
+    raw_body: Vec<u8>,
+    content_type: Option<String>,
     auth_token: Option<String>,
 }
 
@@ -2700,6 +2705,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("POST", "/api/studio/rag/ingest") => {
             handle_studio_rag_ingest(stream, shared, &req.body)?;
         }
+        ("POST", "/api/studio/extract-document") => {
+            handle_studio_extract_document(stream, shared, &req.body)?;
+        }
         ("POST", "/api/studio/rag/ingest-url") => {
             handle_studio_rag_ingest_url(stream, shared, &req.body)?;
         }
@@ -2798,6 +2806,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                     ),
                 );
             }
+        }
+        ("GET", "/api/audio/status") => {
+            handle_audio_status(stream, shared)?;
+        }
+        ("POST", "/v1/audio/transcriptions") | ("POST", "/api/audio/transcribe") => {
+            handle_audio_transcriptions(stream, shared, &req)?;
         }
         ("POST", "/mcp") => {
             match handle_mcp_jsonrpc(shared.as_ref(), &req.body) {
@@ -8176,12 +8190,96 @@ fn handle_studio_rag_ingest(
         .get("job_id")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty());
-    let content_owned: String;
-    let content: &str = if let Some(pdf_b64) = json
-        .get("pdf_base64")
+    let office_b64 = json
+        .get("office_base64")
+        .or_else(|| {
+            if crate::office::is_office_extension(filename) {
+                json.get("file_base64")
+            } else {
+                None
+            }
+        })
         .and_then(JsonValue::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
+        .filter(|s| !s.trim().is_empty());
+    let pdf_b64_opt = json
+        .get("pdf_base64")
+        .or_else(|| {
+            if filename.to_ascii_lowercase().ends_with(".pdf") {
+                json.get("file_base64")
+            } else {
+                None
+            }
+        })
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let content_owned: String;
+    let content: &str = if let Some(b64) = office_b64 {
+        let approx_mb = (b64.len() as f64 * 0.75) / (1024.0 * 1024.0);
+        shared.update_rag_job(
+            job_id,
+            "decoding",
+            &format!("Decoding Office document ({approx_mb:.1} MB)..."),
+            0,
+            1,
+            15,
+        );
+        let raw_bytes = match decode_base64_simple(b64) {
+            Ok(b) => b,
+            Err(e) => {
+                shared.fail_rag_job(job_id, &e);
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&e)
+                    ),
+                )?;
+                return Ok(());
+            }
+        };
+        shared.update_rag_job(
+            job_id,
+            "extracting",
+            &format!("Extracting Office document {filename}..."),
+            0,
+            1,
+            20,
+        );
+        let office_progress = |cur: usize, tot: usize| {
+            let pct = 20 + ((cur * 48) / tot.max(1)).min(48) as u8;
+            shared.update_rag_job(
+                job_id,
+                "extracting",
+                &format!("Extracting {filename} ({cur} / {tot})..."),
+                cur,
+                tot,
+                pct,
+            );
+        };
+        match rag.extract_office_bytes_with_progress(filename, &raw_bytes, &office_progress) {
+            Ok(extracted) => {
+                content_owned = extracted;
+                &content_owned
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                shared.fail_rag_job(job_id, &msg);
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                        json_string(&msg)
+                    ),
+                )?;
+                return Ok(());
+            }
+        }
+    } else if let Some(pdf_b64) = pdf_b64_opt {
         let approx_mb = (pdf_b64.len() as f64 * 0.75) / (1024.0 * 1024.0);
         shared.update_rag_job(
             job_id,
@@ -8315,6 +8413,499 @@ fn handle_studio_rag_ingest(
                 &format!(
                     r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
                     json_string(&msg)
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts plain/Markdown text from an uploaded `.pdf`, `.docx`, `.pptx`, or `.xlsx` attachment
+/// for instant ad-hoc chat context without requiring a persisted Studio RAG project.
+fn handle_studio_extract_document(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let filename = json
+        .get("filename")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document.docx");
+    let Some(b64) = json
+        .get("file_base64")
+        .or_else(|| json.get("pdf_base64"))
+        .or_else(|| json.get("office_base64"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `file_base64`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let raw_bytes = match decode_base64_simple(b64) {
+        Ok(b) => b,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e)
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let extracted_res = if crate::office::is_office_extension(filename) {
+        if let Some(ref rag) = shared.rag {
+            rag.extract_office_bytes(filename, &raw_bytes)
+        } else {
+            crate::office::extract_office_text(filename, &raw_bytes)
+        }
+    } else if filename.to_ascii_lowercase().ends_with(".pdf") {
+        if let Some(ref rag) = shared.rag {
+            rag.extract_pdf_bytes(&raw_bytes)
+        } else {
+            crate::pdf::extract_pdf_text(&raw_bytes)
+        }
+    } else {
+        Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
+    };
+    match extracted_res {
+        Ok(text) => {
+            const MAX_CHAT_ATTACH_CHARS: usize = 250_000;
+            let (final_text, truncated) = if text.len() > MAX_CHAT_ATTACH_CHARS {
+                let mut end = MAX_CHAT_ATTACH_CHARS;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (&text[..end], true)
+            } else {
+                (text.as_str(), false)
+            };
+            let body = format!(
+                r#"{{"ok":true,"filename":{},"chars":{},"truncated":{},"text":{}}}"#,
+                json_string(filename),
+                final_text.chars().count(),
+                truncated,
+                json_string(final_text),
+            );
+            write_json_response(stream, 200, "OK", &body)?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"extract_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct MultipartField {
+    name: String,
+    #[allow(dead_code)]
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("boundary=")
+            .or_else(|| trimmed.strip_prefix("BOUNDARY="))
+        {
+            let b = rest.trim().trim_matches('"');
+            if !b.is_empty() {
+                return Some(b.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_form_data(
+    content_type: &str,
+    raw_body: &[u8],
+) -> std::result::Result<Vec<MultipartField>, String> {
+    let boundary = extract_multipart_boundary(content_type)
+        .ok_or_else(|| "missing multipart boundary in Content-Type header".to_owned())?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut fields = Vec::new();
+
+    let find_sub = |haystack: &[u8], needle: &[u8]| -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    };
+
+    let mut pos = match find_sub(raw_body, &delim) {
+        Some(p) => p + delim.len(),
+        None => return Err("multipart boundary not found in request body".to_owned()),
+    };
+
+    while pos < raw_body.len() {
+        if raw_body[pos..].starts_with(b"--") {
+            break;
+        }
+        if raw_body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if raw_body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let next_delim_rel = match find_sub(&raw_body[pos..], &delim) {
+            Some(p) => p,
+            None => break,
+        };
+        let part_end = pos + next_delim_rel;
+        let part = &raw_body[pos..part_end];
+        pos = part_end + delim.len();
+
+        let (hdr_end, sep_len) = if let Some(p) = find_sub(part, b"\r\n\r\n") {
+            (p, 4usize)
+        } else if let Some(p) = find_sub(part, b"\n\n") {
+            (p, 2usize)
+        } else {
+            continue;
+        };
+        let hdr_str = String::from_utf8_lossy(&part[..hdr_end]);
+        let mut payload = &part[hdr_end + sep_len..];
+        if let Some(stripped) = payload.strip_suffix(b"\r\n") {
+            payload = stripped;
+        } else if let Some(stripped) = payload.strip_suffix(b"\n") {
+            payload = stripped;
+        }
+
+        let mut field_name = String::new();
+        let mut filename: Option<String> = None;
+        for line in hdr_str.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-disposition")
+            {
+                for param in v.split(';') {
+                    let pt = param.trim();
+                    if let Some(val) = pt.strip_prefix("name=") {
+                        field_name = val.trim().trim_matches('"').to_owned();
+                    } else if let Some(val) = pt.strip_prefix("filename=") {
+                        filename = Some(val.trim().trim_matches('"').to_owned());
+                    }
+                }
+            }
+        }
+        if !field_name.is_empty() {
+            fields.push(MultipartField {
+                name: field_name,
+                filename,
+                data: payload.to_vec(),
+            });
+        }
+    }
+    Ok(fields)
+}
+
+fn resolve_whisper_model_path(requested: Option<&str>) -> Option<PathBuf> {
+    let local = crate::audio::discover_local_whisper_models(&crate::model_hub::models_dir());
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(req);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        let low = req.to_ascii_lowercase();
+        if let Some(found) = local.iter().find(|m| {
+            m.id.eq_ignore_ascii_case(&low)
+                || m.filename.eq_ignore_ascii_case(&low)
+                || m.variant.eq_ignore_ascii_case(&low)
+                || m.filename.to_ascii_lowercase().contains(&low)
+        }) {
+            return Some(PathBuf::from(&found.path));
+        }
+    }
+    // Auto-select best installed Whisper model (prefer whisper-small / largest < 600 MB if multiple).
+    local
+        .iter()
+        .find(|m| m.id == "whisper-small")
+        .or_else(|| local.last())
+        .map(|m| PathBuf::from(&m.path))
+}
+
+fn handle_audio_status(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
+    let dir = crate::model_hub::models_dir();
+    let local = crate::audio::discover_local_whisper_models(&dir);
+    let loaded_model = shared
+        .whisper_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, m)| m.model_name.clone()));
+
+    let local_json = local
+        .iter()
+        .map(|m| {
+            format!(
+                r#"{{"id":{},"name":{},"filename":{},"path":{},"size_bytes":{},"variant":{}}}"#,
+                json_string(&m.id),
+                json_string(&m.name),
+                json_string(&m.filename),
+                json_string(&m.path),
+                m.size_bytes,
+                json_string(m.variant),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let loaded_json = loaded_model
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_owned());
+
+    let body = format!(
+        r#"{{"available":{},"loaded_model":{loaded_json},"local_models":[{local_json}],"recommended_download":{{"id":"whisper-small","name":"Whisper Small STT","filename":"ggml-small-q5_1.bin","size_bytes":190000000,"repo":"ggerganov/whisper.cpp"}}}}"#,
+        !local.is_empty()
+    );
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
+}
+
+fn handle_audio_transcriptions(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    req: &HttpRequest,
+) -> Result<()> {
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut requested_model: Option<String> = None;
+    let mut language_hint: Option<String> = None;
+    let mut response_format = "json".to_owned();
+
+    let is_multipart = req
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+
+    if is_multipart {
+        let ct = req.content_type.as_deref().unwrap_or("");
+        let fields = match parse_multipart_form_data(ct, &req.raw_body) {
+            Ok(f) => f,
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&e)
+                    ),
+                )?;
+                return Ok(());
+            }
+        };
+        for field in fields {
+            match field.name.as_str() {
+                "file" | "audio" => audio_bytes = Some(field.data),
+                "model" => requested_model = Some(String::from_utf8_lossy(&field.data).trim().to_owned()),
+                "language" => {
+                    language_hint = Some(String::from_utf8_lossy(&field.data).trim().to_owned())
+                }
+                "response_format" => {
+                    response_format = String::from_utf8_lossy(&field.data).trim().to_owned()
+                }
+                _ => {}
+            }
+        }
+    } else if req
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("audio/"))
+    {
+        audio_bytes = Some(req.raw_body.clone());
+    } else {
+        let json = match parse_json(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                        json_string(&e.to_string())
+                    ),
+                )?;
+                return Ok(());
+            }
+        };
+        requested_model = json
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .map(str::to_owned);
+        language_hint = json
+            .get("language")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .map(str::to_owned);
+        if let Some(rf) = json.get("response_format").and_then(JsonValue::as_str) {
+            response_format = rf.trim().to_owned();
+        }
+        if let Some(b64) = json
+            .get("audio_base64")
+            .or_else(|| json.get("file_base64"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            match decode_base64_simple(b64) {
+                Ok(b) => audio_bytes = Some(b),
+                Err(e) => {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &format!(
+                            r#"{{"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                            json_string(&e)
+                        ),
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let Some(wav_bytes) = audio_bytes.filter(|b| !b.is_empty()) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing audio `file` or `audio_base64` WAV payload","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    let Some(whisper_path) = resolve_whisper_model_path(requested_model.as_deref()) else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"No offline Whisper STT model installed yet. Download `whisper-small` from Model Hub or run `cipanion pull whisper-small`.","type":"model_not_found","code":"whisper_model_missing"}}"#,
+        )?;
+        return Ok(());
+    };
+
+    let model_arc = {
+        let cached = shared
+            .whisper_cache
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|(p, _)| *p == whisper_path)
+                    .map(|(_, m)| Arc::clone(m))
+            });
+        if let Some(m) = cached {
+            m
+        } else {
+            let loaded = match crate::audio::WhisperModel::from_file(&whisper_path) {
+                Ok(m) => Arc::new(m),
+                Err(e) => {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &format!(
+                            r#"{{"error":{{"message":{},"type":"audio_model_error"}}}}"#,
+                            json_string(&e.to_string())
+                        ),
+                    )?;
+                    return Ok(());
+                }
+            };
+            if let Ok(mut guard) = shared.whisper_cache.lock() {
+                *guard = Some((whisper_path.clone(), Arc::clone(&loaded)));
+            }
+            loaded
+        }
+    };
+
+    let pcm16k = match crate::audio::decode_wav_to_16k_mono(&wav_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"audio_decode_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+
+    match model_arc.transcribe_pcm16k(&pcm16k, language_hint.as_deref(), None) {
+        Ok(res) => {
+            if response_format.eq_ignore_ascii_case("text") {
+                write_text_response(stream, 200, "OK", "text/plain; charset=utf-8", &res.text)?;
+            } else {
+                let segs_json = res
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        format!(
+                            r#"{{"id":{i},"start":{:.2},"end":{:.2},"text":{}}}"#,
+                            s.start_secs,
+                            s.end_secs,
+                            json_string(&s.text)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let body = format!(
+                    r#"{{"text":{},"language":{},"duration":{:.2},"transcribe_ms":{},"rtf":{:.3},"model":{},"segments":[{segs_json}]}}"#,
+                    json_string(&res.text),
+                    json_string(&res.language),
+                    res.duration_secs,
+                    res.transcribe_ms,
+                    res.rtf,
+                    json_string(&res.model_name),
+                );
+                write_json_response(stream, 200, "OK", &body)?;
+            }
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"transcription_error"}}}}"#,
+                    json_string(&e.to_string())
                 ),
             )?;
         }
@@ -10148,6 +10739,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         .to_owned();
 
     let mut content_length = 0usize;
+    let mut content_type: Option<String> = None;
     let mut auth_token: Option<String> = None;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
@@ -10157,6 +10749,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
                 content_length = v
                     .parse::<usize>()
                     .map_err(|_| RuntimeError::Http("invalid Content-Length header".to_owned()))?;
+            } else if hdr.eq_ignore_ascii_case("content-type") && !v.is_empty() {
+                content_type = Some(v.to_owned());
             } else if hdr.eq_ignore_ascii_case("authorization") {
                 if let Some(tok) = v
                     .strip_prefix("Bearer ")
@@ -10191,13 +10785,27 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         body_bytes.extend_from_slice(&tmp[..n]);
     }
 
-    let body = String::from_utf8(body_bytes)
-        .map_err(|_| RuntimeError::Http("request body is not valid UTF-8".to_owned()))?;
+    let is_binary_body = content_type.as_deref().is_some_and(|ct| {
+        let low = ct.to_ascii_lowercase();
+        low.starts_with("multipart/form-data")
+            || low.starts_with("audio/")
+            || low.starts_with("application/octet-stream")
+    });
+
+    let (body, raw_body) = if is_binary_body {
+        (String::new(), body_bytes)
+    } else {
+        let s = String::from_utf8(body_bytes)
+            .map_err(|_| RuntimeError::Http("request body is not valid UTF-8".to_owned()))?;
+        (s, Vec::new())
+    };
 
     Ok(HttpRequest {
         method,
         path,
         body,
+        raw_body,
+        content_type,
         auth_token,
     })
 }
@@ -10285,6 +10893,32 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         r#"{"active":false,"device_name":"","vendor":"","vram_bytes":0,"compute_queue_family":0}"#.to_owned()
     };
 
+    let rocm_json = if let Some(rocm) = engine.rocm_accelerator() {
+        let info = rocm.device_info();
+        let (ct, cb) = rocm.weight_cache_stats();
+        format!(
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"cached_tensors":{ct},"cached_bytes":{cb}}}"#,
+            json_string(&info.device_name),
+            info.total_vram_bytes
+        )
+    } else {
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"cached_tensors":0,"cached_bytes":0}"#.to_owned()
+    };
+
+    let metal_json = if let Some(metal) = engine.metal_accelerator() {
+        let info = metal.device_info();
+        let (ct, cb) = metal.weight_cache_stats();
+        format!(
+            r#"{{"active":true,"device_name":{},"working_set_bytes":{},"unified_memory":{},"cached_tensors":{ct},"cached_bytes":{cb}}}"#,
+            json_string(&info.device_name),
+            info.recommended_max_working_set_bytes,
+            info.has_unified_memory
+        )
+    } else {
+        r#"{"active":false,"device_name":"","working_set_bytes":0,"unified_memory":false,"cached_tensors":0,"cached_bytes":0}"#.to_owned()
+    };
+    let (gpu_cache_tensors, gpu_cache_bytes) = engine.gpu_weight_cache_stats();
+
     let warnings_json = plan
         .warnings
         .iter()
@@ -10317,7 +10951,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let rkv = rt.radix_kv_stats();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"size_bytes":{model_size_bytes},"is_moe":{is_moe},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{},"moe_direct_io_active":{},"moe_direct_io_reads":{},"moe_direct_io_bytes":{},"moe_pinned_host_ram_experts":{},"moe_pinned_host_ram_bytes":{},"moe_route_predictions_total":{},"moe_route_predictions_hit":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"size_bytes":{model_size_bytes},"is_moe":{is_moe},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{},"rocm":{},"metal":{}}},"telemetry":{{"gpu_weight_cache_tensors":{gpu_cache_tensors},"gpu_weight_cache_bytes":{gpu_cache_bytes},"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{},"moe_direct_io_active":{},"moe_direct_io_reads":{},"moe_direct_io_bytes":{},"moe_pinned_host_ram_experts":{},"moe_pinned_host_ram_bytes":{},"moe_route_predictions_total":{},"moe_route_predictions_hit":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -10354,6 +10988,8 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         hw.ram_available_bytes,
         cuda_json,
         vulkan_json,
+        rocm_json,
+        metal_json,
         ct.matvec_calls,
         ct.flash_attn_calls,
         st.total_bytes_read,
@@ -11897,5 +12533,28 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn parses_multipart_form_data_binary_audio_field_cleanly() {
+        let ct = "multipart/form-data; boundary=----CipanionBoundary123";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"------CipanionBoundary123\r\n");
+        raw.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"mic.wav\"\r\n",
+        );
+        raw.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+        raw.extend_from_slice(b"RIFF\x24\x00\x00\x00WAVE\xFF\x00\xFE");
+        raw.extend_from_slice(b"\r\n------CipanionBoundary123\r\n");
+        raw.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+        raw.extend_from_slice(b"ms\r\n------CipanionBoundary123--\r\n");
+
+        let fields = parse_multipart_form_data(ct, &raw).unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].name, "file");
+        assert_eq!(fields[0].filename.as_deref(), Some("mic.wav"));
+        assert_eq!(fields[0].data, b"RIFF\x24\x00\x00\x00WAVE\xFF\x00\xFE");
+        assert_eq!(fields[1].name, "language");
+        assert_eq!(fields[1].data, b"ms");
     }
 }

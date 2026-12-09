@@ -1,6 +1,7 @@
 pub mod error;
 pub mod ggml;
 pub mod gguf;
+pub mod gguf_writer;
 pub mod layout;
 pub mod safetensors;
 
@@ -11,6 +12,7 @@ pub use gguf::{
     ParseOptions, TensorInfo, discover_gguf_shards, is_secondary_gguf_shard,
     parse_split_gguf_filename,
 };
+pub use gguf_writer::{GgufTensorSpec, GgufWriter};
 pub use layout::{
     ArchSupportInfo, ArchSupportTier, LayerOffsetMap, LayerTensorRef, LayerTensorRole,
     ModelArchMeta, ModelLayout, classify_architecture_support, is_auxiliary_draft_arch,

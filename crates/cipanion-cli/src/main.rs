@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use cipanion_compute::{
     ComputeConfig, ComputeEngine, CudaAccelerator, GgmlType, KvCachePrecision, WGSL_KERNEL_CATALOG,
-    default_autotune_path, f32_to_f16, load_or_run_autotune, quantize_f32_to_q4_0,
-    quantize_f32_to_q8_0, row_byte_size,
+    default_autotune_path, dequantize_row, f32_to_f16, load_or_run_autotune, quantize_f32_to_q4_0,
+    quantize_f32_to_q8_0, quantize_row, row_byte_size,
 };
-use cipanion_core::{GgufIndex, ModelLayout, ParseOptions};
+use cipanion_core::{
+    GGUF_DEFAULT_ALIGNMENT, GgufIndex, GgufTensorSpec, GgufWriter, MetadataValue, ModelLayout,
+    ParseOptions, SafetensorsIndex,
+};
 use cipanion_io_streamer::{LayerPrefetcher, PrefetchConfig};
 use cipanion_runtime::{
     CURATED_MODELS, ChatMessage, ChatRole, CipanionRuntime, ClusterRouterConfig, ClusterSupervisor,
@@ -243,6 +246,20 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("transcribe") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_transcribe(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        Some("quantize") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_quantize(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("--version") | Some("-V") => {
             if EDITION_NAME == "standard" {
                 println!("Cipanion v{}", env!("CARGO_PKG_VERSION"));
@@ -305,6 +322,10 @@ fn main() {
             println!("                                                    1-click configure coding agents & IDEs to Cipanion");
             println!("  cipanion autotune [--force]                       Benchmark & cache optimal SIMD/GPU kernel tuning");
             println!("  cipanion advise [--json]                          Smart hardware advisor (top 1-2 models, quant & 32K-64K KV)");
+            println!("  cipanion transcribe <audio.wav> [--model <path|alias>] [--lang auto|ms|en] [--json]");
+            println!("                                                    Offline speech-to-text transcription using local Whisper GGML model");
+            println!("  cipanion quantize <in.gguf|dir> <out.gguf> [--type q4_k_m|q5_k_m|q6_k|q8_0|iq4_xs|f16] [--threads N]");
+            println!("                                                    Quantize F32/F16 GGUF or SafeTensors checkpoint directly into GGUF");
             println!("  cipanion mcp [<model.gguf>] [--profile eco|balanced|hpc]");
             println!("                                                    Run native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server");
             println!("  cipanion update [--check] [--force] [--version X.Y.Z]");
@@ -4444,6 +4465,605 @@ fn cmd_stress(args: &[String]) -> cipanion_runtime::Result<()> {
     Ok(())
 }
 
+fn cmd_transcribe(args: &[String]) -> std::result::Result<(), String> {
+    let mut audio_path: Option<String> = None;
+    let mut model_arg: Option<String> = None;
+    let mut lang_arg: Option<String> = None;
+    let mut json_mode = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                i += 1;
+                if i < args.len() {
+                    model_arg = Some(args[i].clone());
+                }
+            }
+            "--lang" | "-l" => {
+                i += 1;
+                if i < args.len() {
+                    lang_arg = Some(args[i].clone());
+                }
+            }
+            "--json" => json_mode = true,
+            flag if !flag.starts_with('-') && audio_path.is_none() => {
+                audio_path = Some(flag.to_owned());
+            }
+            other => {
+                return Err(format!("unknown or unexpected argument `{other}`"));
+            }
+        }
+        i += 1;
+    }
+
+    let wav_file = audio_path
+        .ok_or_else(|| "usage: cipanion transcribe <audio.wav> [--model <path|alias>] [--lang auto|ms|en] [--json]".to_owned())?;
+    let wav_bytes = std::fs::read(&wav_file)
+        .map_err(|e| format!("failed to read `{wav_file}`: {e}"))?;
+    let pcm16k = cipanion_runtime::decode_wav_to_16k_mono(&wav_bytes)
+        .map_err(|e| format!("WAV decode failed: {e}"))?;
+
+    let local = cipanion_runtime::discover_local_whisper_models(&cipanion_runtime::models_dir());
+    let model_path = if let Some(ref req) = model_arg {
+        let p = std::path::Path::new(req);
+        if p.is_file() {
+            p.to_path_buf()
+        } else {
+            let low = req.to_ascii_lowercase();
+            local
+                .iter()
+                .find(|m| {
+                    m.id.eq_ignore_ascii_case(&low)
+                        || m.filename.eq_ignore_ascii_case(&low)
+                        || m.variant.eq_ignore_ascii_case(&low)
+                        || m.filename.to_ascii_lowercase().contains(&low)
+                })
+                .map(|m| PathBuf::from(&m.path))
+                .ok_or_else(|| {
+                    format!(
+                        "Whisper model `{req}` not found. Download one first: `cipanion pull whisper-small`"
+                    )
+                })?
+        }
+    } else {
+        local
+            .iter()
+            .find(|m| m.id == "whisper-small")
+            .or_else(|| local.last())
+            .map(|m| PathBuf::from(&m.path))
+            .ok_or_else(|| {
+                "No offline Whisper STT model found in ~/.cipanion/models. Install one with: `cipanion pull whisper-small`"
+                    .to_owned()
+            })?
+    };
+
+    let model = cipanion_runtime::WhisperModel::from_file(&model_path)
+        .map_err(|e| format!("failed to load Whisper model `{}`: {e}", model_path.display()))?;
+    let res = model
+        .transcribe_pcm16k(&pcm16k, lang_arg.as_deref(), None)
+        .map_err(|e| format!("transcription error: {e}"))?;
+
+    if json_mode {
+        println!(
+            r#"{{"text":{},"language":{},"duration":{:.2},"transcribe_ms":{},"rtf":{:.3},"model":{}}}"#,
+            cipanion_runtime::json_string(&res.text),
+            cipanion_runtime::json_string(&res.language),
+            res.duration_secs,
+            res.transcribe_ms,
+            res.rtf,
+            cipanion_runtime::json_string(&res.model_name),
+        );
+    } else {
+        println!(
+            "[{}] lang={} | {:.1}s audio -> {} ms (RTF {:.2}x)",
+            res.model_name, res.language, res.duration_secs, res.transcribe_ms, res.rtf
+        );
+        println!("{}", res.text);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuantPreset {
+    F16,
+    Q8_0,
+    Q4_0,
+    Q4KM,
+    Q4KS,
+    Q5KM,
+    Q6K,
+    Iq4Xs,
+}
+
+impl QuantPreset {
+    fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            "q4_0" => Ok(Self::Q4_0),
+            "q4_k_m" | "q4km" => Ok(Self::Q4KM),
+            "q4_k_s" | "q4ks" | "q4_k" => Ok(Self::Q4KS),
+            "q5_k_m" | "q5km" | "q5_k" => Ok(Self::Q5KM),
+            "q6_k" | "q6k" => Ok(Self::Q6K),
+            "iq4_xs" | "iq4xs" => Ok(Self::Iq4Xs),
+            other => Err(format!(
+                "unsupported quant preset `{other}` (expected: f16, q8_0, q4_0, q4_k_m, q4_k_s, q5_k_m, q6_k, iq4_xs)"
+            )),
+        }
+    }
+
+    const fn file_type_code(self) -> u32 {
+        match self {
+            Self::F16 => 1,
+            Self::Q4_0 => 2,
+            Self::Q8_0 => 7,
+            Self::Q4KS => 14,
+            Self::Q4KM => 15,
+            Self::Q5KM => 17,
+            Self::Q6K => 18,
+            Self::Iq4Xs => 30,
+        }
+    }
+
+    fn choose_tensor_type(self, name: &str, dims: &[u64], layer_idx_hint: usize) -> GgmlType {
+        let lower = name.to_ascii_lowercase();
+        let n_cols = dims.first().copied().unwrap_or(0) as usize;
+        if dims.len() <= 1
+            || lower.contains("norm")
+            || lower.ends_with(".bias")
+            || lower.contains("rope_freqs")
+            || lower.contains("gate_inp")
+            || lower.contains("ffn_gate_inp")
+        {
+            return GgmlType::F32;
+        }
+        let base_ty = match self {
+            Self::F16 => GgmlType::F16,
+            Self::Q8_0 => GgmlType::Q8_0,
+            Self::Q4_0 => GgmlType::Q4_0,
+            Self::Q4KM | Self::Q4KS => GgmlType::Q4_K,
+            Self::Q5KM => GgmlType::Q5_K,
+            Self::Q6K => GgmlType::Q6_K,
+            Self::Iq4Xs => GgmlType::IQ4_XS,
+        };
+        let target = match self {
+            Self::Q4KM => {
+                if lower.contains("output.weight")
+                    || lower.contains("lm_head")
+                    || lower.contains("token_embd")
+                    || lower.contains("embed_tokens")
+                {
+                    if n_cols % 256 == 0 {
+                        GgmlType::Q6_K
+                    } else {
+                        GgmlType::Q8_0
+                    }
+                } else if (lower.contains("attn_v")
+                    || lower.contains("v_proj")
+                    || lower.contains("ffn_down")
+                    || lower.contains("down_proj"))
+                    && layer_idx_hint % 2 == 0
+                {
+                    GgmlType::Q6_K
+                } else {
+                    base_ty
+                }
+            }
+            Self::Q5KM => {
+                if (lower.contains("output.weight")
+                    || lower.contains("lm_head")
+                    || lower.contains("token_embd")
+                    || lower.contains("attn_v")
+                    || lower.contains("ffn_down"))
+                    && layer_idx_hint % 2 == 0
+                {
+                    GgmlType::Q6_K
+                } else {
+                    base_ty
+                }
+            }
+            _ => base_ty,
+        };
+
+        let bs = target.block_size() as usize;
+        if bs > 0 && n_cols > 0 && n_cols % bs == 0 {
+            return target;
+        }
+        if n_cols >= 32 && n_cols % 32 == 0 {
+            return GgmlType::Q8_0;
+        }
+        GgmlType::F16
+    }
+}
+
+fn quantize_rows_parallel(
+    src_bytes: &[u8],
+    src_ty: GgmlType,
+    dst_ty: GgmlType,
+    n_rows: usize,
+    n_cols: usize,
+    threads: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let src_stride = row_byte_size(src_ty, n_cols)
+        .map_err(|e| format!("source row stride error ({src_ty:?}, cols={n_cols}): {e}"))?;
+    let dst_stride = row_byte_size(dst_ty, n_cols)
+        .map_err(|e| format!("target row stride error ({dst_ty:?}, cols={n_cols}): {e}"))?;
+    let mut dst_bytes = vec![0u8; n_rows * dst_stride];
+    if n_rows == 0 || n_cols == 0 {
+        return Ok(dst_bytes);
+    }
+
+    let n_workers = threads.max(1).min(n_rows);
+    if n_workers == 1 || n_rows < 64 {
+        let mut f32_buf = vec![0.0f32; n_cols];
+        for r in 0..n_rows {
+            let s = &src_bytes[r * src_stride..(r + 1) * src_stride];
+            let d = &mut dst_bytes[r * dst_stride..(r + 1) * dst_stride];
+            dequantize_row(s, src_ty, &mut f32_buf)
+                .map_err(|e| format!("dequantize row {r} error: {e}"))?;
+            quantize_row(&f32_buf, d, dst_ty)
+                .map_err(|e| format!("quantize row {r} error: {e}"))?;
+        }
+        return Ok(dst_bytes);
+    }
+
+    let chunk_rows = n_rows.div_ceil(n_workers);
+    let err_slot = std::sync::Mutex::new(None::<String>);
+    std::thread::scope(|scope| {
+        for (worker_idx, dst_chunk) in dst_bytes.chunks_mut(chunk_rows * dst_stride).enumerate() {
+            let start_row = worker_idx * chunk_rows;
+            let count = dst_chunk.len() / dst_stride;
+            let src_chunk =
+                &src_bytes[start_row * src_stride..(start_row + count) * src_stride];
+            let err_ref = &err_slot;
+            scope.spawn(move || {
+                let mut f32_buf = vec![0.0f32; n_cols];
+                for local_r in 0..count {
+                    let s = &src_chunk[local_r * src_stride..(local_r + 1) * src_stride];
+                    let d = &mut dst_chunk[local_r * dst_stride..(local_r + 1) * dst_stride];
+                    if let Err(e) = dequantize_row(s, src_ty, &mut f32_buf)
+                        .and_then(|()| quantize_row(&f32_buf, d, dst_ty))
+                    {
+                        if let Ok(mut g) = err_ref.lock()
+                            && g.is_none()
+                        {
+                            *g = Some(e.to_string());
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(g) = err_slot.lock()
+        && let Some(ref msg) = *g
+    {
+        return Err(msg.clone());
+    }
+    Ok(dst_bytes)
+}
+
+fn quantize_gguf_file(
+    input_path: &Path,
+    output_path: &Path,
+    preset: QuantPreset,
+    threads: usize,
+    quiet: bool,
+) -> std::result::Result<(usize, u64, u64), String> {
+    let idx = GgufIndex::from_file(input_path, &ParseOptions::default())
+        .map_err(|e| format!("failed to parse input GGUF: {e}"))?;
+    let mut specs = Vec::with_capacity(idx.tensors.len());
+    let mut target_types = Vec::with_capacity(idx.tensors.len());
+    for (ti, t) in idx.tensors.iter().enumerate() {
+        let shape = t.shape().to_vec();
+        let target_ty = preset.choose_tensor_type(&t.name, &shape, ti);
+        let spec = GgufTensorSpec::new(t.name.clone(), shape, target_ty)
+            .map_err(|e| format!("tensor `{}` spec error: {e}", t.name))?;
+        specs.push(spec);
+        target_types.push(target_ty);
+    }
+
+    let meta = GgufWriter::<std::fs::File>::clone_metadata_with_quant(
+        &idx,
+        preset.file_type_code(),
+        GGUF_DEFAULT_ALIGNMENT,
+    );
+    let shard0_path = idx
+        .shard_paths
+        .first()
+        .map(PathBuf::as_path)
+        .unwrap_or(input_path);
+    let mut meta_src = std::fs::File::open(shard0_path)
+        .map_err(|e| format!("failed to open source GGUF `{}`: {e}", shard0_path.display()))?;
+    let out_file = std::fs::File::create(output_path)
+        .map_err(|e| format!("failed to create `{}`: {e}", output_path.display()))?;
+    let buf_out = std::io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut writer = GgufWriter::start_with_source(
+        buf_out,
+        &meta,
+        specs,
+        GGUF_DEFAULT_ALIGNMENT,
+        Some(&mut meta_src),
+    )
+    .map_err(|e| format!("failed to write GGUF header: {e}"))?;
+
+    let mut shard_files: Vec<std::fs::File> = Vec::with_capacity(idx.shard_paths.len().max(1));
+    if idx.shard_paths.is_empty() {
+        shard_files.push(
+            std::fs::File::open(input_path)
+                .map_err(|e| format!("open input shard: {e}"))?,
+        );
+    } else {
+        for sp in &idx.shard_paths {
+            shard_files.push(
+                std::fs::File::open(sp)
+                    .map_err(|e| format!("open shard `{}`: {e}", sp.display()))?,
+            );
+        }
+    }
+
+    use std::io::Seek;
+    let total_src_bytes: u64 = idx.tensors.iter().map(|t| t.byte_size).sum();
+    let mut total_dst_bytes = 0u64;
+    let n_tensors = idx.tensors.len();
+    for (ti, (t, target_ty)) in idx.tensors.iter().zip(target_types).enumerate() {
+        let mut src_raw = vec![0u8; t.byte_size as usize];
+        let sf = &mut shard_files[t.shard_index as usize];
+        sf.seek(std::io::SeekFrom::Start(t.abs_offset))
+            .map_err(|e| format!("seek tensor `{}`: {e}", t.name))?;
+        sf.read_exact(&mut src_raw)
+            .map_err(|e| format!("read tensor `{}`: {e}", t.name))?;
+
+        let out_bytes = if t.dtype == target_ty {
+            src_raw
+        } else {
+            let shape = t.shape();
+            let n_cols = shape.first().copied().unwrap_or(1) as usize;
+            let total_elems: usize = shape.iter().product::<u64>().max(1) as usize;
+            let n_rows = (total_elems / n_cols.max(1)).max(1);
+            quantize_rows_parallel(&src_raw, t.dtype, target_ty, n_rows, n_cols, threads)?
+        };
+        total_dst_bytes += out_bytes.len() as u64;
+        writer
+            .write_next_tensor(&out_bytes)
+            .map_err(|e| format!("write tensor `{}`: {e}", t.name))?;
+        if !quiet && ((ti + 1) % 24 == 0 || ti + 1 == n_tensors) {
+            eprintln!(
+                "  [{}/{}] {} ({:?} -> {:?})",
+                ti + 1,
+                n_tensors,
+                t.name,
+                t.dtype,
+                target_ty
+            );
+        }
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("finalize output GGUF: {e}"))?;
+    Ok((n_tensors, total_src_bytes, total_dst_bytes))
+}
+
+fn quantize_safetensors_path(
+    input_path: &Path,
+    output_path: &Path,
+    preset: QuantPreset,
+    threads: usize,
+    quiet: bool,
+) -> std::result::Result<(usize, u64, u64), String> {
+    let idx = SafetensorsIndex::from_path(input_path)
+        .map_err(|e| format!("failed to parse SafeTensors checkpoint: {e}"))?;
+    let mut meta: std::collections::BTreeMap<String, MetadataValue> =
+        std::collections::BTreeMap::new();
+    let arch_name = idx
+        .arch
+        .as_ref()
+        .map(|a| a.architecture.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("llama")
+        .to_owned();
+    meta.insert(
+        "general.architecture".to_owned(),
+        MetadataValue::String(arch_name.clone()),
+    );
+    meta.insert(
+        "general.file_type".to_owned(),
+        MetadataValue::U32(preset.file_type_code()),
+    );
+    meta.insert(
+        "general.quantization_version".to_owned(),
+        MetadataValue::U32(2),
+    );
+    if let Some(ref a) = idx.arch {
+        if let Some(bc) = a.block_count
+            && bc > 0
+        {
+            meta.insert(
+                format!("{arch_name}.block_count"),
+                MetadataValue::U32(bc),
+            );
+        }
+        if let Some(emb) = a.embedding_length
+            && emb > 0
+        {
+            meta.insert(
+                format!("{arch_name}.embedding_length"),
+                MetadataValue::U32(emb),
+            );
+        }
+        if let Some(h) = a.head_count {
+            meta.insert(
+                format!("{arch_name}.attention.head_count"),
+                MetadataValue::U32(h),
+            );
+        }
+        if let Some(kvh) = a.head_count_kv {
+            meta.insert(
+                format!("{arch_name}.attention.head_count_kv"),
+                MetadataValue::U32(kvh),
+            );
+        }
+        if let Some(ctx) = a.context_length {
+            meta.insert(
+                format!("{arch_name}.context_length"),
+                MetadataValue::U32(ctx),
+            );
+        }
+        if let Some(eps) = a.rms_norm_eps {
+            meta.insert(
+                format!("{arch_name}.attention.layer_norm_rms_epsilon"),
+                MetadataValue::F32(eps),
+            );
+        }
+        if let Some(rope) = a.rope_freq_base {
+            meta.insert(
+                format!("{arch_name}.rope.freq_base"),
+                MetadataValue::F32(rope),
+            );
+        }
+    }
+
+    let mut valid_tensors = Vec::new();
+    let mut specs = Vec::new();
+    for (ti, t) in idx.tensors.iter().enumerate() {
+        let Some(src_ty) = t.dtype.to_ggml_type() else {
+            continue;
+        };
+        let gguf_dims: Vec<u64> = t.shape.iter().copied().rev().collect();
+        if gguf_dims.is_empty() {
+            continue;
+        }
+        let target_ty = preset.choose_tensor_type(&t.name, &gguf_dims, ti);
+        let spec = GgufTensorSpec::new(t.name.clone(), gguf_dims, target_ty)
+            .map_err(|e| format!("tensor `{}` spec error: {e}", t.name))?;
+        valid_tensors.push((t, src_ty, target_ty));
+        specs.push(spec);
+    }
+
+    let out_file = std::fs::File::create(output_path)
+        .map_err(|e| format!("failed to create `{}`: {e}", output_path.display()))?;
+    let buf_out = std::io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut writer = GgufWriter::start(buf_out, &meta, specs, GGUF_DEFAULT_ALIGNMENT)
+        .map_err(|e| format!("failed to write GGUF header: {e}"))?;
+
+    let mut shard_files = Vec::with_capacity(idx.shard_paths.len());
+    for sp in &idx.shard_paths {
+        shard_files.push(
+            std::fs::File::open(sp)
+                .map_err(|e| format!("open safetensors shard `{}`: {e}", sp.display()))?,
+        );
+    }
+
+    use std::io::Seek;
+    let total_src_bytes = idx.total_weight_bytes;
+    let mut total_dst_bytes = 0u64;
+    let n_tensors = valid_tensors.len();
+    for (ti, (t, src_ty, target_ty)) in valid_tensors.into_iter().enumerate() {
+        let mut src_raw = vec![0u8; t.byte_size as usize];
+        let sf = &mut shard_files[t.shard_index as usize];
+        sf.seek(std::io::SeekFrom::Start(t.abs_offset))
+            .map_err(|e| format!("seek `{}`: {e}", t.name))?;
+        sf.read_exact(&mut src_raw)
+            .map_err(|e| format!("read `{}`: {e}", t.name))?;
+
+        let out_bytes = if src_ty == target_ty {
+            src_raw
+        } else {
+            let n_cols = t.shape.last().copied().unwrap_or(1) as usize;
+            let total_elems: usize = t.shape.iter().product::<u64>().max(1) as usize;
+            let n_rows = (total_elems / n_cols.max(1)).max(1);
+            quantize_rows_parallel(&src_raw, src_ty, target_ty, n_rows, n_cols, threads)?
+        };
+        total_dst_bytes += out_bytes.len() as u64;
+        writer
+            .write_next_tensor(&out_bytes)
+            .map_err(|e| format!("write `{}`: {e}", t.name))?;
+        if !quiet && ((ti + 1) % 24 == 0 || ti + 1 == n_tensors) {
+            eprintln!(
+                "  [{}/{}] {} ({:?} -> {:?})",
+                ti + 1,
+                n_tensors,
+                t.name,
+                src_ty,
+                target_ty
+            );
+        }
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("finalize GGUF output: {e}"))?;
+    Ok((n_tensors, total_src_bytes, total_dst_bytes))
+}
+
+fn cmd_quantize(args: &[String]) -> std::result::Result<(), String> {
+    let mut positional = Vec::new();
+    let mut quant_str = "q4_k_m".to_owned();
+    let mut threads = HardwareProfile::detect().cpu_cores.max(1);
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--type" | "-t" => {
+                i += 1;
+                if i < args.len() {
+                    quant_str = args[i].clone();
+                }
+            }
+            "--threads" | "-j" => {
+                i += 1;
+                if i < args.len()
+                    && let Ok(n) = args[i].parse::<usize>()
+                {
+                    threads = n.max(1);
+                }
+            }
+            flag if !flag.starts_with('-') => positional.push(flag.to_owned()),
+            other => return Err(format!("unknown quantize flag `{other}`")),
+        }
+        i += 1;
+    }
+
+    if positional.len() < 2 {
+        return Err(
+            "usage: cipanion quantize <input.gguf|safetensors_dir> <output.gguf> --type <f16|q8_0|q4_0|q4_k_m|q4_k_s|q5_k_m|q6_k|iq4_xs> [--threads N]"
+                .to_owned(),
+        );
+    }
+    let input_path = Path::new(&positional[0]);
+    let output_path = Path::new(&positional[1]);
+    let preset = QuantPreset::parse(&quant_str)?;
+    let t0 = Instant::now();
+
+    println!(
+        "Quantizing `{}` -> `{}` (preset={quant_str}, threads={threads})...",
+        input_path.display(),
+        output_path.display()
+    );
+    let is_gguf_in = input_path.is_file()
+        && input_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let (n_tensors, src_b, dst_b) = if is_gguf_in {
+        quantize_gguf_file(input_path, output_path, preset, threads, false)?
+    } else {
+        quantize_safetensors_path(input_path, output_path, preset, threads, false)?
+    };
+    let ratio = if dst_b > 0 {
+        src_b as f64 / dst_b as f64
+    } else {
+        1.0
+    };
+    println!(
+        "Done in {:.2}s: {n_tensors} tensors | {:.2} MiB -> {:.2} MiB ({ratio:.2}x compression)",
+        t0.elapsed().as_secs_f64(),
+        src_b as f64 / MIB,
+        dst_b as f64 / MIB,
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4519,5 +5139,67 @@ mod tests {
             .expect("opencode config env");
         assert!(cfg.contains("\"http://127.0.0.1:11434/v1\""));
         assert!(cfg.contains("\"cipanion/Qwen3-8B\""));
+    }
+
+    #[test]
+    fn quantizes_synthetic_f32_gguf_to_q4_k_q8_0_and_iq4_xs_cleanly() {
+        let dir = std::env::temp_dir().join(format!("cip_q_cli_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let in_path = dir.join("model-f32.gguf");
+
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert(
+            "general.architecture".to_owned(),
+            MetadataValue::String("llama".to_owned()),
+        );
+        meta.insert("llama.block_count".to_owned(), MetadataValue::U32(1));
+        meta.insert("llama.embedding_length".to_owned(), MetadataValue::U32(256));
+
+        let rows = 8usize;
+        let cols = 256usize;
+        let mut weights = Vec::with_capacity(rows * cols * 4);
+        for i in 0..(rows * cols) {
+            let v = (((i * 29 + 7) % 200) as f32 - 100.0) * 0.01;
+            weights.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut norm = Vec::with_capacity(cols * 4);
+        for _ in 0..cols {
+            norm.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+
+        let specs = vec![
+            GgufTensorSpec::new("blk.0.attn_q.weight", vec![cols as u64, rows as u64], GgmlType::F32).unwrap(),
+            GgufTensorSpec::new("blk.0.attn_norm.weight", vec![cols as u64], GgmlType::F32).unwrap(),
+        ];
+        let mut w = GgufWriter::start(
+            std::fs::File::create(&in_path).unwrap(),
+            &meta,
+            specs,
+            GGUF_DEFAULT_ALIGNMENT,
+        )
+        .unwrap();
+        w.write_next_tensor(&weights).unwrap();
+        w.write_next_tensor(&norm).unwrap();
+        w.finish().unwrap();
+
+        for (preset_name, expect_ty) in [
+            ("q4_k_m", GgmlType::Q4_K),
+            ("q8_0", GgmlType::Q8_0),
+            ("iq4_xs", GgmlType::IQ4_XS),
+        ] {
+            let out_path = dir.join(format!("model-{preset_name}.gguf"));
+            let preset = QuantPreset::parse(preset_name).unwrap();
+            let (cnt, src_b, dst_b) =
+                quantize_gguf_file(&in_path, &out_path, preset, 2, true).unwrap();
+            assert_eq!(cnt, 2);
+            assert!(dst_b < src_b);
+
+            let reloaded = GgufIndex::from_file(&out_path, &ParseOptions::full()).unwrap();
+            assert_eq!(reloaded.get_str("general.architecture"), Some("llama"));
+            assert_eq!(reloaded.get_u32("llama.block_count"), Some(1));
+            assert_eq!(reloaded.tensor("blk.0.attn_q.weight").unwrap().dtype, expect_ty);
+            assert_eq!(reloaded.tensor("blk.0.attn_norm.weight").unwrap().dtype, GgmlType::F32);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

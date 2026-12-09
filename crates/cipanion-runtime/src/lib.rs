@@ -2,6 +2,7 @@
 
 pub mod advisor;
 pub mod agent_connect;
+pub mod audio;
 pub mod cluster;
 pub mod continuous_batch;
 pub(crate) mod dflash;
@@ -16,6 +17,7 @@ pub mod memory_bank;
 pub mod model_hub;
 pub mod modelfile;
 pub(crate) mod mtp;
+pub mod office;
 pub mod pdf;
 pub mod pool;
 pub mod rag;
@@ -52,6 +54,11 @@ pub use advisor::{
 pub use agent_connect::{
     AgentConnectResult, AgentStatus, CodingAgentKind, connect_agent, detect_agent_status,
     detect_installed_agents, disconnect_agent, format_agents_status_json,
+};
+pub use audio::{
+    LocalWhisperModel, TranscriptionResult, TranscriptionSegment, WhisperHparams, WhisperModel,
+    build_slaney_mel_filters, compute_whisper_mel, decode_wav_to_16k_mono,
+    discover_local_whisper_models, is_whisper_model_filename, split_pcm16k_chunks,
 };
 pub use cluster::{
     ClusterRouter, ClusterRouterConfig, ClusterSupervisor, ClusterTelemetry, ReplicaBackend,
@@ -96,6 +103,10 @@ pub use model_hub::{
 pub use modelfile::{
     ModelAlias, Modelfile, aliases_dir, copy_model_alias, delete_model_alias, list_model_aliases,
     load_model_alias, resolve_local_model_spec, save_model_alias,
+};
+pub use office::{
+    OfficeKind, extract_docx_text, extract_office_text, extract_office_text_with_progress,
+    extract_pptx_text, extract_xlsx_text, is_office_extension,
 };
 pub use pdf::{extract_pdf_info_metadata, extract_pdf_text, extract_pdf_text_with_progress};
 pub use rag::{
