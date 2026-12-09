@@ -20,13 +20,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cipanion_compute::{ComputeConfig, ComputeEngine, SimdIsa, load_or_run_autotune};
+use cipanion_compute::{ComputeConfig, ComputeEngine, KvCachePrecision, SimdIsa, load_or_run_autotune};
 use cipanion_scheduler::{HardwareProfile, MemoryTier};
 
 use crate::ChatMessage;
+use crate::advisor::{build_hardware_advice, format_hardware_advice_json};
 use crate::agent_connect::{
     CodingAgentKind, connect_agent, disconnect_agent, format_agents_status_json,
 };
+use crate::dflash::DFlashDraftEngine;
 use crate::continuous_batch::{
     BatchStreamEvent, ContinuousBatchQueue, ContinuousBatchRequest, ContinuousBatchTelemetry,
     ContinuousBatchTelemetrySnapshot,
@@ -2134,6 +2136,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
                     }
                 }
             }
+        }
+        ("GET", "/api/system/advisor") => {
+            let live_hw = advisor_hardware_profile(shared);
+            let rep = build_hardware_advice(&live_hw);
+            let body = format_hardware_advice_json(&rep);
+            write_json_response(stream, 200, "OK", &body)?;
         }
         ("GET", "/api/system/autotune") => {
             let engine = ComputeEngine::new(ComputeConfig::default());
@@ -5813,6 +5821,20 @@ fn handle_model_load(
     if let Some(dth) = json.get("decode_threads").and_then(JsonValue::as_u64) {
         cfg.decode_threads = dth as usize;
     }
+    if let Some(kvp) = json.get("kv_precision").and_then(JsonValue::as_str) {
+        match kvp.trim().to_ascii_lowercase().as_str() {
+            "f32" => cfg.kv_precision = KvCachePrecision::F32,
+            "f16" => cfg.kv_precision = KvCachePrecision::F16,
+            "fp8" | "e4m3" => cfg.kv_precision = KvCachePrecision::Fp8,
+            "q8" | "q8_0" => cfg.kv_precision = KvCachePrecision::Q8_0,
+            "q4" | "q4_0" => cfg.kv_precision = KvCachePrecision::Q4_0,
+            "turboquant" | "turbo" | "tq" | "tq4" => cfg.kv_precision = KvCachePrecision::TurboQuant,
+            _ => {}
+        }
+    }
+    if let Some(pds) = json.get("prefix_disk_swap").and_then(JsonValue::as_bool) {
+        cfg.prefix_disk_swap = pds;
+    }
 
     if shared.generating.load(Ordering::Relaxed) {
         write_json_response(
@@ -5832,6 +5854,18 @@ fn handle_model_load(
             &format!(
                 r#"{{"error":{{"message":{},"type":"model_load_error"}}}}"#,
                 json_string(&format!("model file not found: {path_str}"))
+            ),
+        )?;
+        return Ok(());
+    }
+    if DFlashDraftEngine::is_auxiliary_draft_file(Path::new(path_str)) {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            &format!(
+                r#"{{"error":{{"message":{},"type":"auxiliary_draft_not_standalone"}}}}"#,
+                json_string("This file is a DFlash/EAGLE auxiliary speculative draft adapter, not a standalone LLM. Load your base model first and attach it as Draft Adapter.")
             ),
         )?;
         return Ok(());
@@ -9747,16 +9781,20 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         let (hits, misses, cache_bytes) = cuda.vram_cache_stats();
         let gpu_res = rt.is_gpu_resident();
         let gpu_kv = cuda.gpu_resident_kv_bytes();
+        let dcfg = cuda.dispatch_config();
+        let (packed_moe_experts, packed_moe_bytes) = cuda.packed_moe_vram_stats();
         format!(
-            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv}}}"#,
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes}}}"#,
             json_string(cuda.device_name()),
             cuda.vram_total_bytes(),
             hits,
             misses,
-            cache_bytes
+            cache_bytes,
+            dcfg.matvec_warps_per_cta,
+            dcfg.prefer_dp4a
         )
     } else {
-        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0}"#.to_owned()
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0}"#.to_owned()
     };
 
     let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {
@@ -9799,9 +9837,11 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
     let draft_tokens = rt.draft_tokens();
     let ngram_spec = rt.ngram_speculative();
     let kv_shift_sinks = rt.kv_shift_sinks();
+    let kv_prec_str = rt.kv_precision().as_str();
+    let rkv = rt.radix_kv_stats();
 
     format!(
-        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{}}}"#,
+        r#""loaded":true,"engine":"cipanion","version":{},"profile":{},"models_dir":{},"model":{{"id":{},"path":{},"architecture":{},"layers":{},"logical_layers":{logical_layers},"looped_arch":{looped_arch},"shards":{shard_count},"max_seq_len":{},"cached_tokens":{},"kv_cache_bytes":{},"kv_precision":{},"keep_layers_warm":{},"tied_embeddings":{},"vision_ready":{vision_ready},"embedding_only":{embedding_only},"vision_projector":{},"speculative_active":{draft_active},"native_mtp":{native_mtp},"mtp_blocks":{mtp_blocks},"draft_model":{},"draft_tokens":{draft_tokens},"ngram_speculative":{ngram_spec},"kv_shift_sinks":{kv_shift_sinks}}},"plan":{{"strategy":{},"vram_layers":{},"ram_layers":{},"nvme_layers":{},"vram_used_bytes":{},"ram_used_bytes":{},"usable_vram_bytes":{},"usable_ram_bytes":{},"nvme_stream_bytes_per_token":{},"vram_ring_slots":{},"moe_cache_budget_bytes":{},"warnings":[{}]}},"hardware":{{"cpu_cores":{},"physical_cpu_cores":{},"num_threads":{},"decode_threads":{},"simd_isa":{},"ram_total_bytes":{},"ram_available_bytes":{},"cuda":{},"vulkan":{}}},"telemetry":{{"matvec_calls":{},"flash_attn_calls":{},"gflops":{gflops:.2},"nvme_bytes_read":{},"layers_loaded":{},"warm_hits":{},"moe_prefetch_hits":{},"moe_pinned_profile":{},"radix_disk_swapped_pages":{},"radix_disk_swapped_bytes":{},"radix_disk_swap_reads":{},"radix_disk_swap_writes":{}}}"#,
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(rt.profile().as_str()),
         json_string(&models_dir().to_string_lossy()),
@@ -9812,6 +9852,7 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         rt.max_seq_len(),
         rt.cached_token_count(),
         rt.kv_cache_bytes(),
+        json_string(kv_prec_str),
         rt.keep_layers_warm(),
         rt.tied_embeddings(),
         json_string(&vision_proj),
@@ -9844,6 +9885,10 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         st.warm_hits,
         moe_io.prefetch_hits,
         moe_io.pinned_from_profile,
+        rkv.disk_swapped_pages,
+        rkv.disk_swapped_bytes,
+        rkv.disk_swap_reads,
+        rkv.disk_swap_writes,
     )
 }
 
@@ -10991,6 +11036,11 @@ mod tests {
         assert_eq!(&body512[..8], b"\x89PNG\r\n\x1a\n");
 
         // Verify /api/system/update-check & strict version validation on POST /api/system/update
+        let adv_resp = String::from_utf8(send_bytes("GET", "/api/system/advisor")).unwrap();
+        assert!(adv_resp.starts_with("HTTP/1.1 200 OK"), "adv_resp={adv_resp}");
+        assert!(adv_resp.contains(r#""hardware_tier":"#), "adv_resp={adv_resp}");
+        assert!(adv_resp.contains(r#""recommendations":["#), "adv_resp={adv_resp}");
+
         let upd_check = String::from_utf8(send_bytes("GET", "/api/system/update-check")).unwrap();
         assert!(upd_check.starts_with("HTTP/1.1 200 OK"), "upd_check={upd_check}");
         assert!(

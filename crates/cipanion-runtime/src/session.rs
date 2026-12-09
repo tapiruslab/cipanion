@@ -1,9 +1,10 @@
 //! End-to-end streaming inference session wiring GGUF index, 3-tier scheduler, NVMe prefetcher,
 //! MoE expert store, CPU SIMD compute engine, KV-cache, tokenizer, and sampler.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
@@ -15,7 +16,8 @@ use cipanion_compute::{
     forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
     forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
     forward_layer_multi_slot_batch, forward_lm_head_with_softcap,
-    is_supported_quant, rms_norm, rope_scaling_for_arch, softcap_logits_inplace,
+    is_supported_quant, resolve_expert_ffn_weights, rms_norm, rope_scaling_for_arch,
+    softcap_logits_inplace,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -163,6 +165,8 @@ pub struct RuntimeConfig {
     /// Number of leading Attention Sink tokens preserved during automatic in-place StreamingLLM
     /// KV-cache context shifting when generation reaches `max_seq_len` (`4` default, `0` disables).
     pub kv_shift_sinks: usize,
+    /// Enable NVMe Prefix Disk Swap on [`RadixPrefixKvCache`] when long-context prompts overflow RAM.
+    pub prefix_disk_swap: bool,
     /// Scheduler configuration (optional VRAM/RAM overrides).
     pub scheduler: SchedulerConfig,
 }
@@ -196,6 +200,7 @@ impl RuntimeConfig {
                     draft_tokens: 4,
                     ngram_speculative: false,
                     kv_shift_sinks: 4,
+                    prefix_disk_swap: true,
                     scheduler,
                 }
             }
@@ -223,6 +228,7 @@ impl RuntimeConfig {
                     draft_tokens: 5,
                     ngram_speculative: true,
                     kv_shift_sinks: 4,
+                    prefix_disk_swap: true,
                     scheduler,
                 }
             }
@@ -243,6 +249,7 @@ impl RuntimeConfig {
                 draft_tokens: 5,
                 ngram_speculative: true,
                 kv_shift_sinks: 4,
+                prefix_disk_swap: true,
                 scheduler: SchedulerConfig::default(),
             },
             RuntimeProfile::Hpc => {
@@ -269,6 +276,7 @@ impl RuntimeConfig {
                     draft_tokens: 5,
                     ngram_speculative: true,
                     kv_shift_sinks: 4,
+                    prefix_disk_swap: true,
                     scheduler,
                 }
             }
@@ -496,6 +504,8 @@ pub struct CipanionRuntime {
     pub(crate) pinned_resident_layers: usize,
     pub(crate) prefetcher: LayerPrefetcher,
     pub(crate) moe_store: Option<MoeExpertStore>,
+    moe_vram_budget: usize,
+    pinned_packed_moe_keys: HashSet<(u32, u32)>,
     hot_profile_path: Option<PathBuf>,
     pub(crate) total_tokens_processed: u64,
     mtp: Option<NativeMtpEngine>,
@@ -531,6 +541,12 @@ impl CipanionRuntime {
         let layout = Arc::new(ModelLayout::from_gguf(&index));
 
         validate_model_compatibility(&index, &layout)?;
+        if DFlashDraftEngine::is_auxiliary_draft_file(&model_path) {
+            return Err(RuntimeError::UnsupportedModel(format!(
+                "`{}` is an auxiliary speculative draft head (DFlash/EAGLE/Medusa), not a standalone chat model. Load your base model first and attach it via `--draft-model` or Studio Draft Adapter.",
+                model_path.display()
+            )));
+        }
 
         let arch = &layout.arch;
         let hidden_dim = arch
@@ -615,23 +631,43 @@ impl CipanionRuntime {
         sched_cfg.kv_cache_bytes_per_elem = match kv_precision {
             KvCachePrecision::F32 => 4,
             KvCachePrecision::F16 => 2,
-            KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => 1,
+            KvCachePrecision::Fp8 | KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 | KvCachePrecision::TurboQuant => 1,
         };
+        sched_cfg.kv_cache_bits_per_elem = Some(kv_precision.bits_per_elem());
         let mut plan = plan_execution(&layout, &hardware, &sched_cfg);
 
-        // Smart KV-Cache Auto-Quantization: in `Balanced` profile, if F16 KV-cache causes layers
-        // to spill out of VRAM or into NVMe streaming, test `Q8_0` KV-cache (halves KV footprint,
-        // e.g. saving ~300 MiB on 8B models) and adopt it whenever it keeps more layers resident!
+        // Smart KV-Cache Auto-Quantization: in `Balanced` profile, evaluate compressed KV tiers (`Fp8`
+        // / `TurboQuant`) when F16 KV spills layers out of VRAM/RAM or for ultra-long contexts.
         if config.profile == RuntimeProfile::Balanced && kv_precision == KvCachePrecision::F16 {
             let (vram_f16, ram_f16, nvme_f16) = plan.layer_tier_counts();
-            if nvme_f16 > 0 || vram_f16 < layout.layers.len() {
-                let mut q8_sched = sched_cfg.clone();
-                q8_sched.kv_cache_bytes_per_elem = 1;
-                let q8_plan = plan_execution(&layout, &hardware, &q8_sched);
-                let (vram_q8, ram_q8, nvme_q8) = q8_plan.layer_tier_counts();
-                if nvme_q8 < nvme_f16 || vram_q8 > vram_f16 || ram_q8 > ram_f16 {
-                    kv_precision = KvCachePrecision::Q8_0;
-                    plan = q8_plan;
+            if max_seq_len >= 16384 || nvme_f16 > 0 || vram_f16 < layout.layers.len() {
+                let mut fp8_sched = sched_cfg.clone();
+                fp8_sched.kv_cache_bytes_per_elem = 1;
+                fp8_sched.kv_cache_bits_per_elem = Some(KvCachePrecision::Fp8.bits_per_elem());
+                let fp8_plan = plan_execution(&layout, &hardware, &fp8_sched);
+                let (vram_fp8, ram_fp8, nvme_fp8) = fp8_plan.layer_tier_counts();
+                if nvme_fp8 < nvme_f16 || vram_fp8 > vram_f16 || ram_fp8 > ram_f16 {
+                    kv_precision = KvCachePrecision::Fp8;
+                    plan = fp8_plan;
+                }
+                let (vram_cur, ram_cur, nvme_cur) = plan.layer_tier_counts();
+                if head_dim % 32 == 0
+                    && (nvme_cur > 0 || vram_cur < layout.layers.len() || max_seq_len >= 32768)
+                {
+                    let mut tq_sched = sched_cfg.clone();
+                    tq_sched.kv_cache_bytes_per_elem = 1;
+                    tq_sched.kv_cache_bits_per_elem =
+                        Some(KvCachePrecision::TurboQuant.bits_per_elem());
+                    let tq_plan = plan_execution(&layout, &hardware, &tq_sched);
+                    let (vram_tq, ram_tq, nvme_tq) = tq_plan.layer_tier_counts();
+                    if nvme_tq < nvme_cur
+                        || vram_tq > vram_cur
+                        || ram_tq > ram_cur
+                        || max_seq_len >= 32768
+                    {
+                        kv_precision = KvCachePrecision::TurboQuant;
+                        plan = tq_plan;
+                    }
                 }
             }
         }
@@ -713,7 +749,7 @@ impl CipanionRuntime {
         let prefetcher = LayerPrefetcher::open(&model_path, &index, &layout, prefetch_cfg)?;
 
         let mut hot_profile_path: Option<PathBuf> = None;
-        let moe_store = if has_moe_layers {
+        let (moe_store, moe_vram_budget) = if has_moe_layers {
             let default_budget: u64 = if plan.moe_cache_budget_bytes > 0 {
                 plan.moe_cache_budget_bytes
             } else {
@@ -749,9 +785,9 @@ impl CipanionRuntime {
                 }
                 hot_profile_path = Some(prof_path);
             }
-            Some(store)
+            (Some(store), moe_vram_budget as usize)
         } else {
-            None
+            (None, 0)
         };
 
         let engine = ComputeEngine::new(ComputeConfig {
@@ -1025,6 +1061,10 @@ impl CipanionRuntime {
                 }
             });
 
+        let preserve_long_compressed_kv = matches!(
+            kv_precision,
+            KvCachePrecision::TurboQuant | KvCachePrecision::Q4_0
+        ) && max_seq_len >= 16384;
         let (gpu_resident_active, gpu_resident_status) = if !engine.has_cuda_gpu() {
             (false, "no-cuda")
         } else if head_dim == 0 || head_dim > 256 || (head_dim & 1) != 0 {
@@ -1052,6 +1092,8 @@ impl CipanionRuntime {
                 force_f16_kv,
             ) {
                 (true, "active")
+            } else if preserve_long_compressed_kv {
+                (false, "compressed-long-ctx")
             } else {
                 // Self-healing context auto-scaling: halve max_seq_len down to >= 512
                 // when initial KV VRAM allocation fails on tight-VRAM GPUs.
@@ -1148,7 +1190,35 @@ impl CipanionRuntime {
             None
         };
 
-        Ok(Self {
+        let mut radix_kv = RadixPrefixKvCache::new(if gpu_resident_active {
+            0
+        } else {
+            let cap = if auto_tiny_guard {
+                4 * 1024 * 1024
+            } else {
+                32 * 1024 * 1024
+            };
+            kv_cache.memory_bytes().saturating_mul(2).min(cap)
+        });
+        if config.prefix_disk_swap && !gpu_resident_active {
+            static SWAP_NONCE: AtomicU64 = AtomicU64::new(1);
+            let nonce = SWAP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let swap_root = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .join(".cipanion")
+                .join("kv_swap")
+                .join(format!("session_{}_{}", std::process::id(), nonce));
+            let disk_cap = if auto_tiny_guard {
+                512 * 1024 * 1024
+            } else {
+                2 * 1024 * 1024 * 1024
+            };
+            radix_kv.enable_disk_swap(swap_root, disk_cap);
+        }
+
+        let mut rt = Self {
             profile: config.profile,
             model_path,
             model_id,
@@ -1165,6 +1235,8 @@ impl CipanionRuntime {
             pinned_resident_layers,
             prefetcher,
             moe_store,
+            moe_vram_budget,
+            pinned_packed_moe_keys: HashSet::new(),
             hot_profile_path,
             total_tokens_processed: 0,
             mtp,
@@ -1180,16 +1252,7 @@ impl CipanionRuntime {
             gpu_resident_active,
             gpu_resident_status,
             gpu_full_graph_warmed: false,
-            radix_kv: RadixPrefixKvCache::new(if gpu_resident_active {
-                0
-            } else {
-                let cap = if auto_tiny_guard {
-                    4 * 1024 * 1024
-                } else {
-                    32 * 1024 * 1024
-                };
-                kv_cache.memory_bytes().saturating_mul(2).min(cap)
-            }),
+            radix_kv,
             kv_cache,
             recurrent: RecurrentStateCache::new(),
             cached_tokens: Vec::with_capacity(max_seq_len),
@@ -1198,7 +1261,9 @@ impl CipanionRuntime {
             logits: vec![0.0; vocab_size],
             max_seq_len,
             cancel_flag: None,
-        })
+        };
+        rt.sync_vram_hot_moe_experts();
+        Ok(rt)
     }
 
     /// Attaches an optional external cancellation flag checked between layers and tokens so UI or
@@ -1269,6 +1334,59 @@ impl CipanionRuntime {
     /// Returns telemetry for the SGLang-style Radix Prefix KV-Cache Tree.
     pub fn radix_kv_stats(&self) -> RadixCacheStats {
         self.radix_kv.stats()
+    }
+
+    /// Returns the active KV-cache precision mode (`F32`, `F16`, `Fp8`, `Q8_0`, `Q4_0`, or `TurboQuant`).
+    #[inline]
+    pub fn kv_precision(&self) -> KvCachePrecision {
+        self.kv_cache.config().precision
+    }
+
+    /// Uploads and pins promoted `VramHot` MoE experts (`gate`, `up`, `down`) into packed persistent
+    /// CUDA VRAM slabs, and unpins any experts demoted out of `VramHot`.
+    pub fn sync_vram_hot_moe_experts(&mut self) {
+        if !self.engine.has_cuda_gpu() || self.moe_vram_budget == 0 {
+            return;
+        }
+        let Some(ref mut store) = self.moe_store else {
+            return;
+        };
+        let hot_keys = store.vram_hot_experts();
+        let hot_set: HashSet<(u32, u32)> =
+            hot_keys.iter().map(|k| (k.layer_index, k.expert_id)).collect();
+        let demoted: Vec<(u32, u32)> = self
+            .pinned_packed_moe_keys
+            .difference(&hot_set)
+            .copied()
+            .collect();
+        for (l, e) in demoted {
+            self.engine.unpin_packed_moe_expert(l, e);
+            self.pinned_packed_moe_keys.remove(&(l, e));
+        }
+        for key in hot_keys {
+            let pair = (key.layer_index, key.expert_id);
+            if self.pinned_packed_moe_keys.contains(&pair) {
+                continue;
+            }
+            if let Ok(loaded) = store.load_expert(key.layer_index, key.expert_id)
+                && let Ok(exp_w) = resolve_expert_ffn_weights(&self.index, loaded.payload)
+            {
+                let mut slices: Vec<&[u8]> = Vec::with_capacity(3);
+                if let Some(g) = exp_w.gate {
+                    slices.push(g.bytes);
+                }
+                slices.push(exp_w.up.bytes);
+                slices.push(exp_w.down.bytes);
+                if self.engine.pin_packed_moe_expert(
+                    key.layer_index,
+                    key.expert_id,
+                    &slices,
+                    self.moe_vram_budget,
+                ) {
+                    self.pinned_packed_moe_keys.insert(pair);
+                }
+            }
+        }
     }
 
     pub fn draft_model_id(&self) -> Option<&str> {
@@ -4993,9 +5111,12 @@ impl CipanionRuntime {
             }
             if generated_tokens > 0
                 && generated_tokens % 64 == 0
-                && let Some(ref mut store) = self.moe_store
+                && self.moe_store.is_some()
             {
-                let _ = store.promote_hot_to_vram(2);
+                if let Some(ref mut store) = self.moe_store {
+                    let _ = store.promote_hot_to_vram(2);
+                }
+                self.sync_vram_hot_moe_experts();
             }
         }
 

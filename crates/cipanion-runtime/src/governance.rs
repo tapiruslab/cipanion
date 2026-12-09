@@ -425,6 +425,7 @@ pub fn required_role_for_route(method: &str, path: &str) -> Option<ApiRole> {
             | "/api/version"
             | "/api/tap/status"
             | "/api/mcp/servers"
+            | "/api/system/advisor"
     ) {
         return Some(ApiRole::ReadOnly);
     }

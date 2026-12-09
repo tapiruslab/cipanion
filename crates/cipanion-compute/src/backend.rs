@@ -693,6 +693,34 @@ impl ComputeEngine {
         self.cuda_accelerator().is_some()
     }
 
+    /// Uploads and pins a hot MoE expert tensor pack (`gate`, `up`, `down`) into a packed
+    /// persistent CUDA VRAM slab, eliminating per-layer weight transfers on decode.
+    pub fn pin_packed_moe_expert(
+        &self,
+        layer_idx: u32,
+        expert_id: u32,
+        tensors: &[&[u8]],
+        max_moe_vram_budget: usize,
+    ) -> bool {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return false;
+        };
+        cuda.pin_packed_moe_expert(layer_idx, expert_id, tensors, max_moe_vram_budget)
+            .unwrap_or(false)
+    }
+
+    /// Unpins and frees a previously pinned packed MoE VRAM slab.
+    pub fn unpin_packed_moe_expert(&self, layer_idx: u32, expert_id: u32) -> usize {
+        self.cuda_accelerator()
+            .map_or(0, |cuda| cuda.unpin_packed_moe_expert(layer_idx, expert_id))
+    }
+
+    /// Returns `(pinned_packed_experts, pinned_packed_moe_vram_bytes)` across the active CUDA GPU.
+    pub fn packed_moe_vram_stats(&self) -> (usize, usize) {
+        self.cuda_accelerator()
+            .map_or((0, 0), |cuda| cuda.packed_moe_vram_stats())
+    }
+
     /// Reports single-node multi-GPU Tensor Parallelism and optional `cublasLt` / `NCCL` availability.
     pub fn distributed_capabilities(&self) -> DistributedCapabilities {
         let gpu_count = self
@@ -1266,7 +1294,10 @@ impl ComputeEngine {
                     attend_len,
                     out,
                 ),
-                KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => unreachable!(),
+                KvCachePrecision::Q8_0
+                | KvCachePrecision::Q4_0
+                | KvCachePrecision::Fp8
+                | KvCachePrecision::TurboQuant => unreachable!(),
             };
             if gpu_res.is_ok() {
                 self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);

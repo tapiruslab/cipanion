@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use cipanion_core::GgmlType;
 
@@ -66,7 +68,9 @@ pub const CIPANION_CUDA_PTX: &str = concat!(
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -152,7 +156,9 @@ L_f32_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -267,7 +273,9 @@ L_q8_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -391,7 +399,9 @@ L_q4_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -567,7 +577,9 @@ L_q4k_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -755,7 +767,9 @@ L_q6k_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -1075,7 +1089,9 @@ L_q4k16_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -1307,7 +1323,9 @@ L_q4k8_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -1576,7 +1594,9 @@ L_q6k16_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -1855,7 +1875,9 @@ L_q6k8_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -1958,7 +1980,9 @@ L_f16_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -2096,7 +2120,9 @@ L_q5_0_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -2250,7 +2276,9 @@ L_q5_1_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -4831,7 +4859,9 @@ L_fapf16_finalize:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -4919,7 +4949,9 @@ L_bf16_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -5029,7 +5061,9 @@ L_iq4nl_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -6917,7 +6951,9 @@ L_faq8t_ep_row:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -7088,7 +7124,9 @@ L_q4kd_reduce:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
 
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
@@ -8512,6 +8550,30 @@ struct GpuResidentState {
     profile: GpuProfileBreakdown,
 }
 
+/// Runtime-tunable CUDA kernel dispatch geometry & Tensor Core thresholds (`Default`: 4 warps/CTA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaDispatchConfig {
+    /// Warps per CTA for MatVec/MatMul PTX kernels (`2`, `4`, or `8` -> `64`, `128`, or `256` threads).
+    pub matvec_warps_per_cta: u32,
+    /// Prefer integer `dp4a.s32` dot-product decode kernels when dimensions & weight quant align.
+    pub prefer_dp4a: bool,
+    /// Minimum batch size (`16` or `32`) to trigger dequant+TensorCore prefill for `Q4_K`/`Q6_K`/`Q8_0`.
+    pub tc_min_batch: usize,
+    /// Strip buffer size in MiB (`16`, `32`, or `64`) for Tensor Core quantized prefill dequantization.
+    pub tc_strip_mib: usize,
+}
+
+impl Default for CudaDispatchConfig {
+    fn default() -> Self {
+        Self {
+            matvec_warps_per_cta: 4,
+            prefer_dp4a: true,
+            tc_min_batch: 32,
+            tc_strip_mib: 32,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VramCacheEntry {
     ptr: CUdeviceptr,
@@ -8519,6 +8581,13 @@ struct VramCacheEntry {
     access_count: u64,
     last_tick: u64,
     pinned: bool,
+    owns_allocation: bool,
+}
+
+struct PackedMoeVramSlab {
+    base_ptr: CUdeviceptr,
+    total_bytes: usize,
+    sub_keys: Vec<(usize, u128)>,
 }
 
 struct DeviceWorkspace {
@@ -8533,6 +8602,9 @@ struct DeviceWorkspace {
     vram_cache_tick: u64,
     vram_cache_hits: u64,
     vram_cache_misses: u64,
+    /// Contiguous packed persistent VRAM allocations for promoted `VramHot` MoE experts `(layer, expert)`.
+    packed_moe_slabs: HashMap<(u32, u32), PackedMoeVramSlab>,
+    packed_moe_bytes: usize,
     /// Bounded miss-frequency tracker enabling frequency-gated hot-expert promotion into VRAM.
     vram_miss_heat: HashMap<(usize, u128), u32>,
     vram_hot_promotions: u64,
@@ -8569,6 +8641,8 @@ impl Default for DeviceWorkspace {
             vram_cache_tick: 0,
             vram_cache_hits: 0,
             vram_cache_misses: 0,
+            packed_moe_slabs: HashMap::new(),
+            packed_moe_bytes: 0,
             vram_miss_heat: HashMap::new(),
             vram_hot_promotions: 0,
             d_w_scratch: [0; 2],
@@ -8908,6 +8982,10 @@ pub struct CudaAccelerator {
     fn_flash_attn_f16_batch_ext: CUfunction,
     fn_moe_topk_route_f32: CUfunction,
     fns: CudaDriverFns,
+    dispatch_warps_per_cta: AtomicU32,
+    dispatch_prefer_dp4a: AtomicBool,
+    dispatch_tc_min_batch: AtomicUsize,
+    dispatch_tc_strip_mib: AtomicUsize,
     workspace: Mutex<DeviceWorkspace>,
 }
 
@@ -10082,6 +10160,10 @@ impl CudaAccelerator {
                     cu_graph_exec_destroy,
                     cu_graph_destroy,
                 },
+                dispatch_warps_per_cta: AtomicU32::new(4),
+                dispatch_prefer_dp4a: AtomicBool::new(true),
+                dispatch_tc_min_batch: AtomicUsize::new(32),
+                dispatch_tc_strip_mib: AtomicUsize::new(32),
                 workspace: Mutex::new(workspace),
             })
         }
@@ -10095,6 +10177,386 @@ impl CudaAccelerator {
     #[inline]
     pub const fn vram_total_bytes(&self) -> u64 {
         self.vram_total_bytes
+    }
+
+    /// Returns the currently active CUDA dispatch configuration (block warps, dp4a, Tensor Core thresholds).
+    #[inline]
+    pub fn dispatch_config(&self) -> CudaDispatchConfig {
+        CudaDispatchConfig {
+            matvec_warps_per_cta: self.dispatch_warps_per_cta(),
+            prefer_dp4a: self.prefer_dp4a(),
+            tc_min_batch: self.tc_min_batch(),
+            tc_strip_mib: self.dispatch_tc_strip_mib.load(Ordering::Relaxed).clamp(8, 128),
+        }
+    }
+
+    /// Updates CUDA kernel dispatch geometry & Tensor Core strip thresholds dynamically.
+    pub fn set_dispatch_config(&self, cfg: CudaDispatchConfig) {
+        let warps = match cfg.matvec_warps_per_cta {
+            0..=2 => 2,
+            3..=5 => 4,
+            _ => 8,
+        };
+        self.dispatch_warps_per_cta.store(warps, Ordering::Relaxed);
+        self.dispatch_prefer_dp4a.store(cfg.prefer_dp4a, Ordering::Relaxed);
+        self.dispatch_tc_min_batch
+            .store(cfg.tc_min_batch.clamp(16, 64), Ordering::Relaxed);
+        self.dispatch_tc_strip_mib
+            .store(cfg.tc_strip_mib.clamp(8, 128), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn dispatch_warps_per_cta(&self) -> u32 {
+        match self.dispatch_warps_per_cta.load(Ordering::Relaxed) {
+            2 => 2,
+            8 => 8,
+            _ => 4,
+        }
+    }
+
+    #[inline]
+    fn prefer_dp4a(&self) -> bool {
+        self.dispatch_prefer_dp4a.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn tc_min_batch(&self) -> usize {
+        self.dispatch_tc_min_batch.load(Ordering::Relaxed).clamp(16, 64)
+    }
+
+    #[inline]
+    fn tc_strip_bytes(&self) -> usize {
+        self.dispatch_tc_strip_mib
+            .load(Ordering::Relaxed)
+            .clamp(8, 128)
+            * 1024
+            * 1024
+    }
+
+    /// Runs a real on-GPU micro-benchmark under `cfg` on an isolated temporary VRAM weight allocation
+    /// (without mutating `vram_cache`), returning `(effective_gbps, elapsed_ms)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn benchmark_matvec_config(
+        &self,
+        cfg: CudaDispatchConfig,
+        weight_type: GgmlType,
+        weight_bytes: &[u8],
+        n_rows: usize,
+        n_cols: usize,
+        x: &[f32],
+        iters: usize,
+    ) -> Result<(f64, f64)> {
+        if n_rows == 0 || n_cols == 0 || x.len() != n_cols || iters == 0 {
+            return Err(ComputeError::InvalidConfig(
+                "invalid dimensions for benchmark_matvec_config",
+            ));
+        }
+        let stride = row_byte_size(weight_type, n_cols)?;
+        if weight_bytes.len() != n_rows * stride || !self.supports_type(weight_type) {
+            return Err(ComputeError::InvalidConfig(
+                "unsupported type or buffer length for benchmark_matvec_config",
+            ));
+        }
+        let prev_cfg = self.dispatch_config();
+        self.set_dispatch_config(cfg);
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut d_w_bench: CUdeviceptr = 0;
+
+        let res = unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in benchmark_matvec_config",
+                ))
+            } else {
+                let x_bytes = std::mem::size_of_val(x);
+                let y_bytes = n_rows * std::mem::size_of::<f32>();
+                if ws.x_cap < x_bytes {
+                    if ws.d_x != 0 {
+                        let _ = (self.fns.cu_mem_free)(ws.d_x);
+                        ws.d_x = 0;
+                        ws.x_cap = 0;
+                    }
+                    let alloc_len = x_bytes.next_multiple_of(4096);
+                    if (self.fns.cu_mem_alloc)(&mut ws.d_x, alloc_len) != CUDA_SUCCESS {
+                        self.set_dispatch_config(prev_cfg);
+                        return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_x failed"));
+                    }
+                    ws.x_cap = alloc_len;
+                }
+                if ws.y_cap < y_bytes {
+                    if ws.d_y != 0 {
+                        let _ = (self.fns.cu_mem_free)(ws.d_y);
+                        ws.d_y = 0;
+                        ws.y_cap = 0;
+                    }
+                    let alloc_len = y_bytes.next_multiple_of(4096);
+                    if (self.fns.cu_mem_alloc)(&mut ws.d_y, alloc_len) != CUDA_SUCCESS {
+                        self.set_dispatch_config(prev_cfg);
+                        return Err(ComputeError::InvalidConfig("CUDA cuMemAlloc d_y failed"));
+                    }
+                    ws.y_cap = alloc_len;
+                }
+                if (self.fns.cu_mem_alloc)(&mut d_w_bench, weight_bytes.len().max(16))
+                    != CUDA_SUCCESS
+                {
+                    Err(ComputeError::InvalidConfig(
+                        "CUDA cuMemAlloc bench weight failed",
+                    ))
+                } else if (self.fns.cu_memcpy_htod_async)(
+                    d_w_bench,
+                    weight_bytes.as_ptr() as *const c_void,
+                    weight_bytes.len(),
+                    ws.stream,
+                ) != CUDA_SUCCESS
+                    || (self.fns.cu_memcpy_htod_async)(
+                        ws.d_x,
+                        x.as_ptr() as *const c_void,
+                        x_bytes,
+                        ws.stream,
+                    ) != CUDA_SUCCESS
+                {
+                    Err(ComputeError::InvalidConfig(
+                        "CUDA HtoD failed in benchmark_matvec_config",
+                    ))
+                } else {
+                    let d_x_q8_1 = if cfg.prefer_dp4a && Self::supports_dp4a_cols(weight_type, n_cols)
+                    {
+                        let q8_bytes = (n_cols / 32).saturating_mul(36);
+                        let stream = ws.stream;
+                        let res_s = &mut ws.resident;
+                        if Self::ensure_device_buf(
+                            &self.fns,
+                            stream,
+                            &mut res_s.d_x_q8_1,
+                            &mut res_s.x_q8_1_cap,
+                            q8_bytes,
+                            4096,
+                        )
+                        .is_ok()
+                        {
+                            let xq8 = res_s.d_x_q8_1;
+                            self.launch_quantize_q8_1(stream, ws.d_x, xq8, n_cols)?;
+                            Some(xq8)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Warmup pass
+                    self.launch_device_matmul_ex(
+                        ws.stream,
+                        d_w_bench,
+                        weight_type,
+                        ws.d_x,
+                        ws.d_y,
+                        n_rows,
+                        n_cols,
+                        1,
+                        None,
+                        false,
+                        d_x_q8_1,
+                    )?;
+                    let _ = (self.fns.cu_stream_synchronize)(ws.stream);
+
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        self.launch_device_matmul_ex(
+                            ws.stream,
+                            d_w_bench,
+                            weight_type,
+                            ws.d_x,
+                            ws.d_y,
+                            n_rows,
+                            n_cols,
+                            1,
+                            None,
+                            false,
+                            d_x_q8_1,
+                        )?;
+                    }
+                    if (self.fns.cu_stream_synchronize)(ws.stream) != CUDA_SUCCESS {
+                        Err(ComputeError::InvalidConfig(
+                            "CUDA cuStreamSynchronize failed in benchmark_matvec_config",
+                        ))
+                    } else {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-7);
+                        let total_bytes = (weight_bytes.len() + x_bytes) as f64 * (iters as f64);
+                        let gbps = total_bytes / dt / 1e9;
+                        Ok((gbps, dt * 1000.0))
+                    }
+                }
+            }
+        };
+
+        if d_w_bench != 0 {
+            unsafe {
+                let _ = (self.fns.cu_mem_free)(d_w_bench);
+            }
+        }
+        self.set_dispatch_config(prev_cfg);
+        res
+    }
+
+    /// Uploads and pins a hot MoE expert's tensor pack (`gate`, `up`, `down`) into a single
+    /// 256-byte-aligned persistent CUDA VRAM buffer (`PackedMoeVramSlab`) within `max_moe_vram_budget`.
+    /// Eliminates per-token HtoD weight copies for promoted `VramHot` experts.
+    pub fn pin_packed_moe_expert(
+        &self,
+        layer_idx: u32,
+        expert_id: u32,
+        tensors: &[&[u8]],
+        max_moe_vram_budget: usize,
+    ) -> Result<bool> {
+        let key_id = (layer_idx, expert_id);
+        let non_empty: Vec<&[u8]> = tensors.iter().copied().filter(|s| !s.is_empty()).collect();
+        if non_empty.is_empty() || max_moe_vram_budget == 0 {
+            return Ok(false);
+        }
+
+        let mut offsets = Vec::with_capacity(non_empty.len());
+        let mut cursor = 0usize;
+        for slice in &non_empty {
+            cursor = cursor.next_multiple_of(256);
+            offsets.push(cursor);
+            cursor = cursor.saturating_add(slice.len());
+        }
+        let total_bytes = cursor.max(16);
+        if total_bytes > max_moe_vram_budget {
+            return Ok(false);
+        }
+
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ws.packed_moe_slabs.contains_key(&key_id) {
+            return Ok(true);
+        }
+        if ws.packed_moe_bytes.saturating_add(total_bytes) > max_moe_vram_budget {
+            return Ok(false);
+        }
+
+        // Reclaim cold unpinned resident weights first if VRAM cache budget is tight.
+        if ws.vram_cache_bytes.saturating_add(total_bytes) > ws.vram_cache_budget {
+            let needed = ws
+                .vram_cache_bytes
+                .saturating_add(total_bytes)
+                .saturating_sub(ws.vram_cache_budget);
+            unsafe {
+                let _ = Self::evict_vram_cache_for_bytes(&self.fns, &mut ws, needed);
+            }
+            if ws.vram_cache_bytes.saturating_add(total_bytes) > ws.vram_cache_budget {
+                return Ok(false);
+            }
+        }
+
+        let mut staged = vec![0u8; total_bytes];
+        for (&slice, &off) in non_empty.iter().zip(offsets.iter()) {
+            staged[off..off + slice.len()].copy_from_slice(slice);
+        }
+
+        unsafe {
+            if (self.fns.cu_ctx_set_current)(self.context) != CUDA_SUCCESS {
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA cuCtxSetCurrent failed in pin_packed_moe_expert",
+                ));
+            }
+            let mut base_ptr: CUdeviceptr = 0;
+            if (self.fns.cu_mem_alloc)(&mut base_ptr, total_bytes) != CUDA_SUCCESS {
+                return Ok(false);
+            }
+            if (self.fns.cu_memcpy_htod_async)(
+                base_ptr,
+                staged.as_ptr() as *const c_void,
+                total_bytes,
+                ws.stream,
+            ) != CUDA_SUCCESS
+            {
+                let _ = (self.fns.cu_mem_free)(base_ptr);
+                return Err(ComputeError::InvalidConfig(
+                    "CUDA HtoD failed in pin_packed_moe_expert",
+                ));
+            }
+            let _ = (self.fns.cu_stream_synchronize)(ws.stream);
+
+            ws.vram_cache_tick = ws.vram_cache_tick.saturating_add(1);
+            let tick = ws.vram_cache_tick;
+            let mut sub_keys = Vec::with_capacity(non_empty.len());
+            let mut accounted_bytes = 0usize;
+            for (&slice, &off) in non_empty.iter().zip(offsets.iter()) {
+                let cache_key = (slice.len(), weight_fingerprint_128(slice));
+                if let Some(existing) = ws.vram_cache.get_mut(&cache_key) {
+                    existing.pinned = true;
+                    existing.last_tick = tick;
+                    continue;
+                }
+                ws.vram_cache.insert(
+                    cache_key,
+                    VramCacheEntry {
+                        ptr: base_ptr + off as u64,
+                        bytes: slice.len(),
+                        access_count: 1,
+                        last_tick: tick,
+                        pinned: true,
+                        owns_allocation: false,
+                    },
+                );
+                accounted_bytes = accounted_bytes.saturating_add(slice.len());
+                sub_keys.push(cache_key);
+            }
+            ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(accounted_bytes);
+            ws.packed_moe_bytes = ws.packed_moe_bytes.saturating_add(total_bytes);
+            ws.packed_moe_slabs.insert(
+                key_id,
+                PackedMoeVramSlab {
+                    base_ptr,
+                    total_bytes,
+                    sub_keys,
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    /// Unpins and frees a previously pinned `PackedMoeVramSlab`, returning freed VRAM bytes.
+    pub fn unpin_packed_moe_expert(&self, layer_idx: u32, expert_id: u32) -> usize {
+        let mut ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(slab) = ws.packed_moe_slabs.remove(&(layer_idx, expert_id)) else {
+            return 0;
+        };
+        unsafe {
+            let _ = (self.fns.cu_ctx_set_current)(self.context);
+            let _ = (self.fns.cu_stream_synchronize)(ws.stream);
+            Self::destroy_all_graphs(&self.fns, &mut ws.resident);
+            for k in &slab.sub_keys {
+                if let Some(entry) = ws.vram_cache.remove(k) {
+                    ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_sub(entry.bytes);
+                }
+            }
+            if slab.base_ptr != 0 {
+                let _ = (self.fns.cu_mem_free)(slab.base_ptr);
+            }
+        }
+        ws.packed_moe_bytes = ws.packed_moe_bytes.saturating_sub(slab.total_bytes);
+        slab.total_bytes
+    }
+
+    /// Returns `(pinned_packed_experts_count, pinned_packed_moe_vram_bytes)`.
+    pub fn packed_moe_vram_stats(&self) -> (usize, usize) {
+        let ws = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (ws.packed_moe_slabs.len(), ws.packed_moe_bytes)
     }
 
     /// Returns `(vram_cache_hits, vram_cache_misses, vram_resident_bytes)`.
@@ -10508,7 +10970,7 @@ impl CudaAccelerator {
 
             let tc_bufs = if batch_size >= 16 && n_cols % 16 == 0 {
                 let tc_x_bytes = (batch_size & !15).saturating_mul(n_cols).saturating_mul(2);
-                const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                 let stream = ws.stream;
                 let res = &mut ws.resident;
                 let ok_x = Self::ensure_device_buf(
@@ -10611,7 +11073,9 @@ impl CudaAccelerator {
                     } else {
                         self.fn_matmul_q6_k_b8
                     };
-                    let grid_x = (t.n_rows as u32).div_ceil(4).max(1);
+                    let warps = self.dispatch_warps_per_cta();
+                    let block_x = warps * 32;
+                    let grid_x = (t.n_rows as u32).div_ceil(warps).max(1);
                     let mut arg_w: CUdeviceptr = d_w;
                     let mut arg_x: CUdeviceptr = ws.d_x;
                     let mut arg_y: CUdeviceptr = d_y_task;
@@ -10629,7 +11093,7 @@ impl CudaAccelerator {
                         grid_x,
                         1,
                         1,
-                        128,
+                        block_x,
                         1,
                         1,
                         0,
@@ -12619,7 +13083,7 @@ impl CudaAccelerator {
                 let tc_bufs = if b >= 16 {
                     let max_k = h.max(q_dim).max(ffn_dim);
                     let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                     let ok_x = Self::ensure_device_buf(
                         &self.fns,
                         stream,
@@ -14563,7 +15027,7 @@ impl CudaAccelerator {
                 let max_k = h.max(conv_dim).max(value_dim).max(ffn_dim);
                 let tc_bufs = if b >= 16 {
                     let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                     if tc_x_bytes > 0
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
@@ -15089,7 +15553,7 @@ impl CudaAccelerator {
                 let max_k = h.max(q_dim);
                 let tc_bufs = if b >= 16 {
                     let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                     if tc_x_bytes > 0
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
@@ -15640,7 +16104,7 @@ impl CudaAccelerator {
                 let max_k = h.max(conv_dim).max(value_dim);
                 let tc_bufs = if b >= 16 {
                     let tc_x_bytes = (b & !15).saturating_mul(max_k).saturating_mul(2);
-                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                     if tc_x_bytes > 0
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
@@ -16145,7 +16609,7 @@ impl CudaAccelerator {
                 let max_k = hidden_dim.max(ffn_dim);
                 let tc_bufs = if k_tok >= 16 {
                     let tc_x_bytes = (k_tok & !15).saturating_mul(max_k).saturating_mul(2);
-                    const TC_W_STRIP_BYTES: usize = 32 * 1024 * 1024;
+                    #[allow(non_snake_case)] let TC_W_STRIP_BYTES: usize = self.tc_strip_bytes();
                     if tc_x_bytes > 0
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_x_f16, &mut res.tc_x_f16_cap, tc_x_bytes, 4096).is_ok()
                         && Self::ensure_device_buf(&self.fns, stream, &mut res.d_tc_w_f16, &mut res.tc_w_f16_cap, TC_W_STRIP_BYTES, 4096).is_ok()
@@ -17243,6 +17707,7 @@ impl CudaAccelerator {
                             access_count: 1,
                             last_tick: tick,
                             pinned,
+                            owns_allocation: true,
                         },
                     );
                     ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
@@ -17276,7 +17741,7 @@ impl CudaAccelerator {
                         .iter()
                         // Strict anti-thrashing margin (+2): prevents uniform dense streaming layers
                         // from evicting each other cyclically while hot MoE experts promote cleanly.
-                        .filter(|(_, e)| !e.pinned && e.access_count.saturating_add(2) <= heat as u64)
+                        .filter(|(_, e)| !e.pinned && e.owns_allocation && e.access_count.saturating_add(2) <= heat as u64)
                         .map(|(&k, e)| (k, e.access_count, e.last_tick, e.bytes))
                         .collect();
                     candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
@@ -17287,7 +17752,7 @@ impl CudaAccelerator {
                         let mut freed = 0usize;
                         for (vkey, _, _, _) in candidates {
                             if let Some(evicted) = ws.vram_cache.remove(&vkey) {
-                                if evicted.ptr != 0 {
+                                if evicted.owns_allocation && evicted.ptr != 0 {
                                     let _ = (fns.cu_mem_free)(evicted.ptr);
                                 }
                                 ws.vram_cache_bytes =
@@ -17321,6 +17786,7 @@ impl CudaAccelerator {
                                     access_count: heat as u64,
                                     last_tick: tick,
                                     pinned: false,
+                                    owns_allocation: true,
                                 },
                             );
                             ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_add(w_bytes);
@@ -17597,13 +18063,15 @@ impl CudaAccelerator {
         reuse_x_f16: bool,
         d_x_q8_1: Option<CUdeviceptr>,
     ) -> Result<bool> {
-        let grid_x = (n_rows as u32).div_ceil(4).max(1);
+        let warps = self.dispatch_warps_per_cta();
+        let block_x = warps * 32;
+        let grid_x = (n_rows as u32).div_ceil(warps).max(1);
         let mut arg_w = d_w;
         let mut arg_rows = n_rows as u32;
         let mut arg_cols = n_cols as u32;
 
         // Hardware dp4a Q8_1 single-token decode fast path across K/IQ4/MXFP4/legacy quantizations!
-        if batch_size == 1
+        if self.prefer_dp4a() && batch_size == 1
             && Self::supports_dp4a_cols(weight_type, n_cols)
             && let Some(xq8) = d_x_q8_1
             && let Some(dp4a_fn) = match weight_type {
@@ -17634,7 +18102,7 @@ impl CudaAccelerator {
                     grid_x,
                     1,
                     1,
-                    128,
+                    block_x,
                     1,
                     1,
                     0,
@@ -17705,6 +18173,7 @@ impl CudaAccelerator {
                 && n_cols >= 16
                 && n_cols % 16 == 0
             {
+                let tc_min_batch = self.tc_min_batch();
                 let dequant_spec: Option<(Option<CUfunction>, usize, usize, bool)> = match weight_type {
                     GgmlType::F16 => Some((None, 1, n_cols * 2, false)),
                     GgmlType::BF16 if n_cols % 32 == 0 => {
@@ -17719,16 +18188,16 @@ impl CudaAccelerator {
                     GgmlType::IQ4_NL if n_cols % 32 == 0 => {
                         Some((Some(self.fn_dequant_iq4_nl_to_f16), 32, (n_cols / 32) * 18, false))
                     }
-                    GgmlType::Q4_K if batch_size >= 32 && n_cols % 256 == 0 => {
+                    GgmlType::Q4_K if batch_size >= tc_min_batch && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q4_k_to_f16), 256, (n_cols / 256) * 144, false))
                     }
                     GgmlType::Q5_K if n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q5_k_to_f16), 256, (n_cols / 256) * 176, false))
                     }
-                    GgmlType::Q6_K if batch_size >= 32 && n_cols % 256 == 0 => {
+                    GgmlType::Q6_K if batch_size >= tc_min_batch && n_cols % 256 == 0 => {
                         Some((Some(self.fn_dequant_q6_k_to_f16), 256, (n_cols / 256) * 210, false))
                     }
-                    GgmlType::Q8_0 if batch_size >= 32 && n_cols % 32 == 0 => {
+                    GgmlType::Q8_0 if batch_size >= tc_min_batch && n_cols % 32 == 0 => {
                         Some((Some(self.fn_dequant_q8_0_to_f16), 32, (n_cols / 32) * 34, false))
                     }
                     GgmlType::Q2_K if n_cols % 256 == 0 => {
@@ -17978,7 +18447,7 @@ impl CudaAccelerator {
                         grid_x,
                         1,
                         1,
-                        128,
+                        block_x,
                         1,
                         1,
                         0,
@@ -18010,7 +18479,7 @@ impl CudaAccelerator {
                         grid_x,
                         1,
                         1,
-                        128,
+                        block_x,
                         1,
                         1,
                         0,
@@ -18055,7 +18524,7 @@ impl CudaAccelerator {
                     grid_x,
                     1,
                     1,
-                    128,
+                    block_x,
                     1,
                     1,
                     0,
@@ -19125,6 +19594,7 @@ impl CudaAccelerator {
             let mut keys: Vec<VramEvictCandidate> = ws
                 .vram_cache
                 .iter()
+                .filter(|(_, e)| e.owns_allocation)
                 .map(|(&k, e)| (k, e.pinned, e.access_count, e.last_tick, e.bytes))
                 .collect();
             // Evict unpinned coldest/largest entries first before ever touching pinned tiny norms or hot experts.
@@ -19137,7 +19607,7 @@ impl CudaAccelerator {
             let mut freed = 0usize;
             for (key, _, _, _, _) in keys {
                 if let Some(entry) = ws.vram_cache.remove(&key) {
-                    if entry.ptr != 0 {
+                    if entry.owns_allocation && entry.ptr != 0 {
                         let _ = (fns.cu_mem_free)(entry.ptr);
                     }
                     ws.vram_cache_bytes = ws.vram_cache_bytes.saturating_sub(entry.bytes);
@@ -19407,10 +19877,16 @@ impl Drop for CudaAccelerator {
                     }
                 }
                 for (_, entry) in ws.vram_cache.drain() {
-                    if entry.ptr != 0 {
+                    if entry.owns_allocation && entry.ptr != 0 {
                         let _ = (self.fns.cu_mem_free)(entry.ptr);
                     }
                 }
+                for (_, slab) in ws.packed_moe_slabs.drain() {
+                    if slab.base_ptr != 0 {
+                        let _ = (self.fns.cu_mem_free)(slab.base_ptr);
+                    }
+                }
+                ws.packed_moe_bytes = 0;
                 ws.vram_miss_heat.clear();
                 ws.vram_cache_bytes = 0;
                 for slot in 0..2 {
@@ -19670,4 +20146,80 @@ unsafe fn load_cuda_library() -> Option<*mut c_void> {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 unsafe fn get_symbol(_lib: *mut c_void, _name_nul: &[u8]) -> Option<*mut c_void> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{quantize_f32_to_q8_0, row_byte_size};
+
+    #[test]
+    fn cuda_dynamic_warps_and_packed_moe_vram_slab_lifecycle() {
+        let Some(cuda) = CudaAccelerator::try_init() else {
+            return;
+        };
+        let rows = 128usize;
+        let cols = 256usize;
+        let stride = row_byte_size(GgmlType::Q8_0, cols).unwrap();
+        let mut w_bytes = vec![0u8; rows * stride];
+        let mut row_f32 = vec![0.0f32; cols];
+        for (c, slot) in row_f32.iter_mut().enumerate() {
+            *slot = ((c % 17) as f32 - 8.0) * 0.05;
+        }
+        let mut row_q = vec![0u8; stride];
+        quantize_f32_to_q8_0(&row_f32, &mut row_q).unwrap();
+        for r in 0..rows {
+            w_bytes[r * stride..(r + 1) * stride].copy_from_slice(&row_q);
+        }
+        let x: Vec<f32> = (0..cols).map(|c| ((c % 13) as f32 - 6.0) * 0.04).collect();
+
+        let mut outs = Vec::new();
+        for &warps in &[2u32, 4u32, 8u32] {
+            for &prefer_dp4a in &[true, false] {
+                cuda.set_dispatch_config(CudaDispatchConfig {
+                    matvec_warps_per_cta: warps,
+                    prefer_dp4a,
+                    tc_min_batch: 16,
+                    tc_strip_mib: 16,
+                });
+                let mut out = vec![0.0f32; rows];
+                cuda.matvec(&w_bytes, GgmlType::Q8_0, rows, cols, &x, &mut out)
+                    .unwrap();
+                outs.push(out);
+            }
+        }
+        let ref_out = &outs[0];
+        for o in &outs[1..] {
+            for (&a, &b) in ref_out.iter().zip(o.iter()) {
+                assert!((a - b).abs() < 1e-2, "CUDA warp/dp4a parity diff: {a} vs {b}");
+            }
+        }
+
+        // Packed MoE slab pin / idempotent re-pin / unpin lifecycle
+        let pinned = cuda
+            .pin_packed_moe_expert(
+                0,
+                7,
+                &[&w_bytes[..stride * 16], &w_bytes[stride * 16..stride * 32], &w_bytes[stride * 32..stride * 48]],
+                8 * 1024 * 1024,
+            )
+            .unwrap();
+        assert!(pinned);
+        assert_eq!(cuda.packed_moe_vram_stats().0, 1);
+        assert!(cuda.packed_moe_vram_stats().1 > 0);
+        // Idempotent call
+        assert!(
+            cuda.pin_packed_moe_expert(
+                0,
+                7,
+                &[&w_bytes[..stride * 16], &w_bytes[stride * 16..stride * 32], &w_bytes[stride * 32..stride * 48]],
+                8 * 1024 * 1024,
+            )
+            .unwrap()
+        );
+        assert_eq!(cuda.packed_moe_vram_stats().0, 1);
+        let freed = cuda.unpin_packed_moe_expert(0, 7);
+        assert!(freed > 0);
+        assert_eq!(cuda.packed_moe_vram_stats(), (0, 0));
+    }
 }

@@ -200,6 +200,13 @@ fn main() {
                 process::exit(1);
             }
         }
+        Some("advise") | Some("advisor") => {
+            let rest: Vec<String> = args.collect();
+            if let Err(err) = cmd_advise(&rest) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
         Some("systemone") | Some("tap") => {
             let rest: Vec<String> = args.collect();
             if let Err(err) = cmd_systemone(&rest) {
@@ -278,6 +285,7 @@ fn main() {
             println!("  cipanion connect [claude|codex|cline|cursor|opencode|all|--list] [--model M] [--dry-run] [--disconnect]");
             println!("                                                    1-click configure coding agents & IDEs to Cipanion");
             println!("  cipanion autotune [--force]                       Benchmark & cache optimal SIMD/GPU kernel tuning");
+            println!("  cipanion advise [--json]                          Smart hardware advisor (top 1-2 models, quant & 32K-64K KV)");
             println!("  cipanion mcp [<model.gguf>] [--profile eco|balanced|hpc]");
             println!("                                                    Run native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server");
             println!("  cipanion update [--check] [--force] [--version X.Y.Z]");
@@ -1790,8 +1798,10 @@ fn parse_kv_precision(raw: &str) -> Option<KvCachePrecision> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "f32" => Some(KvCachePrecision::F32),
         "f16" => Some(KvCachePrecision::F16),
+        "fp8" | "e4m3" => Some(KvCachePrecision::Fp8),
         "q8" | "q8_0" => Some(KvCachePrecision::Q8_0),
         "q4" | "q4_0" => Some(KvCachePrecision::Q4_0),
+        "turboquant" | "turbo" | "tq" | "tq4" => Some(KvCachePrecision::TurboQuant),
         _ => None,
     }
 }
@@ -4036,6 +4046,18 @@ fn cmd_autotune(args: &[String]) -> std::result::Result<(), String> {
     println!("  Backend            : {}", profile.backend);
     println!("  Fingerprint        : {}", profile.hardware_fingerprint);
     println!("  Winning CPU Decode : {} threads (chunk_rows={})", profile.cpu_decode_threads, if profile.cpu_rows_per_chunk == 0 { "balanced".to_owned() } else { profile.cpu_rows_per_chunk.to_string() });
+    if profile.cuda_measured_gbps > 0.0 {
+        println!(
+            "  Winning CUDA PTX   : {} warps/CTA ({}x{} threads) | dp4a={} | tc_min_batch={} | tc_strip={} MiB | {:.2} GB/s",
+            profile.cuda_warps_per_cta,
+            profile.cuda_warps_per_cta,
+            32,
+            profile.cuda_prefer_dp4a,
+            profile.cuda_tc_min_batch,
+            profile.cuda_tc_strip_mib,
+            profile.cuda_measured_gbps
+        );
+    }
     if engine.metal_accelerator().is_some() {
         println!("  Metal Threadgroup  : {} threads (SIMD-group)", profile.metal_threads_per_tg);
     }
@@ -4047,6 +4069,61 @@ fn cmd_autotune(args: &[String]) -> std::result::Result<(), String> {
         }
     }
     println!("  Saved profile      : {}", default_autotune_path().display());
+    Ok(())
+}
+
+fn cmd_advise(args: &[String]) -> std::result::Result<(), String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: cipanion advise [--json]");
+        return Ok(());
+    }
+    let hw = HardwareProfile::detect();
+    let rep = cipanion_runtime::build_hardware_advice(&hw);
+    if as_json {
+        println!("{}", cipanion_runtime::format_hardware_advice_json(&rep));
+        return Ok(());
+    }
+    println!("Cipanion Smart Hardware Advisor:");
+    println!("  Tier               : {}", rep.tier.display_label());
+    println!("  GPU                : {} ({}x, {:.2} GiB VRAM)", rep.gpu_name, rep.gpu_count, rep.vram_total_bytes as f64 / GIB);
+    println!("  System RAM         : {:.2} GiB total ({:.2} GiB free)", rep.ram_total_bytes as f64 / GIB, rep.ram_available_bytes as f64 / GIB);
+    println!(
+        "  Recommended KV     : {} | Prefix Disk Swap={} | Default Ctx={} | Coding Agent Max Ctx={}",
+        rep.default_kv_precision,
+        rep.prefix_disk_swap_recommended,
+        rep.recommended_context_len,
+        rep.coding_agent_max_context
+    );
+    println!("  Top Picks:");
+    for (i, pick) in rep.recommendations.iter().enumerate() {
+        println!(
+            "    {}. {} [{} · {} · profile={} · kv={} · ctx={}..{}]",
+            i + 1,
+            pick.name,
+            pick.source,
+            pick.fit_label,
+            pick.recommended_profile,
+            pick.recommended_kv_precision,
+            pick.recommended_context_len,
+            pick.coding_agent_max_context
+        );
+        println!("       {}", pick.reason);
+        if let Some(p) = &pick.path {
+            println!(
+                "       Run: cipanion serve \"{}\" --profile {} --kv-prec {} --ctx {}",
+                p, pick.recommended_profile, pick.recommended_kv_precision, pick.recommended_context_len
+            );
+        } else if let Some(cid) = pick.catalog_id {
+            println!("       Pull: cipanion pull {cid}");
+        }
+    }
+    if !rep.auxiliary_drafts.is_empty() {
+        println!("  Auxiliary Draft Heads Detected (attach via --draft-model, not standalone):");
+        for d in &rep.auxiliary_drafts {
+            println!("    - {} ({})", d.name, d.path);
+        }
+    }
     Ok(())
 }
 

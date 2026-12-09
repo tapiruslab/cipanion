@@ -3647,6 +3647,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           </div>
         </div>
 
+        <!-- Smart Hardware Advisor Card -->
+        <div class="card" id="hubAdvisorCard" style="display:none;margin-bottom:12px">
+          <div class="card-title">
+            <span id="hubAdvisorTitle">Smart Hardware Advisor</span>
+            <span class="badge green" id="hubAdvisorTierBadge">Detecting...</span>
+          </div>
+          <div id="hubAdvisorSummary" style="font-size:12px;color:var(--text-muted);line-height:1.45;margin-bottom:8px"></div>
+          <div id="hubAdvisorPicks" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+
         <!-- Load Custom Local File Path -->
         <div class="card">
           <div class="card-title"><span data-i18n="customPathTitle">Load Any Local .GGUF File Path</span><span
@@ -3681,6 +3691,23 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               <span>KV Sinks:</span>
               <input type="number" id="inKvSinks" min="0" max="64" value="4"
                 style="width:48px;padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted)"
+              title="KV-Cache compression format (TurboQuant 4-bit unlocks 32K-64K coding context on 6-8 GB GPUs)">
+              <span>KV:</span>
+              <select id="selKvPrecision"
+                style="padding:5px 6px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                <option value="">Auto (Smart)</option>
+                <option value="turboquant">TurboQuant (4-bit • 32K-64K)</option>
+                <option value="fp8">FP8 E4M3 (2x smaller)</option>
+                <option value="q8_0">Q8_0</option>
+                <option value="q4_0">Q4_0</option>
+                <option value="f16">F16</option>
+              </select>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-muted)"
+              title="Spill LRU Radix KV prefix pages to NVMe disk swap instead of dropping long prompt prefixes">
+              <input type="checkbox" id="chkPrefixSwap" checked> Prefix Disk Swap
             </label>
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-muted)"
               title="Keep previously loaded models resident in MultiModelPool (e.g. LLM + Embedding)">
@@ -4850,7 +4877,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const kvStr = `${d.model?.cached_tokens || 0} / ${d.model?.max_seq_len || 0}`;
           $("statKv").textContent = sinksN > 0 ? `${kvStr} • Sinks:${sinksN}` : kvStr;
           $("kvMini").textContent = "KV: " + kvStr;
-          $("statKvMem").textContent = fmtBytes(d.model?.kv_cache_bytes || 0);
+          const kvPrec = d.model?.kv_precision ? ` • ${String(d.model.kv_precision).toUpperCase()}` : "";
+          const swapPg = d.telemetry?.radix_disk_swapped_pages || 0;
+          const swapNote = swapPg > 0 ? ` • Swap:${swapPg}p` : "";
+          $("statKvMem").textContent = `${fmtBytes(d.model?.kv_cache_bytes || 0)}${kvPrec}${swapNote}`;
           $("statNvme").textContent = fmtBytes(d.telemetry?.nvme_bytes_read || 0);
 
           $("simdBadge").textContent = d.hardware?.simd_isa || "CPU";
@@ -4863,9 +4893,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           $("statRam").textContent = `${fmtBytes(d.hardware?.ram_available_bytes)} free / ${fmtBytes(d.hardware?.ram_total_bytes)}`;
 
           const cuda = d.hardware?.cuda;
-          $("statCuda").textContent = cuda?.active ? cuda.device_name : "CPU Fallback";
+          const warpNote = (cuda?.active && cuda?.warps_per_cta)
+            ? ` · ${cuda.warps_per_cta}w${cuda.prefer_dp4a ? "+dp4a" : ""}`
+            : "";
+          $("statCuda").textContent = cuda?.active ? `${cuda.device_name}${warpNote}` : "CPU Fallback";
+          const packedMoeNote = (cuda?.active && (cuda?.packed_moe_experts || 0) > 0)
+            ? ` • MoE:${cuda.packed_moe_experts} (${fmtBytes(cuda.packed_moe_bytes || 0)})`
+            : "";
           $("statVramCache").textContent = cuda?.active
-            ? `${cuda.vram_cache_hits}/${cuda.vram_cache_hits + cuda.vram_cache_misses} (${fmtBytes(cuda.vram_cache_bytes)})`
+            ? `${cuda.vram_cache_hits}/${cuda.vram_cache_hits + cuda.vram_cache_misses} (${fmtBytes(cuda.vram_cache_bytes)})${packedMoeNote}`
             : "N/A";
           const vk = d.hardware?.vulkan;
           $("statVulkan").textContent = vk?.active ? `${vk.vendor} (${fmtBytes(vk.vram_bytes)})` : "None";
@@ -5456,14 +5492,20 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
-      async function loadModelByPath(path) {
+      async function loadModelByPath(path, overrides) {
         if (!path) return;
+        const ov = overrides || {};
+        const useProfile = ov.profile || state.profile;
+        const kvPrec = ov.kv_precision !== undefined ? ov.kv_precision : ($("selKvPrecision")?.value?.trim() || "");
+        const prefixSwap = ov.prefix_disk_swap !== undefined
+          ? !!ov.prefix_disk_swap
+          : ($("chkPrefixSwap") ? !!$("chkPrefixSwap").checked : true);
         const msg = $("hubStatusMsg");
         const stopRow = $("hubBusyStopRow");
         if (stopRow) stopRow.style.display = "none";
         msg.style.display = "block";
         msg.style.color = "var(--amber)";
-        msg.textContent = `Loading ${path} (profile=${state.profile})...`;
+        msg.textContent = `Loading ${path} (profile=${useProfile}${kvPrec ? ", kv=" + kvPrec : ""})...`;
         try {
           const draftPath = $("selDraftPath")?.value?.trim() || "";
           const draftK = Math.max(1, Math.min(16, Number($("inDraftK")?.value || 5)));
@@ -5471,12 +5513,15 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const kvSinks = Math.max(0, Math.min(256, Number($("inKvSinks")?.value ?? 4)));
           const payload = {
             path,
-            profile: state.profile,
+            profile: useProfile,
             keep_existing: !!$("chkKeepExisting")?.checked,
             draft_tokens: draftK,
             ngram_speculative: ngramSpec,
-            kv_shift_sinks: kvSinks
+            kv_shift_sinks: kvSinks,
+            prefix_disk_swap: prefixSwap
           };
+          if (kvPrec) payload.kv_precision = kvPrec;
+          if (ov.context_len) payload.context_len = Number(ov.context_len);
           if (draftPath && draftPath !== path) {
             payload.draft_path = draftPath;
           }
@@ -5593,6 +5638,62 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
+      async function refreshHardwareAdvisor() {
+        const card = $("hubAdvisorCard");
+        const tierBadge = $("hubAdvisorTierBadge");
+        const sumEl = $("hubAdvisorSummary");
+        const picksEl = $("hubAdvisorPicks");
+        const titleEl = $("hubAdvisorTitle");
+        if (!card || !tierBadge || !sumEl || !picksEl) return;
+        const isBm = state.lang === "bm";
+        if (titleEl) {
+          titleEl.textContent = isBm
+            ? "Penasihat Perkakasan & Quant Pintar"
+            : "Smart Hardware & Quant Advisor";
+        }
+        try {
+          const res = await fetch("/api/system/advisor");
+          if (!res.ok) return;
+          const d = await res.json();
+          card.style.display = "block";
+          tierBadge.textContent = d.hardware_tier_label || d.hardware_tier || "Auto";
+          sumEl.textContent = d.summary || "";
+          const picks = Array.isArray(d.recommendations) ? d.recommendations : [];
+          picksEl.innerHTML = "";
+          picks.forEach((p, idx) => {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-subtle);flex-wrap:wrap";
+            const info = document.createElement("div");
+            info.style.cssText = "min-width:0;flex:1 1 240px";
+            info.innerHTML =
+              `<div style="font-size:12.5px;font-weight:600;color:var(--text)">${idx + 1}. ${esc(p.name)} <span class="badge green">${esc(p.recommended_quant)}</span> <span class="badge">${esc(p.recommended_kv_precision).toUpperCase()}</span> <span class="badge">${p.coding_agent_max_context} ctx</span></div>` +
+              `<div style="font-size:11px;color:var(--text-muted);margin-top:2px">${esc(p.reason)}</div>`;
+            row.appendChild(info);
+            const act = document.createElement("button");
+            act.type = "button";
+            act.className = "btn btn-sm btn-primary";
+            if (p.source === "local" && p.path) {
+              act.textContent = isBm ? "Muat Profil Terpantas" : "Load Fastest Profile";
+              act.addEventListener("click", () => {
+                if ($("selKvPrecision")) $("selKvPrecision").value = p.recommended_kv_precision || "";
+                if ($("chkPrefixSwap")) $("chkPrefixSwap").checked = !!p.prefix_disk_swap_recommended;
+                loadModelByPath(p.path, {
+                  profile: p.recommended_profile,
+                  kv_precision: p.recommended_kv_precision,
+                  context_len: p.recommended_context_len,
+                  prefix_disk_swap: !!p.prefix_disk_swap_recommended
+                });
+              });
+            } else if (p.catalog_id) {
+              act.textContent = isBm ? "Muat Turun Disyorkan" : "Download Recommended";
+              act.addEventListener("click", () => startCatalogDownload(p.catalog_id));
+            }
+            row.appendChild(act);
+            picksEl.appendChild(row);
+          });
+        } catch (_) {}
+      }
+
       function openHubModal(initialCategory) {
         if (typeof initialCategory === "string") {
           hubCategory = initialCategory;
@@ -5602,6 +5703,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
         $("hubModal").classList.add("open");
         fetchHubData();
+        refreshHardwareAdvisor();
         refreshResidentAndLoras();
       }
 
@@ -9253,9 +9355,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           badge.textContent = `${gbps} GB/s`;
           badge.className = "badge green";
           const chunkLbl = d.cpu_rows_per_chunk ? `chunk=${d.cpu_rows_per_chunk}` : "balanced";
+          const cudaNote = Number(d.cuda_measured_gbps || 0) > 0
+            ? ` • CUDA ${d.cuda_warps_per_cta || 4}w${d.cuda_prefer_dp4a ? "+dp4a" : ""} (${Number(d.cuda_measured_gbps).toFixed(1)} GB/s)`
+            : "";
           st.textContent = isBm
-            ? `Aktif: ${d.backend} • ${d.cpu_decode_threads} thread decode (${chunkLbl}) • ${gbps} GB/s`
-            : `Active: ${d.backend} • ${d.cpu_decode_threads} decode threads (${chunkLbl}) • ${gbps} GB/s`;
+            ? `Aktif: ${d.backend} • CPU ${d.cpu_decode_threads}t (${chunkLbl})${cudaNote}`
+            : `Active: ${d.backend} • CPU ${d.cpu_decode_threads}t (${chunkLbl})${cudaNote}`;
         } catch (_) {
           badge.textContent = isBm ? "Belum diuji" : "Not tuned";
           badge.className = "badge";
@@ -9282,9 +9387,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           if (st) {
             const chunkLbl = d.cpu_rows_per_chunk ? `chunk=${d.cpu_rows_per_chunk}` : "balanced";
+            const cudaNote = Number(d.cuda_measured_gbps || 0) > 0
+              ? ` • CUDA ${d.cuda_warps_per_cta || 4}w${d.cuda_prefer_dp4a ? "+dp4a" : ""} (${Number(d.cuda_measured_gbps).toFixed(1)} GB/s)`
+              : "";
             st.textContent = isBm
-              ? `Disimpan: ${d.backend} • ${d.cpu_decode_threads} thread decode (${chunkLbl}) • ${gbps} GB/s (${d.tuned_in_ms} ms)`
-              : `Saved: ${d.backend} • ${d.cpu_decode_threads} decode threads (${chunkLbl}) • ${gbps} GB/s (${d.tuned_in_ms} ms)`;
+              ? `Disimpan: ${d.backend} • CPU ${d.cpu_decode_threads}t (${chunkLbl})${cudaNote} (${d.tuned_in_ms} ms)`
+              : `Saved: ${d.backend} • CPU ${d.cpu_decode_threads}t (${chunkLbl})${cudaNote} (${d.tuned_in_ms} ms)`;
           }
         } catch (err) {
           if (badge) {

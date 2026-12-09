@@ -1,5 +1,6 @@
 //! End-to-end inference runtime, GGUF tokenizer, token sampler, and OpenAI-compatible HTTP server (`Phase 5`).
 
+pub mod advisor;
 pub mod agent_connect;
 pub mod continuous_batch;
 pub(crate) mod dflash;
@@ -42,6 +43,11 @@ pub(crate) fn configure_silent_command(
     cmd
 }
 
+pub use advisor::{
+    AuxiliaryDraftNote, HardwareAdviceReport, HardwareTier, RecommendedModelPick,
+    build_hardware_advice, build_hardware_advice_with_local, classify_hardware_tier,
+    format_hardware_advice_json,
+};
 pub use agent_connect::{
     AgentConnectResult, AgentStatus, CodingAgentKind, connect_agent, detect_agent_status,
     detect_installed_agents, disconnect_agent, format_agents_status_json,

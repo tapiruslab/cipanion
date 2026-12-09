@@ -41,10 +41,10 @@ pub use backend::{
 };
 pub use cipanion_core::GgmlType;
 pub use cuda::{
-    CIPANION_CUDA_PTX, CudaAccelerator, CudaMultiGpuPool, GpuDeltaNetLayerParams,
-    GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams, GpuMatrixRef,
-    GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition, compute_self_healing_vram_budget,
-    compute_vram_layer_splits,
+    CIPANION_CUDA_PTX, CudaAccelerator, CudaDispatchConfig, CudaMultiGpuPool,
+    GpuDeltaNetLayerParams, GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams,
+    GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition,
+    compute_self_healing_vram_budget, compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,
@@ -65,7 +65,7 @@ pub use paged_kv::{CowCopyOp, PagedKvBlockManager, PagedSequenceAlloc};
 pub use float16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use kv_cache::{
     KV_PAGE_TOKENS, KvCache, KvCacheConfig, KvCachePrecision, KvPage, KvShiftRopeParams,
-    RadixCacheStats, RadixPrefixKvCache,
+    RadixCacheStats, RadixPrefixKvCache, f32_to_fp8_e4m3, fp8_e4m3_to_f32, kv_head_byte_size,
 };
 pub use lora::{LoraAdapter, LoraAdapterStack, LoraLayerPair};
 pub use moe::{

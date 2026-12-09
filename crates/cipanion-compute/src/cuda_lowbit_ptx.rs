@@ -95,7 +95,9 @@ pub(crate) const CIPANION_LOWBIT_CUDA_PTX: &str = concat!(
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -187,7 +189,9 @@ L_lb_q4_1_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -287,7 +291,9 @@ L_lb_mxfp4_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -408,7 +414,9 @@ L_lb_q2k_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -555,7 +563,9 @@ L_lb_q3k_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -685,7 +695,9 @@ L_lb_tq1_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -792,7 +804,9 @@ L_lb_tq2_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -936,7 +950,9 @@ L_lb_iq2xxs_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -1076,7 +1092,9 @@ L_lb_iq2xs_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -1220,7 +1238,9 @@ L_lb_iq2s_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -1362,7 +1382,9 @@ L_lb_iq3xxs_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -1512,7 +1534,9 @@ L_lb_iq3s_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 
@@ -1650,7 +1674,9 @@ L_lb_iq1s_red:
     mov.u32 %r_ctaid, %ctaid.x;
     shr.u32 %warp_id, %r_tid, 5;
     and.b32 %lane_id, %r_tid, 31;
-    mad.lo.u32 %row, %r_ctaid, 4, %warp_id;
+    mov.u32 %r_tid, %ntid.x;
+    shr.u32 %r_tid, %r_tid, 5;
+    mad.lo.u32 %row, %r_ctaid, %r_tid, %warp_id;
     setp.ge.u32 %p_oob, %row, %rows;
     @%p_oob ret;
 

@@ -1,8 +1,8 @@
 //! Zero-dependency lightweight kernel auto-tuner (`~/.cipanion/autotune_v1.json`).
 //!
-//! Runs a fast (< 150 ms) hardware micro-benchmark on quantized `Q8_0` matrix-vector decode,
-//! selects the highest-bandwidth thread / chunk / Metal threadgroup geometry, and caches the
-//! resulting [`AutoTuneProfile`] keyed by host hardware fingerprint.
+//! Runs a fast hardware micro-benchmark across CPU decode thread/chunk granularity, Apple Metal
+//! threadgroup/simdgroup dispatch, and real on-GPU NVIDIA CUDA PTX block/warp geometry (`2/4/8` warps
+//! + `dp4a`), caching the winning [`AutoTuneProfile`] keyed by host hardware fingerprint.
 
 use std::env;
 use std::fs;
@@ -12,6 +12,7 @@ use std::time::Instant;
 use cipanion_core::GgmlType;
 
 use crate::backend::ComputeEngine;
+use crate::cuda::CudaDispatchConfig;
 use crate::metal::MetalDispatchConfig;
 use crate::quant::{quantize_f32_to_q8_0, row_byte_size};
 
@@ -22,6 +23,9 @@ pub struct AutoTuneCandidate {
     pub decode_threads: usize,
     pub rows_per_chunk: usize,
     pub metal_threads_per_tg: usize,
+    pub cuda_warps_per_cta: u32,
+    pub cuda_prefer_dp4a: bool,
+    pub cuda_tc_min_batch: usize,
     pub gbps: f64,
     pub elapsed_ms: f64,
 }
@@ -34,6 +38,11 @@ pub struct AutoTuneProfile {
     pub cpu_decode_threads: usize,
     pub cpu_rows_per_chunk: usize,
     pub metal_threads_per_tg: usize,
+    pub cuda_warps_per_cta: u32,
+    pub cuda_prefer_dp4a: bool,
+    pub cuda_tc_min_batch: usize,
+    pub cuda_tc_strip_mib: usize,
+    pub cuda_measured_gbps: f64,
     pub gpu_min_ops: usize,
     pub measured_gbps: f64,
     pub tuned_in_ms: u64,
@@ -49,6 +58,14 @@ impl AutoTuneProfile {
             metal.set_dispatch_config(MetalDispatchConfig {
                 threads_per_tg: self.metal_threads_per_tg,
                 use_simdgroup: self.metal_threads_per_tg >= 128,
+            });
+        }
+        if let Some(cuda) = engine.cuda_accelerator() {
+            cuda.set_dispatch_config(CudaDispatchConfig {
+                matvec_warps_per_cta: self.cuda_warps_per_cta,
+                prefer_dp4a: self.cuda_prefer_dp4a,
+                tc_min_batch: self.cuda_tc_min_batch,
+                tc_strip_mib: self.cuda_tc_strip_mib,
             });
         }
         engine.set_autotune_profile(self.clone());
@@ -77,6 +94,26 @@ impl AutoTuneProfile {
             "  \"metal_threads_per_tg\": {},\n",
             self.metal_threads_per_tg
         ));
+        out.push_str(&format!(
+            "  \"cuda_warps_per_cta\": {},\n",
+            self.cuda_warps_per_cta
+        ));
+        out.push_str(&format!(
+            "  \"cuda_prefer_dp4a\": {},\n",
+            self.cuda_prefer_dp4a
+        ));
+        out.push_str(&format!(
+            "  \"cuda_tc_min_batch\": {},\n",
+            self.cuda_tc_min_batch
+        ));
+        out.push_str(&format!(
+            "  \"cuda_tc_strip_mib\": {},\n",
+            self.cuda_tc_strip_mib
+        ));
+        out.push_str(&format!(
+            "  \"cuda_measured_gbps\": {:.3},\n",
+            self.cuda_measured_gbps
+        ));
         out.push_str(&format!("  \"gpu_min_ops\": {},\n", self.gpu_min_ops));
         out.push_str(&format!("  \"measured_gbps\": {:.3},\n", self.measured_gbps));
         out.push_str(&format!("  \"tuned_in_ms\": {},\n", self.tuned_in_ms));
@@ -94,6 +131,9 @@ impl AutoTuneProfile {
                     "\"metal_threads_per_tg\": {}, ",
                     c.metal_threads_per_tg
                 ));
+                out.push_str(&format!("\"cuda_warps_per_cta\": {}, ", c.cuda_warps_per_cta));
+                out.push_str(&format!("\"cuda_prefer_dp4a\": {}, ", c.cuda_prefer_dp4a));
+                out.push_str(&format!("\"cuda_tc_min_batch\": {}, ", c.cuda_tc_min_batch));
                 out.push_str(&format!("\"gbps\": {:.3}, ", c.gbps));
                 out.push_str(&format!("\"elapsed_ms\": {:.3}", c.elapsed_ms));
                 out.push('}');
@@ -130,8 +170,8 @@ pub fn default_autotune_path() -> PathBuf {
     home.join(".cipanion").join("autotune_v1.json")
 }
 
-/// Runs a fast (< 150 ms) quantized Q8_0 matvec micro-benchmark (`1024 x 2048`) to select
-/// optimal CPU decode thread/chunk granularity and Apple Metal SIMD-group settings.
+/// Runs a fast micro-benchmark across CPU/Metal/CUDA PTX configurations (`warps_per_cta`, `dp4a`,
+/// Tensor Core batch/strip thresholds) and applies the fastest settings to `engine`.
 pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
     let tune_start = Instant::now();
     const ROWS: usize = 1024;
@@ -172,11 +212,82 @@ pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
         vec![0]
     };
 
-    // Single fast warmup pass (also warms GPU weight cache if applicable).
-    let _ = engine.matvec(&weight_bytes, GgmlType::Q8_0, ROWS, COLS, &x, &mut out);
-
     let mut candidates = Vec::new();
-    let budget_limit_ms = 140.0f64;
+    let mut best_cuda_cfg = CudaDispatchConfig::default();
+    let mut best_cuda_gbps = 0.0f64;
+
+    // 1. Real per-GPU NVIDIA CUDA PTX MatVec Auto-Tuner (2048 x 4096 Q8_0 stresses true VRAM bandwidth).
+    if let Some(cuda) = engine.cuda_accelerator() {
+        const GPU_ROWS: usize = 2048;
+        const GPU_COLS: usize = 4096;
+        let gpu_stride = row_byte_size(GgmlType::Q8_0, GPU_COLS).unwrap_or(GPU_COLS);
+        let mut gpu_w = vec![0u8; GPU_ROWS * gpu_stride];
+        let gpu_row_f32: Vec<f32> = (0..GPU_COLS)
+            .map(|c| ((c % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let mut gpu_sample_row = vec![0u8; gpu_stride];
+        let _ = quantize_f32_to_q8_0(&gpu_row_f32, &mut gpu_sample_row);
+        for r in 0..GPU_ROWS {
+            let off = r * gpu_stride;
+            gpu_w[off..off + gpu_sample_row.len()].copy_from_slice(&gpu_sample_row);
+        }
+        let gpu_x: Vec<f32> = (0..GPU_COLS)
+            .map(|c| ((c % 17) as f32 - 8.0) * 0.03)
+            .collect();
+        let vram_gib = cuda.vram_total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let tc_strip_mib = if vram_gib <= 8.5 {
+            16
+        } else if vram_gib <= 16.5 {
+            32
+        } else {
+            64
+        };
+        let tc_min_batch = 16;
+
+        for &warps in &[2u32, 4u32, 8u32] {
+            for &prefer_dp4a in &[true, false] {
+                let cfg = CudaDispatchConfig {
+                    matvec_warps_per_cta: warps,
+                    prefer_dp4a,
+                    tc_min_batch,
+                    tc_strip_mib,
+                };
+                if let Ok((gbps, ms)) = cuda.benchmark_matvec_config(
+                    cfg,
+                    GgmlType::Q8_0,
+                    &gpu_w,
+                    GPU_ROWS,
+                    GPU_COLS,
+                    &gpu_x,
+                    8,
+                ) {
+                    let label = format!(
+                        "cuda_w{warps}_{}",
+                        if prefer_dp4a { "dp4a" } else { "f32" }
+                    );
+                    if gbps > best_cuda_gbps {
+                        best_cuda_gbps = gbps;
+                        best_cuda_cfg = cfg;
+                    }
+                    candidates.push(AutoTuneCandidate {
+                        label,
+                        decode_threads: default_decode,
+                        rows_per_chunk: 0,
+                        metal_threads_per_tg: 0,
+                        cuda_warps_per_cta: warps,
+                        cuda_prefer_dp4a: prefer_dp4a,
+                        cuda_tc_min_batch: tc_min_batch,
+                        gbps,
+                        elapsed_ms: ms,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. CPU / Apple Metal kernel micro-benchmark (fast <= 120ms budget).
+    let _ = engine.matvec(&weight_bytes, GgmlType::Q8_0, ROWS, COLS, &x, &mut out);
+    let budget_limit_ms = 220.0f64;
 
     'outer: for &mt in &metal_choices {
         if let Some(metal) = engine.metal_accelerator() {
@@ -188,7 +299,7 @@ pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
         for &th in &thread_choices {
             engine.set_tuned_decode_threads(th);
             for &ch in &chunk_choices {
-                if candidates.len() >= 12
+                if candidates.len() >= 18
                     || tune_start.elapsed().as_secs_f64() * 1000.0 >= budget_limit_ms
                 {
                     break 'outer;
@@ -214,6 +325,9 @@ pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
                     decode_threads: th,
                     rows_per_chunk: ch,
                     metal_threads_per_tg: mt,
+                    cuda_warps_per_cta: best_cuda_cfg.matvec_warps_per_cta,
+                    cuda_prefer_dp4a: best_cuda_cfg.prefer_dp4a,
+                    cuda_tc_min_batch: best_cuda_cfg.tc_min_batch,
                     gbps,
                     elapsed_ms: dt_secs * 1000.0,
                 });
@@ -221,7 +335,12 @@ pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
         }
     }
 
-    let best = candidates
+    let best_host = candidates
+        .iter()
+        .filter(|c| !c.label.starts_with("cuda_"))
+        .max_by(|a, b| a.gbps.total_cmp(&b.gbps))
+        .cloned();
+    let best_overall = candidates
         .iter()
         .max_by(|a, b| a.gbps.total_cmp(&b.gbps))
         .cloned()
@@ -230,22 +349,31 @@ pub fn run_quick_autotune(engine: &ComputeEngine) -> AutoTuneProfile {
             decode_threads: default_decode,
             rows_per_chunk: 0,
             metal_threads_per_tg: 128,
+            cuda_warps_per_cta: 4,
+            cuda_prefer_dp4a: true,
+            cuda_tc_min_batch: 32,
             gbps: 0.0,
             elapsed_ms: 0.0,
         });
+    let host_choice = best_host.as_ref().unwrap_or(&best_overall);
 
     let profile = AutoTuneProfile {
         hardware_fingerprint: compute_hardware_fingerprint(engine),
         backend: engine.active_backend_label(),
-        cpu_decode_threads: best.decode_threads,
-        cpu_rows_per_chunk: best.rows_per_chunk,
-        metal_threads_per_tg: if best.metal_threads_per_tg == 0 {
+        cpu_decode_threads: host_choice.decode_threads,
+        cpu_rows_per_chunk: host_choice.rows_per_chunk,
+        metal_threads_per_tg: if host_choice.metal_threads_per_tg == 0 {
             128
         } else {
-            best.metal_threads_per_tg
+            host_choice.metal_threads_per_tg
         },
+        cuda_warps_per_cta: best_cuda_cfg.matvec_warps_per_cta,
+        cuda_prefer_dp4a: best_cuda_cfg.prefer_dp4a,
+        cuda_tc_min_batch: best_cuda_cfg.tc_min_batch,
+        cuda_tc_strip_mib: best_cuda_cfg.tc_strip_mib,
+        cuda_measured_gbps: best_cuda_gbps,
         gpu_min_ops: engine.gpu_min_ops(),
-        measured_gbps: best.gbps,
+        measured_gbps: best_overall.gbps.max(best_cuda_gbps),
         tuned_in_ms: tune_start.elapsed().as_millis().max(1) as u64,
         candidates,
     };
@@ -264,6 +392,11 @@ pub fn load_cached_autotune_at(path: &Path, expected_fingerprint: &str) -> Optio
     let cpu_decode_threads = extract_json_u64(&raw, "cpu_decode_threads")? as usize;
     let cpu_rows_per_chunk = extract_json_u64(&raw, "cpu_rows_per_chunk")? as usize;
     let metal_threads_per_tg = extract_json_u64(&raw, "metal_threads_per_tg").unwrap_or(128) as usize;
+    let cuda_warps_per_cta = extract_json_u64(&raw, "cuda_warps_per_cta").unwrap_or(4) as u32;
+    let cuda_prefer_dp4a = extract_json_bool(&raw, "cuda_prefer_dp4a").unwrap_or(true);
+    let cuda_tc_min_batch = extract_json_u64(&raw, "cuda_tc_min_batch").unwrap_or(32) as usize;
+    let cuda_tc_strip_mib = extract_json_u64(&raw, "cuda_tc_strip_mib").unwrap_or(32) as usize;
+    let cuda_measured_gbps = extract_json_f64(&raw, "cuda_measured_gbps").unwrap_or(0.0);
     let gpu_min_ops = extract_json_u64(&raw, "gpu_min_ops").unwrap_or(32_768) as usize;
     let measured_gbps = extract_json_f64(&raw, "measured_gbps").unwrap_or(0.0);
     let tuned_in_ms = extract_json_u64(&raw, "tuned_in_ms").unwrap_or(0);
@@ -274,6 +407,11 @@ pub fn load_cached_autotune_at(path: &Path, expected_fingerprint: &str) -> Optio
         cpu_decode_threads,
         cpu_rows_per_chunk,
         metal_threads_per_tg,
+        cuda_warps_per_cta,
+        cuda_prefer_dp4a,
+        cuda_tc_min_batch,
+        cuda_tc_strip_mib,
+        cuda_measured_gbps,
         gpu_min_ops,
         measured_gbps,
         tuned_in_ms,
@@ -374,6 +512,21 @@ fn extract_json_u64(raw: &str, key: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(after.len());
     after[..end].parse::<u64>().ok()
+}
+
+fn extract_json_bool(raw: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\"");
+    let pos = raw.find(&pat)?;
+    let rest = &raw[pos + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -58,8 +58,10 @@ pub struct SchedulerConfig {
     pub ram_headroom_ratio: f64,
     /// Target context window for KV-cache budgeting (`None` auto-clamps model context to 4096).
     pub kv_cache_context_len: Option<u32>,
-    /// Bytes per KV-cache scalar element (`2` for F16, `1` for Q8_0 KV-cache).
+    /// Bytes per KV-cache scalar element (`2` for F16, `1` for Q8_0/Fp8 KV-cache).
     pub kv_cache_bytes_per_elem: u32,
+    /// Optional sub-byte bit width override per KV scalar element (e.g. `5` for 4-bit Q4_0/TurboQuant).
+    pub kv_cache_bits_per_elem: Option<u32>,
     /// Desired number of VRAM ring buffer slots for async compute/IO overlap (default: 2 = double buffering).
     pub ring_buffer_slots: usize,
     /// Optional explicit VRAM budget override (useful for simulation / `--vram-gb`).
@@ -75,6 +77,7 @@ impl Default for SchedulerConfig {
             ram_headroom_ratio: 0.20,
             kv_cache_context_len: None,
             kv_cache_bytes_per_elem: 2,
+            kv_cache_bits_per_elem: None,
             ring_buffer_slots: 2,
             vram_override_bytes: None,
             ram_override_bytes: None,
@@ -151,6 +154,21 @@ pub fn estimate_kv_cache_bytes(
     context_len: u32,
     bytes_per_elem: u32,
 ) -> u64 {
+    estimate_kv_cache_bytes_bits(
+        arch,
+        fallback_layer_count,
+        context_len,
+        bytes_per_elem.max(1).saturating_mul(8),
+    )
+}
+
+/// Estimates KV-cache byte footprint using sub-byte precision bit width (`bits_per_elem`).
+pub fn estimate_kv_cache_bytes_bits(
+    arch: &ModelArchMeta,
+    fallback_layer_count: usize,
+    context_len: u32,
+    bits_per_elem: u32,
+) -> u64 {
     let n_layers = arch.block_count.unwrap_or(fallback_layer_count as u32) as u64;
     let embd = arch.embedding_length.unwrap_or(4096) as u64;
     let heads = arch.head_count.unwrap_or(32).max(1) as u64;
@@ -158,11 +176,13 @@ pub fn estimate_kv_cache_bytes(
     let head_dim = (embd / heads).max(1);
     let kv_dim = kv_heads.saturating_mul(head_dim);
 
-    // 2 tensors (K + V) * n_layers * context_len * kv_dim * bytes_per_elem
-    2u64.saturating_mul(n_layers)
+    // 2 tensors (K + V) * n_layers * context_len * kv_dim * bits_per_elem / 8
+    let total_bits = 2u64
+        .saturating_mul(n_layers)
         .saturating_mul(context_len as u64)
         .saturating_mul(kv_dim)
-        .saturating_mul(bytes_per_elem.max(1) as u64)
+        .saturating_mul(bits_per_elem.max(1) as u64);
+    total_bits.div_ceil(8)
 }
 
 /// Computes a deterministic zero-config 3-tier execution plan for `layout` on `hw`.
@@ -187,11 +207,14 @@ pub fn plan_execution(
 
     let default_ctx = layout.arch.context_length.unwrap_or(4096).min(4096);
     let kv_ctx = cfg.kv_cache_context_len.unwrap_or(default_ctx).max(1);
-    let kv_cache_bytes = estimate_kv_cache_bytes(
+    let bits_per_elem = cfg
+        .kv_cache_bits_per_elem
+        .unwrap_or_else(|| cfg.kv_cache_bytes_per_elem.max(1).saturating_mul(8));
+    let kv_cache_bytes = estimate_kv_cache_bytes_bits(
         &layout.arch,
         layout.layers.len(),
         kv_ctx,
-        cfg.kv_cache_bytes_per_elem,
+        bits_per_elem,
     );
 
     let layer_bytes_total: u64 = layout

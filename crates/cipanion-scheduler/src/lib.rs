@@ -13,7 +13,7 @@ pub use moe_cache::{
 };
 pub use planner::{
     ExecutionPlan, ExecutionStrategy, LayerPlacement, MemoryTier, SchedulerConfig,
-    estimate_kv_cache_bytes, plan_execution,
+    estimate_kv_cache_bytes, estimate_kv_cache_bytes_bits, plan_execution,
 };
 pub use ring_buffer::{
     PrefetchTicket, RingBufferError, RingBufferStats, RingSlot, SlotState, VramRingBuffer,

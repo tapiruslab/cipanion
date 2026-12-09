@@ -1,9 +1,11 @@
-//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Q8_0`, `Q4_0`)
-//! with Online-Softmax Tiled FlashAttention (`Bc = 64`, $O(1)$ scratch memory per head),
+//! Multi-precision Grouped-Query Attention (GQA) KV-Cache (`F32`, `F16`, `Fp8`, `Q8_0`, `Q4_0`,
+//! `TurboQuant`) with Online-Softmax Tiled FlashAttention (`Bc = 64`, $O(1)$ scratch memory per head),
 //! fixed-size **Paged KV-Cache Blocks** (`KV_PAGE_TOKENS = 16`), and an SGLang-style
-//! **Radix Prefix KV-Cache Tree** (`RadixPrefixKvCache`) with LRU leaf eviction.
+//! **Radix Prefix KV-Cache Tree** (`RadixPrefixKvCache`) with LRU leaf eviction and NVMe disk swap.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use cipanion_core::GgmlType;
 
@@ -27,10 +29,15 @@ pub enum KvCachePrecision {
     F32,
     /// IEEE 754 half precision (2 bytes/element, 2x memory savings).
     F16,
+    /// 8-bit E4M3FN floating-point compression (1 byte/element, 4x vs F32, 2x vs F16).
+    Fp8,
     /// GGML `Q8_0` block quantization (34 bytes per 32 elements, ~3.76x memory savings).
     Q8_0,
     /// GGML `Q4_0` 4-bit block quantization (18 bytes per 32 elements, ~7.11x memory savings vs F32).
     Q4_0,
+    /// Walsh-Hadamard rotated 4-bit block quantization (`TurboQuant`, 18 bytes per 32 elements).
+    /// Spreads outlier KV channels evenly via orthogonal `H_32` rotation before 4-bit quantization.
+    TurboQuant,
 }
 
 impl KvCachePrecision {
@@ -39,9 +46,45 @@ impl KvCachePrecision {
         match self {
             Self::F32 => GgmlType::F32,
             Self::F16 => GgmlType::F16,
+            Self::Fp8 => GgmlType::I8,
             Self::Q8_0 => GgmlType::Q8_0,
-            Self::Q4_0 => GgmlType::Q4_0,
+            Self::Q4_0 | Self::TurboQuant => GgmlType::Q4_0,
         }
+    }
+
+    /// Effective storage bits per scalar element (including block scales).
+    #[inline]
+    pub const fn bits_per_elem(self) -> u32 {
+        match self {
+            Self::F32 => 32,
+            Self::F16 => 16,
+            Self::Fp8 => 8,
+            Self::Q8_0 => 9,
+            Self::Q4_0 | Self::TurboQuant => 5,
+        }
+    }
+
+    /// Stable human-readable label used in CLI/UI telemetry and `.json` responses.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Fp8 => "fp8",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+            Self::TurboQuant => "turboquant",
+        }
+    }
+}
+
+/// Computes exact byte stride for a single KV head vector under `precision`.
+#[inline]
+pub fn kv_head_byte_size(precision: KvCachePrecision, head_dim: usize) -> Result<usize> {
+    match precision {
+        KvCachePrecision::Fp8 => Ok(head_dim),
+        KvCachePrecision::TurboQuant => row_byte_size(GgmlType::Q4_0, head_dim),
+        _ => row_byte_size(precision.ggml_type(), head_dim),
     }
 }
 
@@ -85,7 +128,7 @@ impl KvCache {
             ));
         }
 
-        let head_stride_bytes = row_byte_size(cfg.precision.ggml_type(), cfg.head_dim)?;
+        let head_stride_bytes = kv_head_byte_size(cfg.precision, cfg.head_dim)?;
         let pos_stride_bytes = cfg
             .n_kv_heads
             .checked_mul(head_stride_bytes)
@@ -291,6 +334,8 @@ impl KvCache {
             KvCachePrecision::F16 => 1,
             KvCachePrecision::Q8_0 => 2,
             KvCachePrecision::Q4_0 => 3,
+            KvCachePrecision::Fp8 => 4,
+            KvCachePrecision::TurboQuant => 5,
         };
         out.extend_from_slice(&prec_code.to_le_bytes());
         out.extend_from_slice(&(self.seq_len as u32).to_le_bytes());
@@ -356,6 +401,8 @@ impl KvCache {
             KvCachePrecision::F16 => 1,
             KvCachePrecision::Q8_0 => 2,
             KvCachePrecision::Q4_0 => 3,
+            KvCachePrecision::Fp8 => 4,
+            KvCachePrecision::TurboQuant => 5,
         };
         if n_layers != self.cfg.n_layers
             || n_kv_heads != self.cfg.n_kv_heads
@@ -602,9 +649,8 @@ impl KvCache {
             });
         }
 
-        let ty = self.cfg.precision.ggml_type();
-        let k_stride = row_byte_size(ty, k_head_dim)?;
-        let v_stride = row_byte_size(ty, v_head_dim)?;
+        let k_stride = kv_head_byte_size(self.cfg.precision, k_head_dim)?;
+        let v_stride = kv_head_byte_size(self.cfg.precision, v_head_dim)?;
         let attend_len = pos + 1;
         let start_t = match sliding_window {
             Some(w) if w > 0 => pos.saturating_sub(w - 1),
@@ -694,6 +740,21 @@ impl KvCache {
     ) {
         let ty = self.cfg.precision.ggml_type();
         let mut tile_scores = [0.0f32; FLASH_ATTN_TILE_KV];
+        let mut q_rot_stack = [0.0f32; 1024];
+        let mut q_rot_heap = Vec::new();
+        let q_query: &[f32] = if self.cfg.precision == KvCachePrecision::TurboQuant {
+            let buf: &mut [f32] = if q_head.len() <= q_rot_stack.len() {
+                &mut q_rot_stack[..q_head.len()]
+            } else {
+                q_rot_heap.resize(q_head.len(), 0.0);
+                q_rot_heap.as_mut_slice()
+            };
+            buf.copy_from_slice(q_head);
+            fwht_blocks_inplace(buf);
+            buf
+        } else {
+            q_head
+        };
 
         out_head.fill(0.0);
         let mut m_i = f32::NEG_INFINITY;
@@ -710,10 +771,12 @@ impl KvCache {
                 let off = self.head_offset(layer_idx, t, kv_h);
                 let k_bytes = &self.k_data[off..off + k_stride];
                 let dot = match self.cfg.precision {
-                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
-                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => {
-                        vec_dot_row_unchecked(k_bytes, ty, q_head)
-                    }
+                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_query),
+                    KvCachePrecision::Fp8 => dot_fp8_e4m3(k_bytes, q_query),
+                    KvCachePrecision::F16
+                    | KvCachePrecision::Q8_0
+                    | KvCachePrecision::Q4_0
+                    | KvCachePrecision::TurboQuant => vec_dot_row_unchecked(k_bytes, ty, q_query),
                 };
                 *score = dot * scale;
             }
@@ -782,6 +845,9 @@ impl KvCache {
             for o in out_head.iter_mut() {
                 *o *= inv_l;
             }
+            if self.cfg.precision == KvCachePrecision::TurboQuant {
+                fwht_blocks_inplace(out_head);
+            }
         }
     }
 
@@ -800,6 +866,21 @@ impl KvCache {
         let ty = self.cfg.precision.ggml_type();
         let stride = self.head_stride_bytes;
         let mut tile_scores = [0.0f32; FLASH_ATTN_TILE_KV];
+        let mut q_rot_stack = [0.0f32; 1024];
+        let mut q_rot_heap = Vec::new();
+        let q_query: &[f32] = if self.cfg.precision == KvCachePrecision::TurboQuant {
+            let buf: &mut [f32] = if q_head.len() <= q_rot_stack.len() {
+                &mut q_rot_stack[..q_head.len()]
+            } else {
+                q_rot_heap.resize(q_head.len(), 0.0);
+                q_rot_heap.as_mut_slice()
+            };
+            buf.copy_from_slice(q_head);
+            fwht_blocks_inplace(buf);
+            buf
+        } else {
+            q_head
+        };
 
         out_head.fill(0.0);
         let mut m_i = f32::NEG_INFINITY;
@@ -817,10 +898,12 @@ impl KvCache {
                 let off = self.head_offset(layer_idx, t, kv_h);
                 let k_bytes = &self.k_data[off..off + stride];
                 let dot = match self.cfg.precision {
-                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_head),
-                    KvCachePrecision::F16 | KvCachePrecision::Q8_0 | KvCachePrecision::Q4_0 => {
-                        vec_dot_row_unchecked(k_bytes, ty, q_head)
-                    }
+                    KvCachePrecision::F32 => dot_f32_le_bytes(k_bytes, q_query),
+                    KvCachePrecision::Fp8 => dot_fp8_e4m3(k_bytes, q_query),
+                    KvCachePrecision::F16
+                    | KvCachePrecision::Q8_0
+                    | KvCachePrecision::Q4_0
+                    | KvCachePrecision::TurboQuant => vec_dot_row_unchecked(k_bytes, ty, q_query),
                 };
                 *score = dot * scale;
             }
@@ -873,6 +956,9 @@ impl KvCache {
             let inv_l = 1.0 / l_i;
             for o in out_head.iter_mut() {
                 *o *= inv_l;
+            }
+            if self.cfg.precision == KvCachePrecision::TurboQuant {
+                fwht_blocks_inplace(out_head);
             }
         }
     }
@@ -975,9 +1061,8 @@ impl KvCache {
             });
         }
 
-        let ty = self.cfg.precision.ggml_type();
-        let k_stride = row_byte_size(ty, k_head_dim)?;
-        let v_stride = row_byte_size(ty, v_head_dim)?;
+        let k_stride = kv_head_byte_size(self.cfg.precision, k_head_dim)?;
+        let v_stride = kv_head_byte_size(self.cfg.precision, v_head_dim)?;
         for h in 0..n_kv_heads {
             let off = self.head_offset(layer_idx, pos, h);
             encode_head(
@@ -1039,8 +1124,7 @@ impl KvCache {
                 actual: if q.len() != q_len { q.len() } else { out.len() },
             });
         }
-        let ty = self.cfg.precision.ggml_type();
-        let stride = row_byte_size(ty, head_dim)?;
+        let stride = kv_head_byte_size(self.cfg.precision, head_dim)?;
         let (start_t, end_t) = match sliding_window {
             Some(w) if w > 0 => {
                 let half = w / 2;
@@ -1172,6 +1256,146 @@ impl KvCache {
     }
 }
 
+#[inline]
+fn fwht_block32_inplace(x: &mut [f32; 32]) {
+    const INV_SQRT32: f32 = 0.176_776_7;
+    let mut len = 1usize;
+    while len < 32 {
+        let step = len * 2;
+        let mut i = 0usize;
+        while i < 32 {
+            let mut j = 0usize;
+            while j < len {
+                let u = x[i + j];
+                let v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+                j += 1;
+            }
+            i += step;
+        }
+        len = step;
+    }
+    for v in x.iter_mut() {
+        *v *= INV_SQRT32;
+    }
+}
+
+#[inline]
+fn fwht_blocks_inplace(buf: &mut [f32]) {
+    for blk in buf.chunks_exact_mut(32) {
+        let mut arr = [0.0f32; 32];
+        arr.copy_from_slice(blk);
+        fwht_block32_inplace(&mut arr);
+        blk.copy_from_slice(&arr);
+    }
+}
+
+const fn build_fp8_e4m3_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let sign = ((b >> 7) & 1) as u32;
+        let exp = (b >> 3) & 0x0F;
+        let mant = b & 0x07;
+        let bits = if exp == 15 && mant == 7 {
+            0u32
+        } else if exp == 0 {
+            match mant {
+                0 => 0u32,
+                1 => (sign << 31) | (118u32 << 23),
+                2 => (sign << 31) | (119u32 << 23),
+                3 => (sign << 31) | (119u32 << 23) | (1u32 << 22),
+                4 => (sign << 31) | (120u32 << 23),
+                5 => (sign << 31) | (120u32 << 23) | (1u32 << 21),
+                6 => (sign << 31) | (120u32 << 23) | (1u32 << 22),
+                7 => (sign << 31) | (120u32 << 23) | (3u32 << 21),
+                _ => 0u32,
+            }
+        } else {
+            (sign << 31) | (((exp as u32) + 120) << 23) | ((mant as u32) << 20)
+        };
+        lut[b] = f32::from_bits(bits);
+        b += 1;
+    }
+    lut
+}
+
+static FP8_E4M3_LUT: [f32; 256] = build_fp8_e4m3_lut();
+
+#[inline]
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    FP8_E4M3_LUT[b as usize]
+}
+
+#[inline]
+pub fn f32_to_fp8_e4m3(v: f32) -> u8 {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            0
+        } else if v.is_sign_negative() {
+            0xFE
+        } else {
+            0x7E
+        };
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let a = v.abs().min(448.0);
+    if a == 0.0 {
+        return 0;
+    }
+    if a < 0.015_625 {
+        let m = (a * 512.0).round() as u32;
+        if m == 0 {
+            return 0;
+        }
+        if m >= 8 {
+            return sign | (1u8 << 3);
+        }
+        return sign | (m as u8);
+    }
+    let bits = a.to_bits();
+    let exp = ((bits >> 23) as i32) - 127;
+    let eb = exp + 7;
+    if eb >= 16 {
+        return sign | 0x7E;
+    }
+    let frac = ((bits & 0x007F_FFFF) + (1 << 19)) >> 20;
+    let (final_eb, final_m) = if frac >= 8 {
+        (eb + 1, 0u32)
+    } else {
+        (eb, frac)
+    };
+    if final_eb > 15 || (final_eb == 15 && final_m > 6) {
+        return sign | 0x7E;
+    }
+    sign | ((final_eb as u8) << 3) | (final_m as u8)
+}
+
+#[inline]
+fn dot_fp8_e4m3(k_bytes: &[u8], q: &[f32]) -> f32 {
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    let mut sum3 = 0.0f32;
+    let chunks = k_bytes.len() / 4;
+    let mut i = 0usize;
+    while i < chunks {
+        let base = i * 4;
+        sum0 += fp8_e4m3_to_f32(k_bytes[base]) * q[base];
+        sum1 += fp8_e4m3_to_f32(k_bytes[base + 1]) * q[base + 1];
+        sum2 += fp8_e4m3_to_f32(k_bytes[base + 2]) * q[base + 2];
+        sum3 += fp8_e4m3_to_f32(k_bytes[base + 3]) * q[base + 3];
+        i += 1;
+    }
+    let mut tail = chunks * 4;
+    while tail < k_bytes.len() && tail < q.len() {
+        sum0 += fp8_e4m3_to_f32(k_bytes[tail]) * q[tail];
+        tail += 1;
+    }
+    (sum0 + sum1) + (sum2 + sum3)
+}
+
 fn encode_head(precision: KvCachePrecision, src: &[f32], dst: &mut [u8]) -> Result<()> {
     match precision {
         KvCachePrecision::F32 => {
@@ -1184,11 +1408,29 @@ fn encode_head(precision: KvCachePrecision, src: &[f32], dst: &mut [u8]) -> Resu
                 chunk.copy_from_slice(&f32_to_f16(val).to_le_bytes());
             }
         }
+        KvCachePrecision::Fp8 => {
+            for (&val, byte) in src.iter().zip(dst.iter_mut()) {
+                *byte = f32_to_fp8_e4m3(val);
+            }
+        }
         KvCachePrecision::Q8_0 => {
             quantize_f32_to_q8_0(src, dst)?;
         }
         KvCachePrecision::Q4_0 => {
             quantize_f32_to_q4_0(src, dst)?;
+        }
+        KvCachePrecision::TurboQuant => {
+            if src.len() % 32 != 0 {
+                return Err(ComputeError::InvalidConfig(
+                    "TurboQuant KV head_dim must be a multiple of 32",
+                ));
+            }
+            for (src_blk, dst_blk) in src.chunks_exact(32).zip(dst.chunks_exact_mut(18)) {
+                let mut rot = [0.0f32; 32];
+                rot.copy_from_slice(src_blk);
+                fwht_block32_inplace(&mut rot);
+                quantize_f32_to_q4_0(&rot, dst_blk)?;
+            }
         }
     }
     Ok(())
@@ -1204,6 +1446,11 @@ fn decode_head(precision: KvCachePrecision, src: &[u8], dst: &mut [f32]) {
         KvCachePrecision::F16 => {
             for (chunk, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
                 *out = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        KvCachePrecision::Fp8 => {
+            for (&b, out) in src.iter().zip(dst.iter_mut()) {
+                *out = fp8_e4m3_to_f32(b);
             }
         }
         KvCachePrecision::Q8_0 => {
@@ -1226,6 +1473,22 @@ fn decode_head(precision: KvCachePrecision, src: &[u8], dst: &mut [f32]) {
                     out_blk[j] = lo * scale;
                     out_blk[j + 16] = hi * scale;
                 }
+            }
+        }
+        KvCachePrecision::TurboQuant => {
+            for (blk, out_blk) in src.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+                let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let mut rot = [0.0f32; 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let lo = ((b & 0x0F) as i32 - 8) as f32;
+                    let hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    rot[j] = lo * scale;
+                    rot[j + 16] = hi * scale;
+                }
+                fwht_block32_inplace(&mut rot);
+                out_blk.copy_from_slice(&rot);
             }
         }
     }
@@ -1266,6 +1529,11 @@ fn accumulate_weighted_head(
                 *o += v * weight;
             }
         }
+        KvCachePrecision::Fp8 => {
+            for (&b, o) in v_bytes.iter().zip(out.iter_mut()) {
+                *o += fp8_e4m3_to_f32(b) * weight;
+            }
+        }
         KvCachePrecision::Q8_0 => {
             for (blk, out_blk) in v_bytes.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
                 let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * weight;
@@ -1275,8 +1543,9 @@ fn accumulate_weighted_head(
                 }
             }
         }
-        KvCachePrecision::Q4_0 => {
+        KvCachePrecision::Q4_0 | KvCachePrecision::TurboQuant => {
             // GGML Q4_0 layout: 2-byte F16 scale + 16 packed nibble bytes (lo -> 0..16, hi -> 16..32).
+            // For TurboQuant, V blocks live in Walsh-Hadamard rotated space and unrotate once per head.
             for (blk, out_blk) in v_bytes.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
                 let scale = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * weight;
                 let qs = &blk[2..18];
@@ -1293,7 +1562,7 @@ fn accumulate_weighted_head(
 }
 
 // ============================================================================
-// Paged KV-Cache Block & SGLang-Style Radix Prefix KV-Cache Tree
+// Paged KV-Cache Block & SGLang-Style Radix Prefix KV-Cache Tree + NVMe Swap
 // ============================================================================
 
 /// Fixed-size (`KV_PAGE_TOKENS = 16`) packed KV-cache page storing Keys and Values across all layers.
@@ -1320,22 +1589,28 @@ pub struct RadixCacheStats {
     pub max_budget_bytes: usize,
     pub page_hits: u64,
     pub evictions: u64,
+    pub disk_swapped_pages: usize,
+    pub disk_swapped_bytes: usize,
+    pub disk_swap_reads: u64,
+    pub disk_swap_writes: u64,
 }
 
 struct RadixNode {
     parent: Option<usize>,
     edge_key: [u32; KV_PAGE_TOKENS],
     page: Option<KvPage>,
+    disk_swap_id: Option<u64>,
+    disk_swap_bytes: usize,
     children: HashMap<[u32; KV_PAGE_TOKENS], usize>,
     last_used: u64,
 }
 
 /// **SGLang-style Radix Prefix KV-Cache Tree** backed by fixed-size 16-token [`KvPage`] blocks
-/// with strict LRU leaf eviction under a configurable memory budget.
+/// with strict LRU eviction under a configurable RAM budget and optional NVMe Prefix Disk Swap.
 ///
 /// Enables instant multi-session / multi-project KV prefix sharing: switching between chats or
-/// Studio projects that share system prompts or RAG context restores exact KV pages in microseconds
-/// without re-running prefill GEMMs.
+/// coding-agent sessions that share system prompts or RAG context restores exact KV pages
+/// from RAM or NVMe disk swap without re-running prefill GEMMs.
 pub struct RadixPrefixKvCache {
     nodes: Vec<Option<RadixNode>>,
     free_list: Vec<usize>,
@@ -1345,6 +1620,19 @@ pub struct RadixPrefixKvCache {
     clock: u64,
     page_hits: u64,
     evictions: u64,
+    swap_dir: Option<PathBuf>,
+    max_disk_bytes: usize,
+    disk_swapped_pages: usize,
+    disk_swapped_bytes: usize,
+    disk_swap_reads: u64,
+    disk_swap_writes: u64,
+    next_swap_id: u64,
+}
+
+impl Drop for RadixPrefixKvCache {
+    fn drop(&mut self) {
+        self.cleanup_swap_dir();
+    }
 }
 
 impl RadixPrefixKvCache {
@@ -1354,6 +1642,8 @@ impl RadixPrefixKvCache {
             parent: None,
             edge_key: [0u32; KV_PAGE_TOKENS],
             page: None,
+            disk_swap_id: None,
+            disk_swap_bytes: 0,
             children: HashMap::new(),
             last_used: 0,
         };
@@ -1366,22 +1656,85 @@ impl RadixPrefixKvCache {
             clock: 1,
             page_hits: 0,
             evictions: 0,
+            swap_dir: None,
+            max_disk_bytes: 0,
+            disk_swapped_pages: 0,
+            disk_swapped_bytes: 0,
+            disk_swap_reads: 0,
+            disk_swap_writes: 0,
+            next_swap_id: 1,
         }
     }
 
-    /// Clears all cached prefix pages while preserving the configured byte budget.
+    /// Creates a Radix Prefix KV-Cache Tree with both RAM budget and NVMe Prefix Disk Swap enabled.
+    pub fn new_with_disk_swap(
+        max_budget_bytes: usize,
+        swap_dir: PathBuf,
+        max_disk_bytes: usize,
+    ) -> Self {
+        let mut tree = Self::new(max_budget_bytes);
+        tree.enable_disk_swap(swap_dir, max_disk_bytes);
+        tree
+    }
+
+    /// Enables NVMe Prefix Disk Swap under `dir` up to `max_disk_bytes` when RAM budget spills.
+    pub fn enable_disk_swap(&mut self, dir: PathBuf, max_disk_bytes: usize) {
+        if max_disk_bytes == 0 {
+            self.swap_dir = None;
+            self.max_disk_bytes = 0;
+            return;
+        }
+        if fs::create_dir_all(&dir).is_ok() {
+            self.swap_dir = Some(dir);
+            self.max_disk_bytes = max_disk_bytes;
+        }
+    }
+
+    fn swap_file_path(dir: &Path, id: u64) -> PathBuf {
+        dir.join(format!("page_{id:016x}.ckvp"))
+    }
+
+    fn cleanup_swap_dir(&mut self) {
+        if let Some(dir) = &self.swap_dir {
+            for slot in &mut self.nodes {
+                if let Some(node) = slot.as_mut()
+                    && let Some(id) = node.disk_swap_id.take()
+                {
+                    let _ = fs::remove_file(Self::swap_file_path(dir, id));
+                }
+            }
+            let _ = fs::remove_dir(dir);
+        }
+        self.disk_swapped_pages = 0;
+        self.disk_swapped_bytes = 0;
+    }
+
+    /// Clears all cached prefix pages while preserving the configured byte budget and swap directory.
     pub fn clear(&mut self) {
+        if let Some(dir) = &self.swap_dir {
+            for slot in &mut self.nodes {
+                if let Some(node) = slot.as_mut()
+                    && let Some(id) = node.disk_swap_id.take()
+                {
+                    let _ = fs::remove_file(Self::swap_file_path(dir, id));
+                }
+            }
+        }
         self.nodes.clear();
         self.free_list.clear();
         self.nodes.push(Some(RadixNode {
             parent: None,
             edge_key: [0u32; KV_PAGE_TOKENS],
             page: None,
+            disk_swap_id: None,
+            disk_swap_bytes: 0,
             children: HashMap::new(),
             last_used: 0,
         }));
         self.resident_bytes = 0;
         self.cached_pages = 0;
+        self.disk_swapped_pages = 0;
+        self.disk_swapped_bytes = 0;
     }
 
     pub fn stats(&self) -> RadixCacheStats {
@@ -1391,11 +1744,15 @@ impl RadixPrefixKvCache {
             max_budget_bytes: self.max_budget_bytes,
             page_hits: self.page_hits,
             evictions: self.evictions,
+            disk_swapped_pages: self.disk_swapped_pages,
+            disk_swapped_bytes: self.disk_swapped_bytes,
+            disk_swap_reads: self.disk_swap_reads,
+            disk_swap_writes: self.disk_swap_writes,
         }
     }
 
     /// Commits all complete `KV_PAGE_TOKENS`-sized pages of `tokens` from `kv_cache` into the
-    /// Radix Prefix Tree, evicting least-recently-used leaf pages if the byte budget is exceeded.
+    /// Radix Prefix Tree, spilling LRU RAM pages to NVMe disk swap (or evicting) if over budget.
     pub fn commit_from_kv(&mut self, tokens: &[u32], kv_cache: &KvCache) -> usize {
         if self.max_budget_bytes == 0 || tokens.len() < KV_PAGE_TOKENS {
             return 0;
@@ -1440,6 +1797,8 @@ impl RadixPrefixKvCache {
                 parent: Some(cur),
                 edge_key: key,
                 page: Some(page),
+                disk_swap_id: None,
+                disk_swap_bytes: 0,
                 children: HashMap::new(),
                 last_used: tick,
             };
@@ -1463,7 +1822,8 @@ impl RadixPrefixKvCache {
         newly_stored
     }
 
-    /// Returns the number of leading tokens in `tokens` that match complete cached pages in the tree.
+    /// Returns the number of leading tokens in `tokens` that match complete cached pages in the tree
+    /// (covering both RAM-resident pages and NVMe disk-swapped pages).
     pub fn match_prefix_len(&self, tokens: &[u32]) -> usize {
         let n_pages = tokens.len() / KV_PAGE_TOKENS;
         let mut cur = 0usize;
@@ -1480,7 +1840,7 @@ impl RadixPrefixKvCache {
             };
             if self.nodes[child_id]
                 .as_ref()
-                .is_none_or(|n| n.page.is_none())
+                .is_none_or(|n| n.page.is_none() && n.disk_swap_id.is_none())
             {
                 break;
             }
@@ -1491,7 +1851,7 @@ impl RadixPrefixKvCache {
     }
 
     /// Restores up to `max_tokens` (floored to `KV_PAGE_TOKENS`) matching prefix tokens from the
-    /// Radix Tree directly into `kv_cache`, returning the exact number of restored tokens.
+    /// Radix Tree (or transparent NVMe Prefix Disk Swap) directly into `kv_cache`.
     pub fn restore_prefix_into_kv(
         &mut self,
         tokens: &[u32],
@@ -1528,31 +1888,144 @@ impl RadixPrefixKvCache {
         for (p, &nid) in path_ids.iter().enumerate() {
             self.clock = self.clock.saturating_add(1);
             let tick = self.clock;
-            let Some(node) = self.nodes[nid].as_mut() else {
+            let swap_id = match self.nodes[nid].as_mut() {
+                Some(node) => {
+                    if let Some(page) = node.page.as_ref() {
+                        if !kv_cache.import_page(p * KV_PAGE_TOKENS, page) {
+                            break;
+                        }
+                        node.last_used = tick;
+                        restored_pages += 1;
+                        self.page_hits = self.page_hits.saturating_add(1);
+                        continue;
+                    }
+                    node.disk_swap_id
+                }
+                None => break,
+            };
+            let Some(id) = swap_id else {
                 break;
             };
-            let Some(page) = node.page.as_ref() else {
+            let Some(dir) = &self.swap_dir else {
                 break;
             };
-            if !kv_cache.import_page(p * KV_PAGE_TOKENS, page) {
+            let Ok(page) = read_swap_page_file(&Self::swap_file_path(dir, id)) else {
+                break;
+            };
+            if !kv_cache.import_page(p * KV_PAGE_TOKENS, &page) {
                 break;
             }
-            node.last_used = tick;
+            if let Some(node) = self.nodes[nid].as_mut() {
+                node.last_used = tick;
+            }
             restored_pages += 1;
             self.page_hits = self.page_hits.saturating_add(1);
+            self.disk_swap_reads = self.disk_swap_reads.saturating_add(1);
         }
         restored_pages * KV_PAGE_TOKENS
     }
 
-    fn evict_until_fits(&mut self, incoming_bytes: usize, protected_ancestor: usize) {
-        while self.resident_bytes.saturating_add(incoming_bytes) > self.max_budget_bytes {
-            // Find the least-recently-used leaf node (excluding root `0` and `protected_ancestor`).
+    fn evict_disk_swap_until_fits(&mut self, incoming_disk_bytes: usize) {
+        while self.disk_swapped_bytes.saturating_add(incoming_disk_bytes) > self.max_disk_bytes {
             let mut victim: Option<(usize, u64)> = None;
             for (id, slot) in self.nodes.iter().enumerate().skip(1) {
                 let Some(node) = slot.as_ref() else {
                     continue;
                 };
-                if id == protected_ancestor || !node.children.is_empty() {
+                if node.disk_swap_id.is_none() || !node.children.is_empty() {
+                    continue;
+                }
+                if victim.is_none_or(|(_, ts)| node.last_used < ts) {
+                    victim = Some((id, node.last_used));
+                }
+            }
+            let Some((vid, _)) = victim else {
+                break;
+            };
+            if let Some(mut removed) = self.nodes[vid].take() {
+                if let Some(pid) = removed.parent
+                    && let Some(parent) = self.nodes[pid].as_mut()
+                {
+                    parent.children.remove(&removed.edge_key);
+                }
+                if let Some(swap_id) = removed.disk_swap_id.take() {
+                    if let Some(dir) = &self.swap_dir {
+                        let _ = fs::remove_file(Self::swap_file_path(dir, swap_id));
+                    }
+                    self.disk_swapped_bytes =
+                        self.disk_swapped_bytes.saturating_sub(removed.disk_swap_bytes);
+                    self.disk_swapped_pages = self.disk_swapped_pages.saturating_sub(1);
+                    self.cached_pages = self.cached_pages.saturating_sub(1);
+                }
+                self.free_list.push(vid);
+            }
+        }
+    }
+
+    fn evict_until_fits(&mut self, incoming_bytes: usize, protected_ancestor: usize) {
+        while self.resident_bytes.saturating_add(incoming_bytes) > self.max_budget_bytes {
+            // 1. Prefer spilling LRU RAM page to NVMe Prefix Disk Swap (preserving radix tree branch).
+            if self.swap_dir.is_some() && self.max_disk_bytes > 0 {
+                let mut spill_victim: Option<(usize, u64)> = None;
+                for (id, slot) in self.nodes.iter().enumerate().skip(1) {
+                    let Some(node) = slot.as_ref() else {
+                        continue;
+                    };
+                    if id == protected_ancestor || node.page.is_none() {
+                        continue;
+                    }
+                    if spill_victim.is_none_or(|(_, ts)| node.last_used < ts) {
+                        spill_victim = Some((id, node.last_used));
+                    }
+                }
+                if let Some((sid, _)) = spill_victim {
+                    let page_bytes = self.nodes[sid]
+                        .as_ref()
+                        .and_then(|n| n.page.as_ref())
+                        .map_or(0, KvPage::byte_size);
+                    if page_bytes <= self.max_disk_bytes {
+                        self.evict_disk_swap_until_fits(page_bytes);
+                        if self.disk_swapped_bytes.saturating_add(page_bytes)
+                            <= self.max_disk_bytes
+                        {
+                            let swap_id = self.next_swap_id;
+                            self.next_swap_id = self.next_swap_id.saturating_add(1);
+                            let wrote = if let (Some(dir), Some(page)) = (
+                                self.swap_dir.as_ref(),
+                                self.nodes[sid].as_ref().and_then(|n| n.page.as_ref()),
+                            ) {
+                                write_swap_page_file(&Self::swap_file_path(dir, swap_id), page)
+                                    .is_ok()
+                            } else {
+                                false
+                            };
+                            if wrote {
+                                if let Some(node) = self.nodes[sid].as_mut() {
+                                    node.page = None;
+                                    node.disk_swap_id = Some(swap_id);
+                                    node.disk_swap_bytes = page_bytes;
+                                }
+                                self.resident_bytes = self.resident_bytes.saturating_sub(page_bytes);
+                                self.disk_swapped_pages =
+                                    self.disk_swapped_pages.saturating_add(1);
+                                self.disk_swapped_bytes =
+                                    self.disk_swapped_bytes.saturating_add(page_bytes);
+                                self.disk_swap_writes = self.disk_swap_writes.saturating_add(1);
+                                self.evictions = self.evictions.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Hard-evict LRU RAM-resident leaf node when disk swap is disabled/full.
+            let mut victim: Option<(usize, u64)> = None;
+            for (id, slot) in self.nodes.iter().enumerate().skip(1) {
+                let Some(node) = slot.as_ref() else {
+                    continue;
+                };
+                if id == protected_ancestor || !node.children.is_empty() || node.page.is_none() {
                     continue;
                 }
                 if victim.is_none_or(|(_, ts)| node.last_used < ts) {
@@ -1577,6 +2050,58 @@ impl RadixPrefixKvCache {
             }
         }
     }
+}
+
+fn write_swap_page_file(path: &Path, page: &KvPage) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(8 + 16 + page.k_bytes.len() + page.v_bytes.len() + 8);
+    buf.extend_from_slice(b"CKVP0001");
+    buf.extend_from_slice(&(page.n_layers as u32).to_le_bytes());
+    buf.extend_from_slice(&(page.pos_stride_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(&(page.k_bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&page.k_bytes);
+    buf.extend_from_slice(&page.v_bytes);
+    let sum = fnv1a_64(&buf);
+    buf.extend_from_slice(&sum.to_le_bytes());
+    fs::write(path, &buf)
+}
+
+fn read_swap_page_file(path: &Path) -> Result<KvPage> {
+    let bytes = fs::read(path)
+        .map_err(|_| ComputeError::InvalidConfig("failed to read Radix KV disk swap page"))?;
+    const HDR: usize = 8 + 4 + 4 + 8;
+    if bytes.len() < HDR + 8 || &bytes[0..8] != b"CKVP0001" {
+        return Err(ComputeError::InvalidConfig("corrupt Radix KV swap header"));
+    }
+    let body = &bytes[..bytes.len() - 8];
+    let stored = u64::from_le_bytes(
+        bytes[bytes.len() - 8..]
+            .try_into()
+            .map_err(|_| ComputeError::InvalidConfig("swap checksum slice error"))?,
+    );
+    if fnv1a_64(body) != stored {
+        return Err(ComputeError::InvalidConfig(
+            "Radix KV disk swap page checksum mismatch",
+        ));
+    }
+    let n_layers = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let pos_stride_bytes =
+        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let k_len = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]) as usize;
+    if HDR + k_len * 2 + 8 != bytes.len() {
+        return Err(ComputeError::InvalidConfig(
+            "Radix KV disk swap payload size mismatch",
+        ));
+    }
+    let k_bytes = bytes[HDR..HDR + k_len].to_vec();
+    let v_bytes = bytes[HDR + k_len..HDR + k_len * 2].to_vec();
+    Ok(KvPage {
+        k_bytes,
+        v_bytes,
+        n_layers,
+        pos_stride_bytes,
+    })
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1815,5 +2340,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fp8_and_turboquant_kv_compression_and_outlier_fidelity() {
+        // Verify WHT orthonormality & involution first.
+        let a: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let b: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.53).cos()).collect();
+        let mut ha: [f32; 32] = a.clone().try_into().unwrap();
+        let mut hb: [f32; 32] = b.clone().try_into().unwrap();
+        fwht_block32_inplace(&mut ha);
+        fwht_block32_inplace(&mut hb);
+        let dot_ab: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let dot_hahb: f32 = ha.iter().zip(hb.iter()).map(|(x, y)| x * y).sum();
+        assert!(
+            (dot_ab - dot_hahb).abs() < 1e-4,
+            "WHT dot mismatch: {dot_ab} vs {dot_hahb}"
+        );
+        fwht_block32_inplace(&mut ha);
+        for (orig, round) in a.iter().zip(ha.iter()) {
+            assert!((orig - round).abs() < 1e-4);
+        }
+
+        // Verify TurboQuant dramatically beats raw Q4_0 on realistic varied KV vectors with channel outliers.
+        let mut outlier_k: Vec<f32> = (0..64)
+            .map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.3)
+            .collect();
+        outlier_k[3] = 28.0;
+        outlier_k[41] = -24.0;
+        let mut q4_bytes = vec![0u8; kv_head_byte_size(KvCachePrecision::Q4_0, 64).unwrap()];
+        let mut tq_bytes = vec![0u8; kv_head_byte_size(KvCachePrecision::TurboQuant, 64).unwrap()];
+        encode_head(KvCachePrecision::Q4_0, &outlier_k, &mut q4_bytes).unwrap();
+        encode_head(KvCachePrecision::TurboQuant, &outlier_k, &mut tq_bytes).unwrap();
+        let mut q4_dec = vec![0.0f32; 64];
+        let mut tq_dec = vec![0.0f32; 64];
+        decode_head(KvCachePrecision::Q4_0, &q4_bytes, &mut q4_dec);
+        decode_head(KvCachePrecision::TurboQuant, &tq_bytes, &mut tq_dec);
+        let mse_q4: f32 = outlier_k
+            .iter()
+            .zip(q4_dec.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            / 64.0;
+        let mse_tq: f32 = outlier_k
+            .iter()
+            .zip(tq_dec.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            / 64.0;
+        assert!(
+            mse_tq < mse_q4,
+            "TurboQuant outlier MSE ({mse_tq}) should beat raw Q4_0 ({mse_q4})"
+        );
+
+        // Full FlashAttention + .ckv round-trip for both Fp8 and TurboQuant.
+        let cfg_f32 = KvCacheConfig {
+            n_layers: 1,
+            n_kv_heads: 2,
+            head_dim: 64,
+            max_seq_len: 32,
+            precision: KvCachePrecision::F32,
+        };
+        let mut kv_f32 = KvCache::new(cfg_f32).unwrap();
+        let mut kv_fp8 = KvCache::new(KvCacheConfig {
+            precision: KvCachePrecision::Fp8,
+            ..cfg_f32
+        })
+        .unwrap();
+        let mut kv_tq = KvCache::new(KvCacheConfig {
+            precision: KvCachePrecision::TurboQuant,
+            ..cfg_f32
+        })
+        .unwrap();
+        assert_eq!(kv_f32.memory_bytes() / kv_fp8.memory_bytes(), 4);
+        assert!(kv_f32.memory_bytes() / kv_tq.memory_bytes() >= 7);
+
+        let kv_dim = 2 * 64;
+        let tokens: Vec<u32> = (0..16).collect();
+        for pos in 0..16 {
+            let k: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 13 + i) as f32) * 0.17).sin() * 1.2)
+                .collect();
+            let v: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 17 + i) as f32) * 0.13).cos() * 1.2)
+                .collect();
+            kv_f32.append(0, pos, &k, &v).unwrap();
+            kv_fp8.append(0, pos, &k, &v).unwrap();
+            kv_tq.append(0, pos, &k, &v).unwrap();
+        }
+        let q: Vec<f32> = (0..4 * 64).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let mut out_f32 = vec![0.0f32; 4 * 64];
+        let mut out_fp8 = vec![0.0f32; 4 * 64];
+        let mut out_tq = vec![0.0f32; 4 * 64];
+        kv_f32
+            .compute_flash_attention_gqa(0, 15, &q, 4, None, None, 1, &mut out_f32)
+            .unwrap();
+        kv_fp8
+            .compute_flash_attention_gqa(0, 15, &q, 4, None, None, 1, &mut out_fp8)
+            .unwrap();
+        kv_tq
+            .compute_flash_attention_gqa(0, 15, &q, 4, None, None, 1, &mut out_tq)
+            .unwrap();
+
+        let mse_attn_fp8: f32 = out_f32
+            .iter()
+            .zip(out_fp8.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            / out_f32.len() as f32;
+        let mse_attn_tq: f32 = out_f32
+            .iter()
+            .zip(out_tq.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            / out_f32.len() as f32;
+        assert!(mse_attn_fp8 < 0.005, "Fp8 attention MSE too high: {mse_attn_fp8}");
+        assert!(
+            mse_attn_tq < 0.02,
+            "TurboQuant attention MSE too high: {mse_attn_tq}"
+        );
+
+        let snap = kv_tq.to_ckv_snapshot(&tokens, 0xCAFE_1234).unwrap();
+        let mut kv_tq_restored = KvCache::new(KvCacheConfig {
+            precision: KvCachePrecision::TurboQuant,
+            ..cfg_f32
+        })
+        .unwrap();
+        let restored_toks = kv_tq_restored.load_ckv_snapshot(&snap, 0xCAFE_1234).unwrap();
+        assert_eq!(restored_toks, tokens);
+    }
+
+    #[test]
+    fn radix_prefix_kv_cache_spills_to_disk_swap_and_restores_across_sessions() {
+        let cfg = KvCacheConfig {
+            n_layers: 2,
+            n_kv_heads: 2,
+            head_dim: 32,
+            max_seq_len: 64,
+            precision: KvCachePrecision::TurboQuant,
+        };
+        let mut kv = KvCache::new(cfg).unwrap();
+        let kv_dim = 2 * 32;
+        for pos in 0..48 {
+            let k: Vec<f32> = (0..kv_dim).map(|i| ((pos + i) as f32) * 0.03).collect();
+            let v: Vec<f32> = (0..kv_dim).map(|i| ((pos * 2 + i) as f32) * 0.02).collect();
+            kv.append(0, pos, &k, &v).unwrap();
+            kv.append(1, pos, &k, &v).unwrap();
+        }
+        let page_bytes = kv.export_page(0).unwrap().byte_size();
+        let swap_dir = std::env::temp_dir().join(format!(
+            "cipanion_radix_swap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&swap_dir);
+
+        // RAM budget fits only 1 page (sys), so storing 48 tokens (3 pages) forces disk swap!
+        let mut radix =
+            RadixPrefixKvCache::new_with_disk_swap(page_bytes * 2, swap_dir.clone(), page_bytes * 8);
+        let sess_a: Vec<u32> = (1000..1048).collect();
+        let expected_k0 = kv.layer_k_bytes(0, 48).unwrap().to_vec();
+        assert_eq!(radix.commit_from_kv(&sess_a, &kv), 3);
+        let st = radix.stats();
+        assert!(st.resident_bytes <= page_bytes * 2);
+        assert!(st.disk_swapped_pages >= 1);
+        assert!(st.disk_swap_writes >= 1);
+        assert_eq!(radix.match_prefix_len(&sess_a), 48);
+
+        kv.clear();
+        assert_eq!(radix.restore_prefix_into_kv(&sess_a, 48, &mut kv), 48);
+        assert_eq!(kv.layer_k_bytes(0, 48).unwrap(), expected_k0.as_slice());
+        assert!(radix.stats().disk_swap_reads >= 1);
+
+        drop(radix);
+        assert!(!swap_dir.exists(), "Drop should remove session swap directory");
     }
 }
