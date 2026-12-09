@@ -302,9 +302,11 @@
       font-weight: 500
     }
 
-    .btn-primary:hover {
+    .btn-primary:hover,
+    .btn-primary:active {
       background: var(--accent-hover);
-      border-color: var(--accent-hover)
+      border-color: var(--accent-hover);
+      color: var(--accent-fg)
     }
 
     .btn-emerald {
@@ -314,8 +316,23 @@
       font-weight: 500
     }
 
-    .btn-emerald:hover {
-      filter: brightness(1.06)
+    .btn-emerald:hover,
+    .btn-emerald:active {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #fff;
+      filter: brightness(0.92)
+    }
+
+    [data-theme="dark"] .btn-emerald,
+    [data-theme="dark"] .btn-emerald:hover,
+    [data-theme="dark"] .btn-emerald:active {
+      color: #052e16
+    }
+
+    .btn:disabled {
+      opacity: .55;
+      cursor: not-allowed
     }
 
     .btn-danger {
@@ -1566,6 +1583,12 @@
       border-color: var(--accent);
       color: var(--accent-fg);
       font-weight: 500
+    }
+
+    .pill.active:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--accent-fg)
     }
 
     .composer-box {
@@ -3111,7 +3134,7 @@
             </svg>
             <span id="updatePillText">Update</span>
           </button>
-          <button type="button" class="btn btn-icon" id="btnConnectPhone"
+          <button type="button" class="btn btn-icon" id="btnConnectPhone" style="display:none"
             title="Connect Phone (QR)" aria-label="Connect Phone via QR code">
             <svg class="ico" viewBox="0 0 24 24">
               <rect x="7" y="2" width="10" height="20" rx="2" ry="2" />
@@ -3438,7 +3461,7 @@
           <div id="savedServersList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
 
-        <div class="card" id="phonePairCard">
+        <div class="card" id="phonePairCard" style="display:none">
           <div class="card-title">
             <span id="phonePairTitle">Connect Phone (iPhone / Android QR)</span>
             <span class="badge" id="phonePairBadge">LAN / Tunnel</span>
@@ -4061,7 +4084,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           <div class="presets" id="hubCatTabs" style="flex-wrap:wrap;gap:6px">
             <button type="button" class="pill active" data-cat="latest" id="tabCatLatest">✦ Latest</button>
             <button type="button" class="pill" data-cat="all" id="tabCatAll">All</button>
-            <button type="button" class="pill" data-cat="discover" id="tabDiscoverLive" style="border-color:var(--accent);color:var(--accent-bright)">✦ Live HF</button>
+            <button type="button" class="pill" data-cat="discover" id="tabDiscoverLive">✦ Live HF</button>
             <button type="button" class="pill" data-cat="vision">Vision</button>
             <button type="button" class="pill" data-cat="audio">Voice STT</button>
             <button type="button" class="pill" data-cat="edge">Lite</button>
@@ -6278,7 +6301,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <span class="badge ${rep.trusted ? "green" : ""}">${rep.trusted ? "✓ " + esc(rep.author) : esc(rep.author)}</span>
           </div>
           <div class="hub-meta" style="margin-top:3px">
-            <code>${esc(rep.repo_id)}</code> • arch: <strong>${esc(rep.architecture)}</strong>${rep.params_label ? " • " + esc(rep.params_label) : ""}${rep.context_length ? " • " + esc(fmtCtxLen(rep.context_length)) : ""} • <a href="${esc(rep.hf_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">HuggingFace ↗</a>
+            <code>${esc(rep.repo_id)}</code> • arch: <strong>${esc(rep.architecture)}</strong>${rep.params_label ? " • " + esc(rep.params_label) : ""}${rep.context_length ? " • " + esc(fmtCtxLen(rep.context_length)) : ""} • <a href="${esc(rep.hf_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--link)">HuggingFace ↗</a>
           </div>
         </div>
         <button type="button" class="btn btn-sm" id="btnCloseHfInspector">✕</button>
@@ -10038,6 +10061,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }, 1800);
       }
 
+      // Feature flag: shelved until 1-click encrypted tunnel/relay replaces raw LAN IP pairing.
+      const ENABLE_PHONE_PAIRING_UI = false;
+
       function computePhonePairingTarget(rawInput) {
         const raw = normalizeEngineBase(rawInput);
         if (!raw) return { qrUrl: "", mode: "empty" };
@@ -10062,6 +10088,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function syncPhoneHeaderIndicator() {
         const topPhoneBtn = $("btnConnectPhone");
         if (!topPhoneBtn) return;
+        if (!ENABLE_PHONE_PAIRING_UI) {
+          topPhoneBtn.style.display = "none";
+          return;
+        }
         const lanReady = cachedNetInfo?.lan_accessible === true;
         const fwBlocked = cachedNetInfo?.firewall_allowed === false;
         topPhoneBtn.classList.toggle("lan-on", lanReady && !fwBlocked);
@@ -10079,7 +10109,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const ipChoicesEl = $("phonePairIpChoices");
         syncPhoneHeaderIndicator();
         if (!card || !box || !inp) return;
-        if (IS_MOBILE_DEVICE) {
+        if (!ENABLE_PHONE_PAIRING_UI || IS_MOBILE_DEVICE) {
           card.style.display = "none";
           return;
         }
@@ -10203,6 +10233,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       async function openPhonePairFlow() {
+        if (!ENABLE_PHONE_PAIRING_UI) return;
         openEngineModal();
         await refreshPhonePairInfo();
         const card = $("phonePairCard");
@@ -10210,7 +10241,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       async function refreshPhonePairInfo() {
-        if (IS_MOBILE_DEVICE) return;
+        if (!ENABLE_PHONE_PAIRING_UI || IS_MOBILE_DEVICE) return;
         const inp = $("inPhonePairUrl");
         const net = await fetchNetworkPairInfo();
         if (inp && !inp.value.trim()) {
@@ -10234,7 +10265,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const hint = $("pwaInstallHint");
         const sub = $("engineModeSubtitle");
         const pairSideBtn = $("btnPairPhoneSide");
-        if (pairSideBtn) pairSideBtn.style.display = IS_MOBILE_DEVICE ? "none" : "inline-flex";
+        if (pairSideBtn) pairSideBtn.style.display = (!ENABLE_PHONE_PAIRING_UI || IS_MOBILE_DEVICE) ? "none" : "inline-flex";
 
         if (sub) {
           const modeLabel = nativeDesktop
