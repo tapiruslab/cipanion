@@ -5411,6 +5411,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const wrap = $("dlWrap");
         if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "cancelling" && dl.status !== "error")) {
           wrap.classList.remove("active");
+          if (typeof updateVoiceDownloadProgress === "function") updateVoiceDownloadProgress(dl);
           return;
         }
         wrap.classList.add("active");
@@ -6915,10 +6916,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       const VOICE_MODEL_KEY = "cipanion.voiceModel.v1";
       const VOICE_LANG_KEY = "cipanion.voiceLang.v1";
       const VOICE_CATALOG_OPTIONS = [
-        { id: "whisper-tiny", label: "Whisper Tiny", sizeLabel: "~32 MB", noteEn: "Fast", noteBm: "Pantas" },
-        { id: "whisper-base", label: "Whisper Base", sizeLabel: "~60 MB", noteEn: "Balanced", noteBm: "Seimbang" },
-        { id: "whisper-small", label: "Whisper Small", sizeLabel: "~181 MiB", noteEn: "Rec BM/EN", noteBm: "Disyorkan BM/EN" },
-        { id: "whisper-large-v3-turbo", label: "Whisper Large v3 Turbo", sizeLabel: "~548 MiB", noteEn: "Pro", noteBm: "Terbaik" }
+        { id: "whisper-tiny", label: "Whisper Tiny", sizeLabel: "~32 MB", noteEn: "Fast", noteBm: "Pantas", filename: "ggml-tiny-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin" },
+        { id: "whisper-base", label: "Whisper Base", sizeLabel: "~60 MB", noteEn: "Balanced", noteBm: "Seimbang", filename: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin" },
+        { id: "whisper-small", label: "Whisper Small", sizeLabel: "~181 MiB", noteEn: "Rec BM/EN", noteBm: "Disyorkan BM/EN", filename: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin" },
+        { id: "whisper-large-v3-turbo", label: "Whisper Large v3 Turbo", sizeLabel: "~548 MiB", noteEn: "Pro", noteBm: "Terbaik", filename: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin" }
       ];
       let cachedAudioStatus = null;
       let voiceDlPollTimer = null;
@@ -11054,8 +11055,23 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           await pollStatus();
         } catch (err) {
           stopVoiceDownloadPoll();
-          if (hint) hint.textContent = (isBm ? "Ralat muat turun: " : "Download error: ") + String(err?.message || err);
+          if (wrap) wrap.style.display = "none";
           updateVoiceModelSelectAndButton();
+          const errMsg = String(err?.message || err);
+          const alertEl = $("voiceSettingsAlert");
+          if (alertEl) {
+            alertEl.style.display = "block";
+            if (/must end with \.gguf/i.test(errMsg)) {
+              const meta = VOICE_CATALOG_OPTIONS.find(v => v.id === modelId) || VOICE_CATALOG_OPTIONS[2];
+              alertEl.innerHTML = isBm
+                ? `<strong>Enjin semasa belum menyokong muat turun Whisper <code>.bin</code> 1-klik.</strong> Kemas kini enjin apabila versi baharu dilepaskan, atau <a href="${esc(meta.url)}" target="_blank" rel="noopener" style="color:var(--link);font-weight:600">muat turun ${esc(meta.filename)} terus ↗</a> dan simpan ke folder <code>~/.cipanion/models</code>.`
+                : `<strong>Your running engine binary needs an update to download Whisper <code>.bin</code> files in 1 click.</strong> Update the engine when available, or <a href="${esc(meta.url)}" target="_blank" rel="noopener" style="color:var(--link);font-weight:600">download ${esc(meta.filename)} directly ↗</a> and drop it into <code>~/.cipanion/models</code>.`;
+            } else {
+              alertEl.textContent = (isBm ? "Ralat muat turun: " : "Download error: ") + errMsg;
+            }
+          } else if (hint) {
+            hint.textContent = (isBm ? "Ralat muat turun: " : "Download error: ") + errMsg;
+          }
         }
       });
 

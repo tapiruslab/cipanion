@@ -1561,7 +1561,19 @@ impl DownloadManager {
         self.start_download_pair(model_id, filename, url, expected_bytes, None)
     }
 
-    /// Starts downloading a model `.gguf` and an optional companion vision projector `mmproj.gguf`
+    /// Returns `true` if a basename is a supported model download (`.gguf` or Whisper `.bin`).
+    pub(crate) fn is_supported_download_filename(filename: &str) -> bool {
+        let Some(base) = Path::new(filename).file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if base != filename {
+            return false;
+        }
+        base.to_ascii_lowercase().ends_with(".gguf")
+            || crate::audio::is_whisper_model_filename(base)
+    }
+
+    /// Starts downloading a model `.gguf` (or Whisper `.bin`) and an optional companion vision projector `mmproj.gguf`
     /// sequentially under one unified progress bar.
     pub fn start_download_pair(
         &self,
@@ -1574,8 +1586,8 @@ impl DownloadManager {
         let safe_name = Path::new(filename)
             .file_name()
             .and_then(|s| s.to_str())
-            .filter(|s| s.ends_with(".gguf"))
-            .ok_or_else(|| "filename must end with .gguf".to_owned())?
+            .filter(|s| Self::is_supported_download_filename(s))
+            .ok_or_else(|| "filename must end with .gguf or be a Whisper .bin model".to_owned())?
             .to_owned();
 
         let dir = models_dir();
@@ -1879,7 +1891,11 @@ pub fn managed_models_disk_bytes() -> u64 {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".gguf") || lower.ends_with(".gguf.part") {
+        if lower.ends_with(".gguf")
+            || lower.ends_with(".gguf.part")
+            || crate::audio::is_whisper_model_filename(&lower)
+            || lower.ends_with(".bin.part")
+        {
             total = total.saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
         }
     }
@@ -2050,5 +2066,21 @@ mod embedding_guard_tests {
         assert!(!is_embedding_only_model("Qwen3-8B-Instruct-Q4_K_M.gguf", "qwen3"));
         assert!(!is_embedding_only_model("gemma-3-4b-it-Q4_K_M.gguf", "gemma3"));
         assert!(!is_embedding_only_model("Llama-3.2-3B-Instruct.gguf", "llama"));
+    }
+
+    #[test]
+    fn allows_gguf_and_whisper_bin_download_filenames_only() {
+        use super::DownloadManager;
+
+        assert!(DownloadManager::is_supported_download_filename("Qwen3.5-4B-Q4_K_M.gguf"));
+        assert!(DownloadManager::is_supported_download_filename("ggml-tiny-q5_1.bin"));
+        assert!(DownloadManager::is_supported_download_filename("ggml-base-q5_1.bin"));
+        assert!(DownloadManager::is_supported_download_filename("ggml-small-q5_1.bin"));
+        assert!(DownloadManager::is_supported_download_filename("ggml-large-v3-turbo-q5_0.bin"));
+
+        assert!(!DownloadManager::is_supported_download_filename("payload.exe"));
+        assert!(!DownloadManager::is_supported_download_filename("random.bin"));
+        assert!(!DownloadManager::is_supported_download_filename("ggml-small.bin.part"));
+        assert!(!DownloadManager::is_supported_download_filename("../ggml-small-q5_1.bin"));
     }
 }
