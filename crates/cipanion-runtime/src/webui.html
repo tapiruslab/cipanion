@@ -10696,6 +10696,20 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               ? "Sedang memasang (SHA-256 disahkan)... Studio akan bersambung semula secara automatik."
               : "Installing (SHA-256 verified)... Studio will reconnect automatically.";
           }
+          setTimeout(() => {
+            if (targetVer && pendingSelfUpdateToVer === targetVer) {
+              pendingSelfUpdateFromVer = "";
+              pendingSelfUpdateToVer = "";
+              if (bBtn) { bBtn.disabled = false; bBtn.textContent = state.lang === "bm" ? "Kemas Kini Sekarang" : "Update Now"; }
+              if (mBtn) { mBtn.disabled = false; mBtn.textContent = state.lang === "bm" ? "Kemas Kini Enjin" : "Update Engine Now"; }
+              if (mStatus) {
+                mStatus.textContent = state.lang === "bm"
+                  ? `Kemas kini ke v${targetVer} mengambil masa melebihi jangkaan atau pakej belum diterbitkan. Cuba lagi sebentar nanti atau semak Release Notes.`
+                  : `Updating to v${targetVer} timed out or packages are not live yet. Retry in a moment or check Release Notes.`;
+                mStatus.style.color = "var(--amber)";
+              }
+            }
+          }, 45000);
         } catch (e) {
           pendingSelfUpdateFromVer = "";
           pendingSelfUpdateToVer = "";

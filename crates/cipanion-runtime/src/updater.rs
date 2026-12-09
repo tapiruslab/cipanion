@@ -503,6 +503,39 @@ pub fn trigger_self_update(
 
 /// Launches the official SHA-256-verified self-updater with explicit restart mode and server bind
 /// target.
+/// Resolves the `SHA256SUMS.txt` URL for a release version, honoring `CIPANION_BASE_URL` when safe.
+fn release_checksums_url(version: &str) -> String {
+    let base_url = std::env::var("CIPANION_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1"))
+        .unwrap_or_else(|| format!("https://tapirusdb.com/downloads/cipanion/v{version}"));
+    format!("{base_url}/SHA256SUMS.txt")
+}
+
+/// Ensures the release checksums manifest exists before stopping the active engine for an update.
+fn ensure_release_packages_published(version: &str) -> Result<()> {
+    let sums_url = release_checksums_url(version);
+    let body = curl_fetch_text(&sums_url, 8).map_err(|_| {
+        RuntimeError::Http(format!(
+            "Release v{version} packages are not published yet (still building in CI). Please retry in a few minutes."
+        ))
+    })?;
+    if body.trim().is_empty() {
+        return Err(RuntimeError::Http(format!(
+            "Release v{version} packages are not published yet (still building in CI). Please retry in a few minutes."
+        )));
+    }
+    Ok(())
+}
+
+/// Downloads and executes the official SHA-256 verified Cipanion installer for the requested or latest version.
+///
+/// When `detached` is `true` (used by the HTTP self-update endpoint), this spawns an external helper script that
+/// briefly stops the currently running server/GUI process so Windows file locks clear, installs the update,
+/// and relaunches only the exact requested target (`restart_mode`) cleanly on `(bind_host, bind_port)`.
+/// When `detached` is `false` (used by CLI `cipanion update`), it runs interactively against the specified
+/// target.
 pub fn trigger_self_update_with_options(
     target_version: Option<&str>,
     restart_mode: UpdateRestartMode,
@@ -523,6 +556,8 @@ pub fn trigger_self_update_with_options(
             })?
         }
     };
+
+    ensure_release_packages_published(&version)?;
 
     let host = sanitize_bind_host(bind_host);
     let port = bind_port.filter(|&p| p > 0).unwrap_or(11434);
@@ -573,8 +608,8 @@ try {{
     if ($LASTEXITCODE -ne 0) {{ throw "Failed to download install.ps1" }}
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerPath
     if ($LASTEXITCODE -ne 0) {{ throw "Installer exited with code $LASTEXITCODE" }}
-{relaunch_line}}} finally {{
-    Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+}} finally {{
+{relaunch_line}    Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }}
 "#
@@ -832,6 +867,11 @@ mod tests {
         assert_eq!(sanitize_bind_host(Some("::1")), "::1");
         assert_eq!(sanitize_bind_host(Some("127.0.0.1; calc.exe")), "127.0.0.1");
         assert_eq!(sanitize_bind_host(Some("bad\" && rm -rf /")), "127.0.0.1");
+    }
+
+    #[test]
+    fn release_checksums_url_formats_default_release_path() {
+        assert!(release_checksums_url("0.3.18").ends_with("/v0.3.18/SHA256SUMS.txt"));
     }
 
     #[test]

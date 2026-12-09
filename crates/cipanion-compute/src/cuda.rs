@@ -21566,8 +21566,7 @@ impl CudaMultiGpuPool {
         let local_out = weight.n_rows / tp_size;
         let partials: Vec<Result<Vec<f32>>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(tp_size);
-            for rank in 0..tp_size {
-                let dev = &self.devices[rank];
+            for (rank, dev) in self.devices.iter().enumerate().take(tp_size) {
                 handles.push(s.spawn(move || -> Result<Vec<f32>> {
                     let row_shard = crate::distributed::slice_quantized_rows(
                         weight.bytes,

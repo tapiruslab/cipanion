@@ -3801,8 +3801,10 @@ unsafe fn dot_iq4_xs_q8_neon(row_bytes: &[u8], x_q8: &QuantizedActivationQ8) -> 
                 let p1 = vmull_high_s8(lo, x0);
                 let p2 = vmull_s8(vget_low_s8(hi), vget_low_s8(x1));
                 let p3 = vmull_high_s8(hi, x1);
-                let sum16 = vaddq_s16(vaddq_s16(p0, p1), vaddq_s16(p2, p3));
-                let sum32 = vpaddlq_s16(sum16);
+                let mut sum32 = vpaddlq_s16(p0);
+                sum32 = vpadalq_s16(sum32, p1);
+                sum32 = vpadalq_s16(sum32, p2);
+                sum32 = vpadalq_s16(sum32, p3);
                 let isum = vaddvq_s32(sum32);
                 blk_sum += dl_s * (isum as f32);
             }
