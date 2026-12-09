@@ -250,6 +250,7 @@ fn detect_primary_lan_ipv4() -> Option<String> {
     detect_all_lan_ipv4s().into_iter().next()
 }
 
+#[cfg(windows)]
 fn windows_firewall_rule_name(port: u16) -> String {
     format!("Cipanion Studio Wi-Fi (TCP {port})")
 }
