@@ -8,16 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cipanion_compute::{
-    ComputeConfig, ComputeEngine, ForwardLayerContext, GgmlType, GpuLmHeadParams, GpuMatrixRef,
-    GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision, KvShiftRopeParams, LoraAdapter,
-    LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache, RecurrentStateCache, RopeStyle,
-    TransformerScratch, can_use_multi_slot_dense_batch, dequantize_embedding_row, dequantize_row,
-    forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
-    forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
+    ComputeConfig, ComputeEngine, CudaHpcStats, ForwardLayerContext, GgmlType, GpuKvMode,
+    GpuLmHeadParams, GpuMatrixRef, GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision,
+    KvShiftRopeParams, LoraAdapter, LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache,
+    RecurrentStateCache, RopeStyle, TransformerScratch, can_use_multi_slot_dense_batch,
+    dequantize_embedding_row, dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex,
+    forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
     forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
-    forward_layer_multi_slot_batch, forward_lm_head_with_softcap,
-    is_supported_quant, resolve_expert_ffn_weights, rms_norm, rope_scaling_for_arch,
-    softcap_logits_inplace,
+    forward_layer_multi_slot_batch, forward_lm_head_with_softcap, is_supported_quant,
+    resolve_expert_ffn_weights, rms_norm, rope_scaling_for_arch, softcap_logits_inplace,
 };
 use cipanion_core::{
     GgufIndex, LayerTensorRole, ModelArchMeta, ModelLayout, ParseOptions, TensorInfo,
@@ -1083,13 +1082,26 @@ impl CipanionRuntime {
                 || layer_ids
                     .iter()
                     .any(|&l| arch.layer_sliding_window(l).is_some());
-            if engine.init_gpu_resident_kv_masked_ex(
+            let gpu_kv_mode = if force_f16_kv || (head_dim % 32 != 0) {
+                GpuKvMode::F16
+            } else {
+                match kv_precision {
+                    KvCachePrecision::TurboQuant if head_dim <= 128 => GpuKvMode::TurboQuant,
+                    KvCachePrecision::Q4_0 if head_dim <= 128 => GpuKvMode::Q4_0,
+                    KvCachePrecision::Q8_0
+                    | KvCachePrecision::Fp8
+                    | KvCachePrecision::TurboQuant
+                    | KvCachePrecision::Q4_0 => GpuKvMode::Q8_0,
+                    KvCachePrecision::F16 | KvCachePrecision::F32 => GpuKvMode::F16,
+                }
+            };
+            if engine.init_gpu_resident_kv_with_mode(
                 layer_ids.len(),
                 n_kv_heads,
                 head_dim,
                 max_seq_len,
                 Some(&kv_layer_mask),
-                force_f16_kv,
+                gpu_kv_mode,
             ) {
                 (true, "active")
             } else if preserve_long_compressed_kv {
@@ -1100,13 +1112,13 @@ impl CipanionRuntime {
                 let mut healed = false;
                 let mut try_ctx = max_seq_len / 2;
                 while try_ctx >= 512 {
-                    if engine.init_gpu_resident_kv_masked_ex(
+                    if engine.init_gpu_resident_kv_with_mode(
                         layer_ids.len(),
                         n_kv_heads,
                         head_dim,
                         try_ctx,
                         Some(&kv_layer_mask),
-                        force_f16_kv,
+                        gpu_kv_mode,
                     ) {
                         max_seq_len = try_ctx;
                         healed = true;
@@ -1263,6 +1275,7 @@ impl CipanionRuntime {
             cancel_flag: None,
         };
         rt.sync_vram_hot_moe_experts();
+        rt.prewarm_gpu_resident_weights();
         Ok(rt)
     }
 
@@ -1371,16 +1384,21 @@ impl CipanionRuntime {
             if let Ok(loaded) = store.load_expert(key.layer_index, key.expert_id)
                 && let Ok(exp_w) = resolve_expert_ffn_weights(&self.index, loaded.payload)
             {
-                let mut slices: Vec<&[u8]> = Vec::with_capacity(3);
-                if let Some(g) = exp_w.gate {
-                    slices.push(g.bytes);
+                #[inline]
+                fn to_mat(m: cipanion_compute::ExpertMatrixView<'_>) -> GpuMatrixRef<'_> {
+                    GpuMatrixRef {
+                        bytes: m.bytes,
+                        ggml_type: m.ggml_type,
+                        n_rows: m.n_rows,
+                        n_cols: m.n_cols,
+                    }
                 }
-                slices.push(exp_w.up.bytes);
-                slices.push(exp_w.down.bytes);
-                if self.engine.pin_packed_moe_expert(
+                if self.engine.pin_packed_moe_expert_typed(
                     key.layer_index,
                     key.expert_id,
-                    &slices,
+                    exp_w.gate.map(to_mat),
+                    to_mat(exp_w.up),
+                    to_mat(exp_w.down),
                     self.moe_vram_budget,
                 ) {
                     self.pinned_packed_moe_keys.insert(pair);
@@ -1646,6 +1664,114 @@ impl CipanionRuntime {
     /// Returns `(graph_captures, graph_launches)` telemetry for full-model CUDA Graph decode.
     pub fn cuda_graph_stats(&self) -> (u64, u64) {
         self.engine.cuda_graph_stats()
+    }
+
+    /// Returns detailed CUDA HPC telemetry (active KV compression mode, graphs, argmax, fused kernels, cluster stats).
+    pub fn cuda_hpc_stats(&self) -> Option<CudaHpcStats> {
+        self.engine.cuda_hpc_stats()
+    }
+
+    #[inline]
+    fn is_cuda_graph_ineligible(&self) -> bool {
+        let arch = &self.layout.arch;
+        self.moe_store.is_some()
+            || arch.attn_logit_softcapping.is_some()
+            || arch.attn_scale.is_some()
+            || matches!(arch.architecture.as_str(), "qwen35moe")
+            || self
+                .layer_ids
+                .iter()
+                .any(|&l| arch.layer_sliding_window(l).is_some())
+    }
+
+    /// Pre-warms Full-VRAM model layer matrices, norms, `output_norm`, and `lm_head` into CUDA VRAM
+    /// at model load so decode token 0 captures the full-model CUDA Graph immediately.
+    fn prewarm_gpu_resident_weights(&mut self) {
+        let (vram_l, ram_l, nvme_l) = self.plan.layer_tier_counts();
+        if !self.gpu_resident_active
+            || !self.keep_layers_warm
+            || self.is_cuda_graph_ineligible()
+            || self.is_looped_arch
+            || self.globals.per_layer_model_proj.is_some()
+            || !matches!(self.profile, RuntimeProfile::Hpc | RuntimeProfile::Balanced)
+            || vram_l == 0
+            || ram_l > 0
+            || nvme_l > 0
+        {
+            return;
+        }
+        let mut all_warmed = true;
+        let layer_ids = self.layer_ids.clone();
+        for &layer_id in &layer_ids {
+            let Ok(loaded) = self.prefetcher.take_layer(layer_id) else {
+                all_warmed = false;
+                break;
+            };
+            let mut layer_ok = true;
+            for (slice, bytes) in loaded.iter_tensors() {
+                let info = &self.index.tensors[slice.tensor_index];
+                let shape = info.shape();
+                if shape.len() == 1
+                    && matches!(info.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+                {
+                    let ok = self
+                        .engine
+                        .prewarm_f32_vec(GpuVectorRef {
+                            bytes,
+                            ggml_type: info.dtype,
+                            len: shape[0] as usize,
+                        })
+                        .unwrap_or(false);
+                    if !ok {
+                        layer_ok = false;
+                        break;
+                    }
+                } else if shape.len() == 2 && self.engine.supports_gpu_type(info.dtype) {
+                    let ok = self
+                        .engine
+                        .prewarm_weight(GpuMatrixRef {
+                            bytes,
+                            ggml_type: info.dtype,
+                            n_rows: shape[1] as usize,
+                            n_cols: shape[0] as usize,
+                        })
+                        .unwrap_or(false);
+                    if !ok {
+                        layer_ok = false;
+                        break;
+                    }
+                }
+            }
+            let _ = self.prefetcher.release_layer(loaded, true);
+            if !layer_ok {
+                all_warmed = false;
+                break;
+            }
+        }
+        if all_warmed {
+            let hidden_dim = self.globals.hidden_dim;
+            let norm_ok = self
+                .engine
+                .prewarm_f32_vec(GpuVectorRef {
+                    bytes: &self.globals.output_norm_bytes,
+                    ggml_type: self.globals.output_norm_type,
+                    len: hidden_dim,
+                })
+                .unwrap_or(false);
+            let head_ok = self
+                .engine
+                .prewarm_weight(GpuMatrixRef {
+                    bytes: self.globals.lm_head_bytes(),
+                    ggml_type: self.globals.output_type,
+                    n_rows: self.globals.vocab_size,
+                    n_cols: hidden_dim,
+                })
+                .unwrap_or(false);
+            all_warmed = norm_ok && head_ok;
+        }
+        if all_warmed {
+            self.gpu_full_graph_warmed = true;
+        }
     }
 
     pub fn max_seq_len(&self) -> usize {
@@ -2012,14 +2138,7 @@ impl CipanionRuntime {
 
         if self.gpu_resident_active && self.lora_adapters.is_empty() {
             let hidden_dim = self.globals.hidden_dim;
-            let is_hybrid_or_moe = self.moe_store.is_some()
-                || arch.attn_logit_softcapping.is_some()
-                || arch.attn_scale.is_some()
-                || matches!(arch.architecture.as_str(), "qwen35moe")
-                || self
-                    .layer_ids
-                    .iter()
-                    .any(|&l| arch.layer_sliding_window(l).is_some());
+            let is_hybrid_or_moe = self.is_cuda_graph_ineligible();
             // Ultra-fast single-launch full-model CUDA Graph decode replay: skips ALL 28-layer
             // host prefetcher lookups, weight fingerprinting, and ~300 WDDM kernel submissions!
             let mut ran_full_graph = false;
@@ -2239,6 +2358,53 @@ impl CipanionRuntime {
         }
 
         Ok(())
+    }
+
+    /// Executes one autoregressive decode step via the captured full-model CUDA Graph + in-graph GPU
+    /// argmax (`cuda_hpc_ptx`), returning the next greedy token directly without copying full logits
+    /// back to host memory. Returns `Ok(None)` when graph replay is unavailable or not yet captured.
+    pub fn forward_token_greedy_gpu_graph(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<Option<u32>> {
+        if !self.gpu_resident_active
+            || !self.lora_adapters.is_empty()
+            || self.is_looped_arch
+            || self.globals.per_layer_model_proj.is_some()
+            || self.is_cuda_graph_ineligible()
+            || pos < self.cached_tokens.len()
+        {
+            return Ok(None);
+        }
+        let clamped_id = if (token_id as usize) < self.globals.vocab_size {
+            token_id as usize
+        } else {
+            0
+        };
+        dequantize_embedding_row(
+            &self.globals.token_embd_bytes,
+            self.globals.token_embd_type,
+            self.globals.hidden_dim,
+            clamped_id,
+            &mut self.hidden,
+        )?;
+        if self.layout.arch.scales_embeddings() {
+            let scale = (self.globals.hidden_dim as f32).sqrt();
+            for v in &mut self.hidden {
+                *v *= scale;
+            }
+        }
+        let Some(next_tok) = self
+            .engine
+            .gpu_try_replay_decode_graph_argmax(&self.hidden, pos)?
+        else {
+            return Ok(None);
+        };
+        if pos == self.cached_tokens.len() {
+            self.cached_tokens.push(token_id);
+        }
+        Ok(Some(next_tok))
     }
 
     /// Computes Gemma 4 / EmbeddingGemma 2 Per-Layer Embedding (PLE) inputs (`[n_layers][batch_size * ple_dim]`).
@@ -4798,6 +4964,19 @@ impl CipanionRuntime {
             && !has_recurrent;
         let mut adaptive = AdaptiveDraftController::new(self.draft_tokens, 16, true);
         let mut pending_forced_tok: Option<u32> = None;
+        let mut pending_gpu_argmax_tok: Option<u32> = None;
+        let mut last_step_used_gpu_argmax = false;
+        let allow_gpu_argmax_fast_path = self.gpu_resident_active
+            && self.lora_adapters.is_empty()
+            && !self.is_cuda_graph_ineligible()
+            && !self.is_looped_arch
+            && self.globals.per_layer_model_proj.is_none()
+            && sampler.is_pure_greedy()
+            && json_constraint.is_none()
+            && self.dflash.is_none()
+            && self.mtp.is_none()
+            && !allow_ngram_spec
+            && self.draft_runtime.is_none();
 
         enum EmitOutcome {
             Continue,
@@ -4881,7 +5060,10 @@ impl CipanionRuntime {
                 }
             }
 
-            let next_tok = if let Some(forced) = pending_forced_tok.take() {
+            let next_tok = if let Some(forced) = pending_forced_tok
+                .take()
+                .or_else(|| pending_gpu_argmax_tok.take())
+            {
                 forced
             } else if let Some(ref jc) = json_constraint {
                 if jc.is_complete() {
@@ -5010,6 +5192,7 @@ impl CipanionRuntime {
             };
 
             if !draft_candidates.is_empty() {
+                last_step_used_gpu_argmax = false;
                 let actual_k = draft_candidates.len();
                 speculative_rounds += 1;
                 speculative_drafted += actual_k;
@@ -5106,7 +5289,18 @@ impl CipanionRuntime {
                     break;
                 }
             } else {
-                self.forward_token(next_tok, pos, true)?;
+                if allow_gpu_argmax_fast_path {
+                    if let Some(gpu_next) = self.forward_token_greedy_gpu_graph(next_tok, pos)? {
+                        pending_gpu_argmax_tok = Some(gpu_next);
+                        last_step_used_gpu_argmax = true;
+                    } else {
+                        last_step_used_gpu_argmax = false;
+                        self.forward_token(next_tok, pos, true)?;
+                    }
+                } else {
+                    last_step_used_gpu_argmax = false;
+                    self.forward_token(next_tok, pos, true)?;
+                }
                 pos += 1;
             }
             if generated_tokens > 0
@@ -5118,6 +5312,9 @@ impl CipanionRuntime {
                 }
                 self.sync_vram_hot_moe_experts();
             }
+        }
+        if last_step_used_gpu_argmax {
+            let _ = self.engine.gpu_download_last_logits(&mut self.logits);
         }
 
         let tail = decoder.flush();
@@ -5168,9 +5365,13 @@ impl CipanionRuntime {
     }
 
     fn moe_cache_counters(&self) -> (u64, u64) {
-        self.moe_store.as_ref().map_or((0, 0), |s| {
+        let direct_hits = self
+            .engine
+            .cuda_hpc_stats()
+            .map_or(0, |s| s.packed_moe_direct_hits);
+        self.moe_store.as_ref().map_or((direct_hits, 0), |s| {
             let stats = s.io_stats();
-            (stats.cache_hits, stats.disk_reads)
+            (stats.cache_hits.saturating_add(direct_hits), stats.disk_reads)
         })
     }
 }

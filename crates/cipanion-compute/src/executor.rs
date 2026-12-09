@@ -2645,6 +2645,18 @@ pub fn forward_layer_gpu_resident_moe(
         let selected_ids: Vec<u32> = sel_list.iter().map(|s| s.expert_id).collect();
         moe_store.hint_layer_routed(layer_idx, &selected_ids, next_layer);
         for sel in &sel_list {
+            let w_arr = [sel.weight];
+            if engine.gpu_try_accumulate_packed_moe_expert_resident(
+                layer_idx,
+                sel.expert_id,
+                1,
+                hidden_dim,
+                None,
+                &w_arr,
+            )? {
+                hits += 1;
+                continue;
+            }
             let loaded_exp = moe_store.load_expert(layer_idx, sel.expert_id)?;
             if loaded_exp.cache_hit {
                 hits += 1;
@@ -2661,7 +2673,6 @@ pub fn forward_layer_gpu_resident_moe(
                     "GPU-resident MoE does not support expert biases",
                 ));
             }
-            let w_arr = [sel.weight];
             engine.gpu_accumulate_moe_expert_resident(
                 1,
                 hidden_dim,
@@ -2748,6 +2759,23 @@ pub fn forward_layer_gpu_resident_moe(
             if assigns.is_empty() {
                 continue;
             }
+            tok_ids.clear();
+            weights_buf.clear();
+            for &(tid, w) in assigns {
+                tok_ids.push(tid);
+                weights_buf.push(w);
+            }
+            if engine.gpu_try_accumulate_packed_moe_expert_resident(
+                layer_idx,
+                eid as u32,
+                batch_size,
+                hidden_dim,
+                Some(&tok_ids),
+                &weights_buf,
+            )? {
+                hits += 1;
+                continue;
+            }
             let loaded_exp = moe_store.load_expert(layer_idx, eid as u32)?;
             if loaded_exp.cache_hit {
                 hits += 1;
@@ -2763,12 +2791,6 @@ pub fn forward_layer_gpu_resident_moe(
                 return Err(ComputeError::InvalidConfig(
                     "GPU-resident MoE does not support expert biases",
                 ));
-            }
-            tok_ids.clear();
-            weights_buf.clear();
-            for &(tid, w) in assigns {
-                tok_ids.push(tid);
-                weights_buf.push(w);
             }
             engine.gpu_accumulate_moe_expert_resident(
                 batch_size,

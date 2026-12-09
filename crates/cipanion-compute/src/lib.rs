@@ -10,6 +10,7 @@ pub mod autotune;
 pub mod backend;
 pub mod cuda;
 mod cuda_deltanet_ptx;
+mod cuda_hpc_ptx;
 mod cuda_lowbit_ptx;
 mod cuda_quant_fast_ptx;
 pub mod distributed;
@@ -41,10 +42,10 @@ pub use backend::{
 };
 pub use cipanion_core::GgmlType;
 pub use cuda::{
-    CIPANION_CUDA_PTX, CudaAccelerator, CudaDispatchConfig, CudaMultiGpuPool,
-    GpuDeltaNetLayerParams, GpuDeltaNetMoeRouterParams, GpuDenseLayerParams, GpuLmHeadParams,
-    GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef, MultiGpuLayerPartition,
-    compute_self_healing_vram_budget, compute_vram_layer_splits,
+    CIPANION_CUDA_PTX, CudaAccelerator, CudaDeviceInfo, CudaDispatchConfig, CudaHpcStats,
+    CudaMultiGpuPool, GpuDeltaNetLayerParams, GpuDeltaNetMoeRouterParams, GpuDenseLayerParams,
+    GpuKvMode, GpuLmHeadParams, GpuMatrixRef, GpuMoeAttnRouterParams, GpuVectorRef,
+    MultiGpuLayerPartition, compute_self_healing_vram_budget, compute_vram_layer_splits,
 };
 pub use distributed::{
     CublasLtHandle, CublasLtProbe, DistributedCapabilities, NcclHandle, NcclProbe, RankSlice,

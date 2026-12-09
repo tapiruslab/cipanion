@@ -1246,6 +1246,18 @@ fn cmd_bench_model(flags: &[String]) -> cipanion_runtime::Result<()> {
             );
         }
     }
+    if let Some(hpc) = runtime.compute_engine().cuda_hpc_stats() {
+        println!(
+            "  GPU HPC    : kv_mode={} | graphs={}/{} (argmax_fast={}) | fused_norm_q8={} | pinned_dma={} | moe_direct_hits={}",
+            hpc.kv_mode,
+            hpc.graph_captures,
+            hpc.graph_launches,
+            hpc.argmax_graph_launches,
+            hpc.fused_norm_q8_active,
+            hpc.pinned_staging_active,
+            hpc.packed_moe_direct_hits,
+        );
+    }
 
     // Turn 3: Warm Prefix KV-Cache Reuse + Follow-up Decode
     let stats2 = runtime.generate_from_tokens(&prompt_seq_2, &params, |_| true)?;
@@ -4088,6 +4100,19 @@ fn cmd_advise(args: &[String]) -> std::result::Result<(), String> {
     println!("  Tier               : {}", rep.tier.display_label());
     println!("  GPU                : {} ({}x, {:.2} GiB VRAM)", rep.gpu_name, rep.gpu_count, rep.vram_total_bytes as f64 / GIB);
     println!("  System RAM         : {:.2} GiB total ({:.2} GiB free)", rep.ram_total_bytes as f64 / GIB, rep.ram_available_bytes as f64 / GIB);
+    let devs = cipanion_compute::CudaAccelerator::enumerate_devices();
+    if !devs.is_empty() {
+        let cluster_vram: u64 = devs.iter().map(|d| d.total_vram_bytes).sum();
+        let has_nccl = cipanion_compute::NcclProbe::probe().is_some();
+        let has_cublaslt = cipanion_compute::CublasLtProbe::probe().is_some();
+        println!(
+            "  CUDA Cluster       : {} device(s) ({:.2} GiB VRAM total) | NCCL={} | cuBLASLt={}",
+            devs.len(),
+            cluster_vram as f64 / GIB,
+            has_nccl,
+            has_cublaslt
+        );
+    }
     println!(
         "  Recommended KV     : {} | Prefix Disk Swap={} | Default Ctx={} | Coding Agent Max Ctx={}",
         rep.default_kv_precision,

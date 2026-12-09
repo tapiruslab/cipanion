@@ -1282,7 +1282,7 @@ fn fwht_block32_inplace(x: &mut [f32; 32]) {
 }
 
 #[inline]
-fn fwht_blocks_inplace(buf: &mut [f32]) {
+pub(crate) fn fwht_blocks_inplace(buf: &mut [f32]) {
     for blk in buf.chunks_exact_mut(32) {
         let mut arr = [0.0f32; 32];
         arr.copy_from_slice(blk);

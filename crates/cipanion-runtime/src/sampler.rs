@@ -126,6 +126,13 @@ impl Sampler {
         }
     }
 
+    /// Returns `true` when sampling is strictly deterministic argmax with no logit penalties.
+    pub fn is_pure_greedy(&self) -> bool {
+        self.params.temperature <= 0.0
+            && (self.params.repeat_penalty - 1.0).abs() < 1e-6
+            && self.params.dry_multiplier <= 0.0
+    }
+
     /// Applies deduplicated repetition penalty and DRY sequence repetition penalty onto `self.work_logits`.
     fn apply_repetition_penalties(&mut self, recent_tokens: &[u32]) {
         // 1. Deduplicated multiplicative repeat_penalty (applied ONCE per unique token in window

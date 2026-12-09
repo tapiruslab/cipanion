@@ -709,6 +709,45 @@ impl ComputeEngine {
             .unwrap_or(false)
     }
 
+    /// Uploads and pins a hot MoE expert with typed projection metadata (`gate`, `up`, `down`)
+    /// enabling O(1) zero-hash direct VRAM dispatch.
+    pub fn pin_packed_moe_expert_typed(
+        &self,
+        layer_idx: u32,
+        expert_id: u32,
+        gate: Option<crate::cuda::GpuMatrixRef<'_>>,
+        up: crate::cuda::GpuMatrixRef<'_>,
+        down: crate::cuda::GpuMatrixRef<'_>,
+        max_moe_vram_budget: usize,
+    ) -> bool {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return false;
+        };
+        cuda.pin_packed_moe_expert_typed(layer_idx, expert_id, gate, up, down, max_moe_vram_budget)
+            .unwrap_or(false)
+    }
+
+    /// Pre-warms a 2D weight matrix into VRAM cache without running compute.
+    pub fn prewarm_weight(&self, w: crate::cuda::GpuMatrixRef<'_>) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.prewarm_weight(w)
+    }
+
+    /// Pre-warms a 1D F32 vector into VRAM cache without running compute.
+    pub fn prewarm_f32_vec(&self, v: crate::cuda::GpuVectorRef<'_>) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.prewarm_f32_vec(v)
+    }
+
+    /// Returns active GPU-resident / HPC runtime telemetry when CUDA is initialized.
+    pub fn cuda_hpc_stats(&self) -> Option<crate::cuda::CudaHpcStats> {
+        self.cuda_accelerator().map(|c| c.hpc_stats())
+    }
+
     /// Unpins and frees a previously pinned packed MoE VRAM slab.
     pub fn unpin_packed_moe_expert(&self, layer_idx: u32, expert_id: u32) -> usize {
         self.cuda_accelerator()
@@ -1561,7 +1600,38 @@ impl ComputeEngine {
         })
     }
 
-    /// Returns `true` if GPU-resident FP16 KV-cache is active on this engine.
+    /// Allocates GPU-resident KV-cache using explicit [`crate::cuda::GpuKvMode`].
+    pub fn init_gpu_resident_kv_with_mode(
+        &self,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        kv_layer_mask: Option<&[bool]>,
+        mode: crate::cuda::GpuKvMode,
+    ) -> bool {
+        if !self.use_gpu {
+            return false;
+        }
+        self.cuda_accelerator().is_some_and(|c| {
+            c.init_gpu_resident_kv_with_mode(
+                n_layers,
+                n_kv_heads,
+                head_dim,
+                max_seq_len,
+                kv_layer_mask,
+                mode,
+            )
+        })
+    }
+
+    /// Returns the active GPU-resident KV-cache storage mode (`F16`, `Q8_0`, `Q4_0`, or `TurboQuant`).
+    pub fn gpu_resident_kv_mode(&self) -> crate::cuda::GpuKvMode {
+        self.cuda_accelerator()
+            .map_or(crate::cuda::GpuKvMode::F16, |c| c.gpu_resident_kv_mode())
+    }
+
+    /// Returns `true` if GPU-resident KV-cache is active on this engine.
     pub fn has_gpu_resident_kv(&self) -> bool {
         self.use_gpu
             && self
@@ -1621,6 +1691,28 @@ impl ComputeEngine {
             return Ok(false);
         };
         cuda.gpu_try_replay_decode_graph(hidden_in_out, pos, logits_out)
+    }
+
+    /// Replays a captured full-model decode CUDA Graph for pure greedy decode and downloads ONLY
+    /// the 4-byte winning token ID computed on-GPU (`d_argmax_tok`).
+    pub fn gpu_try_replay_decode_graph_argmax(
+        &self,
+        hidden_in: &[f32],
+        pos: usize,
+    ) -> Result<Option<u32>> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(None);
+        };
+        cuda.gpu_try_replay_decode_graph_argmax(hidden_in, pos)
+    }
+
+    /// Downloads the final resident `d_logits` vector back to `logits_out` (used once at the end
+    /// of greedy in-graph decode loops so `last_logits()` remains exact).
+    pub fn gpu_download_last_logits(&self, logits_out: &mut [f32]) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        cuda.gpu_download_last_logits(logits_out)
     }
 
     /// Begins capturing a full-model single-token decode CUDA Graph across all layers + LM head.
@@ -1854,6 +1946,34 @@ impl ComputeEngine {
             "GPU MoE FFN requires active CUDA accelerator",
         ))?;
         cuda.gpu_begin_moe_ffn_resident(batch_size, hidden_dim, host_normed_in)
+    }
+
+    /// Attempts O(1) zero-hash execution of a pre-pinned `VramHot` MoE expert directly in VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_try_accumulate_packed_moe_expert_resident(
+        &self,
+        layer_idx: u32,
+        expert_id: u32,
+        batch_size: usize,
+        hidden_dim: usize,
+        token_indices: Option<&[u32]>,
+        weights: &[f32],
+    ) -> Result<bool> {
+        let Some(cuda) = self.cuda_accelerator() else {
+            return Ok(false);
+        };
+        let ran = cuda.gpu_try_accumulate_packed_moe_expert_resident(
+            layer_idx,
+            expert_id,
+            batch_size,
+            hidden_dim,
+            token_indices,
+            weights,
+        )?;
+        if ran {
+            self.matvec_calls.fetch_add(3, Ordering::Relaxed);
+        }
+        Ok(ran)
     }
 
     /// Accumulates one active SwiGLU expert on GPU (`gate + up -> swiglu -> down -> weighted accum`)

@@ -4896,9 +4896,17 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const warpNote = (cuda?.active && cuda?.warps_per_cta)
             ? ` · ${cuda.warps_per_cta}w${cuda.prefer_dp4a ? "+dp4a" : ""}`
             : "";
-          $("statCuda").textContent = cuda?.active ? `${cuda.device_name}${warpNote}` : "CPU Fallback";
+          const hpcKv = (cuda?.active && cuda?.gpu_kv_mode && cuda.gpu_kv_mode !== "none")
+            ? ` · KV:${String(cuda.gpu_kv_mode).toUpperCase()}`
+            : "";
+          const hpcGraph = (cuda?.active && (cuda?.graph_launches || 0) > 0)
+            ? ` · Graph:${cuda.graph_launches}${(cuda?.argmax_graph_launches || 0) > 0 ? ` (Argmax:${cuda.argmax_graph_launches})` : ""}`
+            : "";
+          const hpcFused = (cuda?.active && cuda?.fused_norm_q8) ? " · FusedQ8" : "";
+          $("statCuda").textContent = cuda?.active ? `${cuda.device_name}${warpNote}${hpcKv}${hpcGraph}${hpcFused}` : "CPU Fallback";
+          const moeDirect = (cuda?.packed_moe_direct_hits || 0) > 0 ? ` · ${cuda.packed_moe_direct_hits} direct` : "";
           const packedMoeNote = (cuda?.active && (cuda?.packed_moe_experts || 0) > 0)
-            ? ` • MoE:${cuda.packed_moe_experts} (${fmtBytes(cuda.packed_moe_bytes || 0)})`
+            ? ` • MoE:${cuda.packed_moe_experts} (${fmtBytes(cuda.packed_moe_bytes || 0)}${moeDirect})`
             : "";
           $("statVramCache").textContent = cuda?.active
             ? `${cuda.vram_cache_hits}/${cuda.vram_cache_hits + cuda.vram_cache_misses} (${fmtBytes(cuda.vram_cache_bytes)})${packedMoeNote}`

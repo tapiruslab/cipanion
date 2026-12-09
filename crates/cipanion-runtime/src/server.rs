@@ -9783,18 +9783,30 @@ fn format_status_inner(rt: &CipanionRuntime) -> String {
         let gpu_kv = cuda.gpu_resident_kv_bytes();
         let dcfg = cuda.dispatch_config();
         let (packed_moe_experts, packed_moe_bytes) = cuda.packed_moe_vram_stats();
+        let hpc = cuda.hpc_stats();
         format!(
-            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes}}}"#,
+            r#"{{"active":true,"device_name":{},"vram_total_bytes":{},"vram_cache_hits":{},"vram_cache_misses":{},"vram_cache_bytes":{},"gpu_resident":{gpu_res},"gpu_resident_kv_bytes":{gpu_kv},"warps_per_cta":{},"prefer_dp4a":{},"packed_moe_experts":{packed_moe_experts},"packed_moe_bytes":{packed_moe_bytes},"gpu_kv_mode":{},"graph_captures":{},"graph_launches":{},"argmax_graph_launches":{},"fused_norm_q8":{},"pinned_staging":{},"packed_moe_direct_hits":{},"gpu_count":{},"total_cluster_vram_bytes":{},"nccl_available":{},"cublaslt_available":{}}}"#,
             json_string(cuda.device_name()),
             cuda.vram_total_bytes(),
             hits,
             misses,
             cache_bytes,
             dcfg.matvec_warps_per_cta,
-            dcfg.prefer_dp4a
+            dcfg.prefer_dp4a,
+            json_string(hpc.kv_mode),
+            hpc.graph_captures,
+            hpc.graph_launches,
+            hpc.argmax_graph_launches,
+            hpc.fused_norm_q8_active,
+            hpc.pinned_staging_active,
+            hpc.packed_moe_direct_hits,
+            hpc.gpu_count,
+            hpc.total_cluster_vram_bytes,
+            hpc.nccl_available,
+            hpc.cublaslt_available
         )
     } else {
-        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0}"#.to_owned()
+        r#"{"active":false,"device_name":"","vram_total_bytes":0,"vram_cache_hits":0,"vram_cache_misses":0,"vram_cache_bytes":0,"gpu_resident":false,"gpu_resident_kv_bytes":0,"warps_per_cta":0,"prefer_dp4a":false,"packed_moe_experts":0,"packed_moe_bytes":0,"gpu_kv_mode":"none","graph_captures":0,"graph_launches":0,"argmax_graph_launches":0,"fused_norm_q8":false,"pinned_staging":false,"packed_moe_direct_hits":0,"gpu_count":0,"total_cluster_vram_bytes":0,"nccl_available":false,"cublaslt_available":false}"#.to_owned()
     };
 
     let vulkan_json = if let Some(vk) = engine.vulkan_accelerator() {
