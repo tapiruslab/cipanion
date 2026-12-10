@@ -10077,6 +10077,74 @@ fn term_matches_hay(hay: &str, term: &str) -> bool {
     stem.chars().count() >= 4 && hay.contains(&stem)
 }
 
+fn has_corpus_identity_anchor(
+    query_terms: &[String],
+    project_name: Option<&str>,
+    hits: &[RagHit],
+) -> bool {
+    const WEB_NOISE: &[&str] = &[
+        "http", "https", "www", "com", "org", "net", "io", "html", "htm", "index",
+    ];
+    if query_terms.is_empty() {
+        return false;
+    }
+
+    let mut anchors: Vec<String> = Vec::new();
+    let mut push_anchor = |tok: &str| {
+        if tok.chars().count() >= 4
+            && !WEB_NOISE.contains(&tok)
+            && !anchors.iter().any(|existing| existing == tok)
+        {
+            anchors.push(tok.to_owned());
+        }
+    };
+
+    if let Some(pname) = project_name {
+        let norm = normalize_unicode_term(pname);
+        for tok in norm.split(|c: char| !c.is_alphanumeric()) {
+            push_anchor(tok);
+        }
+    }
+
+    let mut meta_docs: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for h in hits {
+        let rel_low = h.rel_path.trim().to_ascii_lowercase();
+        if rel_low.starts_with("http://") || rel_low.starts_with("https://") {
+            let norm_url = normalize_unicode_term(&h.rel_path);
+            for tok in norm_url.split(|c: char| !c.is_alphanumeric()) {
+                push_anchor(tok);
+            }
+        }
+        let doc_key = if !h.doc_id.is_empty() {
+            h.doc_id.clone()
+        } else if !h.rel_path.is_empty() {
+            h.rel_path.clone()
+        } else {
+            h.filename.clone()
+        };
+        let meta_norm =
+            normalize_unicode_term(&format!("{} {} {}", h.filename, h.rel_path, h.section_title));
+        for tok in meta_norm.split(|c: char| !c.is_alphanumeric()) {
+            if tok.chars().count() >= 4 && !WEB_NOISE.contains(&tok) {
+                meta_docs
+                    .entry(tok.to_owned())
+                    .or_default()
+                    .insert(doc_key.clone());
+            }
+        }
+    }
+    for (tok, doc_set) in meta_docs {
+        if doc_set.len() >= 2 {
+            push_anchor(&tok);
+        }
+    }
+
+    query_terms
+        .iter()
+        .any(|qt| anchors.iter().any(|a| a == qt || term_matches_hay(a, qt)))
+}
+
 /// Verifies that retrieved RAG hits genuinely cover the user's subject terms (stem-aware and
 /// cross-lingual across expanded query variants) rather than accidentally colliding on a generic
 /// word when the queried entity is absent from the corpus, and prunes trailing low-signal hits.
@@ -10085,6 +10153,7 @@ fn verify_and_prune_rag_hits(
     rewritten_query: Option<&str>,
     expanded_queries: &[String],
     neural_active: bool,
+    project_name: Option<&str>,
     hits: &mut Vec<RagHit>,
 ) -> bool {
     if hits.is_empty() {
@@ -10116,7 +10185,12 @@ fn verify_and_prune_rag_hits(
 
     let hays: Vec<String> = hits
         .iter()
-        .map(|h| normalize_unicode_term(&format!("{} {}", h.filename, h.content)))
+        .map(|h| {
+            normalize_unicode_term(&format!(
+                "{} {} {} {}",
+                h.filename, h.rel_path, h.section_title, h.content
+            ))
+        })
         .collect();
 
     let best_lex = hits
@@ -10186,7 +10260,16 @@ fn verify_and_prune_rag_hits(
             .fold(0.0f32, f32::max)
     };
 
+    let matched_distinct_raw = raw_terms
+        .iter()
+        .filter(|t| hays.iter().any(|hay| term_matches_hay(hay, t)))
+        .count();
+    let has_identity_anchor = has_corpus_identity_anchor(&raw_terms, project_name, hits);
+    let preserve_corpus_anchored_hits =
+        best_lex > 0.0 && (has_identity_anchor || matched_distinct_raw >= 2);
+
     let raw_missing_long = !has_cross_lingual_expansion
+        && !preserve_corpus_anchored_hits
         && raw_terms.len() >= 2
         && raw_terms
             .iter()
@@ -10200,6 +10283,7 @@ fn verify_and_prune_rag_hits(
         is_author_or_overview && has_author_or_cover_hit && (best_cov > 0.0 || best_lex > 0.0);
 
     if !preserve_cross_lingual_author_hits
+        && !preserve_corpus_anchored_hits
         && best_sem < 0.48
         && ((anchor_source.len() == 1 && best_lex <= 0.0 && best_cov <= 0.0)
             || (anchor_source.len() >= 2
@@ -10211,10 +10295,12 @@ fn verify_and_prune_rag_hits(
         return false;
     }
 
-    let has_strong = hits
-        .iter()
-        .zip(coverages.iter())
-        .any(|(h, &cov)| cov >= 0.65 || h.lexical_score >= 14.0 || h.semantic_score >= 0.45);
+    let has_strong = hits.iter().zip(coverages.iter()).any(|(h, &cov)| {
+        cov >= 0.65
+            || h.lexical_score >= 14.0
+            || (best_lex > 0.0 && h.lexical_score >= best_lex * 0.70)
+            || h.semantic_score >= 0.45
+    });
     if has_strong && hits.len() > 1 {
         let mut idx = 0usize;
         hits.retain(|h| {
@@ -10223,7 +10309,8 @@ fn verify_and_prune_rag_hits(
             let keep_attr = is_author_or_overview
                 && (h.chunk_index == 0
                     || is_attribution_metadata_chunk(&h.filename, &h.section_title, &h.content));
-            keep_attr || cov >= 0.40 || h.lexical_score >= 8.0 || h.semantic_score >= 0.40
+            let keep_rel_lex = best_lex > 0.0 && h.lexical_score >= best_lex * 0.45;
+            keep_attr || keep_rel_lex || cov >= 0.40 || h.lexical_score >= 8.0 || h.semantic_score >= 0.40
         });
     }
 
@@ -10395,10 +10482,46 @@ fn handle_studio_rag_query(
                 return Ok(());
             }
 
+            let proj_meta = rag
+                .list_projects()
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.id == project_id));
+            let proj_name = proj_meta.as_ref().map(|p| p.name.clone());
+            let proj_scope = proj_meta.as_ref().and_then(|p| {
+                let desc = p.description.trim();
+                let sys = p.system_prompt.trim();
+                let combined = match (desc.is_empty(), sys.is_empty()) {
+                    (false, false) => format!("{desc} — {sys}"),
+                    (false, true) => desc.to_owned(),
+                    (true, false) => sys.to_owned(),
+                    (true, true) => String::new(),
+                };
+                if combined.is_empty() { None } else { Some(combined) }
+            });
+
+            let raw_subject_terms = extract_rag_subject_terms(query);
+            let has_identity_anchor =
+                has_corpus_identity_anchor(&raw_subject_terms, proj_name.as_deref(), &hits);
+            let matched_distinct_raw = raw_subject_terms
+                .iter()
+                .filter(|t| {
+                    hits.iter().any(|h| {
+                        let hay = normalize_unicode_term(&format!(
+                            "{} {} {} {}",
+                            h.filename, h.rel_path, h.section_title, h.content
+                        ));
+                        term_matches_hay(&hay, t)
+                    })
+                })
+                .count();
+
             let (top_coverage, has_long_match) = if let Some(top) = hits.first()
                 && !q_terms.is_empty()
             {
-                let hay = normalize_unicode_term(&format!("{} {}", top.filename, top.content));
+                let hay = normalize_unicode_term(&format!(
+                    "{} {} {} {}",
+                    top.filename, top.rel_path, top.section_title, top.content
+                ));
                 let matched = q_terms.iter().filter(|t| term_matches_hay(&hay, t)).count();
                 let long_hit = q_terms
                     .iter()
@@ -10408,9 +10531,11 @@ fn handle_studio_rag_query(
                 (0.0, false)
             };
             let is_strong_direct_match = !hits.is_empty()
-                && has_long_match
-                && ((has_question_mark && best_lex >= 14.0 && top_coverage >= 0.65)
-                    || (best_lex >= 22.0 && top_coverage >= 0.75));
+                && best_lex > 0.0
+                && (has_identity_anchor
+                    || matched_distinct_raw >= 2
+                    || (has_long_match
+                        && ((has_question_mark && top_coverage >= 0.65) || top_coverage >= 0.75)));
             let needs_rewrite = smart_rewrite
                 && !query.trim().is_empty()
                 && !shared.generating.load(Ordering::Relaxed)
@@ -10424,22 +10549,6 @@ fn handle_studio_rag_query(
             let mut rewrite_ms: u64 = 0;
 
             if needs_rewrite {
-                let proj_meta = rag
-                    .list_projects()
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|p| p.id == project_id));
-                let proj_name = proj_meta.as_ref().map(|p| p.name.clone());
-                let proj_scope = proj_meta.as_ref().and_then(|p| {
-                    let desc = p.description.trim();
-                    let sys = p.system_prompt.trim();
-                    let combined = match (desc.is_empty(), sys.is_empty()) {
-                        (false, false) => format!("{desc} — {sys}"),
-                        (false, true) => desc.to_owned(),
-                        (true, false) => sys.to_owned(),
-                        (true, true) => String::new(),
-                    };
-                    if combined.is_empty() { None } else { Some(combined) }
-                });
                 let rw_t0 = std::time::Instant::now();
                 let rw_out = shared.with_runtime_mut(|rt| {
                     rt.rewrite_rag_query_with_scope_preserving_kv(
@@ -10452,9 +10561,11 @@ fn handle_studio_rag_query(
                 rewrite_ms = rw_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 match rw_out {
                     Ok(Some(Ok(crate::session::RagRewriteOutcome::SkipRag))) => {
-                        hits.clear();
-                        raw_hits_backup.clear();
-                        skipped_chitchat = true;
+                        if !has_identity_anchor && matched_distinct_raw < 2 && best_lex <= 0.0 {
+                            hits.clear();
+                            raw_hits_backup.clear();
+                            skipped_chitchat = true;
+                        }
                     }
                     Ok(Some(Ok(crate::session::RagRewriteOutcome::Rewritten(rewritten)))) => {
                         let variants = split_expanded_rag_queries(&rewritten);
@@ -10546,12 +10657,20 @@ fn handle_studio_rag_query(
                     rewritten_query.as_deref(),
                     &expanded_queries,
                     neural_active,
+                    proj_name.as_deref(),
                     &mut hits,
                 )
             {
                 if rewritten_query.is_some()
-                    && best_lex >= 7.0
-                    && verify_and_prune_rag_hits(query, None, &[], neural_active, &mut raw_hits_backup)
+                    && best_lex > 0.0
+                    && verify_and_prune_rag_hits(
+                        query,
+                        None,
+                        &[],
+                        neural_active,
+                        proj_name.as_deref(),
+                        &mut raw_hits_backup,
+                    )
                 {
                     hits = raw_hits_backup;
                 } else if rewritten_query.is_none()
@@ -12557,5 +12676,81 @@ mod tests {
         assert_eq!(fields[0].data, b"RIFF\x24\x00\x00\x00WAVE\xFF\x00\xFE");
         assert_eq!(fields[1].name, "language");
         assert_eq!(fields[1].data, b"ms");
+    }
+
+    #[test]
+    fn rag_corpus_identity_anchor_handles_cross_lingual_and_rejects_unrelated_noise() {
+        let web_hits = || {
+            vec![
+                crate::rag::RagHit {
+                    doc_id: "doc_1".to_owned(),
+                    project_id: "proj_1".to_owned(),
+                    filename: "TapirusDB.md".to_owned(),
+                    rel_path: "https://tapirusdb.com".to_owned(),
+                    section_title: "TapirusDB Overview".to_owned(),
+                    chunk_index: 0,
+                    content: "TapirusDB is an embedded Rust database engine.".to_owned(),
+                    score: 0.077,
+                    lexical_score: 0.37,
+                    semantic_score: 0.0,
+                },
+                crate::rag::RagHit {
+                    doc_id: "doc_2".to_owned(),
+                    project_id: "proj_1".to_owned(),
+                    filename: "GitHub-TapirusDB.md".to_owned(),
+                    rel_path: "https://github.com/tapiruslab/TapirusDB".to_owned(),
+                    section_title: "About".to_owned(),
+                    chunk_index: 0,
+                    content: "Open-source Rust repository on GitHub.".to_owned(),
+                    score: 0.070,
+                    lexical_score: 0.36,
+                    semantic_score: 0.0,
+                },
+            ]
+        };
+
+        let mut malay_hits = web_hits();
+        assert!(verify_and_prune_rag_hits(
+            "sila baca laman web tapirusdb dan github yg sy bg as grounding tu",
+            None,
+            &[],
+            false,
+            Some("Pasal cipanion"),
+            &mut malay_hits,
+        ));
+        assert_eq!(malay_hits.len(), 2);
+
+        let mut arabic_hits = web_hits();
+        assert!(verify_and_prune_rag_hits(
+            "اقرأ موقع tapirusdb الذي أرسلته",
+            None,
+            &[],
+            false,
+            Some("Pasal cipanion"),
+            &mut arabic_hits,
+        ));
+        assert!(!arabic_hits.is_empty());
+
+        let mut oos_hits = vec![crate::rag::RagHit {
+            doc_id: "doc_policy".to_owned(),
+            project_id: "proj_test".to_owned(),
+            filename: "polisi_cuti.md".to_owned(),
+            rel_path: "docs/polisi_cuti.md".to_owned(),
+            section_title: "Polisi Cuti".to_owned(),
+            chunk_index: 0,
+            content: "Polisi cuti tahunan pekerja membenarkan 14 hari setahun.".to_owned(),
+            score: 0.04,
+            lexical_score: 1.8,
+            semantic_score: 0.0,
+        }];
+        assert!(!verify_and_prune_rag_hits(
+            "polisi makan zirafah",
+            None,
+            &[],
+            false,
+            Some("Test"),
+            &mut oos_hits,
+        ));
+        assert!(oos_hits.is_empty());
     }
 }

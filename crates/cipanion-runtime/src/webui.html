@@ -5347,6 +5347,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               if (m.stats.nvme_bytes_read > 0) parts.push(`NVMe ${fmtBytes(m.stats.nvme_bytes_read)}`);
               if (m.finishReason === "length") parts.push(state.lang === "bm" ? "Had konteks/token dicapai" : "Context/max_tokens reached");
             }
+            if (m.ragMeta && (!Array.isArray(m.citations) || !m.citations.length)) {
+              const lbl = m.ragMeta.skipped
+                ? (state.lang === "bm" ? "RAG: dilangkau" : "RAG: skipped")
+                : (state.lang === "bm" ? "RAG: 0 padanan" : "RAG: 0 matches");
+              parts.push(lbl);
+            }
             meta = `<div class="msg-meta">${parts.map(p => `<span>${esc(p)}</span>`).join("<span>•</span>")}<button type="button" class="copy-msg">${t("copy")}</button><button type="button" class="speak-msg">${t("readAloud")}</button></div>`;
           }
           const avatarHtml = m.role === "user"
@@ -5525,7 +5531,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               navigator.serviceWorker?.getRegistration?.().then(r => r?.update?.()).catch(() => {});
             }
           }
-          $("versionTag").textContent = `v${d.version || "0.3.19"} • Pure Rust`;
+          $("versionTag").textContent = `v${d.version || "0.3.20"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           $("strategyBadge").textContent = d.plan?.strategy || "Standby";
           const visionReady = !!(loaded && d.model?.vision_ready);
@@ -5716,7 +5722,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.19",
+          version: "0.3.20",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -7723,6 +7729,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               } else if (rwQuery) {
                 ragSavedNote = `Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms)`;
               }
+              assistantMsg.ragMeta = {
+                project: proj.name,
+                count: Array.isArray(assistantMsg.citations) ? assistantMsg.citations.length : 0,
+                skipped: ragSkippedChitchat,
+                outOfScope: !!ragData.out_of_scope
+              };
             }
           } catch (_) { }
         }
@@ -10779,7 +10791,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (badge) { badge.textContent = "Connected"; badge.className = "badge green"; }
         if (msg) {
           const modelLabel = data?.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.19"} at ${getEngineDisplayUrl()}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.20"} at ${getEngineDisplayUrl()}${modelLabel}`;
           msg.style.color = "var(--emerald)";
         }
         refreshPhonePairInfo();
@@ -11327,7 +11339,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.19"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.20"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
           renderEngineOfflineGuide(false);
           if (modalLocal) modalLocal.style.display = "none";
@@ -11590,7 +11602,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
           if (feedRes.ok) {
             const feed = await feedRes.json();
-            const curVer = statusData?.version || "0.3.19";
+            const curVer = statusData?.version || "0.3.20";
             const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
             const info = {
               current_version: curVer,
