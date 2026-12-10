@@ -957,6 +957,60 @@
       border-color: var(--rose-border)
     }
 
+    .speed-badge-btn {
+      cursor: pointer;
+      user-select: none;
+      transition: filter .12s, transform .08s, box-shadow .12s
+    }
+
+    .speed-badge-btn:hover {
+      filter: brightness(.95);
+      box-shadow: 0 0 0 2px var(--border-strong)
+    }
+
+    .speed-badge-btn:active {
+      transform: scale(.97)
+    }
+
+    [data-theme="dark"] .speed-badge-btn:hover {
+      filter: brightness(1.12)
+    }
+
+    .speed-info-pop {
+      position: fixed;
+      z-index: 160;
+      width: min(330px, calc(100vw - 24px));
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, .2);
+      padding: 12px 14px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+      line-height: 1.5
+    }
+
+    .speed-info-pop.open {
+      display: flex
+    }
+
+    .speed-info-tech {
+      padding: 8px 10px;
+      border-radius: var(--radius);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 2px
+    }
+
     .danger-box {
       padding: 7px 10px;
       border-radius: var(--radius);
@@ -3107,7 +3161,7 @@
           <button type="button" class="model-pill" id="btnOpenHubTop" title="Click to switch or download GGUF models">
             <span class="dot" id="modelDot"></span>
             <span class="model-name" id="modelName">Connecting...</span>
-            <span class="badge" id="strategyBadge">--</span>
+            <span class="badge speed-badge-btn" id="strategyBadge" role="button" tabindex="0" title="Click for speed & hardware details">--</span>
             <span class="badge green" id="visionBadge" style="display:none"><svg class="ico ico-sm" viewBox="0 0 24 24">
                 <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
                 <circle cx="12" cy="12" r="3" />
@@ -4259,6 +4313,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
     </div>
   </div>
 
+  <div id="speedInfoPopover" class="speed-info-pop" role="dialog" aria-label="Speed &amp; hardware details"></div>
+
   <script>
     (() => {
       // === PWA & Dynamic Local/Remote Engine Connection Layer ===
@@ -4906,6 +4962,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         renderProjectBanner();
         renderChats();
         renderMessages();
+        if (typeof syncTopStrategyBadge === "function") syncTopStrategyBadge(statusData);
         if ($("hubModal").classList.contains("open") && hubData) {
           renderHubModal();
           renderAdvisorCard();
@@ -5453,6 +5510,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             $("connText").textContent = state.lang === "bm" ? "Mod Jauh • Sambung PC" : "Remote Mode • Connect PC";
             $("modelName").textContent = state.lang === "bm" ? "Sambung ke Enjin PC" : "Connect to PC Engine";
             $("strategyBadge").textContent = "Remote";
+            $("strategyBadge").className = "badge speed-badge-btn";
             const offBanner = $("engineOfflineBanner");
             if (offBanner) offBanner.classList.remove("show");
             renderMessages();
@@ -5531,9 +5589,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               navigator.serviceWorker?.getRegistration?.().then(r => r?.update?.()).catch(() => {});
             }
           }
-          $("versionTag").textContent = `v${d.version || "0.3.20"} • Pure Rust`;
+          $("versionTag").textContent = `v${d.version || "0.3.21"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
-          $("strategyBadge").textContent = d.plan?.strategy || "Standby";
+          if (typeof syncTopStrategyBadge === "function") {
+            syncTopStrategyBadge(d);
+          } else {
+            $("strategyBadge").textContent = d.plan?.strategy || "Standby";
+          }
           const visionReady = !!(loaded && d.model?.vision_ready);
           const embedOnly = !!(loaded && d.model?.embedding_only);
           $("visionBadge").style.display = visionReady ? "inline-flex" : "none";
@@ -5677,6 +5739,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (!statusData) {
             $("modelName").textContent = state.lang === "bm" ? "Enjin Luar Talian — Klik Sambung" : "Engine Offline — Connect";
             $("strategyBadge").textContent = "Offline";
+            $("strategyBadge").className = "badge speed-badge-btn";
           }
           const offBanner = $("engineOfflineBanner");
           const targetEl = $("engineBannerTarget");
@@ -5722,7 +5785,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.20",
+          version: "0.3.21",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -5758,7 +5821,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         $("modelDot").className = "dot";
         $("connText").textContent = "Web UI Preview Mode";
         $("modelName").textContent = statusData.model.id;
-        $("strategyBadge").textContent = statusData.plan.strategy;
+        if (typeof syncTopStrategyBadge === "function") syncTopStrategyBadge(statusData);
         $("modeBadge").textContent = "Preview";
         $("statProfile").textContent = statusData.profile;
         $("barVram").style.width = "67%"; $("barRam").style.width = "33%"; $("barNvme").style.width = "0%";
@@ -5801,11 +5864,220 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return String(path).replace(/^.*[\\/]/, "").replace(/\.gguf$/i, "");
       }
 
+      const ragPerfAdapter = { modelId: "", perfScale: 1.0, lastColdTtftMs: 0 };
+
+      function recordObservedTurnTtft(ttftMs, prefixCacheTokens, hadRag) {
+        if (!hadRag || !Number.isFinite(ttftMs) || ttftMs <= 0) return;
+        const curModel = statusData?.model?.id || "";
+        if (!curModel) return;
+        if (ragPerfAdapter.modelId !== curModel) {
+          ragPerfAdapter.modelId = curModel;
+          ragPerfAdapter.perfScale = 1.0;
+          ragPerfAdapter.lastColdTtftMs = 0;
+        }
+        if ((prefixCacheTokens || 0) >= 64) return;
+        ragPerfAdapter.lastColdTtftMs = ttftMs;
+        const targetScale = ttftMs > 18000 ? 0.62 : (ttftMs > 10000 ? 0.80 : (ttftMs < 3500 ? 1.15 : 1.0));
+        ragPerfAdapter.perfScale = Math.max(0.45, Math.min(1.20, ragPerfAdapter.perfScale * 0.5 + targetScale * 0.5));
+      }
+
+      function computeAdaptiveRagBudget(sd) {
+        const modelId = sd?.model?.id || "";
+        if (modelId && ragPerfAdapter.modelId !== modelId) {
+          ragPerfAdapter.modelId = modelId;
+          ragPerfAdapter.perfScale = 1.0;
+          ragPerfAdapter.lastColdTtftMs = 0;
+        }
+        const kvCur = Number(sd?.model?.cached_tokens || 0);
+        const kvMax = Number(sd?.model?.max_seq_len || 4096);
+        const kvRemain = Math.max(200, kvMax - kvCur);
+        const plan = sd?.plan || {};
+        const vramL = Number(plan.vram_layers || 0);
+        const ramL = Number(plan.ram_layers || 0);
+        const nvmeL = Number(plan.nvme_layers || 0);
+        const totalL = Math.max(1, vramL + ramL + nvmeL);
+        const vramRatio = (vramL + ramL + nvmeL) > 0 ? (vramL / totalL) : 1.0;
+        const hasCublasLt = !!sd?.hardware?.cuda?.cublaslt_available;
+
+        let chars = kvRemain < 900 ? 950 : (kvRemain < 1600 ? 1850 : 2850);
+        let residencyFactor = 1.0;
+        if (nvmeL > 0) {
+          residencyFactor = 0.50;
+        } else if (ramL > 0) {
+          residencyFactor = Math.max(0.55, 0.55 + 0.30 * vramRatio);
+        } else if (!hasCublasLt && Number(sd?.model?.size_bytes || 0) >= 3 * 1024 * 1024 * 1024) {
+          residencyFactor = 0.82;
+        }
+        chars = Math.round(chars * residencyFactor * ragPerfAdapter.perfScale);
+        chars = Math.max(900, Math.min(3200, chars));
+        const limit = chars < 1450 ? 3 : (chars < 2200 ? 4 : 5);
+        return { maxChars: chars, limit, kvRemain, residencyFactor };
+      }
+
       function shortStrategyName(strategy) {
         if (!strategy) return "";
         if (/hybrid/i.test(strategy)) return "Hybrid";
         if (/nvme|tier/i.test(strategy)) return "NVMe";
         return strategy;
+      }
+
+      function classifySpeedTier(strategy, fitLevel) {
+        const s = String(strategy || "");
+        const isBm = state.lang === "bm";
+        if (!s || /^(standby|remote|offline|--)$/i.test(s.trim())) {
+          return { tier: "idle", label: s || "Standby", cls: "", shortDesc: "", techName: s || "Standby", tip: "" };
+        }
+        if (/nvme|tier/i.test(s) || fitLevel === "heavy_warning" || fitLevel === "eco_stream") {
+          return {
+            tier: "heavy",
+            label: isBm ? "🐢 Berat" : "🐢 Heavy",
+            cls: fitLevel === "heavy_warning" ? "rose" : "amber",
+            shortDesc: isBm
+              ? "Guna ruang storan SSD, perlahan tetapi muat model besar."
+              : "Streams weights from SSD storage; slower, but runs very large models.",
+            techName: s,
+            tip: isBm
+              ? "Untuk respons harian yang pantas, pilih model bertanda ⚡ Pantas."
+              : "For snappy daily chat, choose a model marked ⚡ Fast."
+          };
+        }
+        if (/hybrid|ram-only|\bram\b/i.test(s) || fitLevel === "good") {
+          return {
+            tier: "moderate",
+            label: isBm ? "⚖️ Sederhana" : "⚖️ Moderate",
+            cls: "amber",
+            shortDesc: isBm
+              ? "Agak berat, mula menjawab lebih perlahan sedikit."
+              : "Heavier on this GPU; first replies take a little longer.",
+            techName: s,
+            tip: isBm
+              ? "Tukar ke model ⚡ Pantas jika mahu jawapan bermula dalam beberapa saat."
+              : "Switch to a ⚡ Fast model if you want replies to start within seconds."
+          };
+        }
+        return {
+          tier: "fast",
+          label: isBm ? "⚡ Pantas" : "⚡ Fast",
+          cls: "green",
+          shortDesc: isBm
+            ? "Muat penuh dalam GPU, mula menjawab dalam beberapa saat."
+            : "Fits completely in GPU memory; replies start in a few seconds.",
+          techName: s,
+          tip: ""
+        };
+      }
+
+      function renderSpeedBadgeHtml(strategy, fitLevel, detailObj) {
+        const info = classifySpeedTier(strategy, fitLevel);
+        if (info.tier === "idle") {
+          return `<span class="badge">${esc(info.label)}</span>`;
+        }
+        const payload = esc(JSON.stringify({
+          strategy: String(strategy || ""),
+          fitLevel: String(fitLevel || ""),
+          ...detailObj
+        }));
+        const titleTxt = `${info.techName} — ${info.shortDesc} (${state.lang === "bm" ? "Klik untuk info teknikal" : "Click for technical details"})`;
+        return `<button type="button" class="badge ${info.cls} speed-badge-btn" data-speed-info="${payload}" title="${esc(titleTxt)}">${esc(info.label)} <span style="opacity:.7;font-size:10px">ⓘ</span></button>`;
+      }
+
+      function buildActiveSpeedPayload() {
+        const d = statusData;
+        if (!d || !d.loaded) {
+          const isBm = state.lang === "bm";
+          return {
+            name: d ? "Standby" : "Offline",
+            strategy: $("strategyBadge")?.textContent || "Standby",
+            fitLevel: "",
+            customDesc: isBm
+              ? "Tiada model dimuat pada GPU/RAM lagi. Klik nama model di bar atas untuk memilih model."
+              : "No model is loaded in GPU/RAM yet. Click the model pill to load one."
+          };
+        }
+        const plan = d.plan || {};
+        const vramL = Number(plan.vram_layers || 0);
+        const ramL = Number(plan.ram_layers || 0);
+        const nvmeL = Number(plan.nvme_layers || 0);
+        const totL = vramL + ramL + nvmeL;
+        const vramUsed = fmtBytes(plan.vram_used_bytes || 0);
+        const vramUsable = fmtBytes(plan.usable_vram_bytes || 0);
+        const ramUsed = fmtBytes(plan.ram_used_bytes || 0);
+        const budget = typeof computeAdaptiveRagBudget === "function" ? computeAdaptiveRagBudget(d) : null;
+        return {
+          name: d.model?.id || "Active Model",
+          strategy: plan.strategy || "Full-VRAM",
+          fitLevel: nvmeL > 0 ? "eco_stream" : (ramL > 0 ? "good" : "optimal"),
+          layersLine: totL > 0 ? `GPU ${vramL}/${totL} · RAM ${ramL}/${totL} · SSD ${nvmeL}/${totL}` : "",
+          memLine: `VRAM ${vramUsed} / ${vramUsable}` + (ramUsed && ramL > 0 ? ` • RAM ${ramUsed}` : ""),
+          ragLine: budget ? `RAG Budget: ~${budget.maxChars} chars (${budget.limit} hits${ragPerfAdapter.perfScale < 0.98 ? ", TTFT-tuned" : ""})` : "",
+          meta: [d.model?.size_bytes ? fmtBytes(d.model.size_bytes) : "", d.profile ? `profile=${d.profile}` : ""].filter(Boolean).join(" · ")
+        };
+      }
+
+      function syncTopStrategyBadge(d) {
+        const el = $("strategyBadge");
+        if (!el) return;
+        if (!d || !d.loaded) {
+          el.textContent = d ? "Standby" : (isMobileUnconfiguredHosted() ? "Remote" : "Offline");
+          el.className = "badge speed-badge-btn";
+          el.title = state.lang === "bm" ? "Status enjin (Klik untuk info)" : "Engine status (Click for details)";
+          return;
+        }
+        const plan = d.plan || {};
+        const fitLvl = Number(plan.nvme_layers || 0) > 0 ? "eco_stream" : (Number(plan.ram_layers || 0) > 0 ? "good" : "optimal");
+        const info = classifySpeedTier(plan.strategy || "Full-VRAM", fitLvl);
+        el.innerHTML = `${esc(info.label)} <span style="opacity:.7;font-size:10px">ⓘ</span>`;
+        el.className = `badge ${info.cls} speed-badge-btn`.trim();
+        el.title = `${info.techName} — ${info.shortDesc}`;
+      }
+
+      function hideSpeedInfoPopover() {
+        const pop = $("speedInfoPopover");
+        if (pop) pop.classList.remove("open");
+      }
+
+      function showSpeedInfoPopover(anchorEl, payload) {
+        const pop = $("speedInfoPopover");
+        if (!pop || !anchorEl || !payload) return;
+        const isBm = state.lang === "bm";
+        const info = classifySpeedTier(payload.strategy, payload.fitLevel);
+        const desc = payload.customDesc || info.shortDesc || "";
+        const techLines = [];
+        if (info.techName && info.tier !== "idle") {
+          techLines.push(`${isBm ? "Mod teknikal" : "Mode"}: <strong>${esc(info.techName)}</strong>`);
+        }
+        if (payload.layersLine) techLines.push(esc(payload.layersLine));
+        if (payload.memLine) techLines.push(esc(payload.memLine));
+        if (payload.meta) techLines.push(esc(payload.meta));
+        if (payload.ragLine) techLines.push(esc(payload.ragLine));
+
+        pop.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap">
+              <span class="badge ${info.cls}">${esc(info.label)}</span>
+              ${payload.name ? `<strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px">${esc(payload.name)}</strong>` : ""}
+            </div>
+            <button type="button" class="btn btn-icon" id="btnCloseSpeedPop" style="width:24px;height:24px;font-size:11px" aria-label="Close">✕</button>
+          </div>
+          ${desc ? `<div style="color:var(--text)">${esc(desc)}</div>` : ""}
+          ${techLines.length ? `<div class="speed-info-tech"><span style="font-family:var(--font-sans);font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-dim)">${isBm ? "Apa yang digunakan" : "Technical Details"}</span>${techLines.map(l => `<div>${l}</div>`).join("")}</div>` : ""}
+          ${info.tip ? `<div style="font-size:11.5px;color:var(--text-muted)">💡 ${esc(info.tip)}</div>` : ""}
+        `;
+        pop.classList.add("open");
+        const r = anchorEl.getBoundingClientRect();
+        const pw = Math.min(330, window.innerWidth - 24);
+        const ph = pop.offsetHeight || 160;
+        let left = Math.min(Math.max(12, r.left), window.innerWidth - pw - 12);
+        let top = r.bottom + 8;
+        if (top + ph > window.innerHeight - 12 && r.top - ph - 8 >= 12) {
+          top = r.top - ph - 8;
+        }
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
+        $("btnCloseSpeedPop")?.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          hideSpeedInfoPopover();
+        });
       }
 
       function renderModalityIcons(item) {
@@ -5965,7 +6237,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             const langTag = shortLangHint(m.lang_badge);
             const rightBadge = isCurrent
               ? `<span class="badge green">● ${esc(t("activeModelBadge"))}</span>`
-              : `<span class="badge ${m.fit_level === "heavy_warning" ? "rose" : (m.fit_level === "eco_stream" ? "amber" : "")}">${esc(shortStrategyName(m.strategy))}</span>`;
+              : renderSpeedBadgeHtml(m.strategy, m.fit_level, {
+                  name: m.name,
+                  meta: [m.architecture, m.layers ? `${m.layers} layers` : "", fmtBytes(totalSize), m.recommended_profile ? `profile=${m.recommended_profile}` : ""].filter(Boolean).join(" · ")
+                });
             const offloadBtnHtml = m.managed !== false
               ? `<button type="button" class="btn-ghost-danger" data-offload-idx="${idx}" title="${esc((state.lang === "bm" ? "Padam dari SSD (" : "Offload (") + fmtBytes(totalSize) + ")")}">${ICO.trash}</button>`
               : `<span class="badge" title="External folder">${esc(t("externalFile"))}</span>`;
@@ -6124,7 +6399,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         <div>
           <div class="hub-card-top">
             <strong>${esc(c.name)}</strong>
-            <span class="badge ${badgeCls}">${esc(shortStrategyName(c.fit_badge))}</span>
+            ${renderSpeedBadgeHtml(c.fit_badge, c.fit_level, {
+              name: c.name,
+              meta: [c.params, c.quant, fmtBytes(c.size_bytes), c.recommended_profile ? `profile=${c.recommended_profile}` : ""].filter(Boolean).join(" · ")
+            })}
           </div>
           <div class="hub-meta">${[esc(c.params), esc(c.quant), fmtBytes(c.size_bytes), langTag].filter(Boolean).join(" · ")}</div>
           ${warnHtml}
@@ -6258,7 +6536,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             ? `<span class="badge ${rankNum <= 3 && (m.fit_level === "optimal" || m.fit_level === "good") ? "green" : ""}" style="margin-right:4px">#${rankNum}${rankNum === 1 && (m.fit_level === "optimal" || m.fit_level === "good") ? (state.lang === "bm" ? " Terbaik Peranti" : " Best for your device") : ""}</span>`
             : "";
           const fitPill = m.fit_badge
-            ? `<span class="badge ${fitCls}">${esc(shortStrategyName(m.fit_badge))}</span>`
+            ? renderSpeedBadgeHtml(m.fit_badge, m.fit_level, {
+                name: m.name,
+                meta: [m.params_label || "", m.est_size_bytes ? `~${fmtBytes(m.est_size_bytes)}` : "", m.architecture || ""].filter(Boolean).join(" · ")
+              })
             : `<span class="badge ${sup.cls}">${esc(sup.label)}</span>`;
           const langTag = shortLangHint(m.lang_badge);
           const metaParts = [
@@ -6343,7 +6624,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             <div style="display:flex;flex-direction:column;gap:2px;min-width:190px;flex:1">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <strong style="font-size:12.5px;font-family:var(--font-mono)">${esc(q.quant)}</strong>${bestBadge}${splitBadge}
-                <span class="badge ${fitCls}">${esc(q.fit_badge)}</span>
+                ${renderSpeedBadgeHtml(q.fit_badge, q.fit_level, {
+                  name: `${rep.name} (${q.quant})`,
+                  meta: [fmtBytes(q.size_bytes), `Rec: ${q.recommended_profile}`].filter(Boolean).join(" · ")
+                })}
               </div>
               <div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono)">${esc(q.filename)} • ${fmtBytes(q.size_bytes)} • Rec: ${esc(q.recommended_profile)}</div>
             </div>
@@ -7616,12 +7900,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const hasStrictProjectScope = Boolean(proj && proj.system_prompt && proj.system_prompt.trim());
         if (proj && state.ragEnabled && text && shouldRunRagQuery(text)) {
           try {
-            // Dynamically scale RAG excerpt budget when KV-cache is filling up, while keeping enough
-            // room for all top-3 chunks (up to ~900 chars each) so conclusions are never chopped off.
-            const kvCur = Number(statusData?.model?.cached_tokens || 0);
-            const kvMax = Number(statusData?.model?.max_seq_len || 4096);
-            const kvRemain = Math.max(200, kvMax - kvCur);
-            const dynamicMaxRagChars = kvRemain < 900 ? 950 : (kvRemain < 1600 ? 1850 : 2850);
+            const ragBudget = computeAdaptiveRagBudget(statusData);
+            const dynamicMaxRagChars = ragBudget.maxChars;
 
             // Provide last 3 turns of clean conversation context so the KV-preserving Query
             // Contextualizer resolves pronouns & follow-ups cleanly (like frontier chat apps).
@@ -7639,7 +7919,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               body: JSON.stringify({
                 project_id: proj.id,
                 query: text,
-                limit: 5,
+                limit: ragBudget.limit,
                 smart_rewrite: true,
                 recent_context: recentTurns
               })
@@ -7969,6 +8249,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           $("btnStop").style.display = "none";
           if (assistantMsg.stats) {
             $("liveSpeed").textContent = `${assistantMsg.stats.decode_tok_per_sec.toFixed(1)} tok/s`;
+            recordObservedTurnTtft(
+              Number(assistantMsg.stats.ttft_ms || 0),
+              Number(assistantMsg.stats.prefix_cache_tokens || 0),
+              hasFreshRagHits
+            );
           } else {
             $("liveSpeed").style.display = "none";
           }
@@ -8065,6 +8350,40 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       $("promptInput").addEventListener("input", () => { autoResize(); updateVisionTip(); });
       $("promptInput").addEventListener("keydown", e => {
         if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+      });
+
+      if ($("strategyBadge")) {
+        $("strategyBadge").addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          showSpeedInfoPopover($("strategyBadge"), buildActiveSpeedPayload());
+        });
+        $("strategyBadge").addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            showSpeedInfoPopover($("strategyBadge"), buildActiveSpeedPayload());
+          }
+        });
+      }
+      document.addEventListener("click", (e) => {
+        const badgeBtn = e.target.closest?.("button.speed-badge-btn[data-speed-info]");
+        if (badgeBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            const payload = JSON.parse(badgeBtn.dataset.speedInfo || "{}");
+            showSpeedInfoPopover(badgeBtn, payload);
+          } catch (_) { }
+          return;
+        }
+        const pop = $("speedInfoPopover");
+        if (pop && pop.classList.contains("open") && !pop.contains(e.target) && e.target.id !== "strategyBadge" && !e.target.closest?.("#strategyBadge")) {
+          hideSpeedInfoPopover();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") hideSpeedInfoPopover();
       });
 
       $("btnOpenHubTop").addEventListener("click", () => openHubModal());
@@ -10791,7 +11110,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (badge) { badge.textContent = "Connected"; badge.className = "badge green"; }
         if (msg) {
           const modelLabel = data?.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.20"} at ${getEngineDisplayUrl()}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.21"} at ${getEngineDisplayUrl()}${modelLabel}`;
           msg.style.color = "var(--emerald)";
         }
         refreshPhonePairInfo();
@@ -11339,7 +11658,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.20"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.21"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
           renderEngineOfflineGuide(false);
           if (modalLocal) modalLocal.style.display = "none";
@@ -11602,7 +11921,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
           if (feedRes.ok) {
             const feed = await feedRes.json();
-            const curVer = statusData?.version || "0.3.20";
+            const curVer = statusData?.version || "0.3.21";
             const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
             const info = {
               current_version: curVer,

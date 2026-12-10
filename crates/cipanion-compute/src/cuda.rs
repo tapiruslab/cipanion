@@ -10453,17 +10453,22 @@ impl CudaAccelerator {
             }
             let _ = cu_stream_synchronize(stream);
 
-            // Query live free VRAM via `cuMemGetInfo` so we NEVER spill over physical GDDR into
-            // slow Windows WDDM shared system RAM (reserve >= 320 MiB headroom on >= 2 GiB GPUs).
+            // Query live free VRAM via `cuMemGetInfo` and reserve adaptive headroom (higher on
+            // Windows WDDM desktop GPUs to avoid silent GDDR->system-RAM spill over PCIe).
             let mut free_mem = 0usize;
             let mut live_total_mem = total_mem;
             let vram_cache_budget = if let Some(get_info) = cu_mem_get_info
                 && get_info(&mut free_mem, &mut live_total_mem) == CUDA_SUCCESS
                 && free_mem > 0
             {
-                let reserve = (320 * 1024 * 1024usize).min(free_mem / 5);
+                let reserve = compute_adaptive_vram_reserve(
+                    free_mem,
+                    live_total_mem,
+                    0,
+                    cfg!(target_os = "windows"),
+                );
                 let safe_free = free_mem.saturating_sub(reserve);
-                ((safe_free as f64) * 0.95) as usize
+                ((safe_free as f64) * 0.96) as usize
             } else {
                 ((total_mem as f64) * 0.72) as usize
             };
@@ -12393,7 +12398,12 @@ impl CudaAccelerator {
             } else {
                 ((self.vram_total_bytes as f64) * 0.72) as usize
             };
-            let reserve = (320 * 1024 * 1024usize).min(avail_free / 5);
+            let reserve = compute_adaptive_vram_reserve(
+                avail_free,
+                live_total,
+                ws.vram_cache_bytes,
+                cfg!(target_os = "windows"),
+            );
             if total_kv_bytes.saturating_add(reserve) > avail_free {
                 return false;
             }
@@ -12468,7 +12478,12 @@ impl CudaAccelerator {
                 && get_info(&mut free_after, &mut live_total) == CUDA_SUCCESS
                 && free_after > 0
             {
-                let post_reserve = (192 * 1024 * 1024usize).min(free_after / 4);
+                let post_reserve = compute_adaptive_vram_reserve(
+                    free_after,
+                    live_total,
+                    ws.vram_cache_bytes.saturating_add(total_kv_bytes),
+                    cfg!(target_os = "windows"),
+                );
                 let add_budget = free_after.saturating_sub(post_reserve);
                 ws.vram_cache_budget = ws.vram_cache_bytes.saturating_add(add_budget);
             } else {
@@ -18151,8 +18166,31 @@ impl CudaAccelerator {
         }
 
         unsafe {
-            // Fast path: fits directly inside remaining VRAM cache budget.
-            if pinned || ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget {
+            // Fast path: fits directly inside remaining VRAM cache budget (guarded on Windows WDDM
+            // so live desktop compositor/scratch spikes never force slow PCIe shared-memory paging).
+            let mut allow_fast_cache =
+                pinned || ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget;
+            #[cfg(target_os = "windows")]
+            if allow_fast_cache && !pinned && w_bytes >= 8 * 1024 * 1024 {
+                let mut free_now = 0usize;
+                let mut total_now = 0usize;
+                if let Some(get_info) = fns.cu_mem_get_info
+                    && get_info(&mut free_now, &mut total_now) == CUDA_SUCCESS
+                    && free_now > 0
+                {
+                    let reserve = compute_adaptive_vram_reserve(
+                        free_now,
+                        total_now,
+                        ws.vram_cache_bytes,
+                        true,
+                    );
+                    if free_now < w_bytes.saturating_add(reserve) {
+                        ws.vram_cache_budget = ws.vram_cache_bytes;
+                        allow_fast_cache = false;
+                    }
+                }
+            }
+            if allow_fast_cache {
                 let alloc_bytes = w_bytes.max(16);
                 let mut dev_ptr: CUdeviceptr = 0;
                 if (fns.cu_mem_alloc)(&mut dev_ptr, alloc_bytes) == CUDA_SUCCESS {
@@ -21007,10 +21045,12 @@ impl CudaAccelerator {
                 && get_info(&mut free_now, &mut total_now) == CUDA_SUCCESS
                 && free_now > 0
             {
-                ws.vram_cache_budget = compute_self_healing_vram_budget(
+                ws.vram_cache_budget = compute_self_healing_vram_budget_with_total(
                     ws.vram_cache_bytes,
                     free_now,
+                    total_now,
                     ws.vram_cache_budget,
+                    cfg!(target_os = "windows"),
                 );
             }
             freed > 0
@@ -21789,6 +21829,54 @@ impl CudaMultiGpuPool {
     }
 }
 
+/// Computes adaptive physical VRAM headroom from live `cuMemGetInfo` telemetry.
+/// On Windows WDDM GPUs it scales with observed OS/desktop pressure so batched Tensor Core
+/// prefill never spills into slow shared system RAM over PCIe; on dedicated Linux/HPC GPUs
+/// it keeps overhead compact to maximize resident weights.
+pub fn compute_adaptive_vram_reserve(
+    free_bytes: usize,
+    total_bytes: usize,
+    active_engine_bytes: usize,
+    is_wddm: bool,
+) -> usize {
+    if free_bytes == 0 {
+        return 0;
+    }
+    let mib = 1024 * 1024usize;
+    let total = total_bytes.max(free_bytes);
+    if is_wddm {
+        let os_occupied = total
+            .saturating_sub(free_bytes)
+            .saturating_sub(active_engine_bytes);
+        let target = (384 * mib)
+            .max(total / 12)
+            .max(os_occupied / 2)
+            .min(1280 * mib);
+        target.min(free_bytes / 3)
+    } else {
+        let target = (256 * mib)
+            .max(total / 32)
+            .clamp(192 * mib, 512 * mib);
+        target.min(free_bytes / 4)
+    }
+}
+
+/// Recomputes dynamic VRAM cache budget using live total VRAM and WDDM/Linux awareness.
+pub fn compute_self_healing_vram_budget_with_total(
+    cached_bytes: usize,
+    free_bytes: usize,
+    total_bytes: usize,
+    prev_budget: usize,
+    is_wddm: bool,
+) -> usize {
+    if free_bytes == 0 {
+        return prev_budget.max(cached_bytes);
+    }
+    let reserve = compute_adaptive_vram_reserve(free_bytes, total_bytes, cached_bytes, is_wddm);
+    let safe_add = free_bytes.saturating_sub(reserve);
+    cached_bytes.saturating_add(safe_add).max(cached_bytes)
+}
+
 /// Recomputes dynamic VRAM cache budget from live free physical VRAM so transient prefill spikes
 /// never permanently collapse decode weight caching.
 pub fn compute_self_healing_vram_budget(
@@ -21796,12 +21884,13 @@ pub fn compute_self_healing_vram_budget(
     free_bytes: usize,
     prev_budget: usize,
 ) -> usize {
-    if free_bytes == 0 {
-        return prev_budget.max(cached_bytes);
-    }
-    let reserve = (192 * 1024 * 1024usize).min(free_bytes / 4);
-    let safe_add = free_bytes.saturating_sub(reserve);
-    cached_bytes.saturating_add(safe_add).max(cached_bytes)
+    compute_self_healing_vram_budget_with_total(
+        cached_bytes,
+        free_bytes,
+        cached_bytes.saturating_add(free_bytes),
+        prev_budget,
+        cfg!(target_os = "windows"),
+    )
 }
 
 /// Pure helper computing VRAM-proportional contiguous `[start, end)` layer ranges across GPUs.
@@ -22427,5 +22516,24 @@ mod tests {
         unsafe {
             let _ = (cuda.fns.cu_mem_free)(d_norm_w);
         }
+    }
+
+    #[test]
+    fn adaptive_vram_reserve_protects_wddm_and_maximizes_hpc_gpu() {
+        let mib = 1024 * 1024usize;
+        let gib = 1024 * mib;
+
+        // 6 GiB Windows WDDM laptop GPU with ~800 MiB already used by Windows desktop compositor:
+        // reserves ~512 MiB so batched RAG prefill does not spill over PCIe shared memory.
+        let r_win_6g = compute_adaptive_vram_reserve(5300 * mib, 6 * gib, 0, true);
+        assert!(r_win_6g >= 480 * mib && r_win_6g <= 640 * mib, "got {r_win_6g}");
+
+        // 80 GiB headless Linux H100 keeps reserve tightly bounded (<= 512 MiB) so >99% VRAM is usable.
+        let r_h100 = compute_adaptive_vram_reserve(78 * gib, 80 * gib, 0, false);
+        assert_eq!(r_h100, 512 * mib);
+
+        // Low-VRAM 2 GiB GPU caps safely at <= free / 3 so weights still have room.
+        let r_low = compute_adaptive_vram_reserve(900 * mib, 2 * gib, 0, true);
+        assert!(r_low <= 300 * mib, "got {r_low}");
     }
 }
