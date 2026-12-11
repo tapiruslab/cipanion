@@ -593,6 +593,16 @@ pub fn models_dir() -> PathBuf {
     dir
 }
 
+/// Release era & knowledge-cutoff metadata inferred from GGUF headers, model family, or HF dates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelTimelineInfo {
+    pub release_year: u16,
+    pub release_label: String,
+    pub cutoff_en: String,
+    pub cutoff_bm: String,
+    pub recency_tier: &'static str, // "latest" | "recent" | "older" | "unknown"
+}
+
 /// Discovered local `.gguf` file with zero-weight inspected metadata and 3-tier fit assessment.
 #[derive(Debug, Clone)]
 pub struct LocalModelInfo {
@@ -616,6 +626,7 @@ pub struct LocalModelInfo {
     pub strategy: String,
     pub recommended_profile: &'static str,
     pub lang_badge: &'static str,
+    pub timeline: ModelTimelineInfo,
 }
 
 /// Summary returned after offloading a managed local GGUF model (and any split shards / companion
@@ -799,6 +810,196 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
         "Frontier Reasoning & Agentic Code • Multilingual"
     } else {
         "Multilingual GGUF"
+    }
+}
+
+fn current_year_utc() -> u16 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_767_225_600);
+    // Civil year from Unix epoch seconds (Howard Hinnant's civil_from_days algorithm).
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }) as u16
+}
+
+fn short_month_name(month: u8) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+fn parse_iso_year_month(iso_date: &str) -> Option<(u16, u8)> {
+    let s = iso_date.trim();
+    if s.len() < 4 {
+        return None;
+    }
+    let year: u16 = s.get(0..4)?.parse().ok()?;
+    if !(2020..=2040).contains(&year) {
+        return None;
+    }
+    let month = if s.len() >= 7 && s.as_bytes().get(4) == Some(&b'-') {
+        s.get(5..7)?.parse::<u8>().ok().filter(|m| (1..=12).contains(m)).unwrap_or(0)
+    } else {
+        0
+    };
+    Some((year, month))
+}
+
+fn extract_date_tag_from_text(text: &str) -> Option<(u16, u8)> {
+    for raw in text.split(['-', '_', ' ', '/', '.', ':']) {
+        let tok = raw.trim();
+        if tok.len() != 4 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(year) = tok.parse::<u16>()
+            && (2022..=2030).contains(&year)
+        {
+            return Some((year, 0));
+        }
+        let a: u8 = tok[0..2].parse().ok()?;
+        let b: u8 = tok[2..4].parse().ok()?;
+        // `YYMM` format (e.g. `2407`, `2503`, `2507`, `2602`)
+        if (23..=30).contains(&a) && (1..=12).contains(&b) {
+            return Some((2000 + u16::from(a), b));
+        }
+        // `MMYY` format (e.g. `0924` in OLMoE-1B-7B-0924), ignoring `0414` (`MMDD` on GLM-4).
+        if (1..=12).contains(&a) && (23..=26).contains(&b) && tok != "0414" {
+            return Some((2000 + u16::from(b), a));
+        }
+    }
+    None
+}
+
+fn classify_recency_tier(release_year: u16) -> &'static str {
+    if release_year == 0 {
+        return "unknown";
+    }
+    let cur = current_year_utc();
+    if release_year >= cur {
+        "latest"
+    } else if release_year + 1 == cur {
+        "recent"
+    } else {
+        "older"
+    }
+}
+
+/// Infers model release year, approximate knowledge cutoff, and recency tier from family,
+/// filename date tags, GGUF metadata, and live HuggingFace timestamps.
+pub fn infer_model_timeline(
+    name: &str,
+    filename: &str,
+    arch: &str,
+    repo_or_url: &str,
+    iso_date: &str,
+    skip_cutoff: bool,
+) -> ModelTimelineInfo {
+    let hint = format!("{name} {filename} {repo_or_url} {arch}").to_ascii_lowercase();
+    let explicit_date = extract_date_tag_from_text(&hint);
+
+    // Ordered from most specific sub-generation to broader family.
+    const FAMILY_TIMELINES: &[(&[&str], u16, &str, &str, &str)] = &[
+        // --- 2026 Next-Gen ---
+        (&["qwen4exp", "qwen4", "qwen-4"], 2026, "2026", "~2026", "~2026"),
+        (&["qwen3.8", "qwen3.5", "qwen35"], 2026, "2026", "~Early 2026", "~Awal 2026"),
+        (&["gemma4", "gemma-4", "gemma 4", "medgemma-2", "embeddinggemma-2"], 2026, "2026", "~2026", "~2026"),
+        (&["nemotron-3.5", "nemotron 3.5", "nemotron3.5"], 2026, "2026", "~2026", "~2026"),
+        (&["deepseek32", "deepseek4", "deepseek-v4", "deepseek-v3.2"], 2026, "2026", "~2026", "~2026"),
+        (&["glm5", "glm-5", "glm-dsa", "mistral4", "mistral-large4", "kimi-k3", "kimi-linear", "minimax-m3", "mimo2", "step35", "inkling-2", "inkling2"], 2026, "2026", "~2026", "~2026"),
+        // --- 2025 Generation ---
+        (&["qwen3"], 2025, "Apr 2025", "~Early 2025", "~Awal 2025"),
+        (&["gemma3", "gemma-3", "gemma 3", "embeddinggemma"], 2025, "Mar 2025", "~Aug 2024", "~Ogos 2024"),
+        (&["llama-4", "llama 4", "llama4"], 2025, "Apr 2025", "~Aug 2024", "~Ogos 2024"),
+        (&["gpt-oss"], 2025, "Aug 2025", "~2025", "~2025"),
+        (&["deepseek-r1", "deepseek-v3"], 2025, "Jan 2025", "~Jul 2024", "~Jul 2024"),
+        (&["kimi-dev"], 2025, "Jun 2025", "~2025", "~2025"),
+        (&["smolvlm2", "smolvlm"], 2025, "Jan 2025", "~2024", "~2024"),
+        (&["glm4", "glm-4", "minimax-m2", "ministral-3", "mistral-small-3", "lfm2", "seed-oss"], 2025, "2025", "~2025", "~2025"),
+        // --- 2024 & Earlier ---
+        (&["olmoe"], 2024, "Sep 2024", "~Early 2024", "~Awal 2024"),
+        (&["llama-3.3", "llama 3.3", "llama3.3"], 2024, "Dec 2024", "~Dec 2023", "~Dis 2023"),
+        (&["llama-3.2", "llama 3.2", "llama3.2"], 2024, "Sep 2024", "~Dec 2023", "~Dis 2023"),
+        (&["llama-3.1", "llama 3.1", "llama3.1"], 2024, "Jul 2024", "~Dec 2023", "~Dis 2023"),
+        (&["llama-3", "llama 3", "llama3"], 2024, "Apr 2024", "~Dec 2023", "~Dis 2023"),
+        (&["llama-2", "llama 2", "llama2"], 2023, "Jul 2023", "~Sep 2022", "~Sep 2022"),
+        (&["qwen2.5", "qwen 2.5"], 2024, "Sep 2024", "~Jun 2024", "~Jun 2024"),
+        (&["qwen2", "qwen 2"], 2024, "Jun 2024", "~Early 2024", "~Awal 2024"),
+        (&["gemma2", "gemma-2", "gemma 2"], 2024, "Jun 2024", "~2024", "~2024"),
+        (&["smollm2"], 2024, "Nov 2024", "~2024", "~2024"),
+        (&["phi-4", "phi4"], 2024, "Dec 2024", "~2024", "~2024"),
+        (&["phi-3", "phi3"], 2024, "Apr 2024", "~Oct 2023", "~Okt 2023"),
+        (&["whisper-large-v3-turbo", "large-v3-turbo"], 2024, "Oct 2024", "", ""),
+        (&["whisper"], 2022, "Sep 2022", "", ""),
+    ];
+
+    let matched = FAMILY_TIMELINES
+        .iter()
+        .find(|(keys, _, _, _, _)| keys.iter().any(|k| hint.contains(k)));
+
+    let (mut release_year, mut release_label, mut cutoff_en, mut cutoff_bm) =
+        if let Some((_, yr, rel, cen, cbm)) = matched {
+            (*yr, (*rel).to_owned(), (*cen).to_owned(), (*cbm).to_owned())
+        } else if let Some((yr, mo)) = explicit_date {
+            let lbl = if mo > 0 {
+                format!("{} {yr}", short_month_name(mo))
+            } else {
+                yr.to_string()
+            };
+            (yr, lbl.clone(), format!("~{lbl}"), format!("~{lbl}"))
+        } else if let Some((yr, mo)) = parse_iso_year_month(iso_date) {
+            let lbl = if mo > 0 {
+                format!("{} {yr}", short_month_name(mo))
+            } else {
+                yr.to_string()
+            };
+            (yr, lbl.clone(), format!("~{lbl}"), format!("~{lbl}"))
+        } else {
+            (0, String::new(), String::new(), String::new())
+        };
+
+    // Refine release month/year when the model filename carries an explicit newer date tag (e.g. Qwen3-2507).
+    if let Some((eyr, emo)) = explicit_date
+        && eyr >= release_year
+        && release_year > 0
+        && emo > 0
+        && matched.is_some()
+    {
+        release_year = eyr;
+        release_label = format!("{} {eyr}", short_month_name(emo));
+    }
+
+    if skip_cutoff {
+        cutoff_en.clear();
+        cutoff_bm.clear();
+    }
+
+    let recency_tier = classify_recency_tier(release_year);
+    ModelTimelineInfo {
+        release_year,
+        release_label,
+        cutoff_en,
+        cutoff_bm,
+        recency_tier,
     }
 }
 
@@ -1069,6 +1270,20 @@ pub(crate) fn inspect_model_candidate(
         } else {
             infer_language_capability(&name, &layout.arch.architecture, size_bytes)
         };
+        let header_url = index
+            .get_str("general.url")
+            .or_else(|| index.get_str("general.source.url"))
+            .or_else(|| index.get_str("general.repo_url"))
+            .or_else(|| index.get_str("general.base_model.0.repo_url"))
+            .unwrap_or("");
+        let timeline = infer_model_timeline(
+            &name,
+            &filename,
+            &layout.arch.architecture,
+            header_url,
+            "",
+            is_embedding_only || is_auxiliary_draft,
+        );
         Some(LocalModelInfo {
             name,
             filename,
@@ -1090,6 +1305,7 @@ pub(crate) fn inspect_model_candidate(
             strategy,
             recommended_profile,
             lang_badge,
+            timeline,
         })
     } else {
         let shards = discover_gguf_shards(path);
@@ -1118,6 +1334,14 @@ pub(crate) fn inspect_model_candidate(
         } else {
             infer_language_capability(&display_name, "gguf", size_bytes)
         };
+        let timeline = infer_model_timeline(
+            &display_name,
+            &filename,
+            "gguf",
+            "",
+            "",
+            is_embedding_only || is_auxiliary_draft,
+        );
         Some(LocalModelInfo {
             name: display_name,
             filename,
@@ -1139,6 +1363,7 @@ pub(crate) fn inspect_model_candidate(
             strategy,
             recommended_profile,
             lang_badge,
+            timeline,
         })
     }
 }
@@ -1946,7 +2171,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"is_auxiliary_draft":{},"base_model_name":{base_json},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"is_auxiliary_draft":{},"base_model_name":{base_json},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -1966,6 +2191,11 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 json_string(m.lang_badge),
                 json_string(fit_level),
                 json_string(&fit_warning),
+                m.timeline.release_year,
+                json_string(&m.timeline.release_label),
+                json_string(&m.timeline.cutoff_en),
+                json_string(&m.timeline.cutoff_bm),
+                json_string(m.timeline.recency_tier),
             )
         })
         .collect::<Vec<_>>()
@@ -2013,8 +2243,17 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
             };
             let rank_score = fit_tier + power_bonus + moe_bonus + embed_penalty;
 
+            let timeline = infer_model_timeline(
+                c.name,
+                c.filename,
+                c.architecture,
+                c.url,
+                "",
+                c.category == "embedding" || c.category == "audio",
+            );
+
             let item_json = format!(
-                r#"{{"id":{},"name":{},"filename":{},"category":{},"architecture":{},"params":{},"quant":{},"size_bytes":{},"mmproj_size_bytes":{},"has_vision":{},"url":{},"tier_en":{},"tier_bm":{},"lang_badge":{},"installed":{},"main_installed":{},"mmproj_installed":{},"local_path":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{}}}"#,
+                r#"{{"id":{},"name":{},"filename":{},"category":{},"architecture":{},"params":{},"quant":{},"size_bytes":{},"mmproj_size_bytes":{},"has_vision":{},"url":{},"tier_en":{},"tier_bm":{},"lang_badge":{},"installed":{},"main_installed":{},"mmproj_installed":{},"local_path":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{}}}"#,
                 json_string(c.id),
                 json_string(c.name),
                 json_string(c.filename),
@@ -2037,6 +2276,11 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 json_string(fit_level),
                 json_string(&fit_warning),
                 json_string(rec_prof),
+                timeline.release_year,
+                json_string(&timeline.release_label),
+                json_string(&timeline.cutoff_en),
+                json_string(&timeline.cutoff_bm),
+                json_string(timeline.recency_tier),
             );
             (rank_score, c.size_bytes, item_json)
         })
@@ -2088,5 +2332,34 @@ mod embedding_guard_tests {
         assert!(!DownloadManager::is_supported_download_filename("random.bin"));
         assert!(!DownloadManager::is_supported_download_filename("ggml-small.bin.part"));
         assert!(!DownloadManager::is_supported_download_filename("../ggml-small-q5_1.bin"));
+    }
+
+    #[test]
+    fn infers_model_release_year_cutoff_and_recency_dynamically() {
+        use super::infer_model_timeline;
+
+        let qwen35 = infer_model_timeline("Qwen3.5-9B", "Qwen3.5-9B-Q4_K_M.gguf", "qwen35", "", "", false);
+        assert_eq!(qwen35.release_year, 2026);
+        assert_eq!(qwen35.recency_tier, "latest");
+        assert!(!qwen35.cutoff_en.is_empty());
+
+        let llama31 = infer_model_timeline("Meta Llama 3.1 8B Instruct", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "llama", "", "", false);
+        assert_eq!(llama31.release_year, 2024);
+        assert_eq!(llama31.recency_tier, "older");
+        assert_eq!(llama31.cutoff_en, "~Dec 2023");
+
+        let olmoe = infer_model_timeline("OLMoE 1B 7B 0924 Instruct", "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf", "olmoe", "", "", false);
+        assert_eq!(olmoe.release_year, 2024);
+        assert_eq!(olmoe.release_label, "Sep 2024");
+        assert_eq!(olmoe.recency_tier, "older");
+
+        let whisper = infer_model_timeline("Whisper Small STT", "ggml-small-q5_1.bin", "whisper", "", "", true);
+        assert_eq!(whisper.release_year, 2022);
+        assert!(whisper.cutoff_en.is_empty());
+
+        let unknown_hf = infer_model_timeline("Custom-NextGen-Model", "Custom-NextGen-Q4_K_M.gguf", "custom", "", "2026-11-28T10:00:00.000Z", false);
+        assert_eq!(unknown_hf.release_year, 2026);
+        assert_eq!(unknown_hf.release_label, "Nov 2026");
+        assert_eq!(unknown_hf.recency_tier, "latest");
     }
 }

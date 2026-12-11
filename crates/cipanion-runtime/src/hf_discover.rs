@@ -20,7 +20,8 @@ use cipanion_scheduler::HardwareProfile;
 
 use crate::json::{JsonValue, json_string, parse_json};
 use crate::model_hub::{
-    evaluate_hardware_fit, infer_language_capability, is_embedding_only_model, models_dir,
+    ModelTimelineInfo, evaluate_hardware_fit, infer_language_capability, infer_model_timeline,
+    is_embedding_only_model, models_dir,
 };
 
 /// Verified HuggingFace GGUF publishers prioritized by default to guard against unverified uploads.
@@ -118,6 +119,7 @@ pub struct HfDiscoveredModel {
     pub pc_rank_score: i32,
     pub pc_rank: usize,
     pub family_key: String,
+    pub timeline: ModelTimelineInfo,
 }
 
 /// Companion vision projector (`mmproj*.gguf`) found inside a HuggingFace GGUF repo.
@@ -171,6 +173,7 @@ pub struct HfRepoInspection {
     pub mmproj: Option<HfMmprojFile>,
     pub quants: Vec<HfQuantFile>,
     pub hf_url: String,
+    pub timeline: ModelTimelineInfo,
 }
 
 /// Returns `true` if `author` is in `TRUSTED_HF_PUBLISHERS` (case-insensitive).
@@ -681,6 +684,15 @@ pub fn parse_hf_discovery_list_json(
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_owned();
+        let created_at = item
+            .get("createdAt")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let iso_hint = if !created_at.trim().is_empty() {
+            created_at
+        } else {
+            last_modified.as_str()
+        };
 
         let (arch, total_params, context_length, has_vision, is_moe, is_embedding) =
             extract_arch_and_meta(item, repo_id);
@@ -697,6 +709,7 @@ pub fn parse_hf_discovery_list_json(
         };
         let lang_badge = infer_language_capability(&name, &arch, est_size_bytes);
         let family_key = normalize_family_key(repo_id);
+        let timeline = infer_model_timeline(&name, repo_id, &arch, repo_id, iso_hint, is_embedding);
 
         out.push(HfDiscoveredModel {
             repo_id: repo_id.to_owned(),
@@ -730,6 +743,7 @@ pub fn parse_hf_discovery_list_json(
             pc_rank_score: 0,
             pc_rank: 0,
             family_key,
+            timeline,
         });
     }
     Ok(out)
@@ -769,6 +783,15 @@ pub fn parse_hf_repo_inspection_json(
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_owned();
+    let created_at = obj
+        .get("createdAt")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let iso_hint = if !created_at.trim().is_empty() {
+        created_at
+    } else {
+        last_modified.as_str()
+    };
 
     let (arch, total_params, context_length, mut has_vision, is_moe, is_embedding) =
         extract_arch_and_meta(&obj, &repo_id);
@@ -925,11 +948,12 @@ pub fn parse_hf_repo_inspection_json(
         });
     }
 
-    // Sort smallest-to-largest for clear visual scanning, then mark the Smart Quant Pick.
+    // Sort smallest-to-largest first, mark the Smart Quant Pick, then promote Best Fit to top.
     quants.sort_by_key(|q| (q.is_split, q.size_bytes));
     if let Some(best_idx) = pick_best_quant_index(&quants, hw) {
         quants[best_idx].recommended = true;
     }
+    quants.sort_by_key(|q| (!q.recommended, q.is_split, q.size_bytes));
 
     let est_bytes = quants
         .iter()
@@ -937,6 +961,7 @@ pub fn parse_hf_repo_inspection_json(
         .map(|q| q.size_bytes)
         .unwrap_or_else(|| ((total_params as f64) * 0.55) as u64);
     let lang_badge = infer_language_capability(&name, &arch, est_bytes);
+    let timeline = infer_model_timeline(&name, &repo_id, &arch, &repo_id, iso_hint, is_embedding);
 
     Ok(HfRepoInspection {
         repo_id: repo_id.clone(),
@@ -964,6 +989,7 @@ pub fn parse_hf_repo_inspection_json(
         mmproj,
         quants,
         hf_url: format!("https://huggingface.co/{repo_id}"),
+        timeline,
     })
 }
 
@@ -991,7 +1017,7 @@ fn list_installed_gguf_filenames() -> Vec<String> {
 
 fn format_discovered_model_json(m: &HfDiscoveredModel) -> String {
     format!(
-        r#"{{"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{},"est_size_bytes":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"pc_rank_score":{},"pc_rank":{}}}"#,
+        r#"{{"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{},"est_size_bytes":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"pc_rank_score":{},"pc_rank":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{}}}"#,
         json_string(&m.repo_id),
         json_string(&m.name),
         json_string(&m.author),
@@ -1018,6 +1044,11 @@ fn format_discovered_model_json(m: &HfDiscoveredModel) -> String {
         json_string(m.recommended_profile),
         m.pc_rank_score,
         m.pc_rank,
+        m.timeline.release_year,
+        json_string(&m.timeline.release_label),
+        json_string(&m.timeline.cutoff_en),
+        json_string(&m.timeline.cutoff_bm),
+        json_string(m.timeline.recency_tier),
     )
 }
 
@@ -1058,7 +1089,7 @@ pub fn format_repo_inspection_json(rep: &HfRepoInspection) -> String {
         .join(",");
 
     format!(
-        r#"{{"ok":true,"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{},"mmproj":{mmproj_json},"quants":[{quants_json}]}}"#,
+        r#"{{"ok":true,"repo_id":{},"name":{},"author":{},"trusted":{},"downloads":{},"likes":{},"last_modified":{},"architecture":{},"total_params":{},"params_label":{},"context_length":{},"has_vision":{},"is_moe":{},"is_embedding":{},"support_status":{},"support_reason_en":{},"support_reason_bm":{},"lang_badge":{},"hf_url":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{},"mmproj":{mmproj_json},"quants":[{quants_json}]}}"#,
         json_string(&rep.repo_id),
         json_string(&rep.name),
         json_string(&rep.author),
@@ -1078,6 +1109,11 @@ pub fn format_repo_inspection_json(rep: &HfRepoInspection) -> String {
         json_string(rep.support_reason_bm),
         json_string(rep.lang_badge),
         json_string(&rep.hf_url),
+        rep.timeline.release_year,
+        json_string(&rep.timeline.release_label),
+        json_string(&rep.timeline.cutoff_en),
+        json_string(&rep.timeline.cutoff_bm),
+        json_string(rep.timeline.recency_tier),
     )
 }
 
@@ -1206,7 +1242,7 @@ pub fn discover_live_models_json(
         return Ok(cached);
     }
 
-    let expand_params = "expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=tags&expand[]=author&expand[]=pipeline_tag";
+    let expand_params = "expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=createdAt&expand[]=tags&expand[]=author&expand[]=pipeline_tag";
     let mut models: Vec<HfDiscoveredModel> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut trusted_fallback = false;

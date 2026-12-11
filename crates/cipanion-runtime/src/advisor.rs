@@ -525,6 +525,7 @@ mod tests {
             strategy: "Auto-3-Tier".to_owned(),
             recommended_profile: "balanced",
             lang_badge: "EN/BM",
+            timeline: Default::default(),
         }
     }
 
