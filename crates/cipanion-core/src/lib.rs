@@ -396,10 +396,22 @@ mod tests {
         );
         assert_eq!(
             classify_architecture_support("qwen4exp").tier,
-            ArchSupportTier::RequiresEngineUpdate
+            ArchSupportTier::Supported
         );
         assert_eq!(
             classify_architecture_support("deepseek41").tier,
+            ArchSupportTier::Supported
+        );
+        assert_eq!(
+            classify_architecture_support("glm5-next").tier,
+            ArchSupportTier::Supported
+        );
+        assert_eq!(
+            classify_architecture_support("qwen9exp").tier,
+            ArchSupportTier::RequiresEngineUpdate
+        );
+        assert_eq!(
+            classify_architecture_support("deepseek9").tier,
             ArchSupportTier::RequiresEngineUpdate
         );
         assert_eq!(

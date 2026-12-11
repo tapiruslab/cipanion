@@ -1795,7 +1795,7 @@ impl ComputeEngine {
             return Ok(());
         }
 
-        kv_cache.compute_flash_attention_gqa_ext(
+        kv_cache.compute_flash_attention_gqa_ext_with_positions(
             layer_idx,
             pos,
             q,
@@ -1807,6 +1807,63 @@ impl ComputeEngine {
             sliding_window,
             attn_scale,
             sinks,
+            None,
+            self.decode_threads,
+            out,
+        )?;
+        self.flash_attn_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Sparse-indexed online-softmax attention over explicit KV positions (`qsa_select_positions` / `dsa_select_positions`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_gqa_sparse(
+        &self,
+        kv_cache: &KvCache,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        sinks: Option<&[f32]>,
+        selected_positions: Option<&[usize]>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if selected_positions.is_none() {
+            return self.flash_attention_gqa_ext(
+                kv_cache,
+                layer_idx,
+                pos,
+                q,
+                n_heads,
+                n_kv_heads,
+                k_head_dim,
+                v_head_dim,
+                logit_softcap,
+                sliding_window,
+                attn_scale,
+                sinks,
+                out,
+            );
+        }
+        kv_cache.compute_flash_attention_gqa_ext_with_positions(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            n_kv_heads,
+            k_head_dim,
+            v_head_dim,
+            logit_softcap,
+            sliding_window,
+            attn_scale,
+            sinks,
+            selected_positions,
             self.decode_threads,
             out,
         )?;

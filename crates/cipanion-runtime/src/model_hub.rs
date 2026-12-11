@@ -791,6 +791,12 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
         } else {
             "Strong EN & Multilingual"
         }
+    } else if lower.contains("glm")
+        || lower.contains("minimax")
+        || lower.contains("mimo")
+        || lower.contains("step35")
+    {
+        "Frontier Reasoning & Agentic Code • Multilingual"
     } else {
         "Multilingual GGUF"
     }

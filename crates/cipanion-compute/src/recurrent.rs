@@ -21,29 +21,70 @@ pub struct LayerRecurrentState {
 #[derive(Debug, Default, Clone)]
 pub struct RecurrentStateCache {
     layers: HashMap<u32, LayerRecurrentState>,
+    ple_conv_states: HashMap<u32, Vec<f32>>,
+    token_history: Vec<u32>,
 }
 
 impl RecurrentStateCache {
     pub fn new() -> Self {
         Self {
             layers: HashMap::new(),
+            ple_conv_states: HashMap::new(),
+            token_history: Vec::new(),
         }
     }
 
-    /// Resets all recurrent convolution histories and SSM states to zero.
+    /// Resets all recurrent convolution histories, SSM states, PLE conv buffers, and token history.
     pub fn clear(&mut self) {
         for state in self.layers.values_mut() {
             state.conv_history.fill(0.0);
             state.ssm_state.fill(0.0);
         }
+        for buf in self.ple_conv_states.values_mut() {
+            buf.fill(0.0);
+        }
+        self.token_history.clear();
+    }
+
+    /// Truncates the rolling token history after KV-cache prefix trimming or truncation.
+    pub fn truncate_tokens(&mut self, new_len: usize) {
+        self.token_history.truncate(new_len);
+    }
+
+    /// Appends one decoded/prefilled token ID into rolling history (capped optionally by caller).
+    pub fn push_token(&mut self, token_id: u32) {
+        self.token_history.push(token_id);
+    }
+
+    /// Returns slice of preceding token IDs (`oldest .. newest`) at position `pos` (excluding `pos`).
+    pub fn prev_tokens_before(&self, pos: usize) -> &[u32] {
+        let end = pos.min(self.token_history.len());
+        &self.token_history[..end]
     }
 
     /// Total resident memory consumed by all active recurrent states in bytes.
     pub fn memory_bytes(&self) -> usize {
-        self.layers
+        let base: usize = self
+            .layers
             .values()
             .map(|s| (s.conv_history.len() + s.ssm_state.len()) * std::mem::size_of::<f32>())
-            .sum()
+            .sum();
+        let ple: usize = self
+            .ple_conv_states
+            .values()
+            .map(|v| v.len() * std::mem::size_of::<f32>())
+            .sum();
+        base + ple
+    }
+
+    /// Returns mutable buffer for `layer_idx`'s dilated PLE conv1d rolling history.
+    pub fn ple_conv_state_mut(&mut self, layer_idx: u32, len: usize) -> &mut Vec<f32> {
+        let entry = self.ple_conv_states.entry(layer_idx).or_default();
+        if entry.len() != len {
+            entry.clear();
+            entry.resize(len, 0.0);
+        }
+        entry
     }
 
     /// Returns mutable references to `(conv_history, ssm_state)` for `layer_idx`, allocating

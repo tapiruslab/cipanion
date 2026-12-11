@@ -19,6 +19,7 @@ use crate::moe::{
     ExpertGatingFunc, maybe_apply_cache_route_affinity, next_two_moe_layers,
     resolve_expert_ffn_weights, route_top_k_ex,
 };
+use crate::nextgen::{SparseIndexerCache, dsa_select_positions};
 use crate::ops::{
     RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_yarn_inplace,
     geglu_inplace, gelu_tanh, l2_norm_heads_inplace, relu_sqr_inplace, rms_norm,
@@ -242,6 +243,12 @@ pub(crate) fn uses_nextgen_layer_path(
     arch: &ModelArchMeta,
     layer: &LoadedLayer,
 ) -> bool {
+    if arch.uses_hyper_connections()
+        || arch.is_sparse_indexer_layer(layer.layer_index)
+        || arch.is_ple_hash_layer(layer.layer_index)
+    {
+        return true;
+    }
     let a = arch.architecture.as_str();
     if matches!(
         a,
@@ -252,9 +259,26 @@ pub(crate) fn uses_nextgen_layer_path(
             | "gemma-embedding"
             | "gemma-embedding2"
             | "deepseek2"
+            | "deepseek32"
+            | "deepseek4"
+            | "deepseek41"
+            | "glm4"
+            | "glm4moe"
+            | "glm-dsa"
+            | "glm5-next"
+            | "mistral4"
+            | "mistral-large4"
+            | "kimi-linear"
+            | "kimi-k3"
+            | "kimi-k31"
+            | "minimax-m2"
+            | "minimax-m3"
+            | "mimo2"
+            | "step35"
             | "qwen35"
             | "qwen35moe"
             | "qwen3next"
+            | "qwen4exp"
             | "nemotron_h"
             | "nemotron_h_moe"
             | "mamba2"
@@ -464,8 +488,9 @@ pub(crate) fn forward_gated_deltanet_layer_batch(
             }
         }
     }
+    let use_sigmoid_z = arch.uses_sigmoid_gdn_gate();
     for (o, &zv) in scratch.attn_out.iter_mut().zip(scratch.aux_b.iter()) {
-        *o *= silu(zv);
+        *o *= if use_sigmoid_z { sigmoid(zv) } else { silu(zv) };
     }
 
     let ssm_out = find_2d_tensor(index, layer, LayerTensorRole::SsmOut).ok_or(
@@ -1636,7 +1661,7 @@ pub(crate) fn is_gated_delta_net_layer(
 ) -> bool {
     matches!(
         arch.architecture.as_str(),
-        "qwen35" | "qwen35moe" | "qwen3next"
+        "qwen35" | "qwen35moe" | "qwen3next" | "qwen4exp" | "kimi-linear" | "kimi-k3" | "kimi-k31" | "glm5-next"
     ) && (arch.is_recurrent_layer(layer.layer_index)
         || find_2d_tensor(index, layer, LayerTensorRole::SsmOut).is_some())
 }
@@ -1655,6 +1680,7 @@ pub(crate) fn forward_deepseek_mla_attention(
     layer: &LoadedLayer,
     pos: usize,
     kv_cache: &mut KvCache,
+    sparse_indexer: Option<&mut SparseIndexerCache>,
     scratch: &mut TransformerScratch,
 ) -> Result<()> {
     let hidden_dim = arch
@@ -1692,6 +1718,9 @@ pub(crate) fn forward_deepseek_mla_attention(
         .map(|v| v as usize)
         .unwrap_or_else(|| wkv_a.n_rows.saturating_sub(kv_lora_rank));
 
+    let need_dsa = arch.is_sparse_indexer_layer(layer_idx) && sparse_indexer.is_some();
+    let mut qr_saved: Option<Vec<f32>> = None;
+
     // 1. Query projection: either LoRA (`wq_a -> attn_q_a_norm -> wq_b`) or direct (`wq`).
     let q_total_dim = if let (Some(wq_a), Some(wq_b)) = (
         find_2d_tensor(index, layer, LayerTensorRole::AttnQA),
@@ -1712,6 +1741,9 @@ pub(crate) fn forward_deepseek_mla_attention(
             scratch.gate_attn.resize(q_rank, 0.0);
             rms_norm(&mut scratch.gate_attn, &scratch.mla_buf, &scratch.tmp_1d, eps)?;
             scratch.mla_buf.copy_from_slice(&scratch.gate_attn);
+        }
+        if need_dsa {
+            qr_saved = Some(scratch.mla_buf.clone());
         }
         scratch.q.resize(wq_b.n_rows, 0.0);
         engine.matvec(
@@ -1740,6 +1772,23 @@ pub(crate) fn forward_deepseek_mla_attention(
             &mut scratch.q,
         )?;
         wq.n_rows
+    };
+
+    let selected_positions = if let Some(si) = sparse_indexer
+        && need_dsa
+    {
+        Some(dsa_select_positions(
+            engine,
+            index,
+            arch,
+            layer,
+            pos,
+            &scratch.normed,
+            qr_saved.as_deref(),
+            si,
+        )?)
+    } else {
+        None
     };
 
     let n_embd_head_k_mla = arch
@@ -1927,7 +1976,7 @@ pub(crate) fn forward_deepseek_mla_attention(
         )?;
 
         scratch.aux_e.resize(n_heads * v_head_dim, 0.0);
-        engine.flash_attention_gqa_ext(
+        engine.flash_attention_gqa_sparse(
             kv_cache,
             layer_idx as usize,
             pos,
@@ -1940,6 +1989,7 @@ pub(crate) fn forward_deepseek_mla_attention(
             arch.layer_sliding_window(layer_idx),
             Some(kq_scale),
             None,
+            selected_positions.as_deref(),
             &mut scratch.aux_e,
         )?;
 
@@ -2003,7 +2053,7 @@ pub(crate) fn forward_deepseek_mla_attention(
             n_v,
         )?;
         scratch.attn_out.resize(n_heads * n_v, 0.0);
-        engine.flash_attention_gqa_ext(
+        engine.flash_attention_gqa_sparse(
             kv_cache,
             layer_idx as usize,
             pos,
@@ -2016,6 +2066,7 @@ pub(crate) fn forward_deepseek_mla_attention(
             arch.layer_sliding_window(layer_idx),
             Some(kq_scale),
             None,
+            selected_positions.as_deref(),
             &mut scratch.attn_out,
         )?;
     } else {
@@ -2345,8 +2396,9 @@ pub(crate) fn forward_gated_delta_net_attention(
             rms_norm(&mut scratch.attn_out, &scratch.aux_a, &scratch.tmp_1d, eps)?;
         }
     }
+    let use_sigmoid_z = arch.uses_sigmoid_gdn_gate();
     for (o, &zv) in scratch.attn_out.iter_mut().zip(scratch.aux_b.iter()) {
-        *o *= silu(zv);
+        *o *= if use_sigmoid_z { sigmoid(zv) } else { silu(zv) };
     }
 
     // 6. Output projection (`ssm_out`).
@@ -3199,7 +3251,16 @@ pub(crate) fn moe_routing_config(
             arch.expert_weights_scale.unwrap_or(1.0),
             false,
         ),
-        "deepseek2" => {
+        "deepseek2"
+        | "deepseek32"
+        | "deepseek4"
+        | "deepseek41"
+        | "glm4moe"
+        | "glm-dsa"
+        | "glm5-next"
+        | "kimi-linear"
+        | "kimi-k3"
+        | "kimi-k31" => {
             let g = match arch.expert_gating_func {
                 Some(2) => ExpertGatingFunc::Sigmoid,
                 _ if has_exp_probs_b => ExpertGatingFunc::Sigmoid,
@@ -3212,7 +3273,19 @@ pub(crate) fn moe_routing_config(
                 false,
             )
         }
-        "qwen35moe" | "qwen3next" => (
+        "minimax-m2" | "minimax-m3" | "mimo2" | "step35" => {
+            let g = match arch.expert_gating_func {
+                Some(1) => ExpertGatingFunc::Softmax,
+                _ => ExpertGatingFunc::Sigmoid,
+            };
+            (
+                g,
+                arch.expert_weights_norm.unwrap_or(true),
+                arch.expert_weights_scale.unwrap_or(1.0),
+                false,
+            )
+        }
+        "qwen35moe" | "qwen3next" | "qwen4exp" => (
             ExpertGatingFunc::Softmax,
             arch.expert_weights_norm.unwrap_or(true),
             arch.expert_weights_scale.unwrap_or(1.0),

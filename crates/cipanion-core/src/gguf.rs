@@ -538,6 +538,33 @@ impl GgufIndex {
         }
     }
 
+    /// Returns a `Vec<u64>` from either an inline GGUF array or a single scalar integer metadata entry.
+    pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.as_u64()?);
+                }
+                Some(out)
+            }
+            scalar => Some(vec![scalar.as_u64()?]),
+        }
+    }
+
+    /// Returns an array for `key`, broadcasting a scalar entry across `len` elements if needed.
+    pub fn get_u32_or_array(&self, key: &str, len: usize) -> Vec<u32> {
+        match self.metadata.get(key) {
+            Some(MetadataValue::Array(items)) => items.iter().filter_map(MetadataValue::as_u32).collect(),
+            Some(scalar) => scalar
+                .as_u32()
+                .filter(|_| len > 0)
+                .map(|v| vec![v; len])
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     /// Returns a `Vec<bool>` from either an inline GGUF boolean/integer array or a single scalar boolean.
     pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
         match self.metadata.get(key)? {

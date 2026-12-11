@@ -24,6 +24,7 @@ pub mod kv_cache;
 pub mod lora;
 pub mod metal;
 pub mod moe;
+pub mod nextgen;
 pub mod ops;
 pub mod paged_kv;
 pub mod quant;
@@ -77,6 +78,11 @@ pub use moe::{
     ExpertFfnWeights, ExpertGatingFunc, ExpertMatrixView, ExpertVectorView, SelectedExpert,
     apply_cache_route_affinity, cache_route_bias, resolve_expert_ffn_weights, route_top_k,
     route_top_k_ex,
+};
+pub use nextgen::{
+    HcMixOutput, HcSubblock, SparseIndexerCache, apply_qwen4_ple_layer,
+    compute_ple_ngram_row_indices, dsa_select_positions, hc_apply_head_low_rank,
+    hc_apply_head_sinkhorn, hc_post_combine_layer, hc_pre_mix_layer, qsa_select_positions,
 };
 pub use ops::{
     RopeScalingCfg, RopeStyle, add_assign, add_scaled_assign, apply_rope_delta_inplace,

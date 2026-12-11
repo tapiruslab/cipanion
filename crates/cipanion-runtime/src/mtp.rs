@@ -275,6 +275,7 @@ impl NativeMtpEngine {
                     lora: None,
                     kv_layer_override: Some(block_slot),
                     loop_pass: 0,
+                    ..Default::default()
                 };
                 let step_res = forward_layer_ex(
                     engine,

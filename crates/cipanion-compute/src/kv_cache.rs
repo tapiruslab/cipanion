@@ -606,6 +606,43 @@ impl KvCache {
         num_threads: usize,
         out: &mut [f32],
     ) -> Result<()> {
+        self.compute_flash_attention_gqa_ext_with_positions(
+            layer_idx,
+            pos,
+            q,
+            n_heads,
+            n_kv_heads,
+            k_head_dim,
+            v_head_dim,
+            logit_softcap,
+            sliding_window,
+            attn_scale,
+            sinks,
+            None,
+            num_threads,
+            out,
+        )
+    }
+
+    /// Extended online-softmax attention optionally restricted to `selected_positions` (for QSA / DSA sparse attention).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_flash_attention_gqa_ext_with_positions(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        logit_softcap: Option<f32>,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        sinks: Option<&[f32]>,
+        selected_positions: Option<&[usize]>,
+        num_threads: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
         if layer_idx >= self.cfg.n_layers {
             return Err(ComputeError::InvalidConfig(
                 "KV-cache layer_idx out of bounds",
@@ -656,7 +693,7 @@ impl KvCache {
             Some(w) if w > 0 => pos.saturating_sub(w - 1),
             _ => 0,
         };
-        let active_len = attend_len - start_t;
+        let active_len = selected_positions.map_or(attend_len - start_t, <[usize]>::len);
         let kv_group_size = n_heads / n_kv_heads;
         let scale = match attn_scale {
             Some(s) if s.is_finite() && s > 0.0 => s,
@@ -685,6 +722,7 @@ impl KvCache {
                                 layer_idx,
                                 start_t,
                                 attend_len,
+                                selected_positions,
                                 kv_h,
                                 k_stride,
                                 v_stride,
@@ -708,6 +746,7 @@ impl KvCache {
                     layer_idx,
                     start_t,
                     attend_len,
+                    selected_positions,
                     kv_h,
                     k_stride,
                     v_stride,
@@ -729,6 +768,7 @@ impl KvCache {
         layer_idx: usize,
         start_t: usize,
         attend_len: usize,
+        selected_positions: Option<&[usize]>,
         kv_h: usize,
         k_stride: usize,
         v_stride: usize,
@@ -760,14 +800,26 @@ impl KvCache {
         let mut m_i = f32::NEG_INFINITY;
         let mut l_i = 0.0f32;
 
-        let mut tile_start = start_t;
-        while tile_start < attend_len {
-            let tile_end = (tile_start + FLASH_ATTN_TILE_KV).min(attend_len);
-            let tile_len = tile_end - tile_start;
+        let sparse_pos_storage;
+        let total_items = match selected_positions {
+            Some(sel) => {
+                sparse_pos_storage = sel;
+                sparse_pos_storage.len()
+            }
+            None => attend_len.saturating_sub(start_t),
+        };
+        let mut tile_pos = [0usize; FLASH_ATTN_TILE_KV];
+        let mut tile_idx = 0usize;
+        while tile_idx < total_items {
+            let tile_len = (total_items - tile_idx).min(FLASH_ATTN_TILE_KV);
             let scores = &mut tile_scores[..tile_len];
 
             for (j, score) in scores.iter_mut().enumerate() {
-                let t = tile_start + j;
+                let t = match selected_positions {
+                    Some(sel) => sel[tile_idx + j],
+                    None => start_t + tile_idx + j,
+                };
+                tile_pos[j] = t;
                 let off = self.head_offset(layer_idx, t, kv_h);
                 let k_bytes = &self.k_data[off..off + k_stride];
                 let dot = match self.cfg.precision {
@@ -812,7 +864,7 @@ impl KvCache {
                 if p == 0.0 {
                     continue;
                 }
-                let t = tile_start + j;
+                let t = tile_pos[j];
                 let off = self.head_offset(layer_idx, t, kv_h);
                 let v_bytes = &self.v_data[off..off + v_stride];
                 accumulate_weighted_head(self.cfg.precision, v_bytes, p, out_head);
@@ -820,7 +872,7 @@ impl KvCache {
 
             l_i += tile_sum;
             m_i = m_new;
-            tile_start = tile_end;
+            tile_idx += tile_len;
         }
 
         // OpenAI `gpt-oss` learned attention sink: virtual token with logit `s_sink` and zero value.
@@ -1145,6 +1197,7 @@ impl KvCache {
                 layer_idx,
                 start_t,
                 end_t,
+                None,
                 kv_h,
                 stride,
                 stride,

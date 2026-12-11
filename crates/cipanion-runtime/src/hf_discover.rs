@@ -1437,13 +1437,13 @@ mod tests {
                 "gguf": {"total": 26070390272, "architecture": "inkling2_loop", "context_length": 1048576}
             },
             {
-                "id": "unsloth/Qwen3.8-Flash-Next-GGUF",
+                "id": "unsloth/Qwen9.0-Experimental-GGUF",
                 "author": "unsloth",
                 "downloads": 6100000,
                 "likes": 1800,
                 "lastModified": "2026-11-30T10:00:00.000Z",
                 "tags": ["gguf", "unsloth"],
-                "gguf": {"total": 177000000000, "architecture": "qwen4exp", "context_length": 262144}
+                "gguf": {"total": 177000000000, "architecture": "qwen9exp", "context_length": 262144}
             },
             {
                 "id": "randomuser/Unverified-Model-GGUF",
@@ -1466,7 +1466,7 @@ mod tests {
         assert!(trusted[1].has_vision);
         assert!(trusted[1].is_moe);
 
-        assert_eq!(trusted[2].repo_id, "unsloth/Qwen3.8-Flash-Next-GGUF");
+        assert_eq!(trusted[2].repo_id, "unsloth/Qwen9.0-Experimental-GGUF");
         assert_eq!(trusted[2].support_status, "unsupported");
 
         let only_sup = parse_hf_discovery_list_json(raw, true, true).unwrap();
@@ -1564,7 +1564,7 @@ mod tests {
             {"id":"unsloth/Qwen3.5-27B-GGUF","author":"unsloth","downloads":1500000,"likes":1400,"tags":["gguf"],"gguf":{"total":27300000000,"architecture":"qwen35"}},
             {"id":"unsloth/Llama-3.3-70B-Instruct-GGUF","author":"unsloth","downloads":2000000,"likes":2100,"tags":["gguf"],"gguf":{"total":70500000000,"architecture":"llama"}},
             {"id":"unsloth/Qwen3-Embedding-0.6B-GGUF","author":"unsloth","downloads":300000,"likes":200,"pipeline_tag":"feature-extraction","tags":["gguf"],"gguf":{"total":600000000,"architecture":"qwen3"}},
-            {"id":"unsloth/Qwen3.8-Flash-Next-GGUF","author":"unsloth","downloads":3000000,"likes":2500,"tags":["gguf"],"gguf":{"total":8000000000,"architecture":"qwen4exp"}}
+            {"id":"unsloth/Qwen9.0-Experimental-GGUF","author":"unsloth","downloads":3000000,"likes":2500,"tags":["gguf"],"gguf":{"total":8000000000,"architecture":"qwen9exp"}}
         ]"#;
 
         // 1. On RTX 3050 6 GB / 16 GB RAM PC: 8B/4B optimal/good chat models must outrank tiny 0.6B,
@@ -1580,7 +1580,7 @@ mod tests {
         let p06b = pos("unsloth/Qwen3-0.6B-GGUF").unwrap();
         let p70b = pos("unsloth/Llama-3.3-70B-Instruct-GGUF").unwrap();
         let pemb = pos("unsloth/Qwen3-Embedding-0.6B-GGUF").unwrap();
-        let punsup = pos("unsloth/Qwen3.8-Flash-Next-GGUF").unwrap();
+        let punsup = pos("unsloth/Qwen9.0-Experimental-GGUF").unwrap();
         assert!(p4b < p06b, "4B Full-VRAM must beat tiny 0.6B");
         assert!(p8b < p06b, "8B good Hybrid must beat tiny 0.6B");
         assert!(p06b < p70b, "0.6B playable must beat heavy 70B on 16GB PC");

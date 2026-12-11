@@ -11,11 +11,13 @@ use cipanion_compute::{
     ComputeConfig, ComputeEngine, CudaHpcStats, ForwardLayerContext, GgmlType, GpuKvMode,
     GpuLmHeadParams, GpuMatrixRef, GpuVectorRef, KvCache, KvCacheConfig, KvCachePrecision,
     KvShiftRopeParams, LoraAdapter, LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache,
-    RecurrentStateCache, RopeStyle, TransformerScratch, can_use_multi_slot_dense_batch,
-    dequantize_embedding_row, dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex,
-    forward_layer_ex, forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
+    RecurrentStateCache, RopeStyle, SparseIndexerCache, TransformerScratch,
+    can_use_multi_slot_dense_batch, compute_ple_ngram_row_indices, dequantize_embedding_row,
+    dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
+    forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
     forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
-    forward_layer_multi_slot_batch, forward_lm_head_with_softcap, is_supported_quant,
+    forward_layer_multi_slot_batch, forward_lm_head_with_softcap, hc_apply_head_low_rank,
+    hc_apply_head_sinkhorn, is_supported_quant, quant::row_byte_size,
     resolve_expert_ffn_weights, rms_norm, rope_scaling_for_arch, softcap_logits_inplace,
 };
 use cipanion_core::{
@@ -457,6 +459,66 @@ struct GlobalVector {
     len: usize,
 }
 
+const MAX_IN_MEMORY_PLE_BYTES: u64 = 512 * 1024 * 1024;
+
+enum PleRowTable {
+    InMemory(GlobalMatrix),
+    LazyDisk {
+        tensor: TensorInfo,
+        n_cols: usize,
+        n_rows: usize,
+        row_bytes: usize,
+    },
+}
+
+impl PleRowTable {
+    fn n_cols(&self) -> usize {
+        match self {
+            Self::InMemory(m) => m.n_cols,
+            Self::LazyDisk { n_cols, .. } => *n_cols,
+        }
+    }
+
+    fn n_rows(&self) -> usize {
+        match self {
+            Self::InMemory(m) => m.n_rows,
+            Self::LazyDisk { n_rows, .. } => *n_rows,
+        }
+    }
+
+    fn read_row_into(
+        &self,
+        reader: &GgufFileReader,
+        row_idx: usize,
+        raw_scratch: &mut Vec<u8>,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::InMemory(m) => {
+                let r = row_idx.min(m.n_rows.saturating_sub(1));
+                dequantize_embedding_row(&m.bytes, m.ggml_type, m.n_cols, r, dst)?;
+            }
+            Self::LazyDisk {
+                tensor,
+                n_cols,
+                n_rows,
+                row_bytes,
+            } => {
+                let r = row_idx.min(n_rows.saturating_sub(1));
+                if raw_scratch.len() != *row_bytes {
+                    raw_scratch.resize(*row_bytes, 0);
+                }
+                let off = tensor
+                    .abs_offset
+                    .saturating_add((r as u64).saturating_mul(*row_bytes as u64));
+                reader.read_exact_at_shard(tensor.shard_index, off, raw_scratch)?;
+                dequantize_row(raw_scratch, tensor.dtype, &mut dst[..*n_cols])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct GlobalWeights {
     pub(crate) token_embd_bytes: Vec<u8>,
     pub(crate) token_embd_type: GgmlType,
@@ -470,12 +532,20 @@ pub(crate) struct GlobalWeights {
     /// Optional SentenceTransformers dense projections (`dense_2.weight`, `dense_3.weight` in `gemma-embedding`).
     dense_2: Option<GlobalMatrix>,
     dense_3: Option<GlobalMatrix>,
-    /// Optional Gemma 4 Per-Layer Token Embeddings (`per_layer_token_embd.weight`).
-    per_layer_tok_embd: Option<GlobalMatrix>,
+    /// Optional Gemma 4 / Qwen4 Per-Layer Token Embeddings (`per_layer_token_embd.weight`, in-RAM or lazy SSD stream).
+    per_layer_tok_embd: Option<PleRowTable>,
     /// Optional Gemma 4 / EmbeddingGemma 2 Per-Layer Model Projection (`per_layer_model_proj.weight`).
     per_layer_model_proj: Option<GlobalMatrix>,
     /// Optional Gemma 4 / EmbeddingGemma 2 Per-Layer Projection Norm (`per_layer_proj_norm.weight`).
     per_layer_proj_norm: Option<GlobalVector>,
+    /// Optional Low-Rank Hyper-Connection final head (`output_hc_norm`, `output_hc_down`, `output_hc_up` for `qwen4exp`).
+    output_hc_norm: Option<GlobalVector>,
+    output_hc_down: Option<GlobalMatrix>,
+    output_hc_up: Option<GlobalMatrix>,
+    /// Optional Sinkhorn Hyper-Connection final head (`output_hc_fn`, `output_hc_base`, `output_hc_scale` for `deepseek4`/`glm5-next`).
+    output_hc_fn: Option<GlobalMatrix>,
+    output_hc_base: Option<GlobalVector>,
+    output_hc_scale: Option<GlobalVector>,
     pub(crate) vocab_size: usize,
     pub(crate) hidden_dim: usize,
     tied_embeddings: bool,
@@ -508,6 +578,7 @@ pub struct CipanionRuntime {
     pub(crate) keep_layers_warm: bool,
     pub(crate) pinned_resident_layers: usize,
     pub(crate) prefetcher: LayerPrefetcher,
+    reader: GgufFileReader,
     pub(crate) moe_store: Option<MoeExpertStore>,
     moe_vram_budget: usize,
     pinned_packed_moe_keys: HashSet<(u32, u32)>,
@@ -529,6 +600,11 @@ pub struct CipanionRuntime {
     pub(crate) kv_cache: KvCache,
     pub(crate) radix_kv: RadixPrefixKvCache,
     recurrent: RecurrentStateCache,
+    hc_state: Vec<f32>,
+    sparse_indexer: SparseIndexerCache,
+    ple_ngram_buf: Vec<f32>,
+    ple_row_scratch: Vec<u8>,
+    ple_rows_idx: Vec<usize>,
     cached_tokens: Vec<u32>,
     pub(crate) scratch: TransformerScratch,
     hidden: Vec<f32>,
@@ -816,19 +892,39 @@ impl CipanionRuntime {
             arch.architecture.as_str(),
             "qwen35" | "qwen35moe" | "qwen3next"
         );
-        let is_nextgen_arch = matches!(
-            arch.architecture.as_str(),
-            "llama4"
-                | "gpt-oss"
-                | "gemma4"
-                | "gemma4-assistant"
-                | "gemma-embedding"
-                | "gemma-embedding2"
-                | "deepseek2"
-                | "nemotron_h"
-                | "nemotron_h_moe"
-                | "mamba2"
-        );
+        let is_nextgen_arch = arch.uses_hyper_connections()
+            || arch.indexer_head_count.unwrap_or(0) > 0
+            || !arch.ple_layers.is_empty()
+            || matches!(
+                arch.architecture.as_str(),
+                "llama4"
+                    | "gpt-oss"
+                    | "gemma4"
+                    | "gemma4-assistant"
+                    | "gemma-embedding"
+                    | "gemma-embedding2"
+                    | "deepseek2"
+                    | "deepseek32"
+                    | "deepseek4"
+                    | "deepseek41"
+                    | "glm4"
+                    | "glm4moe"
+                    | "glm-dsa"
+                    | "glm5-next"
+                    | "mistral4"
+                    | "mistral-large4"
+                    | "kimi-linear"
+                    | "kimi-k3"
+                    | "kimi-k31"
+                    | "minimax-m2"
+                    | "minimax-m3"
+                    | "mimo2"
+                    | "step35"
+                    | "qwen4exp"
+                    | "nemotron_h"
+                    | "nemotron_h_moe"
+                    | "mamba2"
+            );
         let q_dim = (arch.head_count.unwrap_or(1) as usize).saturating_mul(head_dim);
         let dn_hd = arch.ssm_state_size.unwrap_or(128) as usize;
         let dn_nk = arch.ssm_group_count.unwrap_or(16) as usize;
@@ -1258,6 +1354,7 @@ impl CipanionRuntime {
             keep_layers_warm,
             pinned_resident_layers,
             prefetcher,
+            reader,
             moe_store,
             moe_vram_budget,
             pinned_packed_moe_keys: HashSet::new(),
@@ -1279,6 +1376,11 @@ impl CipanionRuntime {
             radix_kv,
             kv_cache,
             recurrent: RecurrentStateCache::new(),
+            hc_state: Vec::new(),
+            sparse_indexer: SparseIndexerCache::new(),
+            ple_ngram_buf: Vec::new(),
+            ple_row_scratch: Vec::new(),
+            ple_rows_idx: Vec::new(),
             cached_tokens: Vec::with_capacity(max_seq_len),
             scratch,
             hidden: vec![0.0; hidden_dim],
@@ -1448,7 +1550,7 @@ impl CipanionRuntime {
     /// Returns true if this model architecture supports exact in-place StreamingLLM KV-cache shifting
     /// (pure RoPE/NoPE attention layers; excludes recurrent SSM / Gated DeltaNet and compressed MLA caches).
     fn supports_kv_context_shift(&self) -> bool {
-        if self.kv_shift_sinks == 0 || self.max_seq_len < 16 {
+        if self.kv_shift_sinks == 0 || self.max_seq_len < 16 || self.uses_sequential_token_state_path() {
             return false;
         }
         let arch = &self.layout.arch;
@@ -1687,13 +1789,176 @@ impl CipanionRuntime {
     fn is_cuda_graph_ineligible(&self) -> bool {
         let arch = &self.layout.arch;
         self.moe_store.is_some()
+            || arch.uses_hyper_connections()
+            || arch.indexer_head_count.unwrap_or(0) > 0
+            || !arch.ple_layers.is_empty()
             || arch.attn_logit_softcapping.is_some()
             || arch.attn_scale.is_some()
-            || matches!(arch.architecture.as_str(), "qwen35moe")
+            || matches!(arch.architecture.as_str(), "qwen35moe" | "qwen4exp")
             || self
                 .layer_ids
                 .iter()
                 .any(|&l| arch.layer_sliding_window(l).is_some())
+    }
+
+    #[inline]
+    fn uses_sequential_token_state_path(&self) -> bool {
+        let arch = &self.layout.arch;
+        arch.uses_hyper_connections()
+            || !arch.ple_layers.is_empty()
+            || arch.indexer_head_count.unwrap_or(0) > 0
+    }
+
+    fn truncate_state(&mut self, new_len: usize) {
+        self.cached_tokens.truncate(new_len);
+        self.kv_cache.truncate(new_len);
+        self.sparse_indexer.truncate(new_len);
+        self.recurrent.truncate_tokens(new_len);
+        if new_len == 0 {
+            self.kv_cache.clear();
+            self.recurrent.clear();
+            self.sparse_indexer.clear();
+            self.engine.gpu_clear_recurrent_state();
+        }
+    }
+
+    fn apply_final_norm(
+        &self,
+        hidden: &[f32],
+        hc_state: Option<&[f32]>,
+        eps: f32,
+        scratch: &mut TransformerScratch,
+        normed_out: &mut [f32],
+    ) -> Result<()> {
+        let hidden_dim = self.globals.hidden_dim;
+        if let (Some(hc_buf), Some(hnorm), Some(hdown), Some(hup)) = (
+            hc_state,
+            self.globals.output_hc_norm.as_ref(),
+            self.globals.output_hc_down.as_ref(),
+            self.globals.output_hc_up.as_ref(),
+        ) {
+            let hc = self.layout.arch.hc_mult();
+            hc_apply_head_low_rank(
+                &self.engine,
+                hc_buf,
+                hidden_dim,
+                hc,
+                eps,
+                &hnorm.bytes,
+                hnorm.ggml_type,
+                &hdown.bytes,
+                hdown.ggml_type,
+                hdown.n_rows,
+                hdown.n_cols,
+                &hup.bytes,
+                hup.ggml_type,
+                hup.n_rows,
+                hup.n_cols,
+                normed_out,
+            )?;
+            return Ok(());
+        }
+
+        if let (Some(hc_buf), Some(hfn), Some(hbase), Some(hscale)) = (
+            hc_state,
+            self.globals.output_hc_fn.as_ref(),
+            self.globals.output_hc_base.as_ref(),
+            self.globals.output_hc_scale.as_ref(),
+        ) {
+            let hc = self.layout.arch.hc_mult();
+            let hc_eps = self.layout.arch.hc_eps.unwrap_or(1e-4);
+            let iters = self.layout.arch.hc_sinkhorn_iters.unwrap_or(20) as usize;
+            scratch.aux_e.resize(hidden_dim, 0.0);
+            hc_apply_head_sinkhorn(
+                &self.engine,
+                hc_buf,
+                hidden_dim,
+                hc,
+                eps,
+                hc_eps,
+                iters,
+                &hfn.bytes,
+                hfn.ggml_type,
+                hfn.n_rows,
+                hfn.n_cols,
+                &hbase.bytes,
+                hbase.ggml_type,
+                &hscale.bytes,
+                hscale.ggml_type,
+                &mut scratch.aux_e,
+            )?;
+            if !self.globals.output_norm_bytes.is_empty() {
+                scratch.tmp_1d.resize(hidden_dim, 0.0);
+                dequantize_row(
+                    &self.globals.output_norm_bytes,
+                    self.globals.output_norm_type,
+                    &mut scratch.tmp_1d,
+                )?;
+                rms_norm(normed_out, &scratch.aux_e, &scratch.tmp_1d, eps)?;
+            } else {
+                normed_out.copy_from_slice(&scratch.aux_e);
+            }
+            return Ok(());
+        }
+
+        scratch.tmp_1d.resize(hidden_dim, 0.0);
+        dequantize_row(
+            &self.globals.output_norm_bytes,
+            self.globals.output_norm_type,
+            &mut scratch.tmp_1d,
+        )?;
+        rms_norm(normed_out, hidden, &scratch.tmp_1d, eps)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_final_logits(
+        &self,
+        hidden: &[f32],
+        hc_state: Option<&[f32]>,
+        vocab_size: usize,
+        eps: f32,
+        final_softcap: Option<f32>,
+        scratch: &mut TransformerScratch,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        if hc_state.is_some()
+            && (self.globals.output_hc_norm.is_some() || self.globals.output_hc_fn.is_some())
+        {
+            let hidden_dim = self.globals.hidden_dim;
+            scratch.normed.resize(hidden_dim, 0.0);
+            let mut normed_head = vec![0.0f32; hidden_dim];
+            self.apply_final_norm(hidden, hc_state, eps, scratch, &mut normed_head)?;
+            scratch.normed.copy_from_slice(&normed_head);
+            let out_slice = &mut out_logits[..vocab_size];
+            self.engine.matvec(
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                vocab_size,
+                hidden_dim,
+                &scratch.normed,
+                out_slice,
+            )?;
+            if let Some(cap) = final_softcap {
+                softcap_logits_inplace(out_slice, cap);
+            }
+            Ok(())
+        } else {
+            forward_lm_head_with_softcap(
+                &self.engine,
+                hidden,
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                self.globals.lm_head_bytes(),
+                self.globals.output_type,
+                vocab_size,
+                eps,
+                final_softcap,
+                scratch,
+                out_logits,
+            )?;
+            Ok(())
+        }
     }
 
     /// Pre-warms Full-VRAM model layer matrices, norms, `output_norm`, and `lm_head` into CUDA VRAM
@@ -1832,14 +2097,11 @@ impl CipanionRuntime {
         self.cached_tokens.len()
     }
 
-    /// Clears the KV-cache, recurrent SSM/DeltaNet states, and prefix token history.
+    /// Clears the KV-cache, recurrent SSM/DeltaNet states, sparse indexer cache, and prefix token history.
     pub fn clear_kv_cache(&mut self) {
-        self.kv_cache.clear();
-        self.recurrent.clear();
-        self.engine.gpu_clear_recurrent_state();
+        self.truncate_state(0);
         self.gpu_full_graph_warmed = false;
         self.engine.gpu_invalidate_decode_graph();
-        self.cached_tokens.clear();
         if let Some(ref mut mtp) = self.mtp {
             mtp.clear_kv();
         }
@@ -1933,6 +2195,7 @@ impl CipanionRuntime {
             toks
         };
         self.recurrent.clear();
+        self.sparse_indexer.clear();
         self.engine.gpu_clear_recurrent_state();
         self.cached_tokens = tokens;
         let restored = self.cached_tokens.len();
@@ -2114,12 +2377,7 @@ impl CipanionRuntime {
     /// `output.weight` projection while still populating every layer's KV-cache.
     pub fn forward_token(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
         if pos < self.cached_tokens.len() {
-            self.cached_tokens.truncate(pos);
-            self.kv_cache.truncate(pos);
-            if pos == 0 {
-                self.recurrent.clear();
-                self.engine.gpu_clear_recurrent_state();
-            }
+            self.truncate_state(pos);
         }
 
         let clamped_id = if (token_id as usize) < self.globals.vocab_size {
@@ -2144,6 +2402,40 @@ impl CipanionRuntime {
 
         let ple_per_layer =
             self.compute_ple_inputs(&self.hidden, Some(&[clamped_id as u32]), 1)?;
+
+        // Prepare hashed PLE N-gram row gathers (`qwen4exp` / `deepseek41`) before layer loop.
+        let has_ple_ngram = if !self.layout.arch.ple_layers.is_empty()
+            && let Some(ref ple_table) = self.globals.per_layer_tok_embd
+        {
+            self.recurrent.truncate_tokens(pos);
+            compute_ple_ngram_row_indices(
+                &self.layout.arch,
+                clamped_id as u32,
+                self.recurrent.prev_tokens_before(pos),
+                &mut self.ple_rows_idx,
+            )?;
+            let row_dim = ple_table.n_cols();
+            let total_dim = row_dim.saturating_mul(self.ple_rows_idx.len());
+            self.ple_ngram_buf.resize(total_dim, 0.0);
+            for (h, &row_id) in self.ple_rows_idx.iter().enumerate() {
+                let dst = &mut self.ple_ngram_buf[h * row_dim..(h + 1) * row_dim];
+                ple_table.read_row_into(&self.reader, row_id, &mut self.ple_row_scratch, dst)?;
+            }
+            self.recurrent.push_token(clamped_id as u32);
+            !self.ple_ngram_buf.is_empty()
+        } else {
+            false
+        };
+
+        let uses_hc = self.layout.arch.uses_hyper_connections();
+        if uses_hc {
+            let hc = self.layout.arch.hc_mult();
+            let hidden_dim = self.globals.hidden_dim;
+            self.hc_state.resize(hidden_dim * hc, 0.0);
+            for c in 0..hc {
+                self.hc_state[c * hidden_dim..(c + 1) * hidden_dim].copy_from_slice(&self.hidden);
+            }
+        }
 
         let arch = &self.layout.arch;
         let eps = arch.rms_norm_eps.unwrap_or(1e-5);
@@ -2316,6 +2608,9 @@ impl CipanionRuntime {
                         .as_ref()
                         .and_then(|p| p.get(layer_id as usize))
                         .map(Vec::as_slice),
+                    ple_ngram_emb: has_ple_ngram.then_some(self.ple_ngram_buf.as_slice()),
+                    hc_state: uses_hc.then_some(&mut self.hc_state),
+                    sparse_indexer: Some(&mut self.sparse_indexer),
                     lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                     kv_layer_override: self.is_looped_arch.then_some(step),
                     loop_pass,
@@ -2341,19 +2636,22 @@ impl CipanionRuntime {
             }
 
             if compute_logits {
-                forward_lm_head_with_softcap(
-                    &self.engine,
-                    &self.hidden,
-                    &self.globals.output_norm_bytes,
-                    self.globals.output_norm_type,
-                    self.globals.lm_head_bytes(),
-                    self.globals.output_type,
+                let hc_opt = uses_hc.then_some(self.hc_state.as_slice());
+                let hidden_copy = self.hidden.clone();
+                let mut scratch_tmp = std::mem::take(&mut self.scratch);
+                let mut logits_tmp = std::mem::take(&mut self.logits);
+                let res = self.compute_final_logits(
+                    &hidden_copy,
+                    hc_opt,
                     self.globals.vocab_size,
                     eps,
                     arch.final_logit_softcapping,
-                    &mut self.scratch,
-                    &mut self.logits,
-                )?;
+                    &mut scratch_tmp,
+                    &mut logits_tmp,
+                );
+                self.scratch = scratch_tmp;
+                self.logits = logits_tmp;
+                res?;
                 if !self.lora_adapters.is_empty() {
                     self.lora_adapters.apply_all(
                         "output.weight",
@@ -2466,6 +2764,7 @@ impl CipanionRuntime {
         };
         let tok_embd_scale = (ple_dim as f32).sqrt() * inv_sqrt_2;
 
+        let mut tok_ple_raw = Vec::new();
         for b in 0..batch_size {
             let h_row = &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
             for (d, &v) in scaled_in.iter_mut().zip(h_row.iter()) {
@@ -2483,14 +2782,8 @@ impl CipanionRuntime {
             let use_tok = if let (Some(tok_ple), Some(toks)) =
                 (self.globals.per_layer_tok_embd.as_ref(), tokens)
             {
-                let tid = (toks[b] as usize).min(tok_ple.n_rows.saturating_sub(1));
-                dequantize_embedding_row(
-                    &tok_ple.bytes,
-                    tok_ple.ggml_type,
-                    tok_ple.n_cols,
-                    tid,
-                    &mut tok_ple_row,
-                )?;
+                let tid = (toks[b] as usize).min(tok_ple.n_rows().saturating_sub(1));
+                tok_ple.read_row_into(&self.reader, tid, &mut tok_ple_raw, &mut tok_ple_row)?;
                 true
             } else {
                 false
@@ -2544,12 +2837,7 @@ impl CipanionRuntime {
         let batch_size = hidden_batch.len() / hidden_dim;
 
         if start_pos < self.cached_tokens.len() {
-            self.cached_tokens.truncate(start_pos);
-            self.kv_cache.truncate(start_pos);
-            if start_pos == 0 {
-                self.recurrent.clear();
-                self.engine.gpu_clear_recurrent_state();
-            }
+            self.truncate_state(start_pos);
         }
 
         let ple_per_layer = self.compute_ple_inputs(hidden_batch, tokens, batch_size)?;
@@ -2672,6 +2960,7 @@ impl CipanionRuntime {
                     lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                     kv_layer_override: self.is_looped_arch.then_some(step),
                     loop_pass,
+                    ..Default::default()
                 };
                 let res = forward_layer_batch_ex(
                     &self.engine,
@@ -2736,8 +3025,15 @@ impl CipanionRuntime {
         if tokens.is_empty() {
             return Ok(());
         }
-        if tokens.len() == 1 {
-            return self.forward_token(tokens[0], start_pos, compute_last_logits);
+        if tokens.len() == 1 || self.uses_sequential_token_state_path() {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.forward_token(
+                    tok,
+                    start_pos + i,
+                    compute_last_logits && i + 1 == tokens.len(),
+                )?;
+            }
+            return Ok(());
         }
 
         let batch_size = tokens.len();
@@ -2780,6 +3076,17 @@ impl CipanionRuntime {
     ) -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
         if tokens.is_empty() {
             return Ok((Vec::new(), Vec::new()));
+        }
+        if self.uses_sequential_token_state_path() {
+            let hidden_dim = self.globals.hidden_dim;
+            let mut all_logits = Vec::with_capacity(tokens.len());
+            let mut hiddens = Vec::with_capacity(tokens.len() * hidden_dim);
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.forward_token(tok, start_pos + i, true)?;
+                all_logits.push(self.logits.clone());
+                hiddens.extend_from_slice(&self.hidden);
+            }
+            return Ok((all_logits, hiddens));
         }
         let batch_size = tokens.len();
         let hidden_dim = self.globals.hidden_dim;
@@ -2835,8 +3142,7 @@ impl CipanionRuntime {
             .take_while(|(a, b)| a == b)
             .count();
         let reuse = common.min(prefix_tokens.len().saturating_sub(1));
-        self.cached_tokens.truncate(reuse);
-        self.kv_cache.truncate(reuse);
+        self.truncate_state(reuse);
 
         let uncached = &prefix_tokens[reuse..];
         // Larger prefill chunks amortize weight dequantization & PCIe/NVMe streaming passes across
@@ -3187,13 +3493,16 @@ impl CipanionRuntime {
             }
         } else {
             self.forward_tokens_batch(&tokens, 0, false)?;
-            self.scratch.tmp_1d.resize(hidden_dim, 0.0);
-            dequantize_row(
-                &self.globals.output_norm_bytes,
-                self.globals.output_norm_type,
-                &mut self.scratch.tmp_1d,
-            )?;
-            rms_norm(&mut pooled, &self.hidden, &self.scratch.tmp_1d, eps)?;
+            let hidden_copy = self.hidden.clone();
+            let hc_opt = self
+                .layout
+                .arch
+                .uses_hyper_connections()
+                .then_some(self.hc_state.as_slice());
+            let mut scratch_tmp = std::mem::take(&mut self.scratch);
+            let res = self.apply_final_norm(&hidden_copy, hc_opt, eps, &mut scratch_tmp, &mut pooled);
+            self.scratch = scratch_tmp;
+            res?;
         }
 
         // Apply optional SentenceTransformers dense projections (`dense_2` -> `dense_3` for EmbeddingGemma v1)
@@ -3398,9 +3707,10 @@ impl CipanionRuntime {
             .layer_ids
             .iter()
             .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            || self.uses_sequential_token_state_path()
             || matches!(
                 self.layout.arch.architecture.as_str(),
-                "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
+                "qwen35" | "qwen35moe" | "qwen3next" | "qwen4exp" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
             );
         let can_use_radix = !self.gpu_resident_active && !is_recurrent_model;
         let mut common_prefix = self
@@ -3435,17 +3745,13 @@ impl CipanionRuntime {
             {
                 common_prefix
             } else {
-                self.cached_tokens.clear();
-                self.kv_cache.clear();
-                self.recurrent.clear();
-                self.engine.gpu_clear_recurrent_state();
+                self.truncate_state(0);
                 0
             }
         } else {
             common_prefix.min(max_reusable)
         };
-        self.cached_tokens.truncate(prefix_reuse);
-        self.kv_cache.truncate(prefix_reuse);
+        self.truncate_state(prefix_reuse);
 
         // 1. Layer-Major Batched Prompt Prefill for uncached suffix tokens.
         let prefill_start = Instant::now();
@@ -3479,12 +3785,7 @@ impl CipanionRuntime {
         let mut chunk_start = 0usize;
         while chunk_start < uncached.len() {
             if self.is_cancelled() {
-                self.cached_tokens.truncate(prefix_reuse);
-                self.kv_cache.truncate(prefix_reuse);
-                if prefix_reuse == 0 {
-                    self.recurrent.clear();
-                    self.engine.gpu_clear_recurrent_state();
-                }
+                self.truncate_state(prefix_reuse);
                 return Ok(cancelled_stats(self, prefill_start.elapsed()));
             }
             let chunk_end = (chunk_start + prefill_batch_chunk).min(uncached.len());
@@ -3496,12 +3797,7 @@ impl CipanionRuntime {
             ) {
                 Ok(()) => {}
                 Err(RuntimeError::Http(ref msg)) if msg == "generation cancelled" => {
-                    self.cached_tokens.truncate(prefix_reuse);
-                    self.kv_cache.truncate(prefix_reuse);
-                    if prefix_reuse == 0 {
-                        self.recurrent.clear();
-                        self.engine.gpu_clear_recurrent_state();
-                    }
+                    self.truncate_state(prefix_reuse);
                     return Ok(cancelled_stats(self, prefill_start.elapsed()));
                 }
                 Err(e) => return Err(e),
@@ -3722,6 +4018,7 @@ impl CipanionRuntime {
                         lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                         kv_layer_override: self.is_looped_arch.then_some(step),
                         loop_pass,
+                        ..Default::default()
                     };
                     let res = forward_layer_batch_ex(
                         &self.engine,
@@ -4016,6 +4313,7 @@ impl CipanionRuntime {
                             lora: lora_ref,
                             kv_layer_override: self.is_looped_arch.then_some(step),
                             loop_pass,
+                            ..Default::default()
                         };
                         if let Err(e) = forward_layer_ex(
                             &self.engine,
@@ -4967,6 +5265,7 @@ impl CipanionRuntime {
             .layer_ids
             .iter()
             .any(|&l| self.layout.arch.is_recurrent_layer(l))
+            || self.uses_sequential_token_state_path()
             || matches!(
                 self.layout.arch.architecture.as_str(),
                 "qwen35" | "qwen35moe" | "qwen3next" | "nemotron_h" | "nemotron_h_moe" | "mamba2"
@@ -5520,7 +5819,20 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
                 "invalid `{arch_raw}` attention dimensions (embedding_length={embd}, head_count={heads})"
             )));
         }
-        let is_mla = arch_lower == "deepseek2";
+        let is_mla = layout.arch.kv_lora_rank.unwrap_or(0) > 0
+            || matches!(
+                arch_lower.as_str(),
+                "deepseek2"
+                    | "deepseek32"
+                    | "deepseek4"
+                    | "deepseek41"
+                    | "glm-dsa"
+                    | "glm5-next"
+                    | "kimi-k3"
+                    | "kimi-k31"
+                    | "mistral4"
+                    | "mistral-large4"
+            );
         if !is_mla {
             let Some(head_dim) = layout.arch.effective_head_dim() else {
                 return Err(RuntimeError::UnsupportedModel(format!(
@@ -5543,7 +5855,13 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             "`token_embd.weight` must be a 2D tensor".to_owned(),
         ));
     }
-    if index.tensor("output_norm.weight").is_none() {
+    let has_hc_head = (index.tensor("output_hc_norm.weight").is_some()
+        && index.tensor("output_hc_down.weight").is_some()
+        && index.tensor("output_hc_up.weight").is_some())
+        || (index.tensor("output_hc_fn.weight").is_some()
+            && index.tensor("output_hc_base.weight").is_some()
+            && index.tensor("output_hc_scale.weight").is_some());
+    if index.tensor("output_norm.weight").is_none() && !has_hc_head {
         return Err(RuntimeError::MissingTensor("output_norm.weight"));
     }
 
@@ -5577,6 +5895,9 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             continue;
         }
         let mut has_attn_norm = false;
+        let mut has_hc_attn_norm = false;
+        let mut has_hc_attn_up = false;
+        let mut has_hc_attn_fn = false;
         let mut has_attn_post_norm = false;
         let mut has_qkv = false;
         let mut has_qkv_gate = false;
@@ -5591,6 +5912,9 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
         let mut has_ssm_in = false;
         let mut has_ssm_out = false;
         let mut has_ffn_norm = false;
+        let mut has_hc_ffn_norm = false;
+        let mut has_hc_ffn_up = false;
+        let mut has_hc_ffn_fn = false;
         let mut has_router = false;
         let mut has_expert = false;
         let mut has_gate = false;
@@ -5604,6 +5928,9 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
             let is_2d = !is_bias && !is_scale && t.shape().len() >= 2;
             match tref.role {
                 LayerTensorRole::AttnNorm if !is_bias => has_attn_norm = true,
+                LayerTensorRole::HcAttnNorm if !is_bias => has_hc_attn_norm = true,
+                LayerTensorRole::HcAttnUp if is_2d => has_hc_attn_up = true,
+                LayerTensorRole::HcAttnFn if is_2d => has_hc_attn_fn = true,
                 LayerTensorRole::AttnPostNorm if !is_bias => has_attn_post_norm = true,
                 LayerTensorRole::AttnQkv if is_2d => has_qkv = true,
                 LayerTensorRole::AttnQkvGate if is_2d => has_qkv_gate = true,
@@ -5618,6 +5945,9 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
                 LayerTensorRole::SsmIn if is_2d => has_ssm_in = true,
                 LayerTensorRole::SsmOut if is_2d => has_ssm_out = true,
                 LayerTensorRole::FfnNorm if !is_bias => has_ffn_norm = true,
+                LayerTensorRole::HcFfnNorm if !is_bias => has_hc_ffn_norm = true,
+                LayerTensorRole::HcFfnUp if is_2d => has_hc_ffn_up = true,
+                LayerTensorRole::HcFfnFn if is_2d => has_hc_ffn_fn = true,
                 LayerTensorRole::FfnGateInp if is_2d => has_router = true,
                 LayerTensorRole::FfnExpert if !is_bias => has_expert = true,
                 LayerTensorRole::FfnGate if is_2d => has_gate = true,
@@ -5626,11 +5956,13 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
                 _ => {}
             }
         }
+        let has_hc_attn = (has_hc_attn_norm && has_hc_attn_up) || has_hc_attn_fn;
+        let has_hc_ffn = (has_hc_ffn_norm && has_hc_ffn_up) || has_hc_ffn_fn;
 
         let li = layer.layer_index;
-        if !has_attn_norm {
+        if !has_attn_norm && !has_hc_attn {
             return Err(RuntimeError::UnsupportedModel(format!(
-                "`{arch_raw}` layer blk.{li} is missing required `attn_norm.weight`"
+                "`{arch_raw}` layer blk.{li} is missing required `attn_norm.weight` (or Hyper-Connection mixer)"
             )));
         }
 
@@ -5661,12 +5993,14 @@ pub(crate) fn validate_model_compatibility(index: &GgufIndex, layout: &ModelLayo
                 "`{arch_raw}` layer blk.{li} is missing required `attn_output.weight`"
             )));
         }
-        if !has_ffn_norm && !has_attn_post_norm {
+        if !has_ffn_norm && !has_attn_post_norm && !has_hc_ffn {
             return Err(RuntimeError::UnsupportedModel(format!(
-                "`{arch_raw}` layer blk.{li} is missing required `ffn_norm.weight` (or `attn_post_norm.weight`)"
+                "`{arch_raw}` layer blk.{li} is missing required `ffn_norm.weight` (or `attn_post_norm.weight` / HC FFN mixer)"
             )));
         }
-        let ffn_ok = (has_router && has_expert) || (has_gate && has_up && has_down);
+        let ffn_ok = (has_router && has_expert)
+            || (has_gate && has_up && has_down)
+            || (!has_gate && has_up && has_down);
         if !ffn_ok {
             return Err(RuntimeError::UnsupportedModel(format!(
                 "`{arch_raw}` layer blk.{li} is missing standard SwiGLU/GeGLU FFN or MoE expert tensors"
@@ -5705,7 +6039,7 @@ fn load_optional_global_vector(
     let Some(t) = index.tensor(name) else {
         return Ok(None);
     };
-    let len = t.shape().first().copied().unwrap_or(0) as usize;
+    let len = t.shape().iter().copied().product::<u64>() as usize;
     if len == 0 {
         return Ok(None);
     }
@@ -5739,10 +6073,25 @@ fn load_global_weights(
     }
     let token_embd_bytes = read_tensor_vec(reader, embd_t)?;
 
-    let norm_t = index
-        .tensor("output_norm.weight")
-        .ok_or(RuntimeError::MissingTensor("output_norm.weight"))?;
-    let output_norm_bytes = read_tensor_vec(reader, norm_t)?;
+    let output_hc_norm = load_optional_global_vector(reader, index, "output_hc_norm.weight")?;
+    let output_hc_down = load_optional_global_matrix(reader, index, "output_hc_down.weight")?;
+    let output_hc_up = load_optional_global_matrix(reader, index, "output_hc_up.weight")?;
+    let output_hc_fn = load_optional_global_matrix(reader, index, "output_hc_fn.weight")?;
+    let output_hc_base = load_optional_global_vector(reader, index, "output_hc_base.weight")?;
+    let output_hc_scale = load_optional_global_vector(reader, index, "output_hc_scale.weight")?;
+    let has_hc_head = (output_hc_norm.is_some()
+        && output_hc_down.is_some()
+        && output_hc_up.is_some())
+        || (output_hc_fn.is_some() && output_hc_base.is_some() && output_hc_scale.is_some());
+
+    let (output_norm_bytes, output_norm_type) =
+        if let Some(norm_t) = index.tensor("output_norm.weight") {
+            (read_tensor_vec(reader, norm_t)?, norm_t.dtype)
+        } else if has_hc_head {
+            (Vec::new(), GgmlType::F32)
+        } else {
+            return Err(RuntimeError::MissingTensor("output_norm.weight"));
+        };
 
     // Distinguish standard LM head (`output.weight` `[hidden_dim, vocab_size]`) from
     // EmbeddingGemma 2 output embedding projection (`output.weight` `[hidden_dim, embd_out]`).
@@ -5768,8 +6117,33 @@ fn load_global_weights(
 
     let dense_2 = load_optional_global_matrix(reader, index, "dense_2.weight")?;
     let dense_3 = load_optional_global_matrix(reader, index, "dense_3.weight")?;
-    let per_layer_tok_embd =
-        load_optional_global_matrix(reader, index, "per_layer_token_embd.weight")?;
+    let per_layer_tok_embd = if let Some(ple_t) = index.tensor("per_layer_token_embd.weight") {
+        let shape = ple_t.shape();
+        if shape.len() >= 2 {
+            let n_cols = shape[0] as usize;
+            let n_rows = shape[1] as usize;
+            if ple_t.byte_size > MAX_IN_MEMORY_PLE_BYTES {
+                let row_bytes = row_byte_size(ple_t.dtype, n_cols)?;
+                Some(PleRowTable::LazyDisk {
+                    tensor: ple_t.clone(),
+                    n_cols,
+                    n_rows,
+                    row_bytes,
+                })
+            } else {
+                Some(PleRowTable::InMemory(GlobalMatrix {
+                    bytes: read_tensor_vec(reader, ple_t)?,
+                    ggml_type: ple_t.dtype,
+                    n_cols,
+                    n_rows,
+                }))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let per_layer_model_proj =
         load_optional_global_matrix(reader, index, "per_layer_model_proj.weight")?;
     let per_layer_proj_norm =
@@ -5779,7 +6153,7 @@ fn load_global_weights(
         token_embd_bytes,
         token_embd_type: embd_t.dtype,
         output_norm_bytes,
-        output_norm_type: norm_t.dtype,
+        output_norm_type,
         output_bytes,
         output_type,
         output_embd_proj,
@@ -5788,6 +6162,12 @@ fn load_global_weights(
         per_layer_tok_embd,
         per_layer_model_proj,
         per_layer_proj_norm,
+        output_hc_norm,
+        output_hc_down,
+        output_hc_up,
+        output_hc_fn,
+        output_hc_base,
+        output_hc_scale,
         vocab_size,
         hidden_dim,
         tied_embeddings,

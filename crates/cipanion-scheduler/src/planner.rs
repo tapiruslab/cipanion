@@ -222,7 +222,10 @@ pub fn plan_execution(
         .iter()
         .map(|l| l.exact_bytes)
         .fold(0u64, u64::saturating_add);
-    let global_tensors_bytes = layout.total_weight_bytes.saturating_sub(layer_bytes_total);
+    let global_tensors_bytes = layout
+        .total_weight_bytes
+        .saturating_sub(layer_bytes_total)
+        .saturating_sub(layout.oversized_global_streaming_bytes);
 
     let mut vram_rem = usable_vram;
     let mut ram_rem = usable_ram;

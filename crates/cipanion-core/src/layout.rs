@@ -114,6 +114,50 @@ pub struct ModelArchMeta {
     pub loop_start: Option<u32>,
     /// Exclusive ending physical layer index of the looped core (`{arch}.loop.end`).
     pub loop_end: Option<u32>,
+    /// Hyper-Connections stream count (`{arch}.hyper_connection.count`, e.g. 4 for Qwen4 / DeepSeek-V4).
+    pub hc_count: Option<u32>,
+    /// Hyper-Connections low-rank bottleneck dimension (`{arch}.hyper_connection.low_rank`).
+    pub hc_low_rank: Option<u32>,
+    /// Hyper-Connections Sinkhorn-Knopp normalization iterations (`{arch}.hyper_connection.sinkhorn_iterations`).
+    pub hc_sinkhorn_iters: Option<u32>,
+    /// Hyper-Connections pre-gate epsilon (`{arch}.hyper_connection.epsilon`).
+    pub hc_eps: Option<f32>,
+    /// Hyper-Connections magnitude bound (`{arch}.hyper_connection.magnitude`).
+    pub hc_magnitude: Option<f32>,
+    /// Hyper-Connections single-pass mode flag (`{arch}.hyper_connection.single_pass`).
+    pub hc_single_pass: Option<bool>,
+    /// Sparse attention indexer head count (`{arch}.attention.indexer.head_count`).
+    pub indexer_head_count: Option<u32>,
+    /// Sparse attention indexer key/query dimension (`{arch}.attention.indexer.key_length`).
+    pub indexer_key_length: Option<u32>,
+    /// Sparse attention indexer selected token/KV budget (`{arch}.attention.indexer.top_k`).
+    pub indexer_top_k: Option<u32>,
+    /// Per-layer QSA compression ratios (`{arch}.attention.compress_ratios`).
+    pub indexer_compress_ratios: Vec<u32>,
+    /// Per-layer sparse indexer type flags (`{arch}.attention.indexer.types`: 1 = full indexer, 0 = reuse/skip).
+    pub indexer_types: Vec<u32>,
+    /// Sparse attention indexer key pool block size (`{arch}.attention.indexer.kpool`).
+    pub indexer_kpool: Option<u32>,
+    /// Whether QSA always retains trailing incomplete pool cells (`{arch}.attention.indexer.kpool_select_tail`).
+    pub indexer_kpool_select_tail: Option<bool>,
+    /// Physical layer indices that inject Per-Layer N-gram Hash embeddings (`{arch}.ple.layers`).
+    pub ple_layers: Vec<u32>,
+    /// Maximum N-gram span for hashed PLE lookups (`{arch}.ple.ngram_size`).
+    pub ple_ngram_size: Option<u32>,
+    /// Number of hash heads per N-gram order (`{arch}.ple.heads_per_ngram`).
+    pub ple_heads_per_ngram: Option<u32>,
+    /// Dilated causal depthwise convolution kernel width for PLE (`{arch}.ple.conv_kernel`).
+    pub ple_conv_kernel: Option<u32>,
+    /// EOS token ID used to cut N-gram hash windows (`{arch}.ple.eos_token_id`).
+    pub ple_eos_token_id: Option<u32>,
+    /// Substitute token ID for multimodal image embeddings during PLE hashing (`{arch}.ple.image_token_id`).
+    pub ple_image_token_id: Option<u32>,
+    /// Odd integer multipliers for rolling XOR N-gram hashing (`{arch}.ple.layer_multipliers`).
+    pub ple_layer_multipliers: Vec<u64>,
+    /// Row offsets inside `per_layer_token_embd.weight` per PLE head (`{arch}.ple.head_offsets`).
+    pub ple_head_offsets: Vec<u64>,
+    /// Virtual table sizes per PLE head (`{arch}.ple.head_vocab_sizes`).
+    pub ple_head_vocab_sizes: Vec<u64>,
 }
 
 impl ModelArchMeta {
@@ -166,9 +210,11 @@ impl ModelArchMeta {
         let rms_norm_eps = gguf
             .get_f32(&key("attention.layer_norm_rms_epsilon"))
             .or_else(|| gguf.get_f32(&key("attention.layer_norm_epsilon")));
+        let block_count = gguf.get_u32(&key("block_count"));
+        let layer_len = block_count.unwrap_or(0) as usize;
 
         Self {
-            block_count: gguf.get_u32(&key("block_count")),
+            block_count,
             context_length: gguf.get_u32(&key("context_length")),
             embedding_length: gguf.get_u32(&key("embedding_length")),
             head_count: gguf
@@ -264,6 +310,34 @@ impl ModelArchMeta {
             loop_end: gguf
                 .get_u32(&key("loop.end"))
                 .or_else(|| gguf.get_u32("loop.end")),
+            hc_count: gguf.get_u32(&key("hyper_connection.count")),
+            hc_low_rank: gguf.get_u32(&key("hyper_connection.low_rank")),
+            hc_sinkhorn_iters: gguf.get_u32(&key("hyper_connection.sinkhorn_iterations")),
+            hc_eps: gguf.get_f32(&key("hyper_connection.epsilon")),
+            hc_magnitude: gguf.get_f32(&key("hyper_connection.magnitude")),
+            hc_single_pass: gguf.get_bool(&key("hyper_connection.single_pass")),
+            indexer_head_count: gguf.get_u32(&key("attention.indexer.head_count")),
+            indexer_key_length: gguf.get_u32(&key("attention.indexer.key_length")),
+            indexer_top_k: gguf.get_u32(&key("attention.indexer.top_k")),
+            indexer_compress_ratios: gguf.get_u32_or_array(&key("attention.compress_ratios"), layer_len),
+            indexer_types: gguf.get_u32_or_array(&key("attention.indexer.types"), layer_len),
+            indexer_kpool: gguf.get_u32(&key("attention.indexer.kpool")),
+            indexer_kpool_select_tail: gguf.get_bool(&key("attention.indexer.kpool_select_tail")),
+            ple_layers: gguf.get_u32_array(&key("ple.layers")).unwrap_or_default(),
+            ple_ngram_size: gguf.get_u32(&key("ple.ngram_size")),
+            ple_heads_per_ngram: gguf.get_u32(&key("ple.heads_per_ngram")),
+            ple_conv_kernel: gguf.get_u32(&key("ple.conv_kernel")),
+            ple_eos_token_id: gguf.get_u32(&key("ple.eos_token_id")),
+            ple_image_token_id: gguf.get_u32(&key("ple.image_token_id")),
+            ple_layer_multipliers: gguf
+                .get_u64_array(&key("ple.layer_multipliers"))
+                .unwrap_or_default(),
+            ple_head_offsets: gguf
+                .get_u64_array(&key("ple.head_offsets"))
+                .unwrap_or_default(),
+            ple_head_vocab_sizes: gguf
+                .get_u64_array(&key("ple.head_vocab_sizes"))
+                .unwrap_or_default(),
             architecture: arch,
             model_name,
         }
@@ -453,7 +527,7 @@ impl ModelArchMeta {
         }
     }
 
-    /// Returns `true` if `layer_idx` is a recurrent linear-attention / SSM layer (`qwen35`, `qwen3next`, `nemotron_h`, `mamba2`).
+    /// Returns `true` if `layer_idx` is a recurrent linear-attention / SSM layer (`qwen35`, `qwen3next`, `qwen4exp`, `kimi-*`, `glm5-next`, `nemotron_h`, `mamba2`).
     #[inline]
     pub fn is_recurrent_layer(&self, layer_idx: u32) -> bool {
         if let Some(&b) = self.recurrent_layers.get(layer_idx as usize) {
@@ -461,7 +535,8 @@ impl ModelArchMeta {
         }
         match self.architecture.as_str() {
             "mamba" | "mamba2" => true,
-            "qwen35" | "qwen35moe" | "qwen3next" => {
+            "qwen35" | "qwen35moe" | "qwen3next" | "qwen4exp" | "kimi-linear" | "kimi-k3"
+            | "kimi-k31" | "glm5-next" => {
                 let interval = self.full_attention_interval.unwrap_or(4).max(1);
                 (layer_idx + 1) % interval != 0
             }
@@ -470,6 +545,66 @@ impl ModelArchMeta {
                     && self.layer_feed_forward_length(layer_idx).unwrap_or(0) == 0
             }
             _ => false,
+        }
+    }
+
+    /// Returns `true` if the architecture maintains `hc_count > 1` Hyper-Connection residual streams.
+    #[inline]
+    pub fn uses_hyper_connections(&self) -> bool {
+        self.hc_count.unwrap_or(1) > 1
+    }
+
+    /// Returns the Hyper-Connections residual stream multiplicity (`>= 1`).
+    #[inline]
+    pub fn hc_mult(&self) -> usize {
+        self.hc_count.unwrap_or(1).max(1) as usize
+    }
+
+    /// Returns `true` if `layer_idx` injects hashed Per-Layer N-gram Embeddings (`qwen4exp` / `deepseek41`).
+    #[inline]
+    pub fn is_ple_hash_layer(&self, layer_idx: u32) -> bool {
+        self.ple_layers.contains(&layer_idx) && !self.ple_head_vocab_sizes.is_empty()
+    }
+
+    /// Total PLE N-gram hash heads gathered per token (`(ngram_size - 1) * heads_per_ngram`).
+    #[inline]
+    pub fn ple_n_heads(&self) -> usize {
+        let ng = self.ple_ngram_size.unwrap_or(0) as usize;
+        let hpg = self.ple_heads_per_ngram.unwrap_or(0) as usize;
+        ng.saturating_sub(1).saturating_mul(hpg)
+    }
+
+    /// Returns `true` for Gated DeltaNet variants using a `sigmoid(z)` output gate (`qwen4exp`) rather than `silu(z)`.
+    #[inline]
+    pub fn uses_sigmoid_gdn_gate(&self) -> bool {
+        self.architecture == "qwen4exp"
+    }
+
+    /// Returns the QSA key-pool block size for `layer_idx` (`0` = token-level DSA or dense attention).
+    #[inline]
+    pub fn qsa_compress_ratio(&self, layer_idx: u32) -> usize {
+        self.indexer_compress_ratios
+            .get(layer_idx as usize)
+            .copied()
+            .filter(|&v| v > 0)
+            .or(self.indexer_kpool)
+            .unwrap_or(0) as usize
+    }
+
+    /// Returns `true` if `layer_idx` uses QSA or DSA sparse token/block selection over KV history.
+    #[inline]
+    pub fn is_sparse_indexer_layer(&self, layer_idx: u32) -> bool {
+        if self.indexer_head_count.unwrap_or(0) == 0
+            || self.indexer_key_length.unwrap_or(0) == 0
+            || self.indexer_top_k.unwrap_or(0) == 0
+            || self.is_recurrent_layer(layer_idx)
+        {
+            return false;
+        }
+        if self.indexer_types.is_empty() {
+            true
+        } else {
+            self.indexer_types.get(layer_idx as usize).copied().unwrap_or(1) != 0
         }
     }
 
@@ -555,11 +690,13 @@ impl ModelArchMeta {
                 | "gemma-embedding2"
                 | "gpt-oss"
                 | "llama4"
+                | "mimo2"
+                | "step35"
         ) && self.is_swa_layer(layer_idx)
         {
             self.rope_freq_base_local.unwrap_or(if matches!(
                 self.architecture.as_str(),
-                "gpt-oss" | "llama4"
+                "gpt-oss" | "llama4" | "mimo2" | "step35"
             ) {
                 global_base
             } else {
@@ -594,6 +731,8 @@ impl ModelArchMeta {
                 | "gemma-embedding2"
                 | "gemma2"
                 | "gpt-oss"
+                | "mimo2"
+                | "step35"
         ) {
             if self.is_swa_layer(layer_idx) {
                 Some(sw)
@@ -719,6 +858,54 @@ pub enum LayerTensorRole {
     LoopKCtrl,
     LoopVCtrl,
     LoopFfnCtrl,
+    /// Low-rank Hyper-Connections attention/FFN mixer tensors (`qwen4exp`).
+    HcAttnNorm,
+    HcAttnDown,
+    HcAttnUp,
+    HcAttnInject,
+    HcAttnDownInject,
+    HcFfnNorm,
+    HcFfnDown,
+    HcFfnUp,
+    HcFfnInject,
+    HcFfnDownInject,
+    NextnHcHeadNorm,
+    NextnHcHeadDown,
+    NextnHcHeadUp,
+    /// Full-rank / Sinkhorn Hyper-Connections mixer tensors (`deepseek4`, `deepseek41`, `glm5-next`, `kimi-k3`).
+    HcAttnFn,
+    HcAttnBase,
+    HcAttnScale,
+    HcFfnFn,
+    HcFfnBase,
+    HcFfnScale,
+    HcAttnMix,
+    HcAttnRead,
+    HcAttnWrite,
+    HcFfnMix,
+    HcFfnRead,
+    HcFfnWrite,
+    /// Hashed Per-Layer N-gram Embedding (PLE / Engram) block tensors (`qwen4exp`, `deepseek41`).
+    PleKey,
+    PleValue,
+    PleNormKey,
+    PleNormQuery,
+    PleNormConv,
+    PleConv1d,
+    /// Sparse Attention Indexer tensors (QSA & DSA).
+    IndexerQProj,
+    IndexerKProj,
+    IndexerQNorm,
+    IndexerKNorm,
+    IndexerProj,
+    IndexerAttnK,
+    IndexerAttnQB,
+    IndexerSsmax,
+    IndexerCompWkv,
+    IndexerCompWgate,
+    IndexerCompApe,
+    IndexerCompNorm,
+    IndexerKpoolValue,
     Other,
 }
 
@@ -784,6 +971,50 @@ impl LayerTensorRole {
             "nextn.shared_head_norm" => Self::NextnSharedHeadNorm,
             "nextn.embed_tokens" => Self::NextnEmbedTokens,
             "nextn.shared_head_output" => Self::NextnSharedHeadOutput,
+            "nextn.hc_head_norm" => Self::NextnHcHeadNorm,
+            "nextn.hc_head_down" => Self::NextnHcHeadDown,
+            "nextn.hc_head_up" => Self::NextnHcHeadUp,
+            "hc_attn_norm" => Self::HcAttnNorm,
+            "hc_attn_down" => Self::HcAttnDown,
+            "hc_attn_up" => Self::HcAttnUp,
+            "hc_attn_inject" => Self::HcAttnInject,
+            "hc_attn_down_inject" => Self::HcAttnDownInject,
+            "hc_ffn_norm" => Self::HcFfnNorm,
+            "hc_ffn_down" => Self::HcFfnDown,
+            "hc_ffn_up" => Self::HcFfnUp,
+            "hc_ffn_inject" => Self::HcFfnInject,
+            "hc_ffn_down_inject" => Self::HcFfnDownInject,
+            "hc_attn_fn" => Self::HcAttnFn,
+            "hc_attn_base" => Self::HcAttnBase,
+            "hc_attn_scale" => Self::HcAttnScale,
+            "hc_ffn_fn" => Self::HcFfnFn,
+            "hc_ffn_base" => Self::HcFfnBase,
+            "hc_ffn_scale" => Self::HcFfnScale,
+            "hc_attn_mix" => Self::HcAttnMix,
+            "hc_attn_read" => Self::HcAttnRead,
+            "hc_attn_write" => Self::HcAttnWrite,
+            "hc_ffn_mix" => Self::HcFfnMix,
+            "hc_ffn_read" => Self::HcFfnRead,
+            "hc_ffn_write" => Self::HcFfnWrite,
+            "ple_key" => Self::PleKey,
+            "ple_value" => Self::PleValue,
+            "ple_norm_key" => Self::PleNormKey,
+            "ple_norm_query" => Self::PleNormQuery,
+            "ple_norm_conv" => Self::PleNormConv,
+            "ple_conv1d" => Self::PleConv1d,
+            "indexer.q_proj" => Self::IndexerQProj,
+            "indexer.k_proj" => Self::IndexerKProj,
+            "indexer.q_norm" => Self::IndexerQNorm,
+            "indexer.k_norm" => Self::IndexerKNorm,
+            "indexer.proj" => Self::IndexerProj,
+            "indexer.attn_k" => Self::IndexerAttnK,
+            "indexer.attn_q_b" => Self::IndexerAttnQB,
+            "indexer.ssmax" => Self::IndexerSsmax,
+            "indexer_compressor_kv" => Self::IndexerCompWkv,
+            "indexer_compressor_gate" => Self::IndexerCompWgate,
+            "indexer_compressor_ape" => Self::IndexerCompApe,
+            "indexer_compressor_norm" => Self::IndexerCompNorm,
+            "indexer_compressor_value" => Self::IndexerKpoolValue,
             "loop_attn_down" => Self::LoopAttnDown,
             "loop_attn_forget" => Self::LoopAttnForget,
             "loop_attn_gain" => Self::LoopAttnGain,
@@ -858,6 +1089,9 @@ pub struct ModelLayout {
     pub global_tensor_indices: Vec<usize>,
     pub layers: Vec<LayerOffsetMap>,
     pub total_weight_bytes: u64,
+    /// Total bytes of oversized auxiliary global lookup tables (> 512 MiB, e.g. `per_layer_token_embd.weight`)
+    /// streamed lazily from disk rather than preloaded into VRAM/RAM.
+    pub oversized_global_streaming_bytes: u64,
     pub max_layer_bytes: u64,
     pub avg_layer_bytes: u64,
 }
@@ -933,11 +1167,22 @@ impl ModelLayout {
             sum_layer_bytes / layers.len() as u64
         };
 
+        let total_weight_bytes = gguf.total_tensor_bytes();
+        let oversized_global_streaming_bytes: u64 = global_tensor_indices
+            .iter()
+            .filter_map(|&idx| gguf.tensors.get(idx))
+            .filter(|t| {
+                t.name == "per_layer_token_embd.weight" && t.byte_size > 512 * 1024 * 1024
+            })
+            .map(|t| t.byte_size)
+            .sum();
+
         Self {
             arch,
             global_tensor_indices,
             layers,
-            total_weight_bytes: gguf.total_tensor_bytes(),
+            total_weight_bytes,
+            oversized_global_streaming_bytes,
             max_layer_bytes,
             avg_layer_bytes,
         }
@@ -1014,6 +1259,7 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
             | "qwen35"
             | "qwen35moe"
             | "qwen3next"
+            | "qwen4exp"
             | "gemma"
             | "gemma2"
             | "gemma3"
@@ -1024,6 +1270,22 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
             | "gemma-embedding2"
             | "deepseek"
             | "deepseek2"
+            | "deepseek32"
+            | "deepseek4"
+            | "deepseek41"
+            | "glm4"
+            | "glm4moe"
+            | "glm-dsa"
+            | "glm5-next"
+            | "mistral4"
+            | "mistral-large4"
+            | "kimi-linear"
+            | "kimi-k3"
+            | "kimi-k31"
+            | "minimax-m2"
+            | "minimax-m3"
+            | "mimo2"
+            | "step35"
             | "gpt-oss"
             | "gpt_oss"
             | "nemotron"
@@ -1065,10 +1327,10 @@ pub fn classify_architecture_support(arch: &str) -> ArchSupportInfo {
 
     if matches!(
         a.as_str(),
-        "qwen38" | "qwen38moe" | "qwen3_8" | "qwen4exp" | "deepseek4" | "deepseek41"
+        "qwen38" | "qwen38moe" | "qwen3_8"
     ) || a.starts_with("qwen38")
-        || a.starts_with("qwen4")
-        || a.starts_with("deepseek4")
+        || a.starts_with("qwen9")
+        || a.starts_with("deepseek9")
     {
         return ArchSupportInfo {
             tier: ArchSupportTier::RequiresEngineUpdate,

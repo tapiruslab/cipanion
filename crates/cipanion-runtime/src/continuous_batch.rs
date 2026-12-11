@@ -934,6 +934,7 @@ impl CipanionRuntime {
                         lora: (!self.lora_adapters.is_empty()).then_some(&self.lora_adapters),
                         kv_layer_override: self.is_looped_arch.then_some(step),
                         loop_pass,
+                        ..Default::default()
                     };
                     let res = forward_layer_batch_ex(
                         &self.engine,
@@ -1099,6 +1100,7 @@ impl CipanionRuntime {
                             lora: lora_ref,
                             kv_layer_override: self.is_looped_arch.then_some(step),
                             loop_pass,
+                            ..Default::default()
                         };
                         if let Err(e) = forward_layer_ex(
                             &self.engine,

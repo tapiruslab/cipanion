@@ -29,6 +29,10 @@ use crate::moe::{
     ExpertGatingFunc, SelectedExpert, maybe_apply_cache_route_affinity, next_two_moe_layers,
     resolve_expert_ffn_weights, route_top_k_ex,
 };
+use crate::nextgen::{
+    HcSubblock, SparseIndexerCache, apply_qwen4_ple_layer, dsa_select_positions,
+    hc_post_combine_layer, hc_pre_mix_layer, qsa_select_positions,
+};
 use crate::ops::{
     RopeStyle, add_assign, apply_rope_yarn_inplace, geglu_inplace, rms_norm,
     rms_norm_heads_inplace, rms_norm_heads_unweighted_inplace, sigmoid, softcap_logits_inplace,
@@ -38,14 +42,21 @@ use crate::quant::dequantize_row;
 use crate::recurrent::RecurrentStateCache;
 
 /// Optional per-call execution context for next-generation hybrid architectures
-/// (recurrent SSM / Gated DeltaNet states and Gemma 4 / EmbeddingGemma 2 Per-Layer Embeddings).
+/// (recurrent SSM / Gated DeltaNet states, Gemma 4 / Qwen4 Per-Layer Embeddings,
+/// Hyper-Connections streams, and Sparse Attention Indexer state).
 #[derive(Default)]
 pub struct ForwardLayerContext<'a> {
-    /// Persistent recurrent conv1d + SSM state cache (`qwen35`, `qwen3next`, `nemotron_h`, `mamba2`).
+    /// Persistent recurrent conv1d + SSM state cache (`qwen35`, `qwen3next`, `qwen4exp`, `nemotron_h`, `mamba2`).
     pub recurrent: Option<&'a mut RecurrentStateCache>,
     /// Pre-projected Gemma 4 / EmbeddingGemma 2 per-layer embedding vector(s) for this layer:
     /// `[embedding_length_per_layer]` for single-token forward or `[batch_size * embedding_length_per_layer]` for batch forward.
     pub ple_input: Option<&'a [f32]>,
+    /// Gathered hashed Per-Layer N-gram Embedding row slice for `qwen4exp` / `deepseek41` (`[ple_n_heads * n_embd_per_layer]`).
+    pub ple_ngram_emb: Option<&'a [f32]>,
+    /// Persistent multi-stream Hyper-Connections residual (`[hc_mult * hidden_dim]`) across layers.
+    pub hc_state: Option<&'a mut Vec<f32>>,
+    /// Persistent QSA / DSA sparse attention indexer key cache across layers.
+    pub sparse_indexer: Option<&'a mut SparseIndexerCache>,
     /// Optional hot-swappable runtime GGUF LoRA adapter stack applied to every linear projection.
     pub lora: Option<&'a LoraAdapterStack>,
     /// Optional logical KV-cache layer slot override used by Looped Transformers (`inkling2_loop`,
@@ -270,24 +281,81 @@ fn forward_layer_ex_inner(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5);
     let layer_idx = layer.layer_index;
     let arch_name = arch.architecture.as_str();
+    let hc = arch.hc_mult();
+    let hc_active = arch.uses_hyper_connections()
+        && ctx
+            .hc_state
+            .as_ref()
+            .is_some_and(|buf| buf.len() == hidden_dim.saturating_mul(hc));
+
+    // Optional Qwen4 / DeepSeek-V4.1 Hashed PLE N-gram injection + dilated causal conv1d.
+    if hc_active
+        && arch.is_ple_hash_layer(layer_idx)
+        && let (Some(ple_emb), Some(hc_buf), Some(rec)) = (
+            ctx.ple_ngram_emb,
+            ctx.hc_state.as_deref_mut(),
+            ctx.recurrent.as_deref_mut(),
+        )
+    {
+        let kern = arch.ple_conv_kernel.unwrap_or(4).max(1) as usize;
+        let dil = arch.ple_ngram_size.unwrap_or(2).max(1) as usize;
+        let conv_len = hidden_dim.saturating_mul(hc).saturating_mul((kern - 1) * dil);
+        let conv_state = rec.ple_conv_state_mut(layer_idx, conv_len);
+        apply_qwen4_ple_layer(engine, index, arch, layer, ple_emb, hc_buf, conv_state)?;
+    }
 
     // -----------------------------------------------------------------------
-    // 1. Pre-Attention RMSNorm + Attention / MLA / Gated DeltaNet Sub-layer
+    // 1. Pre-Attention RMSNorm (or Hyper-Connections Mix) + Attention / MLA / Gated DeltaNet Sub-layer
     // -----------------------------------------------------------------------
     let attn_start = Instant::now();
 
     scratch.normed.resize(hidden_dim, 0.0);
-    let attn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
-        ComputeError::MissingTensor {
-            layer_index: layer_idx,
-            role: LayerTensorRole::AttnNorm,
-        },
-    )?;
-    dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
-    rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
+    let hc_attn_mix = if hc_active
+        && let Some(hc_buf) = ctx.hc_state.as_deref()
+    {
+        hc_pre_mix_layer(
+            engine,
+            index,
+            arch,
+            layer,
+            HcSubblock::Attn,
+            hc_buf,
+            eps,
+            &mut scratch.normed,
+        )?
+    } else {
+        None
+    };
+
+    if hc_attn_mix.is_some() {
+        if let Some(attn_norm_w) = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false) {
+            dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
+            scratch.aux_e.resize(hidden_dim, 0.0);
+            scratch.aux_e.copy_from_slice(&scratch.normed);
+            rms_norm(&mut scratch.normed, &scratch.aux_e, &scratch.tmp_1d, eps)?;
+        }
+    } else {
+        let attn_norm_w = find_1d_tensor(index, layer, LayerTensorRole::AttnNorm, false).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::AttnNorm,
+            },
+        )?;
+        dequantize_1d_into(attn_norm_w, &mut scratch.tmp_1d)?;
+        rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
+    }
 
     if is_deepseek_mla_layer(index, layer) {
-        forward_deepseek_mla_attention(engine, index, arch, layer, pos, kv_cache, scratch)?;
+        forward_deepseek_mla_attention(
+            engine,
+            index,
+            arch,
+            layer,
+            pos,
+            kv_cache,
+            ctx.sparse_indexer.as_deref_mut(),
+            scratch,
+        )?;
     } else if is_gated_delta_net_layer(index, arch, layer) {
         forward_gated_delta_net_attention(engine, index, arch, layer, ctx, scratch)?;
     } else {
@@ -665,8 +733,37 @@ fn forward_layer_ex_inner(
                 None
             };
 
+        let sparse_positions = if arch.is_sparse_indexer_layer(layer_idx)
+            && let Some(si) = ctx.sparse_indexer.as_deref_mut()
+        {
+            if arch.qsa_compress_ratio(layer_idx) > 0 {
+                Some(qsa_select_positions(
+                    engine,
+                    index,
+                    arch,
+                    layer,
+                    pos,
+                    &scratch.normed,
+                    si,
+                )?)
+            } else {
+                Some(dsa_select_positions(
+                    engine,
+                    index,
+                    arch,
+                    layer,
+                    pos,
+                    &scratch.normed,
+                    None,
+                    si,
+                )?)
+            }
+        } else {
+            None
+        };
+
         scratch.attn_out.resize(q_dim, 0.0);
-        engine.flash_attention_gqa_ext(
+        engine.flash_attention_gqa_sparse(
             kv_cache,
             kv_src_layer,
             pos,
@@ -679,6 +776,7 @@ fn forward_layer_ex_inner(
             arch.layer_sliding_window(layer_idx),
             Some(arch.effective_attn_scale(head_dim)),
             sinks_opt,
+            sparse_positions.as_deref(),
             &mut scratch.attn_out,
         )?;
 
@@ -730,8 +828,10 @@ fn forward_layer_ex_inner(
         rms_norm(&mut scratch.proj_out, &scratch.normed, &scratch.tmp_1d, eps)?;
     }
 
-    // Attention residual connection (with optional `inkling2_loop` recurrent forget/gain gating).
-    if ctx.loop_pass > 0 {
+    // Attention residual connection (Hyper-Connections combine or standard add / loop gates).
+    if let (Some(mix), Some(hc_buf)) = (&hc_attn_mix, ctx.hc_state.as_deref_mut()) {
+        hc_post_combine_layer(hc_buf, &scratch.proj_out, mix, hidden_dim, hc)?;
+    } else if ctx.loop_pass > 0 {
         if let Some(fg) = find_2d_tensor(index, layer, LayerTensorRole::LoopAttnForget)
             && fg.n_cols == hidden_dim
             && fg.n_rows == hidden_dim
@@ -764,7 +864,7 @@ fn forward_layer_ex_inner(
     let attn_duration = attn_start.elapsed();
 
     // -----------------------------------------------------------------------
-    // 2. Pre-FFN RMSNorm + Dense SwiGLU/GeGLU OR Sparse MoE (Standard / Gemma 4 Dual)
+    // 2. Pre-FFN RMSNorm (or Hyper-Connections Mix) + Dense SwiGLU/GeGLU OR Sparse MoE
     // -----------------------------------------------------------------------
     let ffn_start = Instant::now();
 
@@ -788,14 +888,40 @@ fn forward_layer_ex_inner(
         moe_cache_hits = hits;
         moe_cache_misses = misses;
     } else {
-        let pre_ffn_norm_w = ffn_norm_opt.or(attn_post_norm_opt).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::FfnNorm,
-            },
-        )?;
-        dequantize_1d_into(pre_ffn_norm_w, &mut scratch.tmp_1d)?;
-        rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
+        let hc_ffn_mix = if hc_active
+            && let Some(hc_buf) = ctx.hc_state.as_deref()
+        {
+            hc_pre_mix_layer(
+                engine,
+                index,
+                arch,
+                layer,
+                HcSubblock::Ffn,
+                hc_buf,
+                eps,
+                &mut scratch.normed,
+            )?
+        } else {
+            None
+        };
+
+        if hc_ffn_mix.is_some() {
+            if let Some(pre_ffn_w) = ffn_norm_opt.or(attn_post_norm_opt) {
+                dequantize_1d_into(pre_ffn_w, &mut scratch.tmp_1d)?;
+                scratch.aux_e.resize(hidden_dim, 0.0);
+                scratch.aux_e.copy_from_slice(&scratch.normed);
+                rms_norm(&mut scratch.normed, &scratch.aux_e, &scratch.tmp_1d, eps)?;
+            }
+        } else {
+            let pre_ffn_norm_w = ffn_norm_opt.or(attn_post_norm_opt).ok_or(
+                ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::FfnNorm,
+                },
+            )?;
+            dequantize_1d_into(pre_ffn_norm_w, &mut scratch.tmp_1d)?;
+            rms_norm(&mut scratch.normed, hidden, &scratch.tmp_1d, eps)?;
+        }
 
         if let Some(router_w) = router_opt {
             let store = moe_store.take().ok_or(ComputeError::InvalidConfig(
@@ -808,13 +934,10 @@ fn forward_layer_ex_inner(
             selected_experts = sel;
             moe_cache_hits = hits;
             moe_cache_misses = misses;
+            if let (Some(mix), Some(hc_buf)) = (&hc_ffn_mix, ctx.hc_state.as_deref_mut()) {
+                hc_post_combine_layer(hc_buf, &scratch.ffn_out, mix, hidden_dim, hc)?;
+            }
         } else {
-            let w_gate = find_2d_tensor(index, layer, LayerTensorRole::FfnGate).ok_or(
-                ComputeError::MissingTensor {
-                    layer_index: layer_idx,
-                    role: LayerTensorRole::FfnGate,
-                },
-            )?;
             let w_up = find_2d_tensor(index, layer, LayerTensorRole::FfnUp).ok_or(
                 ComputeError::MissingTensor {
                     layer_index: layer_idx,
@@ -827,36 +950,63 @@ fn forward_layer_ex_inner(
                     role: LayerTensorRole::FfnDown,
                 },
             )?;
-
-            let ffn_dim = w_gate.n_rows;
-            scratch.gate.resize(ffn_dim, 0.0);
-            scratch.up.resize(ffn_dim, 0.0);
             scratch.ffn_out.resize(hidden_dim, 0.0);
 
-            let mut ffn_gu_tasks = [
-                CudaMatmulTask {
-                    weight_bytes: w_gate.bytes,
-                    weight_type: w_gate.ggml_type,
-                    n_rows: w_gate.n_rows,
-                    out_batch: &mut scratch.gate,
-                },
-                CudaMatmulTask {
-                    weight_bytes: w_up.bytes,
-                    weight_type: w_up.ggml_type,
-                    n_rows: w_up.n_rows,
-                    out_batch: &mut scratch.up,
-                },
-            ];
-            engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut ffn_gu_tasks)?;
-            apply_lora_1d(ctx.lora, layer_idx, "ffn_gate.weight", &scratch.normed, &mut scratch.gate, &mut scratch.aux_f);
-            apply_lora_1d(ctx.lora, layer_idx, "ffn_up.weight", &scratch.normed, &mut scratch.up, &mut scratch.aux_f);
-            if let Some(bg) = find_1d_tensor(index, layer, LayerTensorRole::FfnGate, true) {
-                dequantize_1d_into(bg, &mut scratch.tmp_1d)?;
-                add_assign(&mut scratch.gate, &scratch.tmp_1d)?;
-            }
-            if let Some(bu) = find_1d_tensor(index, layer, LayerTensorRole::FfnUp, true) {
-                dequantize_1d_into(bu, &mut scratch.tmp_1d)?;
-                add_assign(&mut scratch.up, &scratch.tmp_1d)?;
+            if let Some(w_gate) = find_2d_tensor(index, layer, LayerTensorRole::FfnGate) {
+                let ffn_dim = w_gate.n_rows;
+                scratch.gate.resize(ffn_dim, 0.0);
+                scratch.up.resize(ffn_dim, 0.0);
+
+                let mut ffn_gu_tasks = [
+                    CudaMatmulTask {
+                        weight_bytes: w_gate.bytes,
+                        weight_type: w_gate.ggml_type,
+                        n_rows: w_gate.n_rows,
+                        out_batch: &mut scratch.gate,
+                    },
+                    CudaMatmulTask {
+                        weight_bytes: w_up.bytes,
+                        weight_type: w_up.ggml_type,
+                        n_rows: w_up.n_rows,
+                        out_batch: &mut scratch.up,
+                    },
+                ];
+                engine.matmul_group(w_gate.n_cols, &scratch.normed, 1, &mut ffn_gu_tasks)?;
+                apply_lora_1d(ctx.lora, layer_idx, "ffn_gate.weight", &scratch.normed, &mut scratch.gate, &mut scratch.aux_f);
+                apply_lora_1d(ctx.lora, layer_idx, "ffn_up.weight", &scratch.normed, &mut scratch.up, &mut scratch.aux_f);
+                if let Some(bg) = find_1d_tensor(index, layer, LayerTensorRole::FfnGate, true) {
+                    dequantize_1d_into(bg, &mut scratch.tmp_1d)?;
+                    add_assign(&mut scratch.gate, &scratch.tmp_1d)?;
+                }
+                if let Some(bu) = find_1d_tensor(index, layer, LayerTensorRole::FfnUp, true) {
+                    dequantize_1d_into(bu, &mut scratch.tmp_1d)?;
+                    add_assign(&mut scratch.up, &scratch.tmp_1d)?;
+                }
+            } else if w_up.n_rows == w_down.n_cols.saturating_mul(2) {
+                // Fused GLM-4 style `ffn_up` (`[gate; up]` concatenated along rows).
+                let ffn_dim = w_down.n_cols;
+                scratch.aux_e.resize(w_up.n_rows, 0.0);
+                engine.matvec(
+                    w_up.bytes,
+                    w_up.ggml_type,
+                    w_up.n_rows,
+                    w_up.n_cols,
+                    &scratch.normed,
+                    &mut scratch.aux_e,
+                )?;
+                if let Some(bu) = find_1d_tensor(index, layer, LayerTensorRole::FfnUp, true) {
+                    dequantize_1d_into(bu, &mut scratch.tmp_1d)?;
+                    add_assign(&mut scratch.aux_e, &scratch.tmp_1d)?;
+                }
+                scratch.gate.resize(ffn_dim, 0.0);
+                scratch.up.resize(ffn_dim, 0.0);
+                scratch.gate.copy_from_slice(&scratch.aux_e[..ffn_dim]);
+                scratch.up.copy_from_slice(&scratch.aux_e[ffn_dim..]);
+            } else {
+                return Err(ComputeError::MissingTensor {
+                    layer_index: layer_idx,
+                    role: LayerTensorRole::FfnGate,
+                });
             }
 
             if arch.uses_geglu() {
@@ -885,7 +1035,9 @@ fn forward_layer_ex_inner(
                 rms_norm(&mut scratch.ffn_out, &scratch.normed, &scratch.tmp_1d, eps)?;
             }
 
-            if ctx.loop_pass > 0
+            if let (Some(mix), Some(hc_buf)) = (&hc_ffn_mix, ctx.hc_state.as_deref_mut()) {
+                hc_post_combine_layer(hc_buf, &scratch.ffn_out, mix, hidden_dim, hc)?;
+            } else if ctx.loop_pass > 0
                 && let Some(fg) = find_2d_tensor(index, layer, LayerTensorRole::LoopMlpForget)
                 && fg.n_cols == hidden_dim
                 && fg.n_rows == hidden_dim
@@ -912,6 +1064,19 @@ fn forward_layer_ex_inner(
                 }
             } else {
                 add_assign(hidden, &scratch.ffn_out)?;
+            }
+        }
+
+        if let Some(hc_buf) = ctx.hc_state.as_deref()
+            && hc_active
+        {
+            hidden.fill(0.0);
+            let inv_hc = 1.0f32 / (hc as f32);
+            for c in 0..hc {
+                let s = &hc_buf[c * hidden_dim..(c + 1) * hidden_dim];
+                for j in 0..hidden_dim {
+                    hidden[j] += s[j] * inv_hc;
+                }
             }
         }
     }
@@ -1149,6 +1314,9 @@ fn forward_layer_batch_ex_inner(
             let mut token_ctx = ForwardLayerContext {
                 recurrent: ctx.recurrent.as_deref_mut(),
                 ple_input: ple_slice,
+                ple_ngram_emb: ctx.ple_ngram_emb,
+                hc_state: ctx.hc_state.as_deref_mut(),
+                sparse_indexer: ctx.sparse_indexer.as_deref_mut(),
                 lora: ctx.lora,
                 kv_layer_override: ctx.kv_layer_override,
                 loop_pass: ctx.loop_pass,
@@ -1849,7 +2017,12 @@ pub fn can_use_gpu_resident_layer(
     arch: &ModelArchMeta,
     layer: &LoadedLayer,
 ) -> bool {
-    if !engine.has_cuda_gpu() || arch.has_yarn_rope() {
+    if !engine.has_cuda_gpu()
+        || arch.has_yarn_rope()
+        || arch.uses_hyper_connections()
+        || arch.is_sparse_indexer_layer(layer.layer_index)
+        || arch.is_ple_hash_layer(layer.layer_index)
+    {
         return false;
     }
     if find_2d_tensor(index, layer, LayerTensorRole::FfnGateInp).is_some()

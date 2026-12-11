@@ -62,6 +62,7 @@ mod tests {
             global_tensor_indices: Vec::new(),
             layers,
             total_weight_bytes: global_mib * MIB + (n_layers as u64) * layer_bytes,
+            oversized_global_streaming_bytes: 0,
             max_layer_bytes: layer_bytes,
             avg_layer_bytes: layer_bytes,
         }
@@ -109,6 +110,7 @@ mod tests {
             global_tensor_indices: Vec::new(),
             layers,
             total_weight_bytes: global_mib * MIB + (n_layers as u64) * layer_bytes,
+            oversized_global_streaming_bytes: 0,
             max_layer_bytes: layer_bytes,
             avg_layer_bytes: layer_bytes,
         }
