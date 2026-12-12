@@ -3321,6 +3321,94 @@ impl CipanionRuntime {
             }
         }
 
+        self.run_embedded_prefill_and_decode(
+            combined_embds,
+            combined_ids,
+            total_start,
+            io_before,
+            moe_hits_before,
+            moe_misses_before,
+            params,
+            on_token,
+        )
+    }
+
+    /// Prefills interleaved text segments and custom hidden-state embeddings (used by Vision & Qwen3-ASR)
+    /// and decodes generated tokens.
+    pub(crate) fn prefill_interleaved_embeddings_and_decode<F>(
+        &mut self,
+        pre_text: &str,
+        custom_embeds: &[f32],
+        n_custom_tokens: usize,
+        post_text: &str,
+        params: &GenerationParams,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let total_start = Instant::now();
+        let io_before = self.total_nvme_bytes();
+        let (moe_hits_before, moe_misses_before) = self.moe_cache_counters();
+        let hidden_dim = self.globals.hidden_dim;
+        if custom_embeds.len() != n_custom_tokens.saturating_mul(hidden_dim) {
+            return Err(RuntimeError::InvalidConfig(
+                "custom embedding length mismatch for hidden_dim",
+            ));
+        }
+
+        let pre_toks = self.tokenizer.encode(pre_text, params.add_bos);
+        let post_toks = self.tokenizer.encode(post_text, Some(false));
+        let mut combined_embds = Vec::with_capacity(
+            (pre_toks.len() + n_custom_tokens + post_toks.len()) * hidden_dim,
+        );
+        let mut combined_ids =
+            Vec::with_capacity(pre_toks.len() + n_custom_tokens + post_toks.len());
+
+        if !pre_toks.is_empty() {
+            combined_embds.resize(pre_toks.len() * hidden_dim, 0.0);
+            self.embed_tokens_into(&pre_toks, &mut combined_embds)?;
+            combined_ids.extend_from_slice(&pre_toks);
+        }
+        if n_custom_tokens > 0 {
+            combined_embds.extend_from_slice(custom_embeds);
+            combined_ids.resize(combined_ids.len() + n_custom_tokens, u32::MAX);
+        }
+        if !post_toks.is_empty() {
+            let start = combined_embds.len();
+            combined_embds.resize(start + post_toks.len() * hidden_dim, 0.0);
+            self.embed_tokens_into(&post_toks, &mut combined_embds[start..])?;
+            combined_ids.extend_from_slice(&post_toks);
+        }
+
+        self.run_embedded_prefill_and_decode(
+            combined_embds,
+            combined_ids,
+            total_start,
+            io_before,
+            moe_hits_before,
+            moe_misses_before,
+            params,
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_embedded_prefill_and_decode<F>(
+        &mut self,
+        mut combined_embds: Vec<f32>,
+        mut combined_ids: Vec<u32>,
+        total_start: Instant,
+        io_before: u64,
+        moe_hits_before: u64,
+        moe_misses_before: u64,
+        params: &GenerationParams,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(&GeneratedToken) -> bool,
+    {
+        let hidden_dim = self.globals.hidden_dim;
         let mut total_positions = combined_ids.len();
         if total_positions == 0 {
             return Err(RuntimeError::InvalidConfig(
@@ -3334,7 +3422,6 @@ impl CipanionRuntime {
             total_positions = self.max_seq_len;
         }
 
-        // 3. Clear KV-cache and run chunked Layer-Major Batched Prefill over the multimodal embeddings.
         self.clear_kv_cache();
         let prefill_start = Instant::now();
         const PREFILL_BATCH_CHUNK: usize = 64;
@@ -3350,7 +3437,6 @@ impl CipanionRuntime {
         }
         let prefill_duration = prefill_start.elapsed();
 
-        // 4. Autoregressive text decode from the populated multimodal KV-cache.
         let text_history: Vec<u32> = combined_ids
             .into_iter()
             .filter(|&id| (id as usize) < self.globals.vocab_size)

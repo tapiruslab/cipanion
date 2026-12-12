@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use cipanion_compute::quant::{dequantize_row, dot_f32, row_byte_size, vec_dot_row};
@@ -47,6 +47,8 @@ pub struct LocalWhisperModel {
     pub path: String,
     pub size_bytes: u64,
     pub variant: &'static str,
+    pub kind: &'static str, // "whisper" | "qwen3-asr"
+    pub mmproj_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,12 +69,26 @@ pub struct TranscriptionResult {
     pub segments: Vec<TranscriptionSegment>,
 }
 
-/// Discovers installed Whisper GGML model binaries in `models_dir` (`ggml-*.bin` / `*whisper*.bin`).
+/// Returns `true` if `filename` matches a supported Qwen3-ASR primary `.gguf` checkpoint.
+pub fn is_qwen3_asr_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    base.ends_with(".gguf")
+        && (base.contains("qwen3-asr") || base.contains("qwen3_asr"))
+        && !base.starts_with("mmproj")
+        && !base.contains("-mmproj")
+        && !base.contains("_mmproj")
+}
+
+/// Discovers installed offline STT models in `dir` (`ggml-*.bin` Whisper & `Qwen3-ASR-*.gguf` + `mmproj`).
 pub fn discover_local_whisper_models(dir: &Path) -> Vec<LocalWhisperModel> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_file() {
@@ -81,39 +97,85 @@ pub fn discover_local_whisper_models(dir: &Path) -> Vec<LocalWhisperModel> {
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !is_whisper_model_filename(fname) {
-            continue;
-        }
         let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
         if size_bytes < 4096 {
             continue;
         }
-        let lower = fname.to_ascii_lowercase();
-        let (id, name, variant) = if lower.contains("large-v3-turbo") || lower.contains("turbo") {
-            ("whisper-large-v3-turbo", "Whisper Large v3 Turbo", "large-v3-turbo")
-        } else if lower.contains("large") {
-            ("whisper-large", "Whisper Large", "large")
-        } else if lower.contains("medium") {
-            ("whisper-medium", "Whisper Medium", "medium")
-        } else if lower.contains("small") {
-            ("whisper-small", "Whisper Small", "small")
-        } else if lower.contains("base") {
-            ("whisper-base", "Whisper Base", "base")
-        } else if lower.contains("tiny") {
-            ("whisper-tiny", "Whisper Tiny", "tiny")
-        } else {
-            ("whisper-custom", fname, "custom")
-        };
-        out.push(LocalWhisperModel {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            filename: fname.to_owned(),
-            path: p.to_string_lossy().into_owned(),
-            size_bytes,
-            variant,
-        });
+        files.push((fname.to_owned(), p, size_bytes));
     }
-    out.sort_by_key(|m| m.size_bytes);
+
+    let mut out = Vec::new();
+    for (fname, p, size_bytes) in &files {
+        let lower = fname.to_ascii_lowercase();
+        if is_whisper_model_filename(fname) {
+            let (id, name, variant) = if lower.contains("large-v3-turbo") || lower.contains("turbo") {
+                ("whisper-large-v3-turbo", "Whisper Large v3 Turbo", "large-v3-turbo")
+            } else if lower.contains("large") {
+                ("whisper-large", "Whisper Large", "large")
+            } else if lower.contains("medium") {
+                ("whisper-medium", "Whisper Medium", "medium")
+            } else if lower.contains("small") {
+                ("whisper-small", "Whisper Small", "small")
+            } else if lower.contains("base") {
+                ("whisper-base", "Whisper Base", "base")
+            } else if lower.contains("tiny") {
+                ("whisper-tiny", "Whisper Tiny", "tiny")
+            } else {
+                ("whisper-custom", fname.as_str(), "custom")
+            };
+            out.push(LocalWhisperModel {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                filename: fname.clone(),
+                path: p.to_string_lossy().into_owned(),
+                size_bytes: *size_bytes,
+                variant,
+                kind: "whisper",
+                mmproj_path: None,
+            });
+        } else if is_qwen3_asr_filename(fname) {
+            let scale = if lower.contains("1.7b") {
+                "1.7b"
+            } else if lower.contains("0.6b") {
+                "0.6b"
+            } else {
+                ""
+            };
+            // Pair companion `mmproj-Qwen3-ASR-*.gguf` matching model scale if present.
+            let mmproj = files
+                .iter()
+                .filter(|(mf, _, _)| {
+                    let ml = mf.to_ascii_lowercase();
+                    ml.ends_with(".gguf")
+                        && (ml.starts_with("mmproj") || ml.contains("-mmproj") || ml.contains("_mmproj"))
+                        && (ml.contains("qwen3-asr") || ml.contains("qwen3_asr"))
+                        && (scale.is_empty() || ml.contains(scale))
+                })
+                .min_by_key(|(mf, _, _)| {
+                    let ml = mf.to_ascii_lowercase();
+                    if ml.contains("q8_0") { 0 } else if ml.contains("f16") { 1 } else { 2 }
+                });
+            let Some((_, mm_path, mm_size)) = mmproj else {
+                continue;
+            };
+            let (id, name, variant) = if lower.contains("1.7b") {
+                ("qwen3-asr-1.7b", "Qwen3-ASR 1.7B (2026 Pro)", "qwen3-asr-1.7b")
+            } else {
+                ("qwen3-asr-0.6b", "Qwen3-ASR 0.6B (2026)", "qwen3-asr-0.6b")
+            };
+            out.push(LocalWhisperModel {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                filename: fname.clone(),
+                path: p.to_string_lossy().into_owned(),
+                size_bytes: size_bytes.saturating_add(*mm_size),
+                variant,
+                kind: "qwen3-asr",
+                mmproj_path: Some(mm_path.to_string_lossy().into_owned()),
+            });
+        }
+    }
+    out.sort_by_key(|m| (m.kind != "qwen3-asr", m.size_bytes));
     out
 }
 
@@ -335,28 +397,43 @@ pub fn build_slaney_mel_filters(n_mels: usize) -> Vec<f32> {
     filters
 }
 
-/// Computes the padded Whisper `[n_mels, WHISPER_CHUNK_FRAMES]` log-Mel spectrogram
-/// (row-major: `mel[m * WHISPER_CHUNK_FRAMES + t]`) from up to 30s of 16 kHz mono PCM.
-pub fn compute_whisper_mel(
+fn compute_whisper_mel_core(
     samples: &[f32],
     n_mels: usize,
     mel_filters: &[f32],
-) -> Vec<f32> {
+    pad_to_3000: bool,
+) -> (Vec<f32>, usize) {
     let n_fft = WHISPER_N_FFT;
     let hop = WHISPER_HOP_LENGTH;
     let n_bins = WHISPER_N_FFT_BINS;
-    let n_frames = WHISPER_CHUNK_FRAMES;
     let half_fft = n_fft / 2; // 200
 
     let clipped_len = samples.len().min(WHISPER_CHUNK_SAMPLES);
-    // Reflect-pad left (200) and zero/reflect-pad right to cover 3000 frames cleanly.
-    let mut padded = vec![0.0f32; half_fft + WHISPER_CHUNK_SAMPLES + half_fft];
+    let valid_frames = if clipped_len == 0 {
+        if pad_to_3000 { 0 } else { 1 }
+    } else if pad_to_3000 {
+        (clipped_len / hop + 1).min(WHISPER_CHUNK_FRAMES)
+    } else {
+        (clipped_len / hop).clamp(1, WHISPER_CHUNK_FRAMES)
+    };
+    let n_frames = if pad_to_3000 { WHISPER_CHUNK_FRAMES } else { valid_frames };
+
+    // Reflect-pad left (200) and right (200) around clipped samples to cover all STFT frames.
+    let buf_len = half_fft + (if pad_to_3000 { WHISPER_CHUNK_SAMPLES } else { clipped_len }) + half_fft;
+    let mut padded = vec![0.0f32; buf_len];
     if clipped_len > 0 {
         for (i, slot) in padded.iter_mut().enumerate().take(half_fft) {
             let src = (half_fft - i).min(clipped_len - 1);
             *slot = samples[src];
         }
         padded[half_fft..half_fft + clipped_len].copy_from_slice(&samples[..clipped_len]);
+        if !pad_to_3000 && clipped_len > 1 {
+            for i in 0..half_fft {
+                let offset = i + 1;
+                let src = clipped_len.saturating_sub(1 + offset.min(clipped_len - 1));
+                padded[half_fft + clipped_len + i] = samples[src];
+            }
+        }
     }
 
     // Periodic Hann window * DFT cosine/sine basis tables [n_bins, n_fft].
@@ -375,12 +452,6 @@ pub fn compute_whisper_mel(
         }
     }
 
-    let valid_frames = if clipped_len == 0 {
-        0
-    } else {
-        (clipped_len / hop + 1).min(n_frames)
-    };
-
     let mut mel_out = vec![0.0f32; n_mels * n_frames];
     let mut windowed = vec![0.0f32; n_fft];
     let mut mag_sq = vec![0.0f32; n_bins];
@@ -388,7 +459,7 @@ pub fn compute_whisper_mel(
 
     let mut max_val = f32::NEG_INFINITY;
     for t in 0..n_frames {
-        if t < valid_frames {
+        if (pad_to_3000 && t < valid_frames) || (!pad_to_3000 && clipped_len > 0) {
             let start = t * hop;
             let frame = &padded[start..start + n_fft];
             for n in 0..n_fft {
@@ -427,7 +498,27 @@ pub fn compute_whisper_mel(
     for v in &mut mel_out {
         *v = (v.max(floor) + 4.0) * 0.25;
     }
-    mel_out
+    (mel_out, n_frames)
+}
+
+/// Computes the padded Whisper `[n_mels, WHISPER_CHUNK_FRAMES]` log-Mel spectrogram
+/// (row-major: `mel[m * WHISPER_CHUNK_FRAMES + t]`) from up to 30s of 16 kHz mono PCM.
+pub fn compute_whisper_mel(
+    samples: &[f32],
+    n_mels: usize,
+    mel_filters: &[f32],
+) -> Vec<f32> {
+    compute_whisper_mel_core(samples, n_mels, mel_filters, true).0
+}
+
+/// Computes an unpadded Whisper log-Mel spectrogram `[n_mels, n_frames]` matching
+/// HuggingFace `WhisperFeatureExtractor` for variable-length 2026 ASR encoders (`Qwen3-ASR`).
+pub fn compute_unpadded_whisper_mel(
+    samples: &[f32],
+    n_mels: usize,
+    mel_filters: &[f32],
+) -> (Vec<f32>, usize) {
+    compute_whisper_mel_core(samples, n_mels, mel_filters, false)
 }
 
 /// Splits long 16 kHz audio into ≤30s slices, preferring low-RMS silence boundaries in `[24s..30s]`.
@@ -486,15 +577,15 @@ pub struct WhisperHparams {
 }
 
 #[derive(Clone)]
-struct LinearWeight {
-    ty: GgmlType,
-    out_dim: usize,
-    in_dim: usize,
-    data: Vec<u8>,
+pub(crate) struct LinearWeight {
+    pub(crate) ty: GgmlType,
+    pub(crate) out_dim: usize,
+    pub(crate) in_dim: usize,
+    pub(crate) data: Vec<u8>,
 }
 
 impl LinearWeight {
-    fn from_tensor(ty: GgmlType, dims: &[usize], data: Vec<u8>) -> Result<Self> {
+    pub(crate) fn from_tensor(ty: GgmlType, dims: &[usize], data: Vec<u8>) -> Result<Self> {
         let in_dim = dims.first().copied().unwrap_or(0);
         let out_dim = dims.get(1).copied().unwrap_or(1);
         Ok(Self {
@@ -505,7 +596,7 @@ impl LinearWeight {
         })
     }
 
-    fn matvec_add_bias(
+    pub(crate) fn matvec_add_bias(
         &self,
         x: &[f32],
         bias: Option<&[f32]>,
@@ -536,7 +627,7 @@ impl LinearWeight {
         Ok(out)
     }
 
-    fn matmul_add_bias(
+    pub(crate) fn matmul_add_bias(
         &self,
         x_batch: &[f32],
         batch_size: usize,
@@ -1398,27 +1489,42 @@ fn gelu_inplace(buf: &mut [f32]) {
     }
 }
 
-fn layer_norm_vec(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+pub(crate) fn layer_norm_vec_eps(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
     let n = x.len();
     let mean = x.iter().sum::<f32>() / n.max(1) as f32;
     let var = x.iter().map(|v| (*v - mean) * (*v - mean)).sum::<f32>() / n.max(1) as f32;
-    let inv = 1.0 / (var + 1e-5).sqrt();
+    let inv = 1.0 / (var + eps).sqrt();
     (0..n)
         .map(|i| ((x[i] - mean) * inv) * w.get(i).copied().unwrap_or(1.0) + b.get(i).copied().unwrap_or(0.0))
         .collect()
 }
 
-fn layer_norm_batch(x: &[f32], rows: usize, cols: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
+fn layer_norm_vec(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+    layer_norm_vec_eps(x, w, b, 1e-5)
+}
+
+pub(crate) fn layer_norm_batch_eps(
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    w: &[f32],
+    b: &[f32],
+    eps: f32,
+) -> Vec<f32> {
     let mut out = Vec::with_capacity(x.len());
     for r in 0..rows {
         let row = &x[r * cols..(r + 1) * cols];
-        out.extend(layer_norm_vec(row, w, b));
+        out.extend(layer_norm_vec_eps(row, w, b, eps));
     }
     out
 }
 
+fn layer_norm_batch(x: &[f32], rows: usize, cols: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
+    layer_norm_batch_eps(x, rows, cols, w, b, 1e-5)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn multi_head_attention(
+pub(crate) fn multi_head_attention(
     q: &[f32],
     k: &[f32],
     v: &[f32],

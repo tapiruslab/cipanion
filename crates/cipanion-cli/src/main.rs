@@ -4505,10 +4505,15 @@ fn cmd_transcribe(args: &[String]) -> std::result::Result<(), String> {
         .map_err(|e| format!("WAV decode failed: {e}"))?;
 
     let local = cipanion_runtime::discover_local_whisper_models(&cipanion_runtime::models_dir());
-    let model_path = if let Some(ref req) = model_arg {
+    let (model_path, audio_mmproj) = if let Some(ref req) = model_arg {
         let p = std::path::Path::new(req);
         if p.is_file() {
-            p.to_path_buf()
+            let mm = if cipanion_runtime::is_qwen3_asr_filename(req) {
+                cipanion_runtime::model_hub::find_companion_audio_mmproj(p)
+            } else {
+                None
+            };
+            (p.to_path_buf(), mm)
         } else {
             let low = req.to_ascii_lowercase();
             local
@@ -4519,30 +4524,41 @@ fn cmd_transcribe(args: &[String]) -> std::result::Result<(), String> {
                         || m.variant.eq_ignore_ascii_case(&low)
                         || m.filename.to_ascii_lowercase().contains(&low)
                 })
-                .map(|m| PathBuf::from(&m.path))
+                .map(|m| (PathBuf::from(&m.path), m.mmproj_path.as_ref().map(PathBuf::from)))
                 .ok_or_else(|| {
                     format!(
-                        "Whisper model `{req}` not found. Download one first: `cipanion pull whisper-small`"
+                        "Voice STT model `{req}` not found. Download one first: `cipanion pull qwen3-asr-0.6b` or `cipanion pull whisper-small`"
                     )
                 })?
         }
     } else {
         local
             .iter()
-            .find(|m| m.id == "whisper-small")
+            .find(|m| m.id == "qwen3-asr-1.7b")
+            .or_else(|| local.iter().find(|m| m.id == "qwen3-asr-0.6b"))
+            .or_else(|| local.iter().find(|m| m.id == "whisper-large-v3-turbo"))
+            .or_else(|| local.iter().find(|m| m.id == "whisper-small"))
             .or_else(|| local.last())
-            .map(|m| PathBuf::from(&m.path))
+            .map(|m| (PathBuf::from(&m.path), m.mmproj_path.as_ref().map(PathBuf::from)))
             .ok_or_else(|| {
-                "No offline Whisper STT model found in ~/.cipanion/models. Install one with: `cipanion pull whisper-small`"
+                "No offline Voice STT model found in ~/.cipanion/models. Install one with: `cipanion pull qwen3-asr-0.6b`"
                     .to_owned()
             })?
     };
 
-    let model = cipanion_runtime::WhisperModel::from_file(&model_path)
-        .map_err(|e| format!("failed to load Whisper model `{}`: {e}", model_path.display()))?;
-    let res = model
-        .transcribe_pcm16k(&pcm16k, lang_arg.as_deref(), None)
-        .map_err(|e| format!("transcription error: {e}"))?;
+    let res = if let Some(mm_path) = audio_mmproj.as_ref() {
+        let mut model = cipanion_runtime::Qwen3AsrModel::from_files(&model_path, mm_path)
+            .map_err(|e| format!("failed to load Qwen3-ASR model `{}`: {e}", model_path.display()))?;
+        model
+            .transcribe_pcm16k(&pcm16k, lang_arg.as_deref())
+            .map_err(|e| format!("transcription error: {e}"))?
+    } else {
+        let model = cipanion_runtime::WhisperModel::from_file(&model_path)
+            .map_err(|e| format!("failed to load Whisper model `{}`: {e}", model_path.display()))?;
+        model
+            .transcribe_pcm16k(&pcm16k, lang_arg.as_deref(), None)
+            .map_err(|e| format!("transcription error: {e}"))?
+    };
 
     if json_mode {
         println!(

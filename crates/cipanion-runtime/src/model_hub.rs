@@ -43,8 +43,13 @@ pub struct CatalogModel {
 
 impl CatalogModel {
     #[inline]
+    pub const fn is_audio(&self) -> bool {
+        matches!(self.category.as_bytes(), b"audio")
+    }
+
+    #[inline]
     pub const fn has_vision(&self) -> bool {
-        self.mmproj_url.is_some()
+        self.mmproj_url.is_some() && !self.is_audio()
     }
 
     #[inline]
@@ -507,7 +512,39 @@ pub const CURATED_MODELS: &[CatalogModel] = &[
         tier_en: "Moonshot Frontier 72B SWE • Workstation / 3-Tier NVMe Streaming",
         tier_bm: "Moonshot Frontier 72B SWE • Stesen Kerja / Aliran 3-Tier NVMe",
     },
-    // --- Offline Voice & Lecture Transcription (Whisper STT via POST /v1/audio/transcriptions) ---
+    // --- Offline Voice & Lecture Transcription (Qwen3-ASR 2026 + Whisper STT via POST /v1/audio/transcriptions) ---
+    CatalogModel {
+        id: "qwen3-asr-0.6b",
+        name: "Qwen3-ASR 0.6B STT (2026 Recommended)",
+        filename: "Qwen3-ASR-0.6B-Q8_0.gguf",
+        category: "audio",
+        architecture: "qwen3vl",
+        params: "0.6B + AuT 188M",
+        quant: "Q8_0 + Q8_0",
+        size_bytes: 804_749_536,
+        url: "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf",
+        mmproj_filename: Some("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
+        mmproj_url: Some("https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
+        mmproj_size_bytes: 214_392_544,
+        tier_en: "Next-Gen 2026 Voice STT • High-accuracy Malay, English, Chinese & 30+ languages offline",
+        tier_bm: "STT Suara Generasi 2026 • Sangat tepat untuk Bahasa Melayu, Inggeris, Mandarin & 30+ bahasa",
+    },
+    CatalogModel {
+        id: "qwen3-asr-1.7b",
+        name: "Qwen3-ASR 1.7B STT (2026 Pro)",
+        filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
+        category: "audio",
+        architecture: "qwen3vl",
+        params: "1.7B + AuT 300M",
+        quant: "Q8_0 + Q8_0",
+        size_bytes: 2_165_035_232,
+        url: "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf",
+        mmproj_filename: Some("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"),
+        mmproj_url: Some("https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"),
+        mmproj_size_bytes: 355_709_376,
+        tier_en: "2026 Flagship Multilingual ASR • Maximum dictation & mixed-language accuracy",
+        tier_bm: "ASR Pelbagai Bahasa Terbaik 2026 • Ketepatan maksimum untuk Bahasa Melayu, Inggeris & campuran",
+    },
     CatalogModel {
         id: "whisper-tiny",
         name: "Whisper Tiny STT",
@@ -616,6 +653,7 @@ pub struct LocalModelInfo {
     pub is_moe: bool,
     pub has_vision: bool,
     pub is_embedding_only: bool,
+    pub is_audio_only: bool,
     pub is_auxiliary_draft: bool,
     pub base_model_name: Option<String>,
     pub mmproj_path: Option<String>,
@@ -675,7 +713,11 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<PathBuf> {
         }
     }
 
-    // 2. Scan sibling directory for `mmproj*.gguf` files.
+    if is_qwen3_asr_filename_hint(fname) {
+        return find_companion_audio_mmproj(model_path);
+    }
+
+    // 2. Scan sibling directory for vision `mmproj*.gguf` files (excluding audio projectors).
     let entries = fs::read_dir(dir).ok()?;
     let mut mmprojs: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
@@ -686,7 +728,12 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<PathBuf> {
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.to_ascii_lowercase().ends_with(".gguf") && is_mmproj_filename(name) {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.ends_with(".gguf")
+            && is_mmproj_filename(name)
+            && !lower_name.contains("qwen3-asr")
+            && !lower_name.contains("qwen3_asr")
+        {
             mmprojs.push(p);
         }
     }
@@ -733,6 +780,53 @@ pub fn find_companion_mmproj(model_path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn is_qwen3_asr_filename_hint(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    (lower.contains("qwen3-asr") || lower.contains("qwen3_asr")) && !is_mmproj_filename(filename)
+}
+
+/// Discovers a matching companion `mmproj-Qwen3-ASR-*.gguf` audio encoder next to `model_path`.
+pub fn find_companion_audio_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let fname = model_path.file_name()?.to_str()?;
+    let lower_model = fname.to_ascii_lowercase();
+    let scale = if lower_model.contains("1.7b") {
+        "1.7b"
+    } else if lower_model.contains("0.6b") {
+        "0.6b"
+    } else {
+        ""
+    };
+    let entries = fs::read_dir(dir).ok()?;
+    let mut cands: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ln = name.to_ascii_lowercase();
+        if ln.ends_with(".gguf")
+            && is_mmproj_filename(name)
+            && (ln.contains("qwen3-asr") || ln.contains("qwen3_asr"))
+            && (scale.is_empty() || ln.contains(scale))
+        {
+            cands.push(p);
+        }
+    }
+    cands.sort_by_key(|p| {
+        let ln = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ln.contains("q8_0") { 0 } else if ln.contains("f16") { 1 } else { 2 }
+    });
+    cands.into_iter().next()
+}
+
 /// Returns `true` if `name` or `arch` identifies a dedicated vector-embedding encoder model
 /// (e.g., `EmbeddingGemma`, `Qwen3-Embedding`, `Nomic-Embed`, `BGE`, `E5`, `MiniLM`) that is
 /// intended for `POST /v1/embeddings` rather than conversational chat generation.
@@ -770,6 +864,8 @@ pub fn infer_language_capability(name: &str, arch: &str, size_bytes: u64) -> &'s
     let lower = format!("{name} {arch}").to_ascii_lowercase();
     if is_embedding_only_model(name, arch) {
         "Vector Embedding Only • RAG & Search (POST /v1/embeddings)"
+    } else if lower.contains("qwen3-asr") || lower.contains("qwen3_asr") {
+        "2026 Offline Speech-to-Text (BM, EN & 30+ Langs)"
     } else if lower.contains("whisper") {
         "Offline Speech-to-Text (99+ Langs incl. BM & EN)"
     } else if lower.contains("smolvlm") {
@@ -920,6 +1016,7 @@ pub fn infer_model_timeline(
     // Ordered from most specific sub-generation to broader family.
     const FAMILY_TIMELINES: &[(&[&str], u16, &str, &str, &str)] = &[
         // --- 2026 Next-Gen ---
+        (&["qwen3-asr", "qwen3_asr"], 2026, "Jan 2026", "~2026", "~2026"),
         (&["qwen4exp", "qwen4", "qwen-4"], 2026, "2026", "~2026", "~2026"),
         (&["qwen3.8", "qwen3.5", "qwen35"], 2026, "2026", "~Early 2026", "~Awal 2026"),
         (&["gemma4", "gemma-4", "gemma 4", "medgemma-2", "embeddinggemma-2"], 2026, "2026", "~2026", "~2026"),
@@ -1216,8 +1313,9 @@ pub(crate) fn inspect_model_candidate(
         .to_owned();
     let single_file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let path_str = path.to_string_lossy().into_owned();
+    let is_audio_model = is_qwen3_asr_filename_hint(&filename);
     let mmproj = override_mmproj.or_else(|| find_companion_mmproj(path));
-    let has_vision = mmproj.is_some();
+    let has_vision = mmproj.is_some() && !is_audio_model;
     let mmproj_size_bytes = mmproj
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
@@ -1257,11 +1355,14 @@ pub(crate) fn inspect_model_candidate(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let is_embedding_only = !is_auxiliary_draft
+            && !is_audio_model
             && (layout.arch.is_bidirectional_embedding()
                 || is_embedding_only_model(&name, &layout.arch.architecture));
         let recommended_profile = recommend_profile(size_bytes, hw);
         let strategy = if is_auxiliary_draft {
             "Draft Adapter".to_owned()
+        } else if is_audio_model {
+            "2026 Voice STT".to_owned()
         } else {
             plan.strategy.to_string()
         };
@@ -1282,7 +1383,7 @@ pub(crate) fn inspect_model_candidate(
             &layout.arch.architecture,
             header_url,
             "",
-            is_embedding_only || is_auxiliary_draft,
+            is_embedding_only || is_auxiliary_draft || is_audio_model,
         );
         Some(LocalModelInfo {
             name,
@@ -1295,6 +1396,7 @@ pub(crate) fn inspect_model_candidate(
             is_moe,
             has_vision,
             is_embedding_only,
+            is_audio_only: is_audio_model,
             is_auxiliary_draft,
             base_model_name,
             mmproj_path,
@@ -1322,10 +1424,12 @@ pub(crate) fn inspect_model_candidate(
             .unwrap_or_else(|| filename.clone());
         let is_auxiliary_draft = is_auxiliary_draft_filename(&filename);
         let is_embedding_only =
-            !is_auxiliary_draft && is_embedding_only_model(&display_name, "gguf");
+            !is_auxiliary_draft && !is_audio_model && is_embedding_only_model(&display_name, "gguf");
         let recommended_profile = recommend_profile(size_bytes, hw);
         let strategy = if is_auxiliary_draft {
             "Draft Adapter".to_owned()
+        } else if is_audio_model {
+            "2026 Voice STT".to_owned()
         } else {
             "Auto-3-Tier".to_owned()
         };
@@ -1340,7 +1444,7 @@ pub(crate) fn inspect_model_candidate(
             "gguf",
             "",
             "",
-            is_embedding_only || is_auxiliary_draft,
+            is_embedding_only || is_auxiliary_draft || is_audio_model,
         );
         Some(LocalModelInfo {
             name: display_name,
@@ -1353,6 +1457,7 @@ pub(crate) fn inspect_model_candidate(
             is_moe: false,
             has_vision,
             is_embedding_only,
+            is_audio_only: is_audio_model,
             is_auxiliary_draft,
             base_model_name: None,
             mmproj_path,
@@ -2171,7 +2276,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_owned());
             format!(
-                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"is_auxiliary_draft":{},"base_model_name":{base_json},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{}}}"#,
+                r#"{{"name":{},"filename":{},"path":{},"size_bytes":{},"architecture":{},"layers":{},"shard_count":{},"is_moe":{},"has_vision":{},"is_embedding_only":{},"is_audio_only":{},"is_auxiliary_draft":{},"base_model_name":{base_json},"mmproj_path":{mm_json},"mmproj_size_bytes":{},"managed":{},"source":{},"catalog_id":{cat_json},"strategy":{},"recommended_profile":{},"lang_badge":{},"fit_level":{},"fit_warning":{},"release_year":{},"release_label":{},"cutoff_en":{},"cutoff_bm":{},"recency_tier":{}}}"#,
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
@@ -2182,6 +2287,7 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
                 m.is_moe,
                 m.has_vision,
                 m.is_embedding_only,
+                m.is_audio_only,
                 m.is_auxiliary_draft,
                 m.mmproj_size_bytes,
                 m.managed,

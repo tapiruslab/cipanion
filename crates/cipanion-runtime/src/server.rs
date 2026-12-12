@@ -1084,9 +1084,24 @@ struct ServerShared {
     cached_status_inner: Mutex<String>,
     cached_metrics: Mutex<String>,
     vision_bridge_cache: Mutex<HashMap<u64, (String, String)>>,
-    whisper_cache: Mutex<Option<(PathBuf, Arc<crate::audio::WhisperModel>)>>,
+    whisper_cache: Mutex<Option<(PathBuf, CachedSttModel)>>,
     http_pool_stats: Arc<HttpPoolStats>,
     max_queue_depth: usize,
+}
+
+#[derive(Clone)]
+enum CachedSttModel {
+    Whisper(Arc<crate::audio::WhisperModel>),
+    Qwen3Asr(Arc<Mutex<crate::qwen3_asr::Qwen3AsrModel>>, String),
+}
+
+impl CachedSttModel {
+    fn model_name(&self) -> &str {
+        match self {
+            Self::Whisper(m) => &m.model_name,
+            Self::Qwen3Asr(_, name) => name,
+        }
+    }
 }
 
 impl ServerShared {
@@ -8631,12 +8646,17 @@ fn parse_multipart_form_data(
     Ok(fields)
 }
 
-fn resolve_whisper_model_path(requested: Option<&str>) -> Option<PathBuf> {
+fn resolve_voice_model_path(requested: Option<&str>) -> Option<(PathBuf, Option<PathBuf>)> {
     let local = crate::audio::discover_local_whisper_models(&crate::model_hub::models_dir());
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         let p = Path::new(req);
         if p.is_file() {
-            return Some(p.to_path_buf());
+            let mm = if crate::audio::is_qwen3_asr_filename(req) {
+                crate::model_hub::find_companion_audio_mmproj(p)
+            } else {
+                None
+            };
+            return Some((p.to_path_buf(), mm));
         }
         let low = req.to_ascii_lowercase();
         if let Some(found) = local.iter().find(|m| {
@@ -8645,15 +8665,27 @@ fn resolve_whisper_model_path(requested: Option<&str>) -> Option<PathBuf> {
                 || m.variant.eq_ignore_ascii_case(&low)
                 || m.filename.to_ascii_lowercase().contains(&low)
         }) {
-            return Some(PathBuf::from(&found.path));
+            return Some((
+                PathBuf::from(&found.path),
+                found.mmproj_path.as_ref().map(PathBuf::from),
+            ));
         }
     }
-    // Auto-select best installed Whisper model (prefer whisper-small / largest < 600 MB if multiple).
-    local
-        .iter()
-        .find(|m| m.id == "whisper-small")
-        .or_else(|| local.last())
-        .map(|m| PathBuf::from(&m.path))
+    // Auto-prefer newest 2026 Qwen3-ASR models when installed, falling back to Whisper.
+    for pref in ["qwen3-asr-1.7b", "qwen3-asr-0.6b", "whisper-large-v3-turbo", "whisper-small"] {
+        if let Some(m) = local.iter().find(|m| m.id == pref) {
+            return Some((
+                PathBuf::from(&m.path),
+                m.mmproj_path.as_ref().map(PathBuf::from),
+            ));
+        }
+    }
+    local.last().map(|m| {
+        (
+            PathBuf::from(&m.path),
+            m.mmproj_path.as_ref().map(PathBuf::from),
+        )
+    })
 }
 
 fn handle_audio_status(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Result<()> {
@@ -8663,19 +8695,20 @@ fn handle_audio_status(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Re
         .whisper_cache
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|(_, m)| m.model_name.clone()));
+        .and_then(|g| g.as_ref().map(|(_, m)| m.model_name().to_owned()));
 
     let local_json = local
         .iter()
         .map(|m| {
             format!(
-                r#"{{"id":{},"name":{},"filename":{},"path":{},"size_bytes":{},"variant":{}}}"#,
+                r#"{{"id":{},"name":{},"filename":{},"path":{},"size_bytes":{},"variant":{},"kind":{}}}"#,
                 json_string(&m.id),
                 json_string(&m.name),
                 json_string(&m.filename),
                 json_string(&m.path),
                 m.size_bytes,
                 json_string(m.variant),
+                json_string(m.kind),
             )
         })
         .collect::<Vec<_>>()
@@ -8686,7 +8719,7 @@ fn handle_audio_status(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Re
         .unwrap_or_else(|| "null".to_owned());
 
     let body = format!(
-        r#"{{"available":{},"loaded_model":{loaded_json},"local_models":[{local_json}],"recommended_download":{{"id":"whisper-small","name":"Whisper Small STT","filename":"ggml-small-q5_1.bin","size_bytes":190000000,"repo":"ggerganov/whisper.cpp"}}}}"#,
+        r#"{{"available":{},"loaded_model":{loaded_json},"local_models":[{local_json}],"recommended_download":{{"id":"qwen3-asr-0.6b","name":"Qwen3-ASR 0.6B STT (2026 Recommended)","filename":"Qwen3-ASR-0.6B-Q8_0.gguf","size_bytes":1019142080,"repo":"ggml-org/Qwen3-ASR-0.6B-GGUF"}}}}"#,
         !local.is_empty()
     );
     write_json_response(stream, 200, "OK", &body)?;
@@ -8807,46 +8840,67 @@ fn handle_audio_transcriptions(
         return Ok(());
     };
 
-    let Some(whisper_path) = resolve_whisper_model_path(requested_model.as_deref()) else {
+    let Some((voice_path, audio_mmproj)) = resolve_voice_model_path(requested_model.as_deref()) else {
         write_json_response(
             stream,
             400,
             "Bad Request",
-            r#"{"error":{"message":"No offline Whisper STT model installed yet. Download `whisper-small` from Model Hub or run `cipanion pull whisper-small`.","type":"model_not_found","code":"whisper_model_missing"}}"#,
+            r#"{"error":{"message":"No offline STT voice model installed yet. Download `qwen3-asr-0.6b` or `whisper-small` from Model Hub.","type":"model_not_found","code":"whisper_model_missing"}}"#,
         )?;
         return Ok(());
     };
 
-    let model_arc = {
+    let model_entry = {
         let cached = shared
             .whisper_cache
             .lock()
             .ok()
             .and_then(|g| {
                 g.as_ref()
-                    .filter(|(p, _)| *p == whisper_path)
-                    .map(|(_, m)| Arc::clone(m))
+                    .filter(|(p, _)| *p == voice_path)
+                    .map(|(_, m)| m.clone())
             });
         if let Some(m) = cached {
             m
         } else {
-            let loaded = match crate::audio::WhisperModel::from_file(&whisper_path) {
-                Ok(m) => Arc::new(m),
-                Err(e) => {
-                    write_json_response(
-                        stream,
-                        400,
-                        "Bad Request",
-                        &format!(
-                            r#"{{"error":{{"message":{},"type":"audio_model_error"}}}}"#,
-                            json_string(&e.to_string())
-                        ),
-                    )?;
-                    return Ok(());
+            let loaded = if let Some(mm_path) = audio_mmproj.as_ref() {
+                match crate::qwen3_asr::Qwen3AsrModel::from_files(&voice_path, mm_path) {
+                    Ok(m) => {
+                        let nm = m.model_name.clone();
+                        CachedSttModel::Qwen3Asr(Arc::new(Mutex::new(m)), nm)
+                    }
+                    Err(e) => {
+                        write_json_response(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &format!(
+                                r#"{{"error":{{"message":{},"type":"audio_model_error"}}}}"#,
+                                json_string(&e.to_string())
+                            ),
+                        )?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                match crate::audio::WhisperModel::from_file(&voice_path) {
+                    Ok(m) => CachedSttModel::Whisper(Arc::new(m)),
+                    Err(e) => {
+                        write_json_response(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &format!(
+                                r#"{{"error":{{"message":{},"type":"audio_model_error"}}}}"#,
+                                json_string(&e.to_string())
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                 }
             };
             if let Ok(mut guard) = shared.whisper_cache.lock() {
-                *guard = Some((whisper_path.clone(), Arc::clone(&loaded)));
+                *guard = Some((voice_path.clone(), loaded.clone()));
             }
             loaded
         }
@@ -8868,7 +8922,14 @@ fn handle_audio_transcriptions(
         }
     };
 
-    match model_arc.transcribe_pcm16k(&pcm16k, language_hint.as_deref(), None) {
+    let transcribe_res = match &model_entry {
+        CachedSttModel::Whisper(m) => m.transcribe_pcm16k(&pcm16k, language_hint.as_deref(), None),
+        CachedSttModel::Qwen3Asr(m_arc, _) => match m_arc.lock() {
+            Ok(mut guard) => guard.transcribe_pcm16k(&pcm16k, language_hint.as_deref()),
+            Err(_) => Err(RuntimeError::Http("audio model lock poisoned".to_owned())),
+        },
+    };
+    match transcribe_res {
         Ok(res) => {
             if response_format.eq_ignore_ascii_case("text") {
                 write_text_response(stream, 200, "OK", "text/plain; charset=utf-8", &res.text)?;

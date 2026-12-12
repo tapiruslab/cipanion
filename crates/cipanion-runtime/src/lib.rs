@@ -20,6 +20,7 @@ pub(crate) mod mtp;
 pub mod office;
 pub mod pdf;
 pub mod pool;
+pub mod qwen3_asr;
 pub mod rag;
 pub mod sampler;
 pub mod server;
@@ -57,9 +58,11 @@ pub use agent_connect::{
 };
 pub use audio::{
     LocalWhisperModel, TranscriptionResult, TranscriptionSegment, WhisperHparams, WhisperModel,
-    build_slaney_mel_filters, compute_whisper_mel, decode_wav_to_16k_mono,
-    discover_local_whisper_models, is_whisper_model_filename, split_pcm16k_chunks,
+    build_slaney_mel_filters, compute_unpadded_whisper_mel, compute_whisper_mel,
+    decode_wav_to_16k_mono, discover_local_whisper_models, is_qwen3_asr_filename,
+    is_whisper_model_filename, split_pcm16k_chunks,
 };
+pub use qwen3_asr::Qwen3AsrModel;
 pub use cluster::{
     ClusterRouter, ClusterRouterConfig, ClusterSupervisor, ClusterTelemetry, ReplicaBackend,
     StressConfig, StressReport, run_http_stress_test, serve_cluster_on_listener,

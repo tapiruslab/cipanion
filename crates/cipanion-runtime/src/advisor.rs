@@ -263,7 +263,7 @@ pub fn build_hardware_advice_with_local(
             });
             continue;
         }
-        if m.is_embedding_only {
+        if m.is_embedding_only || m.is_audio_only {
             continue;
         }
         local_candidates.push(m);
@@ -515,6 +515,7 @@ mod tests {
             is_moe,
             has_vision: false,
             is_embedding_only: false,
+            is_audio_only: false,
             is_auxiliary_draft,
             base_model_name: is_auxiliary_draft.then(|| "Qwen3.5-4B".to_owned()),
             mmproj_path: None,

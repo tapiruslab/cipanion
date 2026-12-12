@@ -59,7 +59,7 @@ impl RopeStyle {
     /// Selects the standard RoPE convention for a GGUF `general.architecture` string.
     pub fn for_architecture(arch: &str) -> Self {
         match arch {
-            "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next" | "qwen4exp"
+            "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe" | "qwen3next" | "qwen4exp"
             | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4-assistant"
             | "gemma-embedding" | "gemma-embedding2" | "gpt-oss" | "phi3" | "gptneox"
             | "starcoder2" | "olmo2" | "olmoe" => Self::NeoX,

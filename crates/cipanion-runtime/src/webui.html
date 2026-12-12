@@ -3664,7 +3664,7 @@
 
         <div class="card" id="voiceSettingsCard">
           <div class="card-title">
-            <span id="voiceSettingsTitle">Voice &amp; Speech (Offline Whisper STT)</span>
+            <span id="voiceSettingsTitle">Voice &amp; Speech (Offline 2026 Qwen3-ASR &amp; Whisper)</span>
             <span class="badge" id="voiceSettingsBadge">Checking...</span>
           </div>
           <div id="voiceSettingsDesc" style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:10px">
@@ -3673,12 +3673,14 @@
           <div id="voiceSettingsAlert" style="display:none;margin-bottom:10px;padding:9px 11px;border-radius:var(--radius);background:var(--amber-soft);border:1px solid var(--amber);color:var(--text);font-size:11.5px;line-height:1.5"></div>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-bottom:10px">
             <div class="field" style="margin:0">
-              <label style="font-size:11.5px" for="selVoiceModel"><span id="voiceModelLabel">Whisper Model</span></label>
+              <label style="font-size:11.5px" for="selVoiceModel"><span id="voiceModelLabel">Voice Model (STT)</span></label>
               <select id="selVoiceModel" style="width:100%;padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                <option value="qwen3-asr-0.6b" selected>Qwen3-ASR 0.6B (~972 MiB · 2026 Rec BM/EN)</option>
+                <option value="qwen3-asr-1.7b">Qwen3-ASR 1.7B (~2.35 GiB · 2026 Pro)</option>
+                <option value="whisper-large-v3-turbo">Whisper Large v3 Turbo (~548 MiB · 2024)</option>
+                <option value="whisper-small">Whisper Small (~181 MiB · Lite)</option>
+                <option value="whisper-base">Whisper Base (~60 MB · Ultra-Lite)</option>
                 <option value="whisper-tiny">Whisper Tiny (~32 MB · Fast)</option>
-                <option value="whisper-base">Whisper Base (~60 MB · Balanced)</option>
-                <option value="whisper-small" selected>Whisper Small (~181 MiB · Rec BM/EN)</option>
-                <option value="whisper-large-v3-turbo">Whisper Large v3 Turbo (~548 MiB · Pro)</option>
               </select>
             </div>
             <div class="field" style="margin:0">
@@ -3704,7 +3706,7 @@
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button class="btn btn-sm btn-emerald" id="btnInstallVoiceModel" type="button">Install Whisper Small (~181 MiB)</button>
+            <button class="btn btn-sm btn-emerald" id="btnInstallVoiceModel" type="button">Install Qwen3-ASR 0.6B (~972 MiB)</button>
             <button class="btn btn-sm" id="btnOpenVoiceCatalog" type="button">All Voice Models</button>
             <span id="voiceSettingsHint" style="font-size:11.5px;color:var(--text-muted)"></span>
           </div>
@@ -6158,7 +6160,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function renderModalityIcons(item) {
         const isBm = state.lang === "bm";
         const hint = `${item.name || ""} ${item.lang_badge || ""} ${item.architecture || ""} ${item.tier_en || ""}`.toLowerCase();
-        const isAudio = item.category === "audio" || /\bwhisper\b|\bstt\b|speech[- ]to[- ]text/.test(hint);
+        const isAudio = !!item.is_audio_only || item.category === "audio" || /\bwhisper\b|\bqwen3[-_ ]asr\b|\bstt\b|speech[- ]to[- ]text/.test(hint);
         const isEmbed = !!item.is_embedding_only || item.category === "embedding" || /\bembed|embedding|bge|nomic\b/.test(hint);
         const isVision = !!item.has_vision || item.category === "vision" || /\bvision|vlm|multimodal|ocr|smolvlm|llava\b/.test(hint);
         const isCode = !isAudio && !isEmbed && /\bcode|coder|coding\b/.test(hint);
@@ -6459,9 +6461,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               : `<span class="badge" title="External folder">${esc(t("externalFile"))}</span>`;
             const loadActionHtml = isCurrent
               ? `<span class="badge green">✓ ${esc(state.lang === "bm" ? "Dimuat" : "Loaded")}</span>`
-              : (m.is_auxiliary_draft
-                ? `<button type="button" class="btn btn-sm" disabled title="Requires a base model">Draft Only</button>`
-                : `<button type="button" class="btn btn-sm btn-primary" data-load-idx="${idx}" ${isLoadingThis ? "disabled" : ""}>${esc(isLoadingThis ? (state.lang === "bm" ? "Memuat..." : "Loading...") : t("loadBtn"))}</button>`);
+              : (m.is_audio_only
+                ? `<button type="button" class="btn btn-sm btn-emerald" data-local-voice-ready="1">✓ ${esc(t("voiceReadyBtn"))}</button>`
+                : (m.is_auxiliary_draft
+                  ? `<button type="button" class="btn btn-sm" disabled title="Requires a base model">Draft Only</button>`
+                  : `<button type="button" class="btn btn-sm btn-primary" data-load-idx="${idx}" ${isLoadingThis ? "disabled" : ""}>${esc(isLoadingThis ? (state.lang === "bm" ? "Memuat..." : "Loading...") : t("loadBtn"))}</button>`));
             return `<div class="hub-card${isCurrent ? " is-active" : ""}">
           <div>
             <div class="hub-card-top">
@@ -6484,6 +6488,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         </div>`;
           }).join("");
 
+          localEl.querySelectorAll("[data-local-voice-ready]").forEach(btn => {
+            btn.addEventListener("click", () => {
+              closeHubModal();
+              $("btnMic")?.focus();
+            });
+          });
           localEl.querySelectorAll("[data-load-idx]").forEach(btn => {
             btn.addEventListener("click", () => {
               const m = localList[Number(btn.dataset.loadIdx)];
@@ -7464,16 +7474,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       const VOICE_MODEL_KEY = "cipanion.voiceModel.v1";
       const VOICE_LANG_KEY = "cipanion.voiceLang.v1";
       const VOICE_CATALOG_OPTIONS = [
-        { id: "whisper-tiny", label: "Whisper Tiny", sizeLabel: "~32 MB", noteEn: "Fast", noteBm: "Pantas", filename: "ggml-tiny-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin" },
-        { id: "whisper-base", label: "Whisper Base", sizeLabel: "~60 MB", noteEn: "Balanced", noteBm: "Seimbang", filename: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin" },
-        { id: "whisper-small", label: "Whisper Small", sizeLabel: "~181 MiB", noteEn: "Rec BM/EN", noteBm: "Disyorkan BM/EN", filename: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin" },
-        { id: "whisper-large-v3-turbo", label: "Whisper Large v3 Turbo", sizeLabel: "~548 MiB", noteEn: "Pro", noteBm: "Terbaik", filename: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin" }
+        { id: "qwen3-asr-0.6b", label: "Qwen3-ASR 0.6B (2026)", sizeLabel: "~972 MiB", noteEn: "Rec BM/EN", noteBm: "Disyorkan BM/EN", filename: "Qwen3-ASR-0.6B-Q8_0.gguf", url: "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf" },
+        { id: "qwen3-asr-1.7b", label: "Qwen3-ASR 1.7B (2026 Pro)", sizeLabel: "~2.35 GiB", noteEn: "Best Accuracy", noteBm: "Ketepatan Maksimum", filename: "Qwen3-ASR-1.7B-Q8_0.gguf", url: "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf" },
+        { id: "whisper-large-v3-turbo", label: "Whisper Large v3 Turbo", sizeLabel: "~548 MiB", noteEn: "2024 Fast", noteBm: "2024 Pantas", filename: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin" },
+        { id: "whisper-small", label: "Whisper Small", sizeLabel: "~181 MiB", noteEn: "Lite", noteBm: "Ringan", filename: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin" },
+        { id: "whisper-base", label: "Whisper Base", sizeLabel: "~60 MB", noteEn: "Ultra-Lite", noteBm: "Sangat Ringan", filename: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin" },
+        { id: "whisper-tiny", label: "Whisper Tiny", sizeLabel: "~32 MB", noteEn: "Instant", noteBm: "Paling Pantas", filename: "ggml-tiny-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin" }
       ];
       let cachedAudioStatus = null;
       let voiceDlPollTimer = null;
 
       function getSavedVoiceModel() {
-        try { return localStorage.getItem(VOICE_MODEL_KEY) || "whisper-small"; } catch (_) { return "whisper-small"; }
+        try { return localStorage.getItem(VOICE_MODEL_KEY) || "qwen3-asr-0.6b"; } catch (_) { return "qwen3-asr-0.6b"; }
       }
       function setSavedVoiceModel(id) {
         try { if (id) localStorage.setItem(VOICE_MODEL_KEY, id); } catch (_) { }
@@ -7525,9 +7537,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           });
         }
         const selectedId = sel ? sel.value : getSavedVoiceModel();
-        const selectedMeta = VOICE_CATALOG_OPTIONS.find(v => v.id === selectedId) || VOICE_CATALOG_OPTIONS[2];
+        const selectedMeta = VOICE_CATALOG_OPTIONS.find(v => v.id === selectedId) || VOICE_CATALOG_OPTIONS[0];
         const selectedInstalled = installedIds.has(selectedId);
-        const dlActive = !!(statusData?.download?.active && (/(whisper|ggml-)/i.test(statusData.download.filename || "") || voiceDlPollTimer !== null));
+        const dlActive = !!(statusData?.download?.active && (/(whisper|qwen3-asr|ggml-)/i.test(statusData.download.filename || "") || voiceDlPollTimer !== null));
 
         if (badge) {
           if (!cachedAudioStatus) {
@@ -7568,12 +7580,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           } else if (installedIds.size > 0) {
             const loaded = cachedAudioStatus.loaded_model ? ` • ${isBm ? "Aktif" : "Loaded"}: ${cachedAudioStatus.loaded_model}` : "";
             hint.textContent = isBm
-              ? `${installedIds.size} model Whisper sedia pada SSD${loaded}.`
-              : `${installedIds.size} Whisper model(s) ready on SSD${loaded}.`;
+              ? `${installedIds.size} model suara sedia pada SSD${loaded}.`
+              : `${installedIds.size} voice model(s) ready on SSD${loaded}.`;
           } else {
             hint.textContent = isBm
-              ? "Disyorkan: Whisper Small (~181 MiB) untuk BM & Inggeris."
-              : "Recommended: Whisper Small (~181 MiB) for BM & English.";
+              ? "Disyorkan 2026: Qwen3-ASR 0.6B (~972 MiB) untuk ketepatan tinggi BM & Inggeris."
+              : "Recommended 2026: Qwen3-ASR 0.6B (~972 MiB) for accurate BM & English.";
           }
         }
       }
@@ -7581,7 +7593,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       function updateVoiceDownloadProgress(dl) {
         const wrap = $("voiceDlWrap");
         if (!wrap) return;
-        const isVoiceDl = !!(dl && (/(whisper|ggml-)/i.test(dl.filename || "") || voiceDlPollTimer !== null));
+        const isVoiceDl = !!(dl && (/(whisper|qwen3-asr|ggml-)/i.test(dl.filename || "") || voiceDlPollTimer !== null));
         if (!isVoiceDl || (!dl.active && dl.status !== "downloading" && dl.status !== "cancelling" && dl.status !== "error")) {
           wrap.style.display = "none";
           if (dl && !dl.active && dl.status !== "downloading" && dl.status !== "cancelling") {
@@ -7614,11 +7626,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
       async function refreshVoiceSettingsCard(showMicPrompt = false) {
         const isBm = state.lang === "bm";
-        if ($("voiceSettingsTitle")) $("voiceSettingsTitle").textContent = isBm ? "Suara & Pertuturan (Whisper STT Luar Talian)" : "Voice & Speech (Offline Whisper STT)";
+        if ($("voiceSettingsTitle")) $("voiceSettingsTitle").textContent = isBm ? "Suara & Pertuturan (Qwen3-ASR 2026 & Whisper Luar Talian)" : "Voice & Speech (Offline 2026 Qwen3-ASR & Whisper)";
         if ($("voiceSettingsDesc")) $("voiceSettingsDesc").textContent = isBm
           ? "Rakam mesej suara melalui butang mikrofon atau transkripsikan fail audio secara luar talian sepenuhnya pada peranti anda."
           : "Record voice messages offline via the mic button or transcribe dropped audio files completely locally on your device.";
-        if ($("voiceModelLabel")) $("voiceModelLabel").textContent = isBm ? "Model Whisper" : "Whisper Model";
+        if ($("voiceModelLabel")) $("voiceModelLabel").textContent = isBm ? "Model Suara (STT)" : "Voice Model (STT)";
         if ($("voiceLangLabel")) $("voiceLangLabel").textContent = isBm ? "Bahasa Pertuturan" : "Speech Language";
         if ($("btnOpenVoiceCatalog")) $("btnOpenVoiceCatalog").textContent = isBm ? "Semua Model Suara" : "All Voice Models";
 
@@ -7635,7 +7647,11 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const saved = getSavedVoiceModel();
           const locals = Array.isArray(st?.local_models) ? st.local_models : [];
           if (locals.length > 0 && !locals.some(m => m.id === saved)) {
-            const preferred = locals.find(m => m.id === "whisper-small") || locals[locals.length - 1];
+            const preferred = locals.find(m => m.id === "qwen3-asr-1.7b")
+              || locals.find(m => m.id === "qwen3-asr-0.6b")
+              || locals.find(m => m.id === "whisper-large-v3-turbo")
+              || locals.find(m => m.id === "whisper-small")
+              || locals[locals.length - 1];
             if (preferred?.id) {
               setSavedVoiceModel(preferred.id);
               sel.value = preferred.id;
@@ -7649,8 +7665,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (showMicPrompt && st && !st.available) {
             alertEl.style.display = "block";
             alertEl.innerHTML = isBm
-              ? "<strong>Model suara belum dipasang.</strong> Pilih model Whisper di bawah dan klik butang hijau untuk memasang dalam 1 klik, kemudian klik ikon mikrofon semula."
-              : "<strong>No voice model installed yet.</strong> Choose a Whisper model below and click the green install button (1-click), then tap the mic icon again.";
+              ? "<strong>Model suara belum dipasang.</strong> Pilih Qwen3-ASR 0.6B (2026) atau Whisper di bawah dan klik butang hijau untuk memasang dalam 1 klik, kemudian klik ikon mikrofon semula."
+              : "<strong>No voice model installed yet.</strong> Choose Qwen3-ASR 0.6B (2026) or Whisper below and click the green install button (1-click), then tap the mic icon again.";
           } else {
             alertEl.style.display = "none";
           }
@@ -7681,7 +7697,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const promptEl = $("promptInput");
         if (micBtn) micBtn.disabled = true;
         const prevPh = promptEl ? promptEl.placeholder : "";
-        if (promptEl) promptEl.placeholder = state.lang === "bm" ? "Sedang mentranskripsi audio secara luar talian (Whisper)..." : "Transcribing audio offline via Whisper...";
+        if (promptEl) promptEl.placeholder = state.lang === "bm" ? "Sedang mentranskripsi audio secara luar talian..." : "Transcribing audio offline...";
         try {
           let buf = await blob.arrayBuffer();
           let outName = filename || "recording.wav";
@@ -11611,7 +11627,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       });
       if ($("btnInstallVoiceModel")) $("btnInstallVoiceModel").addEventListener("click", async () => {
         const btn = $("btnInstallVoiceModel");
-        const modelId = $("selVoiceModel")?.value || "whisper-small";
+        const modelId = $("selVoiceModel")?.value || "qwen3-asr-0.6b";
         const isBm = state.lang === "bm";
         const hint = $("voiceSettingsHint");
         const wrap = $("voiceDlWrap");
@@ -11651,7 +11667,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           if (alertEl) {
             alertEl.style.display = "block";
             if (/must end with \.gguf/i.test(errMsg)) {
-              const meta = VOICE_CATALOG_OPTIONS.find(v => v.id === modelId) || VOICE_CATALOG_OPTIONS[2];
+              const meta = VOICE_CATALOG_OPTIONS.find(v => v.id === modelId) || VOICE_CATALOG_OPTIONS[0];
               alertEl.innerHTML = isBm
                 ? `<strong>Enjin semasa belum menyokong muat turun Whisper <code>.bin</code> 1-klik.</strong> Kemas kini enjin apabila versi baharu dilepaskan, atau <a href="${esc(meta.url)}" target="_blank" rel="noopener" style="color:var(--link);font-weight:600">muat turun ${esc(meta.filename)} terus ↗</a> dan simpan ke folder <code>~/.cipanion/models</code>.`
                 : `<strong>Your running engine binary needs an update to download Whisper <code>.bin</code> files in 1 click.</strong> Update the engine when available, or <a href="${esc(meta.url)}" target="_blank" rel="noopener" style="color:var(--link);font-weight:600">download ${esc(meta.filename)} directly ↗</a> and drop it into <code>~/.cipanion/models</code>.`;
