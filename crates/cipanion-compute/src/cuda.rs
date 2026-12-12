@@ -18168,6 +18168,7 @@ impl CudaAccelerator {
         unsafe {
             // Fast path: fits directly inside remaining VRAM cache budget (guarded on Windows WDDM
             // so live desktop compositor/scratch spikes never force slow PCIe shared-memory paging).
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
             let mut allow_fast_cache =
                 pinned || ws.vram_cache_bytes.saturating_add(w_bytes) <= ws.vram_cache_budget;
             #[cfg(target_os = "windows")]
