@@ -13072,7 +13072,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
 
+      const AUTO_UPDATE_CHECK_MS = 30 * 60 * 1000;
+      let lastUpdateCheckAt = 0;
+
+      function maybePeriodicUpdateCheck() {
+        if (document.hidden || (typeof navigator !== "undefined" && navigator.onLine === false)) return;
+        if (isBusy || statusData?.generating || isMobileUnconfiguredHosted()) return;
+        if (Date.now() - lastUpdateCheckAt < AUTO_UPDATE_CHECK_MS) return;
+        checkForEngineUpdates(false);
+      }
+
       async function checkForEngineUpdates(forceRefresh = false) {
+        lastUpdateCheckAt = Date.now();
         const mStatus = $("updModalStatus");
         if (forceRefresh && mStatus) {
           mStatus.textContent = state.lang === "bm" ? "Menyemak versi terkini..." : "Checking for updates...";
@@ -13253,6 +13264,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         fetchStudioProjects();
       }
       setInterval(pollStatus, 3000);
+      setInterval(maybePeriodicUpdateCheck, 5 * 60 * 1000);
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) maybePeriodicUpdateCheck();
+      });
     })();
   </script>
 </body>

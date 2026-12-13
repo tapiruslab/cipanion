@@ -24,7 +24,7 @@ pub const GITHUB_LATEST_RELEASE_URL: &str =
 pub const OFFICIAL_INSTALL_PS1: &str = "https://tapirusdb.com/cipanion/install.ps1";
 pub const OFFICIAL_INSTALL_SH: &str = "https://tapirusdb.com/cipanion/install.sh";
 pub const OFFICIAL_DOWNLOAD_PAGE: &str = "https://tapirusdb.com/cipanion";
-const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Structured engine update check snapshot returned by `GET /api/system/update-check` and CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
