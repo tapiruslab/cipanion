@@ -718,6 +718,29 @@ impl CipanionRuntime {
         sched_cfg.kv_cache_bits_per_elem = Some(kv_precision.bits_per_elem());
         let mut plan = plan_execution(&layout, &hardware, &sched_cfg);
 
+        // Telemetry-Driven Auto-Context: in `Balanced` profile without an explicit `context_len`,
+        // step up to 8192 or 16384 when VRAM/RAM headroom supports it with zero layer spill penalty.
+        if config.context_len.is_none() && config.profile == RuntimeProfile::Balanced && !auto_tiny_guard {
+            let (auto_ctx, auto_plan, auto_kv) = choose_auto_context_len(
+                model_ctx,
+                auto_tiny_guard,
+                &layout,
+                &hardware,
+                &sched_cfg,
+                &plan,
+            );
+            if auto_ctx > max_seq_len {
+                max_seq_len = auto_ctx;
+                sched_cfg.kv_cache_context_len = Some(max_seq_len as u32);
+                plan = auto_plan;
+                if let Some(new_kv) = auto_kv {
+                    kv_precision = new_kv;
+                    sched_cfg.kv_cache_bytes_per_elem = 1;
+                    sched_cfg.kv_cache_bits_per_elem = Some(new_kv.bits_per_elem());
+                }
+            }
+        }
+
         // Smart KV-Cache Auto-Quantization: in `Balanced` profile, evaluate compressed KV tiers (`Fp8`
         // / `TurboQuant`) when F16 KV spills layers out of VRAM/RAM or for ultra-long contexts.
         if config.profile == RuntimeProfile::Balanced && kv_precision == KvCachePrecision::F16 {
@@ -6680,6 +6703,65 @@ fn draft_ngram_candidates(
     Vec::new()
 }
 
+/// Evaluates whether the Balanced profile can step auto-context up from `4096` to `8192` or
+/// `16384` within detected VRAM/RAM telemetry without causing any additional layer spill to
+/// slower tiers.
+pub(crate) fn choose_auto_context_len(
+    model_ctx: usize,
+    auto_tiny_guard: bool,
+    layout: &ModelLayout,
+    hardware: &HardwareProfile,
+    base_sched: &SchedulerConfig,
+    base_plan: &ExecutionPlan,
+) -> (usize, ExecutionPlan, Option<KvCachePrecision>) {
+    let baseline = model_ctx.min(if auto_tiny_guard { 1024 } else { 4096 }).max(1);
+    let low_vram = hardware.total_vram_bytes() < 4 * 1024 * 1024 * 1024;
+    let low_ram = hardware.ram_total_bytes < 16 * 1024 * 1024 * 1024;
+    if auto_tiny_guard || model_ctx <= 4096 || (low_vram && low_ram) {
+        return (baseline, base_plan.clone(), None);
+    }
+
+    let (base_vram, _, base_nvme) = base_plan.layer_tier_counts();
+    let mut best_ctx = baseline;
+    let mut best_plan = base_plan.clone();
+    let mut best_kv: Option<KvCachePrecision> = None;
+
+    for cand_ctx in [8192usize, 16384usize] {
+        if cand_ctx > model_ctx {
+            break;
+        }
+        let mut cand_sched = base_sched.clone();
+        cand_sched.kv_cache_context_len = Some(cand_ctx as u32);
+        if let Some(prev_kv) = best_kv {
+            cand_sched.kv_cache_bytes_per_elem = 1;
+            cand_sched.kv_cache_bits_per_elem = Some(prev_kv.bits_per_elem());
+        }
+        let cand_plan = plan_execution(layout, hardware, &cand_sched);
+        let (cand_vram, _, cand_nvme) = cand_plan.layer_tier_counts();
+        if cand_nvme <= base_nvme && cand_vram >= base_vram {
+            best_ctx = cand_ctx;
+            best_plan = cand_plan;
+            continue;
+        }
+        if best_kv.is_none() {
+            let mut fp8_sched = cand_sched;
+            fp8_sched.kv_cache_bytes_per_elem = 1;
+            fp8_sched.kv_cache_bits_per_elem = Some(KvCachePrecision::Fp8.bits_per_elem());
+            let fp8_plan = plan_execution(layout, hardware, &fp8_sched);
+            let (fp8_vram, _, fp8_nvme) = fp8_plan.layer_tier_counts();
+            if fp8_nvme <= base_nvme && fp8_vram >= base_vram {
+                best_ctx = cand_ctx;
+                best_plan = fp8_plan;
+                best_kv = Some(KvCachePrecision::Fp8);
+                continue;
+            }
+        }
+        break;
+    }
+
+    (best_ctx, best_plan, best_kv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6785,5 +6867,89 @@ mod tests {
         ctrl.record_round(2, 2);
         assert!(ctrl.can_probe());
         assert_eq!(ctrl.current_k(), 2);
+    }
+
+    fn test_layout(n_layers: u32, layer_mib: u64, context_length: u32) -> ModelLayout {
+        use cipanion_core::LayerOffsetMap;
+        const MIB: u64 = 1024 * 1024;
+        let layer_bytes = layer_mib * MIB;
+        let layers = (0..n_layers)
+            .map(|i| {
+                let start = 128 * MIB + (i as u64) * layer_bytes;
+                LayerOffsetMap {
+                    layer_index: i,
+                    tensors: Vec::new(),
+                    min_abs_offset: start,
+                    max_end_offset: start + layer_bytes,
+                    exact_bytes: layer_bytes,
+                    contiguous_span_bytes: layer_bytes,
+                    non_expert_bytes: layer_bytes,
+                    moe_expert_bytes: 0,
+                }
+            })
+            .collect();
+        ModelLayout {
+            arch: ModelArchMeta {
+                architecture: "llama".to_owned(),
+                model_name: Some("Test-Dense".to_owned()),
+                block_count: Some(n_layers),
+                context_length: Some(context_length),
+                embedding_length: Some(4096),
+                head_count: Some(32),
+                head_count_kv: Some(8),
+                feed_forward_length: Some(14336),
+                ..ModelArchMeta::default()
+            },
+            global_tensor_indices: Vec::new(),
+            layers,
+            total_weight_bytes: (n_layers as u64) * layer_bytes + 128 * MIB,
+            oversized_global_streaming_bytes: 0,
+            max_layer_bytes: layer_bytes,
+            avg_layer_bytes: layer_bytes,
+        }
+    }
+
+    #[test]
+    fn choose_auto_context_len_scales_with_headroom_and_respects_tight_bounds() {
+        use cipanion_scheduler::{GpuInfo, GpuVendor};
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let layout = test_layout(24, 150, 32768);
+        let roomy_hw = HardwareProfile::custom(
+            16,
+            32 * GIB,
+            24 * GIB,
+            vec![GpuInfo {
+                name: "NVIDIA RTX 4080".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_bytes: 16 * GIB,
+                vram_free_bytes: 14 * GIB,
+                unified_memory: false,
+            }],
+        );
+        let mut base_sched = SchedulerConfig {
+            kv_cache_context_len: Some(4096),
+            kv_cache_bytes_per_elem: 2,
+            kv_cache_bits_per_elem: Some(16),
+            ..SchedulerConfig::default()
+        };
+        let base_plan = plan_execution(&layout, &roomy_hw, &base_sched);
+        let (auto_ctx, _, _) =
+            choose_auto_context_len(32768, false, &layout, &roomy_hw, &base_sched, &base_plan);
+        assert_eq!(auto_ctx, 16384);
+
+        // Tight hardware (< 4 GiB VRAM and < 16 GiB RAM) stays at baseline.
+        let tight_hw = HardwareProfile::custom(8, 8 * GIB, 6 * GIB, Vec::new());
+        let tight_plan = plan_execution(&layout, &tight_hw, &base_sched);
+        let (tight_ctx, _, _) =
+            choose_auto_context_len(32768, false, &layout, &tight_hw, &base_sched, &tight_plan);
+        assert_eq!(tight_ctx, 4096);
+
+        // `auto_tiny_guard` pins baseline to 1024.
+        base_sched.kv_cache_context_len = Some(1024);
+        let tiny_plan = plan_execution(&layout, &tight_hw, &base_sched);
+        let (tiny_ctx, _, _) =
+            choose_auto_context_len(32768, true, &layout, &tight_hw, &base_sched, &tiny_plan);
+        assert_eq!(tiny_ctx, 1024);
     }
 }

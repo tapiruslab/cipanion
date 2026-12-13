@@ -1748,6 +1748,116 @@
       background: var(--rose-soft)
     }
 
+    .session-docs-bar {
+      display: none;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 2px
+    }
+
+    .session-docs-bar.has-items {
+      display: flex
+    }
+
+    .session-doc-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 11.5px;
+      max-width: 100%;
+      transition: background .15s ease, border-color .15s ease
+    }
+
+    .session-doc-chip:hover {
+      border-color: var(--emerald);
+      background: var(--bg-soft)
+    }
+
+    .session-doc-chip .sd-mode {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: .01em
+    }
+
+    .session-doc-chip .sd-name {
+      font-weight: 600;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap
+    }
+
+    .session-doc-chip .sd-info,
+    .session-doc-chip .sd-rm {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: var(--radius-xs);
+      color: var(--text-muted);
+      font-size: 11.5px;
+      line-height: 1;
+      cursor: pointer;
+      transition: background .15s ease, color .15s ease
+    }
+
+    .session-doc-chip .sd-info:hover {
+      color: var(--text);
+      background: var(--bg-elev)
+    }
+
+    .session-doc-chip .sd-rm:hover {
+      color: var(--rose);
+      background: var(--rose-soft)
+    }
+
+    .mem-updated-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 11.5px;
+      line-height: 1.35;
+      width: fit-content;
+      max-width: 100%
+    }
+
+    .mem-updated-chip strong {
+      color: var(--text);
+      font-weight: 600
+    }
+
+    .mem-updated-chip button {
+      color: var(--emerald);
+      font-weight: 600;
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 0 2px
+    }
+
+    .mem-updated-chip button:hover {
+      text-decoration: underline
+    }
+
     .msg-attachments {
       display: flex;
       flex-wrap: wrap;
@@ -3147,27 +3257,14 @@
             <path
               d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
             <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
-          </svg><span data-i18n="modelHubBtn">Model Hub &amp; Switcher</span></button>
+          </svg><span data-i18n="modelHubBtn">Models</span></button>
         <button type="button" class="btn btn-full" id="btnOpenMemory" style="display:none;justify-content:space-between">
           <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
               <ellipse cx="12" cy="5" rx="9" ry="3" />
               <path d="M3 5v14a9 3 0 0 0 18 0V5" />
               <path d="M3 12a9 3 0 0 0 18 0" />
-            </svg><span data-i18n="memoryBtn">Memory (TapirusDB)</span></span>
+            </svg><span data-i18n="memoryBtn">Personal Memory</span></span>
           <span class="badge green" id="memCountBadge">0</span>
-        </button>
-        <button type="button" class="btn btn-full" id="btnOpenTap" style="justify-content:space-between">
-          <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-            </svg><span>TAP System-1 Studio</span></span>
-          <span class="badge green">&lt;1ms</span>
-        </button>
-        <button type="button" class="btn btn-full" id="btnOpenConnect" style="justify-content:space-between">
-          <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico" viewBox="0 0 24 24">
-              <polyline points="16 18 22 12 16 6" />
-              <polyline points="8 6 2 12 8 18" />
-            </svg><span>Connect IDE &amp; API</span></span>
-          <span class="badge">4 Protocols</span>
         </button>
       </div>
       <div class="proj-section" id="projSection">
@@ -3175,7 +3272,7 @@
           <span style="display:inline-flex;align-items:center;gap:5px"><svg class="ico ico-sm" viewBox="0 0 24 24">
               <path
                 d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-            </svg><span data-i18n="projectsTitle">Projects &amp; RAG</span></span>
+            </svg><span data-i18n="projectsTitle">Projects &amp; Files</span></span>
           <button type="button" class="btn btn-sm" id="btnNewProject" style="padding:2px 7px;font-size: 11.5px">+ <span
               data-i18n="newProjectShort">New</span></button>
         </div>
@@ -3194,6 +3291,14 @@
             <path d="M15 8V2" />
             <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
           </svg>
+        </button>
+        <button type="button" class="btn btn-sm btn-full" id="btnOpenConnect" style="justify-content:space-between"
+          title="IDE setup, API Gateway, and Instant Decision Engine (TAP)">
+          <span style="display:inline-flex;align-items:center;gap:6px"><svg class="ico ico-sm" viewBox="0 0 24 24">
+              <polyline points="16 18 22 12 16 6" />
+              <polyline points="8 6 2 12 8 18" />
+            </svg><span data-i18n="devApiBtn">Developer &amp; API</span></span>
+          <span class="badge">API · TAP</span>
         </button>
         <div style="display:flex;gap:6px">
           <button type="button" class="btn btn-sm" style="flex:1" id="btnExport" data-i18n="exportMd">Export MD</button>
@@ -3379,6 +3484,7 @@
             </div>
             <span id="liveSpeed" class="badge green" style="display:none">0.0 tok/s</span>
           </div>
+          <div class="session-docs-bar" id="sessionDocsBar"></div>
           <div class="attach-strip" id="attachStrip"></div>
           <div id="visionTip" class="warn-box"
             style="display:none;align-items:center;justify-content:space-between;gap:10px"></div>
@@ -3746,19 +3852,21 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
     </div>
   </div>
 
-  <!-- Connect IDE, Coding Agents & Universal API Modal -->
+  <!-- Developer & API Modal (IDE Gateway + TAP System-1 Launcher) -->
   <div class="modal-backdrop" id="connectModal">
     <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,100%)">
       <div class="modal-head">
         <div>
-          <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Connect IDE, Coding Agents &amp;
-            APIs</strong>
-          <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">Universal Gateway: OpenAI
-            (/v1/*) · Anthropic (/v1/messages) · Ollama (/api/*) · TAP System-1 (/v1/systemone)</div>
+          <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Developer &amp; API</strong>
+          <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">IDE Integration · OpenAI / Anthropic / Ollama APIs · Instant Decision Engine (TAP)</div>
         </div>
         <button type="button" class="btn btn-icon" id="btnCloseConnect" title="Close dialog" aria-label="Close API and IDE connection modal">✕</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn btn-sm btn-primary" aria-current="page">IDE &amp; API Gateway</button>
+          <button type="button" class="btn btn-sm" id="btnOpenTap">⚡ Instant Decision Engine (TAP &lt;1ms)</button>
+        </div>
         <div class="card" id="agentConnectCard">
           <div class="card-title">
             <span id="agentConnectTitle">1-Click Auto-Connect Coding Agents</span>
@@ -3812,16 +3920,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
     </div>
   </div>
 
-  <!-- TAP System-1 Decision Playground Modal (JEV & Laya Wire-Compatible) -->
+  <!-- Instant Decision Engine (TAP System-1) Modal -->
   <div class="modal-backdrop" id="tapModal">
     <div class="modal" role="dialog" aria-modal="true" style="width:min(860px,100%)">
       <div class="modal-head">
         <div>
-          <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">TAP System-1 Decision Studio</strong>
-          <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">TapirusLab Native TAP
-            Engine · BitNet 1.58-bit · JEV &amp; Laya Wire Parity (<code>POST /v1/systemone</code>)</div>
+          <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Instant Decision Engine (TAP)</strong>
+          <div style="font-size:11.5px;color:var(--text-muted)">Classify, score &amp; route text in &lt;1ms with zero hallucination — ideal for ticket triage, moderation &amp; automation (<code>POST /v1/systemone</code>).</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" class="btn btn-sm" id="btnTapBackDev">← Developer &amp; API</button>
           <span class="badge green" id="tapLatencyBadge">Ready · &lt;1ms</span>
           <button type="button" class="btn btn-icon" id="btnCloseTap" title="Close dialog" aria-label="Close TAP Studio modal">✕</button>
         </div>
@@ -3880,87 +3988,93 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
     </div>
   </div>
 
-  <!-- TapirusDB Persistent Studio Memory Modal -->
+  <!-- Personal Memory Modal (Powered by TapirusDB) -->
   <div class="modal-backdrop" id="memModal">
     <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,100%)">
       <div class="modal-head">
         <div>
-          <strong style="font-size:15px;font-weight:600;letter-spacing:-.015em">Local Memory Bank</strong>
-          <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)" id="memBackendLabel">
-            Powered by Cipanion Local Memory Bank</div>
+          <div style="display:inline-flex;align-items:center;gap:6px">
+            <strong id="memModalTitle" style="font-size:15px;font-weight:600;letter-spacing:-.015em">Personal Memory</strong>
+            <button type="button" class="btn btn-icon" id="btnMemInfo" style="width:22px;height:22px;font-size:11.5px"
+              title="How Personal Memory works" aria-label="How Personal Memory works">ⓘ</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted)" id="memBackendLabel">
+            Powered by TapirusDB • Private on this device</div>
         </div>
         <div style="display:flex;gap:12px;align-items:center">
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)"
-            title="Asynchronously extract, deduplicate, and resolve conflicting facts in background">
-            <span>Auto-Consolidate</span>
+            title="Automatically learn your style, rules, and preferences during normal chat">
+            <span id="lblAutoLearn">Auto-Learn</span>
             <button type="button" class="switch on" id="swAutoLearn" role="switch" aria-checked="true"></button>
           </label>
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted)">
-            <span>Active</span>
+            <span id="lblMemActive">Active</span>
             <button type="button" class="switch on" id="swMemory" role="switch" aria-checked="true"></button>
           </label>
           <button type="button" class="btn btn-icon" id="btnCloseMem" title="Close dialog" aria-label="Close memory modal">✕</button>
         </div>
       </div>
       <div class="modal-body">
-        <div style="font-size:12px;color:var(--text-muted);line-height:1.55">
-          <strong>Stateful Scoped Memory Bank</strong> (asynchronous extraction, automatic de-duplication &amp; conflict
-          resolution with revision audit trail). Works locally via <strong>TapirusDB v1.3</strong> (Desktop) or built-in
-          JSON store (CLI), and exposes <code>/v1/memory/generate</code> &amp; <code>/v1/memory/retrieve</code> for
-          agents.
+        <div id="memIntroText" style="font-size:12.5px;color:var(--text-muted);line-height:1.55">
+          Cipanion learns your preferences, style, and rules naturally as you chat — no need to type &ldquo;remember&rdquo;. Everything stays private on your device.
         </div>
         <div class="card">
           <div class="card-title">
-            <span>Save / Consolidate Fact</span>
-            <div style="display:flex;gap:6px;align-items:center">
-              <span class="badge green" id="memConflictsBadge">0 conflicts resolved</span>
-              <span class="badge" id="memPathLabel">memory_bank.json</span>
-            </div>
+            <span id="lblMemAddTitle">Add a preference or fact</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <select id="selMemScopeSave"
               style="padding:7px 9px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
-              <option value="global">Scope: Global</option>
-              <option value="project">Scope: Active Project</option>
+              <option value="global">All Chats</option>
+              <option value="project">This Project Only</option>
             </select>
             <input type="text" id="inMemContent"
               style="flex:1;min-width:200px;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
-              placeholder="e.g. I upgraded to RTX 4090; prefer concise Bahasa Melayu replies.">
+              placeholder="e.g. Reply in Bahasa Melayu; avoid using &quot;aku&quot;; I work on Rust.">
             <button type="button" class="btn btn-primary" id="btnAddMem">+ Save</button>
           </div>
         </div>
-        <div class="card">
-          <div class="card-title"><span>Test Scoped Hybrid Recall (Vector + BM25 + Recency)</span></div>
-          <div style="display:flex;gap:8px">
-            <input type="text" id="inMemSearch"
-              style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
-              placeholder="Search memories semantically...">
-            <button type="button" class="btn" id="btnTestRecall"><svg class="ico ico-sm" viewBox="0 0 24 24">
-                <circle cx="11" cy="11" r="8" />
-                <path d="m21 21-4.3-4.3" />
-              </svg>Recall</button>
-          </div>
-          <div id="memRecallOut" style="display:none;flex-direction:column;gap:6px"></div>
-        </div>
         <div>
           <div class="card-title" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
-            <span>Memories (<span id="memTotalCount">0</span>)</span>
+            <span><span id="lblMemListTitle">Saved Memories</span> (<span id="memTotalCount">0</span>)</span>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               <select id="selMemScopeFilter"
                 style="padding:4px 8px;border-radius:6px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px">
-                <option value="all">All Scopes</option>
-                <option value="global">Global Only</option>
-                <option value="project">Active Project</option>
+                <option value="all">All</option>
+                <option value="global">Global</option>
+                <option value="project">This Project</option>
               </select>
-              <label
-                style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
-                <input type="checkbox" id="chkMemHistory"> History
-              </label>
               <button type="button" class="btn btn-sm" id="btnRefreshMem">Refresh</button>
             </div>
           </div>
           <div id="memList" style="display:flex;flex-direction:column;gap:8px"></div>
         </div>
+        <details class="card" id="memAdvancedTools">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-muted);user-select:none">
+            Developer &amp; Recall Tools (TapirusDB)
+          </summary>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
+            <div style="display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                <span class="badge green" id="memConflictsBadge">0 conflicts resolved</span>
+                <span class="badge" id="memPathLabel">memory_bank.json</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
+                <input type="checkbox" id="chkMemHistory"> Show revision history &amp; IDs
+              </label>
+            </div>
+            <div style="display:flex;gap:8px">
+              <input type="text" id="inMemSearch"
+                style="flex:1;padding:7px 10px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input)"
+                placeholder="Test hybrid recall (Vector + BM25 + Recency)...">
+              <button type="button" class="btn" id="btnTestRecall"><svg class="ico ico-sm" viewBox="0 0 24 24">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>Recall</button>
+            </div>
+            <div id="memRecallOut" style="display:none;flex-direction:column;gap:6px"></div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -4620,7 +4734,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
       const I18N = {
         en: {
-          newChat: "New Chat", modelHubBtn: "Model Hub & Switcher", memoryBtn: "Memory (TapirusDB)", localPrivate: "100% Local • Private",
+          newChat: "New Chat", modelHubBtn: "Models", memoryBtn: "Personal Memory", devApiBtn: "Developer & API", localPrivate: "100% Local • Private",
           installAppBtn: "Install App", connectPhoneBtn: "Connect Phone (QR)", engineModalTitle: "Engine Connection & Desktop App",
           engineEndpointTitle: "Cipanion Engine Endpoint", engineUrlLabel: "Engine Base URL",
           engineKeyLabel: "API Key (Optional — only if server uses --api-key)",
@@ -4672,7 +4786,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           q4p: "Create a concise 5-step checklist to deploy a private local LLM server for a small office.",
           copied: "Copied", copy: "Copy", readAloud: "Read Aloud", stopRead: "Stop Voice", voiceReadyBtn: "Voice Ready (Mic)", generating: "Generating...", ready: "100% Local • Ready",
           standbyReady: "Standby • Pick a Model", offline: "Server unreachable", kvCleared: "Prefix KV-cache cleared",
-          projectsTitle: "Projects & RAG", newProjectShort: "New", allChats: "All Chats",
+          projectsTitle: "Projects & Files", newProjectShort: "New", allChats: "All Chats",
           syncFolderBtn: "Sync Folder", manageFilesBtn: "Manage Files", deleteProjBtn: "Delete Project",
           projDetailsTitle: "Project Workspace & Instructions", projNameLabel: "Project Name",
           projDescLabel: "Short Description", projSysLabel: "Project System Prompt (Custom Grounding Instructions)",
@@ -4703,7 +4817,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           searchBtn: "Search", sourcesLabel: "Sources"
         },
         bm: {
-          newChat: "Sembang Baharu", modelHubBtn: "Hab & Tukar Model", memoryBtn: "Memori (TapirusDB)", localPrivate: "100% Tempatan • Privasi",
+          newChat: "Sembang Baharu", modelHubBtn: "Model AI", memoryBtn: "Memori Peribadi", devApiBtn: "Pembangun & API", localPrivate: "100% Tempatan • Privasi",
           installAppBtn: "Pasang Aplikasi", connectPhoneBtn: "Sambung Telefon (QR)", engineModalTitle: "Sambungan Enjin & Aplikasi Desktop",
           engineEndpointTitle: "Titik Akhir Enjin Cipanion", engineUrlLabel: "URL Asas Enjin",
           engineKeyLabel: "Kunci API (Pilihan — jika pelayan guna --api-key)",
@@ -4755,7 +4869,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           q4p: "Sediakan senarai semak 5 langkah ringkas untuk memasang pelayan AI tempatan peribadi di pejabat kecil.",
           copied: "Disalin", copy: "Salin", readAloud: "Baca Kuat", stopRead: "Henti Suara", voiceReadyBtn: "Suara Sedia (Mik)", generating: "Menjana...", ready: "100% Tempatan • Sedia",
           standbyReady: "Tunggu Sedia • Pilih Model", offline: "Pelayan tidak dapat dihubungi", kvCleared: "Prefix KV-cache dikosongkan",
-          projectsTitle: "Projek & RAG", newProjectShort: "Baharu", allChats: "Semua Sembang",
+          projectsTitle: "Projek & Fail", newProjectShort: "Baharu", allChats: "Semua Sembang",
           syncFolderBtn: "Selaras Folder", manageFilesBtn: "Urus Fail", deleteProjBtn: "Padam Projek",
           projDetailsTitle: "Ruang Kerja Projek & Arahan", projNameLabel: "Nama Projek",
           projDescLabel: "Penerangan Ringkas", projSysLabel: "Arahan Sistem Projek (Arahan Grounding Tersuai)",
@@ -4865,8 +4979,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
       function saveState() {
         try {
-          // Omit volatile in-memory `_sentContent` blobs from localStorage to stay well under quota.
-          const json = JSON.stringify(state, (k, v) => (k === "_sentContent" ? undefined : v));
+          // Omit volatile in-memory `_sentContent`, derived `chunks`, and oversized `fullText` blobs
+          // (`previewText` + `outline` stay persisted) so localStorage stays well under quota.
+          const json = JSON.stringify(state, (k, v) => {
+            if (k === "_sentContent" || k === "chunks") return undefined;
+            if (k === "fullText" && typeof v === "string" && v.length > 32768) return undefined;
+            return v;
+          });
           localStorage.setItem(storeKey, json);
         } catch (_) { }
       }
@@ -5527,10 +5646,25 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             }
             meta = `<div class="msg-meta">${parts.map(p => `<span>${esc(p)}</span>`).join("<span>•</span>")}<button type="button" class="copy-msg">${t("copy")}</button><button type="button" class="speak-msg">${t("readAloud")}</button></div>`;
           }
+          let memChipHtml = "";
+          if (m.role === "assistant" && !m.streaming && m.memoryNote) {
+            const isBm = state.lang === "bm";
+            const lbl = isBm ? "Memori dikemas kini:" : "Memory updated:";
+            const manageLbl = isBm ? "Urus" : "Manage";
+            memChipHtml = `<div class="mem-updated-chip"><span>🧠</span><span>${esc(lbl)} <strong>${esc(m.memoryNote)}</strong></span><span>•</span><button type="button" data-open-memory="1">${esc(manageLbl)}</button></div>`;
+          }
           const avatarHtml = m.role === "user"
             ? "U"
             : (BRAND_ICON ? `<img src="${BRAND_ICON}" alt="C">` : "C");
-          row.innerHTML = `<div class="avatar">${avatarHtml}</div><div class="bubble-wrap"><div class="bubble">${html}</div>${citeHtml}${meta}</div>`;
+          row.innerHTML = `<div class="avatar">${avatarHtml}</div><div class="bubble-wrap"><div class="bubble">${html}</div>${memChipHtml}${citeHtml}${meta}</div>`;
+          const openMemBtn = row.querySelector("[data-open-memory]");
+          if (openMemBtn) {
+            openMemBtn.addEventListener("click", async () => {
+              $("memModal").classList.add("open");
+              await fetchStudioMemory();
+              renderMemoryModal();
+            });
+          }
           if (m.role === "assistant" && Array.isArray(m.citations) && m.citations.length) {
             const drawer = row.querySelector(".rag-cite-drawer");
             row.querySelectorAll(".rag-cite-chip").forEach(chip => {
@@ -5571,6 +5705,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
         const wrap = $("messagesWrap");
         wrap.scrollTop = wrap.scrollHeight;
+        if (typeof renderSessionDocsBar === "function") renderSessionDocsBar();
       }
 
       function updateStreamingBubble(m) {
@@ -5583,6 +5718,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         lastBubble.innerHTML = renderMarkdown(m.content) + (m.streaming ? '<span class="cursor"></span>' : "");
         const wrap = $("messagesWrap");
         wrap.scrollTop = wrap.scrollHeight;
+        if (typeof renderSessionDocsBar === "function") renderSessionDocsBar();
       }
 
       function updateDownloadBar(dl) {
@@ -5704,7 +5840,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               navigator.serviceWorker?.getRegistration?.().then(r => r?.update?.()).catch(() => {});
             }
           }
-          $("versionTag").textContent = `v${d.version || "0.3.25"} • Pure Rust`;
+          $("versionTag").textContent = `v${d.version || "0.3.26"} • Pure Rust`;
           $("modelName").textContent = loaded ? d.model.id : t("openHubCta");
           if (typeof syncTopStrategyBadge === "function") {
             syncTopStrategyBadge(d);
@@ -5829,6 +5965,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             }
           }
           if (!activeChat().messages.length) renderMessages();
+          else if (typeof renderSessionDocsBar === "function") renderSessionDocsBar();
         } catch (_) {
           // Auto-probe alternate default local port (11434 <-> 8080) when running Hosted PWA
           const curBase = getEngineBase();
@@ -5900,7 +6037,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         statusData = {
           loaded: true,
           generating: false,
-          version: "0.3.25",
+          version: "0.3.26",
           profile: state.profile || "balanced",
           model: { id: "Preview • Qwen2.5-3B-Instruct (Download for Local AI)", architecture: "qwen2", layers: 36, max_seq_len: 4096, cached_tokens: 32, kv_cache_bytes: 75497472, keep_layers_warm: true },
           plan: { strategy: "Hybrid-VRAM+RAM", vram_layers: 24, ram_layers: 12, nvme_layers: 0, warnings: [] },
@@ -5963,6 +6100,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           renderAdvisorCard();
           updateVisionTip();
           if (!activeChat().messages.length) renderMessages();
+          else if (typeof renderSessionDocsBar === "function") renderSessionDocsBar();
         } catch (_) {
           if (hubData) {
             if ($("hubDirLabel")) $("hubDirLabel").textContent = hubData.models_dir || "~/.cipanion/models";
@@ -6156,10 +6294,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (!pop || !anchorEl || !payload) return;
         const isBm = state.lang === "bm";
         const info = classifySpeedTier(payload.strategy, payload.fitLevel);
+        const badgeLabel = payload.customBadgeLabel || info.label;
+        const badgeCls = payload.customBadgeCls || info.cls;
+        const techName = payload.customTechName || (info.tier !== "idle" ? info.techName : "");
+        const tipText = typeof payload.customTip === "string" ? payload.customTip : info.tip;
         const desc = payload.customDesc || info.shortDesc || "";
         const techLines = [];
-        if (info.techName && info.tier !== "idle") {
-          techLines.push(`${isBm ? "Mod teknikal" : "Mode"}: <strong>${esc(info.techName)}</strong>`);
+        if (techName) {
+          techLines.push(`${isBm ? "Mod teknikal" : "Mode"}: <strong>${esc(techName)}</strong>`);
         }
         if (payload.layersLine) techLines.push(esc(payload.layersLine));
         if (payload.memLine) techLines.push(esc(payload.memLine));
@@ -6169,14 +6311,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         pop.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap">
-              <span class="badge ${info.cls}">${esc(info.label)}</span>
+              <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
               ${payload.name ? `<strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px">${esc(payload.name)}</strong>` : ""}
             </div>
             <button type="button" class="btn btn-icon" id="btnCloseSpeedPop" style="width:24px;height:24px;font-size:11px" aria-label="Close">✕</button>
           </div>
           ${desc ? `<div style="color:var(--text)">${esc(desc)}</div>` : ""}
           ${techLines.length ? `<div class="speed-info-tech"><span style="font-family:var(--font-sans);font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-dim)">${isBm ? "Apa yang digunakan" : "Technical Details"}</span>${techLines.map(l => `<div>${l}</div>`).join("")}</div>` : ""}
-          ${info.tip ? `<div style="font-size:11.5px;color:var(--text-muted)">💡 ${esc(info.tip)}</div>` : ""}
+          ${tipText ? `<div style="font-size:11.5px;color:var(--text-muted)">💡 ${esc(tipText)}</div>` : ""}
         `;
         pop.classList.add("open");
         const r = anchorEl.getBoundingClientRect();
@@ -7339,7 +7481,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       });
 
       // ---- Multimodal Attachments (Stage 1: Docs/PDF/Code + Stage 2: Vision Images) ----
-      const MAX_DOC_CHARS = 24000;
+      const MAX_RAW_SESSION_DOC_CHARS = 512000;
+      const MAX_INLINE_FALLBACK_CHARS = 24000;
 
       async function imageFileToPngDataUrl(file) {
         const bmp = await createImageBitmap(file);
@@ -7420,7 +7563,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
           const txt = extractPdfTextOperators(decodedStr);
           if (txt) chunks.push(txt);
-          if (chunks.join("\n").length > MAX_DOC_CHARS * 2) break;
+          if (chunks.join("\n").length > MAX_RAW_SESSION_DOC_CHARS) break;
         }
         if (!chunks.length && !/\/Subtype\s*\/Image\b/i.test(latin)) {
           const direct = extractPdfTextOperators(latin);
@@ -7859,8 +8002,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               }
               let text = data.text || "";
               let truncated = !!data.truncated;
-              if (text.length > MAX_DOC_CHARS) {
-                text = text.slice(0, MAX_DOC_CHARS) + "\n...[truncated to fit context window]";
+              if (text.length > MAX_RAW_SESSION_DOC_CHARS) {
+                text = text.slice(0, MAX_RAW_SESSION_DOC_CHARS) + "\n...[truncated at 512K chars session limit]";
                 truncated = true;
               }
               pendingAttachments.push({ kind: "doc", name: file.name, size: file.size, text, truncated });
@@ -7868,16 +8011,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               const buf = await file.arrayBuffer();
               let text = await extractPdfText(buf);
               let truncated = false;
-              if (text.length > MAX_DOC_CHARS) {
-                text = text.slice(0, MAX_DOC_CHARS) + "\n...[truncated to fit context window]";
+              if (text.length > MAX_RAW_SESSION_DOC_CHARS) {
+                text = text.slice(0, MAX_RAW_SESSION_DOC_CHARS) + "\n...[truncated at 512K chars session limit]";
                 truncated = true;
               }
               pendingAttachments.push({ kind: "doc", name: file.name, size: file.size, text, truncated });
             } else {
               let text = await file.text();
               let truncated = false;
-              if (text.length > MAX_DOC_CHARS) {
-                text = text.slice(0, MAX_DOC_CHARS) + "\n...[truncated to fit context window]";
+              if (text.length > MAX_RAW_SESSION_DOC_CHARS) {
+                text = text.slice(0, MAX_RAW_SESSION_DOC_CHARS) + "\n...[truncated at 512K chars session limit]";
                 truncated = true;
               }
               pendingAttachments.push({ kind: "doc", name: file.name, size: file.size, text, truncated });
@@ -8024,13 +8167,469 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         updateVisionTip();
       }
 
-      function buildApiMessageContent(m) {
+      // ---- Intelligent Context Manager (Session Attachment Store + Structure Outline + Rolling Summary) ----
+      function buildFileOutline(name, text) {
+        const raw = String(text || "");
+        const lines = raw.split(/\r?\n/);
+        const ext = (String(name || "").split(".").pop() || "").toLowerCase();
+        const parts = [`File: ${name} (${lines.length} lines, ${raw.length} chars)`];
+
+        const titleM = raw.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+        if (titleM && titleM[1].trim()) parts.push(`Title: ${titleM[1].trim()}`);
+
+        const headings = [];
+        for (const ln of lines) {
+          if (headings.length >= 6) break;
+          const md = ln.match(/^\s*#{1,3}\s+(.{2,80})/);
+          if (md) { headings.push(md[1].trim()); continue; }
+          const htmlH = ln.match(/<h[1-3][^>]*>([^<]{2,80})<\/h[1-3]>/i);
+          if (htmlH) headings.push(htmlH[1].trim());
+        }
+        if (headings.length) parts.push(`Headings: ${headings.join(" | ")}`);
+
+        if (ext === "json") {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const keys = Object.keys(parsed).slice(0, 12);
+              if (keys.length) parts.push(`JSON keys: ${keys.join(", ")}`);
+            }
+          } catch (_) { }
+        }
+
+        const symbols = [];
+        const seenSym = new Set();
+        const pushSym = (s) => {
+          const clean = String(s || "").trim();
+          if (!clean || clean.length < 2 || seenSym.has(clean) || symbols.length >= 14) return;
+          seenSym.add(clean);
+          symbols.push(clean);
+        };
+        const symRegexes = [
+          /\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g,
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/g,
+          /\bclass\s+([A-Za-z_$][\w$]*)/g,
+          /\bdef\s+([A-Za-z_]\w*)\s*\(/g,
+          /\b(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]/g,
+          /\b(?:pub\s+)?(?:struct|enum|trait|impl)\s+([A-Za-z_]\w*)/g
+        ];
+        for (const re of symRegexes) {
+          let m;
+          while ((m = re.exec(raw)) !== null && symbols.length < 14) pushSym(m[1]);
+        }
+        if (symbols.length) parts.push(`Symbols: ${symbols.join(", ")}`);
+
+        if (/^(html?|xhtml|svg|css|jsx|tsx)$/i.test(ext) || /<html|<script|<style/i.test(raw.slice(0, 1200))) {
+          const ids = [];
+          const seenId = new Set();
+          const idRe = /\bid\s*=\s*["']([A-Za-z_][\w:-]{1,40})["']/g;
+          let m;
+          while ((m = idRe.exec(raw)) !== null && ids.length < 10) {
+            if (!seenId.has(m[1])) { seenId.add(m[1]); ids.push("#" + m[1]); }
+          }
+          const styleCount = (raw.match(/<style\b/gi) || []).length;
+          const scriptCount = (raw.match(/<script\b/gi) || []).length;
+          const tagMeta = [];
+          if (styleCount) tagMeta.push(`${styleCount} <style>`);
+          if (scriptCount) tagMeta.push(`${scriptCount} <script>`);
+          if (ids.length) tagMeta.push(`DOM: ${ids.join(", ")}`);
+          if (tagMeta.length) parts.push(`UI/Web: ${tagMeta.join(" • ")}`);
+        }
+
+        const nonEmpty = lines.map(l => l.trim()).filter(Boolean);
+        if (nonEmpty.length) {
+          const headSample = nonEmpty.slice(0, 2).join(" / ").slice(0, 120);
+          parts.push(`Starts: ${headSample}`);
+          if (nonEmpty.length > 3) {
+            const tailSample = nonEmpty.slice(-2).join(" / ").slice(0, 120);
+            parts.push(`Ends: ${tailSample}`);
+          }
+        }
+        const out = parts.join("\n");
+        return out.length > 520 ? out.slice(0, 517) + "…" : out;
+      }
+
+      function chunkSessionDoc(name, text) {
+        const raw = String(text || "");
+        if (!raw.trim()) return [];
+        const lines = raw.split(/\r?\n/);
+        const chunks = [];
+        const maxChunkChars = 900;
+        const softSplitChars = 520;
+        const overlapLines = 2;
+        const boundaryRe = /^\s*(?:$|#{1,3}\s|<\/?(?:script|style|section|main|header|footer|div|form|table|h[1-3])\b|(?:export\s+)?(?:async\s+)?(?:function|class|def|pub\s+fn|fn|struct|enum|trait|impl)\b)/i;
+
+        let i = 0;
+        while (i < lines.length) {
+          const startIdx = i;
+          let acc = [];
+          let charLen = 0;
+          while (i < lines.length) {
+            const line = lines[i];
+            const nextLen = charLen + line.length + 1;
+            if (charLen > 0 && nextLen > maxChunkChars) break;
+            if (charLen >= softSplitChars && boundaryRe.test(line)) break;
+            acc.push(line);
+            charLen = nextLen;
+            i++;
+          }
+          if (i === startIdx) {
+            // Single ultra-long line (e.g. minified HTML/JS): split cleanly by character window.
+            const longLine = lines[i];
+            for (let pos = 0; pos < longLine.length; pos += maxChunkChars - 120) {
+              chunks.push({
+                idx: chunks.length,
+                startLine: i + 1,
+                endLine: i + 1,
+                text: longLine.slice(pos, pos + maxChunkChars)
+              });
+            }
+            i++;
+            continue;
+          }
+          const body = acc.join("\n").trim();
+          if (body) {
+            chunks.push({
+              idx: chunks.length,
+              startLine: startIdx + 1,
+              endLine: i,
+              text: body
+            });
+          }
+          if (i < lines.length && i - startIdx > overlapLines) {
+            i -= overlapLines;
+          }
+        }
+        return chunks;
+      }
+
+      function ensureSessionDocChunks(doc) {
+        if (!doc) return [];
+        if (Array.isArray(doc.chunks) && doc.chunks.length) return doc.chunks;
+        const src = doc.fullText || doc.previewText || "";
+        doc.chunks = chunkSessionDoc(doc.name, src);
+        return doc.chunks;
+      }
+
+      function registerSessionDocs(chat, docAtts) {
+        if (!chat || !Array.isArray(docAtts) || !docAtts.length) return;
+        if (!Array.isArray(chat.sessionDocs)) chat.sessionDocs = [];
+        for (const d of docAtts) {
+          const text = String(d.text || "");
+          if (!text.trim()) continue;
+          const previewText = text.length > 32768
+            ? `${text.slice(0, 10000)}\n...\n${text.slice(-2000)}`
+            : text;
+          const entry = {
+            id: "sdoc_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+            name: d.name || "document.txt",
+            size: Number(d.size || text.length),
+            charLen: text.length,
+            outline: buildFileOutline(d.name || "document.txt", text),
+            chunks: chunkSessionDoc(d.name || "document.txt", text),
+            fullText: text,
+            previewText,
+            addedAt: Date.now()
+          };
+          const existingIdx = chat.sessionDocs.findIndex(x => x.name === entry.name);
+          if (existingIdx >= 0) {
+            chat.sessionDocs[existingIdx] = entry;
+          } else {
+            chat.sessionDocs.push(entry);
+          }
+        }
+      }
+
+      function computeDocBudgetChars(safePromptBudget) {
+        return Math.max(900, Math.floor(Math.max(256, Number(safePromptBudget || 1024)) * 0.45 * 3.0));
+      }
+
+      function buildSessionDocsContext(chat, queryText, recentTurnsText, safePromptBudget, alreadySentDocChunks, maxTurnBudgetChars) {
+        const docs = Array.isArray(chat?.sessionDocs) ? chat.sessionDocs : [];
+        if (!docs.length) return null;
+
+        const baseDocBudget = computeDocBudgetChars(safePromptBudget);
+        const totalChars = docs.reduce((acc, d) => acc + String(d.fullText || d.previewText || "").length, 0);
+
+        if (totalChars <= baseDocBudget) {
+          const unsentDocs = docs.filter(d => !(alreadySentDocChunks && alreadySentDocChunks.has("full:" + d.id)));
+          if (!unsentDocs.length) {
+            return { mode: "full", block: "", chunkKeys: [] };
+          }
+          const blocks = [];
+          const chunkKeys = [];
+          for (const d of unsentDocs) {
+            const body = d.fullText || d.previewText || "";
+            blocks.push(`<attached_file_context name="${d.name}" mode="full">\n${body}\n</attached_file_context>`);
+            chunkKeys.push("full:" + d.id);
+          }
+          return { mode: "full", block: blocks.join("\n\n"), chunkKeys };
+        }
+
+        // Mode 2: Smart Indexed (compact outline + adaptive BM25/symbol + complementary spread retrieval)
+        const activeBudget = typeof maxTurnBudgetChars === "number"
+          ? Math.max(640, Math.min(baseDocBudget, maxTurnBudgetChars))
+          : baseDocBudget;
+
+        const tokenizeTerms = (str) => String(str || "")
+          .toLowerCase()
+          .split(/[^a-z0-9_$-]+/)
+          .filter(w => w.length >= 2);
+        const queryTerms = tokenizeTerms(queryText);
+        const ctxTerms = tokenizeTerms(recentTurnsText);
+        const allDocsChunks = [];
+        for (const d of docs) {
+          const chs = ensureSessionDocChunks(d);
+          for (const c of chs) {
+            allDocsChunks.push({ doc: d, chunk: c });
+          }
+        }
+
+        const outlines = docs.map(d => {
+          const ol = d.outline || buildFileOutline(d.name, d.fullText || d.previewText || "");
+          return `<file_outline name="${d.name}" size="${fmtBytes(d.size)}">\n${ol}\n</file_outline>`;
+        });
+        let outlineBlock = outlines.join("\n");
+        const maxOutlineChars = Math.min(820, Math.floor(activeBudget * 0.48));
+        if (outlineBlock.length > maxOutlineChars) {
+          outlineBlock = outlineBlock.slice(0, maxOutlineChars - 1) + "…";
+        }
+
+        const totalDocsN = Math.max(1, allDocsChunks.length);
+        const dfMap = new Map();
+        const combinedTermSet = new Set([...queryTerms, ...ctxTerms]);
+        if (combinedTermSet.size) {
+          for (const item of allDocsChunks) {
+            const low = item.chunk.text.toLowerCase();
+            for (const term of combinedTermSet) {
+              if (low.includes(term)) dfMap.set(term, (dfMap.get(term) || 0) + 1);
+            }
+          }
+        }
+
+        let maxLexHit = 0;
+        const scored = allDocsChunks.map(item => {
+          const low = item.chunk.text.toLowerCase();
+          let score = 0;
+          let directHits = 0;
+          for (const term of queryTerms) {
+            if (low.includes(term)) {
+              const df = dfMap.get(term) || 1;
+              const idf = Math.log(1 + (totalDocsN + 1) / (df + 0.5));
+              const isIdent = /[A-Z0-9_-]/.test(term) || term.length >= 5;
+              score += 2.2 * idf * (isIdent ? 1.35 : 1.0);
+              directHits++;
+            }
+          }
+          for (const term of ctxTerms) {
+            if (low.includes(term)) {
+              const df = dfMap.get(term) || 1;
+              score += 0.65 * Math.log(1 + (totalDocsN + 1) / (df + 0.5));
+            }
+          }
+          // Boost chunks containing core semantic/render anchors on code/HTML files
+          if (/<(body|main|style|script)\b|\b(function|return|render|export|output|innerHTML)\b/i.test(item.chunk.text)) {
+            score += 0.35;
+          }
+          if (directHits > maxLexHit) maxLexHit = directHits;
+          const key = `doc:${item.doc.id}:${item.chunk.idx}`;
+          const alreadySent = !!(alreadySentDocChunks && alreadySentDocChunks.has(key));
+          return { ...item, key, score, directHits, alreadySent };
+        });
+
+        const overviewRe = /\b(apa|ape|apakah|tntg|tentang|about|explain|terang|jelas|hasilkan|mghasilkan|menghasilkan|generate|output|summary|ringkas|ringkasan|fungsi|function|buat|works|what\s+does|how\s+does)\b/i;
+        const isBroadQuery = overviewRe.test(String(queryText || "")) && maxLexHit < 2;
+
+        const selected = [];
+        const selectedKeys = new Set();
+        const addPick = (item) => {
+          if (!item || selectedKeys.has(item.key)) return;
+          selectedKeys.add(item.key);
+          selected.push(item);
+        };
+
+        if (isBroadQuery && allDocsChunks.length) {
+          // Ensure representative spread across head (setup/head), core logic (middle), and render/output (tail)
+          const anchors = [0, Math.floor(allDocsChunks.length * 0.45), Math.max(0, allDocsChunks.length - 1)];
+          for (const aIdx of anchors) {
+            let pick = scored[aIdx];
+            if (pick && pick.alreadySent) {
+              // Pick nearest unsent neighbor if already sent on an earlier uncompacted turn
+              const alt = [scored[aIdx + 1], scored[aIdx - 1], scored[aIdx + 2], scored[aIdx - 2]]
+                .find(x => x && !x.alreadySent);
+              if (alt) pick = alt;
+            }
+            addPick(pick);
+          }
+        }
+
+        const ranked = scored
+          .slice()
+          .sort((a, b) => {
+            if (a.alreadySent !== b.alreadySent) return a.alreadySent ? 1 : -1;
+            if (b.score !== a.score) return b.score - a.score;
+            return a.chunk.idx - b.chunk.idx;
+          });
+        for (const item of ranked) {
+          if (selected.length >= 6) break;
+          addPick(item);
+        }
+
+        // Pack outline + selected excerpts strictly within `activeBudget`
+        const wrapHead = `<attached_files_context mode="smart-indexed" rule="Use the file outline and excerpts below to answer accurately. Cite line ranges when helpful.">\n`;
+        const wrapTail = `\n</attached_files_context>`;
+        let remain = activeBudget - wrapHead.length - wrapTail.length - outlineBlock.length - 4;
+        const chosenExcerpts = [];
+        const chunkKeys = [];
+
+        for (const item of selected) {
+          if (remain < 120) break;
+          const hdr = `[File: ${item.doc.name} lines ${item.chunk.startLine}-${item.chunk.endLine}]\n`;
+          const availBody = remain - hdr.length - 2;
+          if (availBody < 80) break;
+          let snippet = item.chunk.text;
+          if (snippet.length > availBody) {
+            snippet = snippet.slice(0, availBody - 1).trimEnd() + "…";
+          }
+          const fullPiece = hdr + snippet;
+          chosenExcerpts.push(fullPiece);
+          chunkKeys.push(item.key);
+          remain -= fullPiece.length + 2;
+        }
+
+        const inner = chosenExcerpts.length
+          ? `${outlineBlock}\n\n${chosenExcerpts.join("\n\n")}`
+          : outlineBlock;
+        return {
+          mode: "smart-indexed",
+          block: wrapHead + inner + wrapTail,
+          chunkKeys
+        };
+      }
+
+      function updateRollingSummary(chat, droppedMsgs, maxSummaryChars) {
+        if (!chat || !Array.isArray(droppedMsgs) || !droppedMsgs.length) return;
+        const cap = Math.max(360, Number(maxSummaryChars || 960));
+        const stripContextTags = (s) => String(s || "")
+          .replace(/<think>[\s\S]*?<\/think>/g, "")
+          .replace(/<(?:grounding_context|grounding_reminder|user_memory|project_scope_note|attached_file_context|attached_files_context|conversation_summary)[^>]*>[\s\S]*?<\/(?:grounding_context|grounding_reminder|user_memory|project_scope_note|attached_file_context|attached_files_context|conversation_summary)>/g, "")
+          .replace(/\[Attached file[^\]]*\]/gi, "")
+          .replace(/\s+/g, " ")
+          .trim();
+
+        const digestLines = [];
+        if (chat.rollingSummary) {
+          for (const ln of String(chat.rollingSummary).split(/\r?\n/)) {
+            const tr = ln.trim();
+            if (tr && !/^Active chat files:/i.test(tr)) digestLines.push(tr);
+          }
+        }
+        for (const m of droppedMsgs) {
+          const clean = stripContextTags(typeof m.content === "string" ? m.content : JSON.stringify(m.content || ""));
+          const attNames = Array.isArray(m.attachments) && m.attachments.length
+            ? ` [files: ${m.attachments.map(a => a.name).join(", ")}]`
+            : "";
+          if (!clean && !attNames) continue;
+          const prefix = m.role === "user" ? "- User:" : "- Assistant:";
+          digestLines.push(`${prefix}${attNames} ${clean.slice(0, 150)}${clean.length > 150 ? "…" : ""}`);
+        }
+        const docHeader = (Array.isArray(chat.sessionDocs) && chat.sessionDocs.length)
+          ? `Active chat files: ${chat.sessionDocs.map(d => `${d.name} (${fmtBytes(d.size)})`).join(", ")}`
+          : "";
+        while (digestLines.length > 1) {
+          const joined = (docHeader ? docHeader + "\n" : "") + digestLines.join("\n");
+          if (joined.length <= cap) break;
+          digestLines.shift();
+        }
+        let summary = (docHeader ? docHeader + "\n" : "") + digestLines.join("\n");
+        if (summary.length > cap) summary = summary.slice(0, cap - 1) + "…";
+        chat.rollingSummary = summary.trim();
+      }
+
+      function renderSessionDocsBar() {
+        const bar = $("sessionDocsBar");
+        if (!bar) return;
+        const chat = activeChat();
+        const docs = Array.isArray(chat?.sessionDocs) ? chat.sessionDocs : [];
+        bar.classList.toggle("has-items", docs.length > 0);
+        if (!docs.length) {
+          bar.innerHTML = "";
+          return;
+        }
+        const isBm = state.lang === "bm";
+        const maxSeq = Number(statusData?.model?.max_seq_len || 4096);
+        const wantGen = Math.min(1024, Math.floor(maxSeq / 2), Number(state.params?.max_tokens) || 1024);
+        const safePromptBudget = Math.max(256, maxSeq - wantGen);
+        const docBudget = computeDocBudgetChars(safePromptBudget);
+        const totalChars = docs.reduce((acc, d) => acc + String(d.fullText || d.previewText || "").length, 0);
+        const isFullMode = totalChars <= docBudget;
+        const modeLabel = isFullMode
+          ? (isBm ? "Penuh" : "Full")
+          : (isBm ? "Indeks Pintar" : "Smart Indexed");
+
+        bar.innerHTML = docs.map((d, idx) => `
+          <div class="session-doc-chip" data-sdoc-idx="${idx}">
+            ${ICO.file}
+            <span class="sd-name" title="${esc(d.name)}">${esc(d.name)}</span>
+            <span class="sd-mode">${esc(modeLabel)}</span>
+            <button type="button" class="sd-info" data-sdoc-info="${idx}" title="${isBm ? "Info memori fail sesi" : "Chat file memory details"}" aria-label="File memory info">ⓘ</button>
+            <button type="button" class="sd-rm" data-sdoc-rm="${idx}" title="${isBm ? "Buang daripada memori chat ini" : "Remove from this chat's memory"}" aria-label="Remove file from memory">✕</button>
+          </div>
+        `).join("");
+
+        bar.querySelectorAll("[data-sdoc-info]").forEach(btn => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const d = docs[Number(btn.dataset.sdocInfo)];
+            if (!d) return;
+            showSpeedInfoPopover(btn, {
+              name: d.name,
+              customBadgeLabel: isBm ? "Memori Fail Aktif" : "Active Chat File",
+              customBadgeCls: "green",
+              customTechName: isFullMode ? "Full In-Context" : "Smart Indexed Retrieval",
+              customDesc: isBm
+                ? (isFullMode
+                  ? "Fail ini muat penuh dalam tetingkap konteks model dan diingati sepanjang perbualan tanpa dihantar berulang kali."
+                  : "Fail ini besar berbanding tetingkap konteks semasa. Cipanion mengekalkan peta struktur fail dan menarik bahagian kod paling relevan secara automatik pada setiap giliran soalan.")
+                : (isFullMode
+                  ? "This file fits fully inside the model's context window and remains cached across turns."
+                  : "This file exceeds the raw context budget, so Cipanion preserves its structural outline and retrieves the most relevant sections dynamically on every turn."),
+              layersLine: `${isBm ? "Saiz" : "Size"}: ${fmtBytes(d.size)} • ${d.charLen.toLocaleString()} chars`,
+              memLine: `${isBm ? "Konteks aktif" : "Context window"}: ${maxSeq.toLocaleString()} tok (doc budget ~${Math.round(docBudget / 3).toLocaleString()} tok)`,
+              customTip: isBm
+                ? "Untuk fail projek berbilang dokumen jangka panjang, gunakan folder Projects & RAG."
+                : "For multi-document long-term workspaces, you can also add files inside Projects & RAG."
+            });
+          });
+        });
+
+        bar.querySelectorAll("[data-sdoc-rm]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const idx = Number(btn.dataset.sdocRm);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= docs.length) return;
+            chat.sessionDocs.splice(idx, 1);
+            saveState();
+            renderSessionDocsBar();
+          });
+        });
+      }
+
+      function buildApiMessageContent(m, sessionDocs) {
         const atts = Array.isArray(m.attachments) ? m.attachments : [];
         const docs = atts.filter(a => a.kind === "doc");
         const imgs = atts.filter(a => a.kind === "image" && a.dataUrl);
+        const activeDocNames = new Set((Array.isArray(sessionDocs) ? sessionDocs : []).map(d => d.name));
         let combinedText = "";
         for (const d of docs) {
-          combinedText += `[Attached Document: ${d.name}]\n${d.text || ""}\n[/Attached Document]\n\n`;
+          if (activeDocNames.has(d.name)) {
+            combinedText += `[Attached file in chat memory: ${d.name} (${fmtBytes(d.size)})]\n\n`;
+          } else {
+            let body = String(d.text || "");
+            if (body.length > MAX_INLINE_FALLBACK_CHARS) {
+              body = body.slice(0, MAX_INLINE_FALLBACK_CHARS) + "\n...[truncated]";
+            }
+            combinedText += `[Attached Document: ${d.name}]\n${body}\n[/Attached Document]\n\n`;
+          }
         }
         combinedText += m.content || "";
         if (!imgs.length) return combinedText;
@@ -8075,6 +8674,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const hasPendingImages = currentAtts.some(a => a.kind === "image");
         const activeHasVision = !!statusData?.model?.vision_ready;
         chat.messages.push({ role: "user", content: text, attachments: currentAtts });
+        const docAtts = currentAtts.filter(a => a.kind === "doc");
+        if (docAtts.length) registerSessionDocs(chat, docAtts);
         const assistantMsg = {
           role: "assistant",
           content: "",
@@ -8171,10 +8772,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           ctxStartIdx++;
         }
         const prevCtxStart = ctxStartIdx;
+        const summaryBudgetChars = Math.min(1200, Math.floor(safePromptBudget * 0.15 * 3.0));
+        const rollingBaseChars = chat.rollingSummary ? chat.rollingSummary.length + 48 : 0;
         const msgCharLen = m => typeof m._sentContent === "string"
           ? m._sentContent.length
           : (typeof m.content === "string" ? m.content.length : JSON.stringify(m.content || "").length);
-        let keptChars = sysText.length + priorMsgs.slice(ctxStartIdx).reduce((acc, m) => acc + msgCharLen(m) + 24, 0);
+        let keptChars = sysText.length + rollingBaseChars + priorMsgs.slice(ctxStartIdx).reduce((acc, m) => acc + msgCharLen(m) + 24, 0);
         const lastAsst = priorMsgs.length >= 2 ? priorMsgs[priorMsgs.length - 2] : null;
         const lastUsedTok = lastAsst?.usage
           ? (Number(lastAsst.usage.prompt_tokens || 0) + Number(lastAsst.usage.completion_tokens || 0))
@@ -8192,20 +8795,56 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               ctxStartIdx++;
             }
           }
+          if (ctxStartIdx > prevCtxStart) {
+            updateRollingSummary(chat, priorMsgs.slice(prevCtxStart, ctxStartIdx), summaryBudgetChars);
+          }
           chat.ctxStartIdx = ctxStartIdx;
+        }
+        if (chat.rollingSummary) {
+          sysText = `${sysText ? sysText + "\n\n" : ""}<conversation_summary>\n${chat.rollingSummary}\n</conversation_summary>`;
         }
 
         const alreadySentChunks = new Set();
         const alreadySentMemIds = new Set();
+        const alreadySentDocChunks = new Set();
         for (let i = ctxStartIdx; i < priorMsgs.length - 1; i++) {
           const pm = priorMsgs[i];
           if (Array.isArray(pm.ragChunkKeys)) pm.ragChunkKeys.forEach(k => alreadySentChunks.add(k));
           if (Array.isArray(pm.memIds)) pm.memIds.forEach(id => alreadySentMemIds.add(id));
+          if (Array.isArray(pm.sessionDocChunkKeys)) pm.sessionDocChunkKeys.forEach(k => alreadySentDocChunks.add(k));
         }
+
+        const recentTurns = priorMsgs.slice(-7, -1).map(m => {
+          const role = m.role === "user" ? "User" : "Assistant";
+          const plain = (m.content || "")
+            .replace(/<think>[\s\S]*?<\/think>/g, "")
+            .replace(/<(?:grounding_context|grounding_reminder|user_memory|attached_file_context|attached_files_context)[^>]*>[\s\S]*?<\/(?:grounding_context|grounding_reminder|user_memory|attached_file_context|attached_files_context)>/g, "")
+            .trim();
+          return `${role}: ${plain.slice(0, 260)}`;
+        }).filter(Boolean).join("\n");
 
         let turnContextBlocks = [];
         let newChunkKeys = [];
         let newMemIds = [];
+        let newDocChunkKeys = [];
+        let docSavedNote = "";
+        const remainTurnDocChars = Math.max(640, Math.floor(safePromptBudget * 3.0 - keptChars - 150));
+        const sessionDocCtx = buildSessionDocsContext(
+          chat,
+          text,
+          recentTurns,
+          safePromptBudget,
+          alreadySentDocChunks,
+          remainTurnDocChars
+        );
+        if (sessionDocCtx && sessionDocCtx.block) {
+          turnContextBlocks.push(sessionDocCtx.block);
+          newDocChunkKeys = sessionDocCtx.chunkKeys || [];
+          const docNames = (chat.sessionDocs || []).map(d => d.name).join(", ");
+          docSavedNote = sessionDocCtx.mode === "full"
+            ? `Chat file in context (${docNames})`
+            : `Smart Indexed chat file (${docNames})`;
+        }
         let ragSavedNote = "";
         let ragSkippedChitchat = false;
         let hasFreshRagHits = false;
@@ -8217,14 +8856,6 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
             // Provide last 3 turns of clean conversation context so the KV-preserving Query
             // Contextualizer resolves pronouns & follow-ups cleanly (like frontier chat apps).
-            const recentTurns = priorMsgs.slice(-7, -1).map(m => {
-              const role = m.role === "user" ? "User" : "Assistant";
-              const plain = (m.content || "")
-                .replace(/<think>[\s\S]*?<\/think>/g, "")
-                .replace(/<(?:grounding_context|grounding_reminder|user_memory)[^>]*>[\s\S]*?<\/(?:grounding_context|grounding_reminder|user_memory)>/g, "")
-                .trim();
-              return `${role}: ${plain.slice(0, 260)}`;
-            }).filter(Boolean).join("\n");
             const ragRes = await fetch("/api/studio/rag/query", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -8349,6 +8980,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 memorySavedNote = upd > 0
                   ? `Updated conflicting memory in Memory Bank: "${autoFact}"`
                   : `Saved to Memory Bank: "${autoFact}"`;
+                assistantMsg.memoryNote = autoFact.length > 72 ? autoFact.slice(0, 69) + "…" : autoFact;
                 fetchStudioMemory();
               }
             } catch (_) { }
@@ -8359,7 +8991,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ user_text: text, scope: activeMemScope, async: true })
             }).then(r => r.ok ? r.json() : null).then(d => {
-              if (d && d.extracted > 0) setTimeout(fetchStudioMemory, 350);
+              if (d && d.extracted > 0) {
+                const preview = typeof d.preview === "string" ? d.preview.trim() : "";
+                const note = preview || d.summary || (state.lang === "bm"
+                  ? `${d.extracted} fakta keutamaan baharu`
+                  : `${d.extracted} preference${d.extracted === 1 ? "" : "s"} saved`);
+                assistantMsg.memoryNote = String(note).length > 72 ? String(note).slice(0, 69) + "…" : String(note);
+                saveState();
+                if (!assistantMsg.streaming) renderMessages();
+                setTimeout(fetchStudioMemory, 350);
+              }
             }).catch(() => { });
             const learned = await learnUserPatternsFromMessage(text, currentAtts);
             if (learned) memorySavedNote = learned;
@@ -8416,8 +9057,8 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (sysText) {
           apiMessages.push({ role: "system", content: sysText });
         }
-        if (ragSavedNote || memorySavedNote || ctxStartIdx > prevCtxStart) {
-          $("hintLeft").textContent = ragSavedNote || memorySavedNote || "Compacted oldest chat turns to keep context fast & full-length";
+        if (ragSavedNote || memorySavedNote || docSavedNote || ctxStartIdx > prevCtxStart) {
+          $("hintLeft").textContent = ragSavedNote || memorySavedNote || docSavedNote || "Compacted oldest chat turns into rolling summary to preserve context";
           setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
         }
         const nonAssistantMsgs = priorMsgs;
@@ -8438,7 +9079,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             apiMessages.push({ role: m.role, content: prevContent });
             continue;
           }
-          let content = buildApiMessageContent(m);
+          let content = buildApiMessageContent(m, chat.sessionDocs);
           if (isLastUser && turnContextBlocks.length) {
             // Frontier Clean-Turn Separation: never overwrite or re-label natural dialogue with
             // synthetic "User question:" headers so multi-turn pronouns & follow-ups stay intact.
@@ -8453,6 +9094,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             m._sentContent = content;
             m.ragChunkKeys = newChunkKeys;
             m.memIds = newMemIds;
+            m.sessionDocChunkKeys = newDocChunkKeys;
           }
           apiMessages.push({ role: m.role, content });
         }
@@ -9166,9 +9808,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
       }
 
       function renderMemoryModal() {
+        const isBm = state.lang === "bm";
+        const showTech = !!($("memAdvancedTools")?.open || $("chkMemHistory")?.checked);
+        $("memModalTitle").textContent = isBm ? "Memori Peribadi" : "Personal Memory";
+        $("lblAutoLearn").textContent = isBm ? "Auto-Belajar" : "Auto-Learn";
+        $("lblMemActive").textContent = isBm ? "Aktif" : "Active";
+        $("memIntroText").textContent = isBm
+          ? "Cipanion mempelajari keutamaan, gaya bahasa, dan peraturan anda secara semula jadi semasa berbual — tidak perlu taip \"ingat\". Semua memori kekal peribadi di peranti anda."
+          : "Cipanion learns your preferences, style, and rules naturally as you chat — no need to type \"remember\". Everything stays private on your device.";
+        $("lblMemAddTitle").textContent = isBm ? "Tambah keutamaan atau fakta" : "Add a preference or fact";
+        $("lblMemListTitle").textContent = isBm ? "Memori Tersimpan" : "Saved Memories";
         $("memBackendLabel").textContent = memoryState.backend
-          ? `Powered by ${memoryState.backend}`
-          : "Cipanion Local Memory Bank";
+          ? (isBm ? `Dikuasakan oleh ${memoryState.backend} • Peribadi di peranti ini` : `Powered by ${memoryState.backend} • Private on this device`)
+          : (isBm ? "Dikuasakan oleh TapirusDB • Peribadi di peranti ini" : "Powered by TapirusDB • Private on this device");
         const shortPath = (memoryState.path || "memory_bank.json").split(/[\\/]/).pop();
         $("memPathLabel").textContent = shortPath || "memory_bank.json";
         if ($("memConflictsBadge")) {
@@ -9183,34 +9835,52 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
         const listEl = $("memList");
         if (!memoryState.memories?.length) {
-          listEl.innerHTML = `<div class="card" style="color:var(--text-muted);font-size:12.5px">No memories saved in this scope yet. Add one above or chat naturally (e.g. <code>Saya guna RTX 4090</code> / <code>Remember that ...</code>) to auto-consolidate!</div>`;
+          listEl.innerHTML = `<div class="card" style="color:var(--text-muted);font-size:12.5px">${isBm
+            ? "Belum ada memori peribadi disimpan. Berbual seperti biasa (cth. <code>Saya pensyarah</code> atau <code>Jangan guna perkataan aku</code>) dan Cipanion akan mempelajarinya secara automatik."
+            : "No memories saved yet. Chat naturally (e.g. <code>I work with Rust</code> or <code>Keep answers brief</code>) and Cipanion will learn them automatically."}</div>`;
           return;
         }
         listEl.innerHTML = memoryState.memories.map(m => {
           const isActive = m.active !== false;
-          const scopeBadge = `<span class="badge" style="font-size: 11.5px">${esc(m.scope || "global")}</span>`;
-          const topicBadge = `<span class="badge" style="font-size: 11.5px">${esc(m.topic || "fact")}</span>`;
-          const keyBadge = m.entity && m.attribute
-            ? `<span class="badge green" style="font-size: 11.5px">${esc(m.entity)}.${esc(m.attribute)}</span>`
-            : "";
+          const isProj = String(m.scope || "").startsWith("project:");
+          const topicRaw = String(m.topic || "").toLowerCase();
+          const attrRaw = String(m.attribute || "").toLowerCase();
+          const entityRaw = String(m.entity || "").toLowerCase();
+          const tagsRaw = Array.isArray(m.tags) ? m.tags.join(",").toLowerCase() : "";
+          const isStyleOrRule = isProj ? false : (
+            /constraint|preference/.test(topicRaw) ||
+            /rule|preference|style|language/.test(attrRaw) ||
+            entityRaw === "assistant" ||
+            /\bpattern\b|constraint/.test(tagsRaw)
+          );
+          const catLabel = isProj
+            ? (isBm ? "Konteks Projek" : "Project Context")
+            : (isStyleOrRule
+              ? (isBm ? "Gaya & Peraturan" : "Style & Rules")
+              : (isBm ? "Tentang Anda" : "About You"));
+          const catCls = isProj ? "amber" : (isStyleOrRule ? "green" : "");
+          const catBadge = `<span class="badge ${catCls}" style="font-size:11.5px">${esc(catLabel)}</span>`;
           const revBadge = (m.revision || 1) > 1
-            ? `<span class="badge amber" style="font-size: 11.5px">rev v${m.revision}</span>`
+            ? `<span class="badge amber" style="font-size:11.5px">${isBm ? "Dikemas kini" : "Updated"}</span>`
             : "";
           const statusBadge = !isActive
-            ? `<span class="badge" style="font-size: 11.5px;opacity:.75">superseded${m.superseded_by ? " → #" + m.superseded_by : ""}</span>`
+            ? `<span class="badge" style="font-size:11.5px;opacity:.75">${isBm ? "Digantikan" : "Superseded"}</span>`
             : "";
           const prevLine = m.previous_content
-            ? `<div style="font-size: 11.5px;color:var(--text-dim);margin-top:4px;text-decoration:line-through;opacity:.78">Prev: ${esc(m.previous_content)}</div>`
+            ? `<div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;text-decoration:line-through;opacity:.78">${isBm ? "Sebelum ini" : "Previously"}: ${esc(m.previous_content)}</div>`
+            : "";
+          const techLine = showTech
+            ? `<div style="font-size:11.5px;color:var(--text-dim);font-family:var(--font-mono);margin-top:4px">#${m.id} • ${esc(m.scope || "global")} • ${esc(m.topic || "fact")}${m.entity && m.attribute ? ` • ${esc(m.entity)}.${esc(m.attribute)}` : ""} • importance ${Number(m.importance || 0.5).toFixed(2)}${m.tags?.length ? " • " + esc(m.tags.join(", ")) : ""}</div>`
             : "";
           return `
       <div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;${isActive ? "" : "opacity:.62;border-style:dashed"}">
         <div style="min-width:0;flex:1">
-          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px">${scopeBadge}${topicBadge}${keyBadge}${revBadge}${statusBadge}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px">${catBadge}${revBadge}${statusBadge}</div>
           <div style="font-size:13px;word-wrap:break-word">${esc(m.content)}</div>
           ${prevLine}
-          <div style="font-size: 11.5px;color:var(--text-dim);font-family:var(--font-mono);margin-top:3px">#${m.id} • importance ${Number(m.importance || 0.5).toFixed(2)}${m.tags?.length ? " • " + esc(m.tags.join(", ")) : ""}</div>
+          ${techLine}
         </div>
-        <button type="button" class="btn btn-sm btn-danger" data-mem-del="${m.id}" title="Forget memory">✕</button>
+        <button type="button" class="btn btn-sm btn-danger" data-mem-del="${m.id}" title="${isBm ? "Padam memori" : "Forget memory"}">✕</button>
       </div>`;
         }).join("");
         listEl.querySelectorAll("[data-mem-del]").forEach(btn => {
@@ -9224,6 +9894,30 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           });
         });
       }
+
+      $("btnMemInfo")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const isBm = state.lang === "bm";
+        showSpeedInfoPopover($("btnMemInfo"), {
+          name: isBm ? "Memori Peribadi" : "Personal Memory",
+          customBadgeLabel: "TapirusDB",
+          customBadgeCls: "green",
+          customTechName: isBm ? "Memori Kekal Tempatan" : "Local Persistent Memory",
+          customDesc: isBm
+            ? "Ini bukan training model. Ia menyimpan maklumat tentang anda, gaya jawapan, dan peraturan projek secara berasingan supaya Cipanion mengingatinya merentas perbualan tanpa perlu menaip arahan berulang."
+            : "This is not model training. It stores facts about you, response preferences, and per-project rules locally so Cipanion remembers them across chats without repeating prompts.",
+          layersLine: isBm
+            ? "Kategori automatik: Tentang Anda • Gaya & Peraturan • Konteks Projek"
+            : "Auto-organized into: About You • Style & Rules • Project Context",
+          memLine: isBm
+            ? "Konflik dikemas kini automatik tanpa memadam sejarah perubahan."
+            : "Conflicting facts update automatically with a full revision history.",
+          customTip: isBm
+            ? "Untuk membaca fail rujukan projek (PDF/Word/Kod), gunakan Projects & Files."
+            : "To index project documents (PDF/Word/Code), use Projects & Files instead."
+        });
+      });
+      $("memAdvancedTools")?.addEventListener("toggle", renderMemoryModal);
 
       $("btnOpenMemory")?.addEventListener("click", async () => {
         $("memModal").classList.add("open");
@@ -9607,8 +10301,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       }
       $("btnOpenTap")?.addEventListener("click", () => {
+        $("connectModal")?.classList.remove("open");
         if (!$("tapStateInput").value.trim()) loadTapPreset("bm");
         $("tapModal").classList.add("open");
+      });
+      $("btnTapBackDev")?.addEventListener("click", () => {
+        $("tapModal").classList.remove("open");
+        $("connectModal")?.classList.add("open");
       });
       $("btnCloseTap")?.addEventListener("click", () => $("tapModal").classList.remove("open"));
       $("tapModal")?.addEventListener("click", e => { if (e.target === $("tapModal")) $("tapModal").classList.remove("open"); });
@@ -11591,7 +12290,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         if (badge) { badge.textContent = "Connected"; badge.className = "badge green"; }
         if (msg) {
           const modelLabel = data?.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.25"} at ${getEngineDisplayUrl()}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data?.version || "0.3.26"} at ${getEngineDisplayUrl()}${modelLabel}`;
           msg.style.color = "var(--emerald)";
         }
         refreshPhonePairInfo();
@@ -12139,7 +12838,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const { data, ms, url } = await testEngineEndpoint(rawUrl, $("inEngineApiKey").value);
           badge.textContent = `Online • ${ms} ms`; badge.className = "badge green";
           const modelLabel = data.model?.id ? ` • Model: ${data.model.id}` : " • Standby";
-          msg.textContent = `Connected to Cipanion v${data.version || "0.3.25"} at ${url}${modelLabel}`;
+          msg.textContent = `Connected to Cipanion v${data.version || "0.3.26"} at ${url}${modelLabel}`;
           msg.style.color = "var(--emerald)";
           renderEngineOfflineGuide(false);
           if (modalLocal) modalLocal.style.display = "none";
@@ -12402,7 +13101,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const feedRes = await _nativeFetch(OFFICIAL_VERSION_FEED, { cache: "no-store", mode: "cors" });
           if (feedRes.ok) {
             const feed = await feedRes.json();
-            const curVer = statusData?.version || "0.3.25";
+            const curVer = statusData?.version || "0.3.26";
             const latestVer = String(feed.latest_version || curVer).replace(/^v/i, "");
             const info = {
               current_version: curVer,

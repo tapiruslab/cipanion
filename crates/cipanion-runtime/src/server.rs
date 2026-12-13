@@ -7131,13 +7131,19 @@ fn handle_studio_memory_consolidate(
 
     if run_async {
         let extracted = facts.len();
+        let preview = facts
+            .first()
+            .map(|f| f.content.as_str())
+            .unwrap_or("")
+            .to_owned();
         let job_id = shared
             .memory_worker
             .enqueue(Arc::clone(mem), &scope, facts);
         let body = format!(
-            r#"{{"ok":true,"status":"queued","job_id":{},"scope":{},"extracted":{extracted}}}"#,
+            r#"{{"ok":true,"status":"queued","job_id":{},"scope":{},"extracted":{extracted},"preview":{}}}"#,
             json_string(&job_id),
             json_string(&scope),
+            json_string(&preview),
         );
         write_json_response(stream, 202, "Accepted", &body)?;
         return Ok(());
