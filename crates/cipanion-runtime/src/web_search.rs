@@ -298,8 +298,9 @@ pub fn parse_wikipedia_search_json(
         return Vec::new();
     };
 
-    let clean_lang = if lang.eq_ignore_ascii_case("ms") {
-        "ms"
+    let lang_low = lang.trim().to_ascii_lowercase();
+    let clean_lang = if lang_low.len() == 2 && lang_low.bytes().all(|b| b.is_ascii_lowercase()) {
+        lang_low.as_str()
     } else {
         "en"
     };
@@ -534,33 +535,109 @@ fn curl_text(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn looks_malay_query(q: &str) -> bool {
-    let low = q.to_ascii_lowercase();
+/// Detects primary international Wikipedia language editions from Unicode script blocks and
+/// natural language cues so global queries (CJK, Arabic, Indic, Cyrillic, European, SEA, EN) route cleanly.
+pub fn detect_query_wiki_langs(q: &str) -> Vec<&'static str> {
+    let mut has_jp_kana = false;
+    let mut has_cjk = false;
+    let mut has_hangul = false;
+    let mut has_arabic = false;
+    let mut has_devanagari = false;
+    let mut has_tamil = false;
+    let mut has_bengali = false;
+    let mut has_thai = false;
+    let mut has_cyrillic = false;
+
+    for ch in q.chars() {
+        let u = ch as u32;
+        if (0x3040..=0x30FF).contains(&u) || (0x31F0..=0x31FF).contains(&u) {
+            has_jp_kana = true;
+        } else if (0xAC00..=0xD7AF).contains(&u) || (0x1100..=0x11FF).contains(&u) {
+            has_hangul = true;
+        } else if (0x4E00..=0x9FFF).contains(&u) || (0x3400..=0x4DBF).contains(&u) {
+            has_cjk = true;
+        } else if (0x0600..=0x06FF).contains(&u) || (0x0750..=0x077F).contains(&u) {
+            has_arabic = true;
+        } else if (0x0900..=0x097F).contains(&u) {
+            has_devanagari = true;
+        } else if (0x0B80..=0x0BFF).contains(&u) {
+            has_tamil = true;
+        } else if (0x0980..=0x09FF).contains(&u) {
+            has_bengali = true;
+        } else if (0x0E00..=0x0E7F).contains(&u) {
+            has_thai = true;
+        } else if (0x0400..=0x04FF).contains(&u) {
+            has_cyrillic = true;
+        }
+    }
+
+    // Check Japanese Kana before CJK Unified Ideographs so Kanji+Kana routes to `ja`.
+    let mut langs: Vec<&'static str> = Vec::new();
+    if has_jp_kana {
+        langs.push("ja");
+    } else if has_hangul {
+        langs.push("ko");
+    } else if has_cjk {
+        langs.push("zh");
+    }
+    if has_arabic {
+        langs.push("ar");
+    }
+    if has_devanagari {
+        langs.push("hi");
+    }
+    if has_tamil {
+        langs.push("ta");
+    }
+    if has_bengali {
+        langs.push("bn");
+    }
+    if has_thai {
+        langs.push("th");
+    }
+    if has_cyrillic {
+        langs.push("ru");
+    }
+
+    if !langs.is_empty() {
+        langs.push("en");
+        return langs;
+    }
+
+    let low = q.to_lowercase();
     let words: HashSet<&str> = low
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphabetic())
         .filter(|w| !w.is_empty())
         .collect();
-    [
-        "apa",
-        "apakah",
-        "siapa",
-        "bila",
-        "dimana",
-        "kenapa",
-        "bagaimana",
-        "berapa",
-        "malaysia",
-        "kerajaan",
-        "universiti",
-        "sejarah",
-        "terkini",
-        "harga",
-        "hukum",
-        "undang",
-        "syarikat",
-    ]
-    .iter()
-    .any(|kw| words.contains(kw))
+    let has_any = |kws: &[&str]| kws.iter().any(|kw| words.contains(kw));
+
+    if q.chars().any(|c| matches!(c, 'ß' | 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü'))
+        || has_any(&["und", "der", "die", "das", "wie", "warum", "was", "ist", "deutschland"])
+    {
+        langs.push("de");
+    } else if q.chars().any(|c| matches!(c, 'é' | 'è' | 'ê' | 'à' | 'ç' | 'ù' | 'ô'))
+        || has_any(&["est", "pour", "dans", "avec", "quoi", "comment", "pourquoi", "france", "histoire"])
+    {
+        langs.push("fr");
+    } else if q.chars().any(|c| matches!(c, 'ñ' | '¿' | '¡'))
+        || has_any(&["qué", "como", "cómo", "para", "sobre", "historia", "españa", "donde", "dónde"])
+    {
+        langs.push("es");
+    } else if q.chars().any(|c| matches!(c, 'ã' | 'õ'))
+        || has_any(&["você", "sobre", "história", "brasil", "portugal"])
+    {
+        langs.push("pt");
+    } else if has_any(&["bagaimana", "mengapa", "indonesia", "jakarta", "pemerintah"]) {
+        langs.push("id");
+    } else if has_any(&[
+        "apa", "apakah", "siapa", "bila", "dimana", "kenapa", "berapa", "malaysia", "kerajaan",
+        "universiti", "sejarah", "terkini", "harga", "hukum", "syarikat",
+    ]) {
+        langs.push("ms");
+    }
+
+    langs.push("en");
+    langs
 }
 
 fn enrich_top_hits(hits: &mut [WebSearchHit], limit: usize) {
@@ -708,12 +785,8 @@ pub fn execute_web_search(req: &WebSearchRequest) -> WebSearchResponse {
                 }
             }
             if hits.is_empty() {
-                let langs: &[&str] = if looks_malay_query(q) {
-                    &["ms", "en"]
-                } else {
-                    &["en"]
-                };
-                for &lang in langs {
+                let langs = detect_query_wiki_langs(q);
+                for lang in langs {
                     let wp_url = format!(
                         "https://{lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch={enc_q}&srlimit={max_results}&format=json&utf8=1"
                     );
@@ -842,5 +915,22 @@ mod tests {
         assert_eq!(tv.len(), 1);
         assert!(tv[0].fetched);
         assert!(tv[0].content.contains("Full extracted web content"));
+
+        let zh_wp = parse_wikipedia_search_json(wp_json, "zh", 2);
+        assert!(zh_wp[0].url.starts_with("https://zh.wikipedia.org/wiki/"));
+    }
+
+    #[test]
+    fn detect_query_wiki_langs_covers_global_scripts_and_languages() {
+        assert_eq!(detect_query_wiki_langs("人工智能最新进展"), vec!["zh", "en"]);
+        assert_eq!(detect_query_wiki_langs("東京の天気予報"), vec!["ja", "en"]);
+        assert_eq!(detect_query_wiki_langs("한국 인공지능 뉴스"), vec!["ko", "en"]);
+        assert_eq!(detect_query_wiki_langs("الذكاء الاصطناعي في التعليم"), vec!["ar", "en"]);
+        assert_eq!(detect_query_wiki_langs("भारत में एआई"), vec!["hi", "en"]);
+        assert_eq!(detect_query_wiki_langs("histoire de France Paris"), vec!["fr", "en"]);
+        assert_eq!(detect_query_wiki_langs("Was ist Künstliche Intelligenz"), vec!["de", "en"]);
+        assert_eq!(detect_query_wiki_langs("¿Cómo funciona la energía solar?"), vec!["es", "en"]);
+        assert_eq!(detect_query_wiki_langs("apakah sejarah Malaysia"), vec!["ms", "en"]);
+        assert_eq!(detect_query_wiki_langs("Rust async runtime performance"), vec!["en"]);
     }
 }
