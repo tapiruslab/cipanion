@@ -1858,6 +1858,100 @@
       text-decoration: underline
     }
 
+    .web-sources-wrap {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px
+    }
+
+    .web-sources-head {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-dim)
+    }
+
+    .web-sources-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 7px
+    }
+
+    .web-source-card {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 8px 10px;
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      text-decoration: none;
+      transition: border-color .15s ease, background .15s ease
+    }
+
+    .web-source-card:hover {
+      border-color: var(--emerald);
+      background: var(--bg-soft)
+    }
+
+    .web-source-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0
+    }
+
+    .web-source-idx {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0
+    }
+
+    .web-source-domain {
+      font-size: 11px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1
+    }
+
+    .web-source-title {
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden
+    }
+
+    .web-source-snippet {
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-muted);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden
+    }
+
     .msg-attachments {
       display: flex;
       flex-wrap: wrap;
@@ -3481,6 +3575,8 @@
                 </svg>Think</button>
               <button type="button" class="pill" data-preset="rag" id="btnRagPill"
                 title="Ground answers with Active Project files via local Hybrid RAG">RAG</button>
+              <button type="button" class="pill" data-preset="web" id="btnWebPill"
+                title="Search the internet (ON/OFF — OFF by default for 100% offline privacy)">🌐 Web</button>
             </div>
             <span id="liveSpeed" class="badge green" style="display:none">0.0 tok/s</span>
           </div>
@@ -3578,6 +3674,43 @@
           <div class="kv-row" id="rowDirectNvme" style="display:none"><span>Colibri Direct NVMe</span><span class="kv-val" id="statDirectNvme">--</span></div>
           <div class="kv-row" id="rowCacheRoute" style="display:none"><span>CACHE_ROUTE</span><span class="kv-val" id="statCacheRoute">--</span></div>
           <div class="kv-row"><span>Compute</span><span class="kv-val" id="statGflops">--</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title" data-i18n="webSearchTitle">Web Search</div>
+          <div class="switch-row">
+            <span data-i18n="webSearchToggle">Search Internet for Live Answers</span>
+            <button type="button" class="switch" id="swWebSearch" role="switch" aria-checked="false"></button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.45" data-i18n="webSearchDesc">
+            Off by default for 100% offline privacy. Turn on to fetch live web sources with clickable citations.
+          </div>
+          <details style="margin-top:4px">
+            <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text-dim);user-select:none"
+              data-i18n="webSearchProvLabel">Search Provider (Optional)</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+              <div class="field">
+                <label><span>Provider</span></label>
+                <select id="selWebProvider"
+                  style="padding:6px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px">
+                  <option value="auto">Auto (Free • No API Key)</option>
+                  <option value="searxng">SearXNG (Self-Hosted Private)</option>
+                  <option value="brave">Brave Search API</option>
+                  <option value="tavily">Tavily Search API</option>
+                </select>
+              </div>
+              <div class="field" id="rowWebSearxng" style="display:none">
+                <label><span>SearXNG Base URL</span></label>
+                <input type="url" id="inWebSearxngUrl" placeholder="http://127.0.0.1:8888"
+                  style="padding:6px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px;font-family:var(--font-mono)">
+              </div>
+              <div class="field" id="rowWebApiKey" style="display:none">
+                <label><span>API Key</span></label>
+                <input type="password" id="inWebApiKey" placeholder="Paste API key (stored locally)..."
+                  style="padding:6px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:12px;font-family:var(--font-mono)">
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="card">
@@ -4814,7 +4947,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           webSitemapLabel: "Auto-discover pages from sitemap.xml & llms.txt",
           webCrawlHint: "Fetches clean Markdown from web pages, docs portals (same-domain crawl), and GitHub README/docs into this project.",
           ingestNoteBtn: "+ Index Note", testRagTitle: "Test Local Hybrid RAG Retrieval (BM25 + Vector RRF)",
-          searchBtn: "Search", sourcesLabel: "Sources"
+          searchBtn: "Search", sourcesLabel: "Sources",
+          webSearchTitle: "Web Search", webSearchToggle: "Search Internet for Live Answers",
+          webSearchDesc: "Off by default for 100% offline privacy. Turn on to fetch live web sources with clickable citations.",
+          webSearchProvLabel: "Search Provider (Optional)", webSourcesLabel: "Web Sources"
         },
         bm: {
           newChat: "Sembang Baharu", modelHubBtn: "Model AI", memoryBtn: "Memori Peribadi", devApiBtn: "Pembangun & API", localPrivate: "100% Tempatan • Privasi",
@@ -4897,7 +5033,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           webSitemapLabel: "Kesan halaman automatik dari sitemap.xml & llms.txt",
           webCrawlHint: "Menarik teks Markdown bersih daripada laman web, portal dokumentasi (domain sama), serta README & docs GitHub ke dalam projek ini.",
           ingestNoteBtn: "+ Indeks Nota", testRagTitle: "Uji Carian Hibrid RAG Tempatan (BM25 + Vector RRF)",
-          searchBtn: "Cari", sourcesLabel: "Sumber"
+          searchBtn: "Cari", sourcesLabel: "Sumber",
+          webSearchTitle: "Carian Web", webSearchToggle: "Cari di Internet untuk Jawapan Terkini",
+          webSearchDesc: "Dimatikan secara lalai demi privasi luar talian 100%. Hidupkan untuk mendapatkan sumber web sebenar berserta pautan sitasi.",
+          webSearchProvLabel: "Pembekal Carian (Pilihan)", webSourcesLabel: "Sumber Web"
         }
       };
 
@@ -4956,6 +5095,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               if (Number(saved.params.max_tokens) === 512) saved.params.max_tokens = 1024;
             }
             if (typeof saved.ragEnabled !== "boolean") saved.ragEnabled = true;
+            if (typeof saved.webSearchEnabled !== "boolean") saved.webSearchEnabled = false;
+            if (typeof saved.webSearchProvider !== "string") saved.webSearchProvider = "auto";
+            if (typeof saved.webSearchSearxngUrl !== "string") saved.webSearchSearxngUrl = "";
+            if (typeof saved.webSearchApiKey !== "string") saved.webSearchApiKey = "";
             if (typeof saved.activeProjectId === "undefined") saved.activeProjectId = null;
             return saved;
           }
@@ -4970,6 +5113,10 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           memoryEnabled: true,
           autoLearnPatterns: true,
           ragEnabled: true,
+          webSearchEnabled: false,
+          webSearchProvider: "auto",
+          webSearchSearxngUrl: "",
+          webSearchApiKey: "",
           activeProjectId: null,
           patternStats: { turns: 0, bm: 0, en: 0, shortQ: 0, longQ: 0, topics: {} },
           activeId: id,
@@ -5223,10 +5370,21 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         });
         $("swJson").classList.toggle("on", !!p.json_mode);
         $("swJson").setAttribute("aria-checked", String(!!p.json_mode));
+        if ($("swWebSearch")) {
+          $("swWebSearch").classList.toggle("on", !!state.webSearchEnabled);
+          $("swWebSearch").setAttribute("aria-checked", String(!!state.webSearchEnabled));
+        }
+        const wp = state.webSearchProvider || "auto";
+        if ($("selWebProvider")) $("selWebProvider").value = wp;
+        if ($("inWebSearxngUrl")) $("inWebSearxngUrl").value = state.webSearchSearxngUrl || "";
+        if ($("inWebApiKey")) $("inWebApiKey").value = state.webSearchApiKey || "";
+        if ($("rowWebSearxng")) $("rowWebSearxng").style.display = wp === "searxng" ? "flex" : "none";
+        if ($("rowWebApiKey")) $("rowWebApiKey").style.display = (wp === "brave" || wp === "tavily") ? "flex" : "none";
         document.querySelectorAll(".pill[data-preset]").forEach(btn => {
           const k = btn.dataset.preset;
           const active = (k === "think" && !!p.think_mode) ||
             (k === "rag" && !!state.ragEnabled && !!state.activeProjectId) ||
+            (k === "web" && !!state.webSearchEnabled) ||
             (k === "json" && p.json_mode) ||
             (!p.json_mode && k === "precise" && p.temperature <= 0.25) ||
             (!p.json_mode && k === "balanced" && p.temperature > 0.25 && p.temperature <= 0.85) ||
@@ -5614,7 +5772,9 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             ? (m.streaming && !m.content
               ? `<p style="color:var(--text-muted)">${esc(m._autoVisionWait
                   ? (state.lang === "bm" ? "Auto-Vision sedang membaca gambar & menyediakan jawapan..." : "Auto-Vision is reading your image & preparing the answer...")
-                  : (state.lang === "bm" ? "Membaca konteks & menjana jawapan..." : "Reading context & generating..."))}<span class="cursor"></span></p>`
+                  : (m._webSearchWait
+                    ? (state.lang === "bm" ? "🌐 Mencari sumber terkini di internet..." : "🌐 Searching live web sources...")
+                    : (state.lang === "bm" ? "Membaca konteks & menjana jawapan..." : "Reading context & generating...")))}<span class="cursor"></span></p>`
               : renderMarkdown(m.content) + (m.streaming ? '<span class="cursor"></span>' : ""))
             : `${attHtml}${m.content ? `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>` : ""}`;
           let meta = "";
@@ -5653,10 +5813,27 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             const manageLbl = isBm ? "Urus" : "Manage";
             memChipHtml = `<div class="mem-updated-chip"><span>🧠</span><span>${esc(lbl)} <strong>${esc(m.memoryNote)}</strong></span><span>•</span><button type="button" data-open-memory="1">${esc(manageLbl)}</button></div>`;
           }
+          let webSourcesHtml = "";
+          if (m.role === "assistant" && Array.isArray(m.webSources) && m.webSources.length) {
+            const cards = m.webSources.map((ws, idx) => {
+              const safeHref = /^https?:\/\//i.test(String(ws.url || "")) ? ws.url : "#";
+              const dom = ws.domain || String(ws.url || "").replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
+              return `<a class="web-source-card" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" title="${esc(ws.url || "")}">
+                <div class="web-source-top">
+                  <span class="web-source-idx">${idx + 1}</span>
+                  <span class="web-source-domain">${esc(dom)}</span>
+                  <span style="font-size:11px;color:var(--text-dim)">↗</span>
+                </div>
+                <div class="web-source-title">${esc(ws.title || dom)}</div>
+                ${ws.snippet ? `<div class="web-source-snippet">${esc(ws.snippet)}</div>` : ""}
+              </a>`;
+            }).join("");
+            webSourcesHtml = `<div class="web-sources-wrap"><div class="web-sources-head"><span>🌐</span><span>${esc(t("webSourcesLabel"))} (${m.webSources.length})</span></div><div class="web-sources-grid">${cards}</div></div>`;
+          }
           const avatarHtml = m.role === "user"
             ? "U"
             : (BRAND_ICON ? `<img src="${BRAND_ICON}" alt="C">` : "C");
-          row.innerHTML = `<div class="avatar">${avatarHtml}</div><div class="bubble-wrap"><div class="bubble">${html}</div>${memChipHtml}${citeHtml}${meta}</div>`;
+          row.innerHTML = `<div class="avatar">${avatarHtml}</div><div class="bubble-wrap"><div class="bubble">${html}</div>${webSourcesHtml}${memChipHtml}${citeHtml}${meta}</div>`;
           const openMemBtn = row.querySelector("[data-open-memory]");
           if (openMemBtn) {
             openMemBtn.addEventListener("click", async () => {
@@ -8682,12 +8859,14 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         chat.messages.push({ role: "user", content: text, attachments: currentAtts });
         const docAtts = currentAtts.filter(a => a.kind === "doc");
         if (docAtts.length) registerSessionDocs(chat, docAtts);
+        const willWebSearch = !!state.webSearchEnabled && !!text && shouldRunRagQuery(text) && !currentAtts.length;
         const assistantMsg = {
           role: "assistant",
           content: "",
           streaming: true,
           stats: null,
-          _autoVisionWait: hasPendingImages && !activeHasVision
+          _autoVisionWait: hasPendingImages && !activeHasVision,
+          _webSearchWait: willWebSearch
         };
         chat.messages.push(assistantMsg);
         $("promptInput").value = "";
@@ -9060,11 +9239,68 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           }
         }
 
+        let webSavedNote = "";
+        if (willWebSearch) {
+          $("hintLeft").textContent = state.lang === "bm" ? "🌐 Mencari di internet..." : "🌐 Searching the web...";
+          try {
+            const wsRes = await fetch("/api/studio/web-search", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                query: text,
+                provider: state.webSearchProvider || "auto",
+                max_results: 4,
+                fetch_pages: true,
+                searxng_url: state.webSearchSearxngUrl || undefined,
+                api_key: state.webSearchApiKey || undefined
+              })
+            });
+            if (wsRes.ok) {
+              const wsData = await wsRes.json();
+              const hits = Array.isArray(wsData.hits) ? wsData.hits : [];
+              if (hits.length) {
+                const maxWebChars = Math.min(2800, Math.max(900, Math.floor(safePromptBudget * 0.42 * 3.0)));
+                let usedW = 0;
+                const keptWeb = [];
+                for (const h of hits) {
+                  const remain = maxWebChars - usedW;
+                  if (remain < 140) break;
+                  let body = String(h.content || h.snippet || "").trim();
+                  if (body.length > remain) body = body.slice(0, remain - 1).trimEnd() + "…";
+                  keptWeb.push({ ...h, excerpt: body });
+                  usedW += body.length + 60;
+                }
+                if (keptWeb.length) {
+                  assistantMsg.webSources = keptWeb.map(h => ({
+                    title: h.title,
+                    url: h.url,
+                    domain: h.domain,
+                    snippet: h.snippet
+                  }));
+                  const todayIso = new Date().toISOString().slice(0, 10);
+                  const webLines = keptWeb.map((h, i) => `[${i + 1}] ${h.title} (${h.url})\n${h.excerpt}`).join("\n\n");
+                  turnContextBlocks.push(
+                    `<web_search_context date="${todayIso}" provider="${wsData.provider_used || "auto"}" rule="Base your answer on the live web sources below and cite [1], [2]. Never invent URLs or unsupported facts.">\n` +
+                    webLines +
+                    `\n</web_search_context>`
+                  );
+                  webSavedNote = state.lang === "bm"
+                    ? `🌐 ${keptWeb.length} sumber web ditemui (${wsData.elapsed_ms || 0} ms)`
+                    : `🌐 Found ${keptWeb.length} web source${keptWeb.length === 1 ? "" : "s"} (${wsData.elapsed_ms || 0} ms)`;
+                }
+              } else if (wsData.note) {
+                webSavedNote = `🌐 ${wsData.note}`;
+              }
+            }
+          } catch (_) { }
+          assistantMsg._webSearchWait = false;
+        }
+
         if (sysText) {
           apiMessages.push({ role: "system", content: sysText });
         }
-        if (ragSavedNote || memorySavedNote || docSavedNote || ctxStartIdx > prevCtxStart) {
-          $("hintLeft").textContent = ragSavedNote || memorySavedNote || docSavedNote || "Compacted oldest chat turns into rolling summary to preserve context";
+        if (webSavedNote || ragSavedNote || memorySavedNote || docSavedNote || ctxStartIdx > prevCtxStart) {
+          $("hintLeft").textContent = webSavedNote || ragSavedNote || memorySavedNote || docSavedNote || "Compacted oldest chat turns into rolling summary to preserve context";
           setTimeout(() => { $("hintLeft").textContent = t("hintLocal"); }, 4500);
         }
         const nonAssistantMsgs = priorMsgs;
@@ -9591,11 +9827,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             state.ragEnabled = !state.ragEnabled;
             renderProjectBanner();
           }
+          else if (k === "web") {
+            state.webSearchEnabled = !state.webSearchEnabled;
+          }
           saveState(); syncControlsFromState();
         });
       });
 
       $("swJson").addEventListener("click", () => { state.params.json_mode = !state.params.json_mode; saveState(); syncControlsFromState(); });
+      $("swWebSearch")?.addEventListener("click", () => { state.webSearchEnabled = !state.webSearchEnabled; saveState(); syncControlsFromState(); });
+      $("selWebProvider")?.addEventListener("change", e => { state.webSearchProvider = e.target.value || "auto"; saveState(); syncControlsFromState(); });
+      $("inWebSearxngUrl")?.addEventListener("input", e => { state.webSearchSearxngUrl = e.target.value; saveState(); });
+      $("inWebApiKey")?.addEventListener("input", e => { state.webSearchApiKey = e.target.value; saveState(); });
       $("inTemp").addEventListener("input", e => { state.params.temperature = parseFloat(e.target.value); saveState(); syncControlsFromState(); });
       $("inTopP").addEventListener("input", e => { state.params.top_p = parseFloat(e.target.value); saveState(); syncControlsFromState(); });
       $("inTopK").addEventListener("input", e => { state.params.top_k = parseInt(e.target.value, 10); saveState(); syncControlsFromState(); });

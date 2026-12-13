@@ -33,6 +33,7 @@ pub mod tools;
 pub mod updater;
 pub mod vision;
 pub mod web_crawler;
+pub mod web_search;
 pub mod webui;
 
 /// Configures a background subprocess to run without spawning a console window on Windows (`CREATE_NO_WINDOW`).

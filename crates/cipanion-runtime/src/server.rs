@@ -2758,6 +2758,9 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         ("GET", "/api/studio/rag/progress") => {
             handle_studio_rag_progress(stream, shared, &req.path)?;
         }
+        ("POST", "/api/studio/web-search") => {
+            handle_studio_web_search(stream, &req.body)?;
+        }
         ("POST", "/api/cache/clear") => {
             let _ = shared.with_runtime_mut(|rt| {
                 rt.clear_kv_cache();
@@ -10662,6 +10665,78 @@ fn fuse_neural_rag_overlay(
     fused.sort_by(|a, b| b.score.total_cmp(&a.score));
     *hits = rerank_rag_hits_mmr(fused, limit.clamp(1, 20), 0.72);
     Some(emb_model_id)
+}
+
+fn handle_studio_web_search(stream: &mut TcpStream, body_str: &str) -> Result<()> {
+    let json = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                "Bad Request",
+                &format!(
+                    r#"{{"ok":false,"error":{{"message":{},"type":"invalid_request_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    let query = json
+        .get("query")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if query.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"ok":false,"error":{"message":"missing `query` field","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    }
+    let provider = json
+        .get("provider")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("auto")
+        .to_owned();
+    let max_results = json
+        .get("max_results")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(4);
+    let fetch_pages = json
+        .get("fetch_pages")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let searxng_url = json
+        .get("searxng_url")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let api_key = json
+        .get("api_key")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let req = crate::web_search::WebSearchRequest {
+        query,
+        provider,
+        max_results,
+        fetch_pages,
+        searxng_url,
+        api_key,
+    };
+    let resp = crate::web_search::execute_web_search(&req);
+    let body = crate::web_search::format_web_search_response_json(&resp);
+    write_json_response(stream, 200, "OK", &body)?;
+    Ok(())
 }
 
 fn handle_studio_rag_query(
