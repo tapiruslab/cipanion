@@ -9280,13 +9280,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                   const todayIso = new Date().toISOString().slice(0, 10);
                   const webLines = keptWeb.map((h, i) => `[${i + 1}] ${h.title} (${h.url})\n${h.excerpt}`).join("\n\n");
                   turnContextBlocks.push(
-                    `<web_search_context date="${todayIso}" provider="${wsData.provider_used || "auto"}" rule="Base your answer on the live web sources below and cite [1], [2]. Never invent URLs or unsupported facts.">\n` +
+                    `<web_search_context date="${todayIso}" provider="${wsData.provider_used || "auto"}" rule="Answer clearly and factually in the user's language using the live web sources below and cite [1], [2]. Do not invent URLs, unsupported facts, or unsolicited poetic or creative phrasing.">\n` +
                     webLines +
                     `\n</web_search_context>`
                   );
                   webSavedNote = state.lang === "bm"
                     ? `🌐 ${keptWeb.length} sumber web ditemui (${wsData.elapsed_ms || 0} ms)`
                     : `🌐 Found ${keptWeb.length} web source${keptWeb.length === 1 ? "" : "s"} (${wsData.elapsed_ms || 0} ms)`;
+                  if (Number(state.params.temperature) > 0.35) {
+                    webSavedNote += " · temp 0.35";
+                  }
                 }
               } else if (wsData.note) {
                 webSavedNote = `🌐 ${wsData.note}`;
@@ -9341,13 +9344,18 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           apiMessages.push({ role: m.role, content });
         }
 
+        const hasLiveWebSources = Array.isArray(assistantMsg.webSources) && assistantMsg.webSources.length > 0;
+        const rawTemp = Number(state.params.temperature);
+        const rawTopP = Number(state.params.top_p);
+        const effectiveTemp = hasLiveWebSources ? Math.min(rawTemp, 0.35) : rawTemp;
+        const effectiveTopP = hasLiveWebSources ? Math.min(rawTopP, 0.9) : rawTopP;
         const payload = {
           model: statusData?.model?.id || "cipanion",
           messages: apiMessages,
           stream: true,
           enable_thinking: !!state.params.think_mode,
-          temperature: Number(state.params.temperature),
-          top_p: Number(state.params.top_p),
+          temperature: effectiveTemp,
+          top_p: effectiveTopP,
           top_k: Number(state.params.top_k),
           repeat_penalty: Number(state.params.repeat_penalty),
           max_tokens: Number(state.params.max_tokens)
