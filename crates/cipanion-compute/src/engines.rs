@@ -3020,6 +3020,100 @@ pub(crate) fn apply_gemma4_ple_and_scale(
     Ok(())
 }
 
+/// Batched version of [`apply_gemma4_ple_and_scale`] operating over all `seq_len` tokens in
+/// `hidden_batch` (`seq_len * hidden_dim`) with 2 batched `engine.matmul` calls instead of
+/// `2 * seq_len` per-token `matvec` calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_gemma4_ple_and_scale_batch(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    ple_batch: Option<&[f32]>,
+    hidden_batch: &mut [f32],
+    seq_len: usize,
+    hidden_dim: usize,
+    scratch: &mut TransformerScratch,
+) -> Result<()> {
+    if seq_len == 0 {
+        return Ok(());
+    }
+    let expected_hidden = seq_len.saturating_mul(hidden_dim);
+    if hidden_batch.len() != expected_hidden {
+        return Err(ComputeError::DimensionMismatch {
+            context: "apply_gemma4_ple_and_scale_batch hidden_batch",
+            expected: expected_hidden,
+            actual: hidden_batch.len(),
+        });
+    }
+    let eps = arch.rms_norm_eps.unwrap_or(1e-6);
+    if let (Some(ple_in), Some(w_gate), Some(w_proj)) = (
+        ple_batch,
+        find_2d_tensor(index, layer, LayerTensorRole::PerLayerInpGate),
+        find_2d_tensor(index, layer, LayerTensorRole::PerLayerProj),
+    ) {
+        let ple_dim = w_gate.n_rows;
+        let expected_ple = seq_len.saturating_mul(ple_dim);
+        if ple_in.len() < expected_ple {
+            return Err(ComputeError::DimensionMismatch {
+                context: "apply_gemma4_ple_and_scale_batch ple_batch",
+                expected: expected_ple,
+                actual: ple_in.len(),
+            });
+        }
+        scratch.ple_buf.resize(expected_ple, 0.0);
+        engine.matmul(
+            w_gate.bytes,
+            w_gate.ggml_type,
+            w_gate.n_rows,
+            w_gate.n_cols,
+            hidden_batch,
+            seq_len,
+            &mut scratch.ple_buf,
+        )?;
+        for (g, &p) in scratch.ple_buf.iter_mut().zip(ple_in[..expected_ple].iter()) {
+            *g = gelu_tanh(*g) * p;
+        }
+        scratch.proj_out.resize(expected_hidden, 0.0);
+        engine.matmul(
+            w_proj.bytes,
+            w_proj.ggml_type,
+            w_proj.n_rows,
+            w_proj.n_cols,
+            &scratch.ple_buf,
+            seq_len,
+            &mut scratch.proj_out,
+        )?;
+        if let Some(post_norm) =
+            find_1d_tensor(index, layer, LayerTensorRole::PerLayerPostNorm, false)
+        {
+            dequantize_1d_into(post_norm, &mut scratch.tmp_1d)?;
+            scratch.normed.resize(expected_hidden, 0.0);
+            scratch.normed.copy_from_slice(&scratch.proj_out);
+            for t in 0..seq_len {
+                rms_norm(
+                    &mut scratch.proj_out[t * hidden_dim..(t + 1) * hidden_dim],
+                    &scratch.normed[t * hidden_dim..(t + 1) * hidden_dim],
+                    &scratch.tmp_1d,
+                    eps,
+                )?;
+            }
+        }
+        add_assign(hidden_batch, &scratch.proj_out)?;
+    }
+
+    if let Some(scale_t) = find_any_vector_tensor(index, layer, LayerTensorRole::LayerOutScale, None)
+    {
+        dequantize_1d_into(scale_t, &mut scratch.tmp_1d)?;
+        if let Some(&s) = scratch.tmp_1d.first() {
+            for v in hidden_batch.iter_mut() {
+                *v *= s;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes a Gemma 4 dual-branch MoE FFN block (`gemma4.cpp:367-437`):
 /// `cur = post_ffw_norm(post_ffw_norm_1(dense_geglu(ffn_norm(attn_out))) + post_ffw_norm_2(moe_geglu(pre_ffw_norm_2(attn_out)))) + attn_out`.
 #[allow(clippy::too_many_arguments)]
@@ -4019,11 +4113,61 @@ pub fn forward_bidirectional_layer(
     if seq_len == 0 {
         return Ok(());
     }
+    let spans = [(0, seq_len)];
+    forward_bidirectional_layer_packed(
+        engine,
+        index,
+        arch,
+        layer,
+        &spans,
+        hidden_batch,
+        kv_cache,
+        ple_batch,
+        scratch,
+    )
+}
+
+/// Packed bidirectional transformer layer pass across multiple isolated token spans
+/// `seq_spans` (`&[(span_start, span_end)]`, contiguous from 0), allowing multiple document chunks
+/// to share weight reads and batched `matmul` / `matmul_group` kernels without cross-chunk attention
+/// leakage or RoPE position drift.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_bidirectional_layer_packed(
+    engine: &ComputeEngine,
+    index: &GgufIndex,
+    arch: &ModelArchMeta,
+    layer: &LoadedLayer,
+    seq_spans: &[(usize, usize)],
+    hidden_batch: &mut [f32],
+    kv_cache: &mut KvCache,
+    ple_batch: Option<&[f32]>,
+    scratch: &mut TransformerScratch,
+) -> Result<()> {
+    if seq_spans.is_empty() {
+        return Ok(());
+    }
+    let mut seq_len = 0usize;
+    for &(span_start, span_end) in seq_spans {
+        if span_start != seq_len || span_end <= span_start {
+            return Err(ComputeError::InvalidConfig(
+                "seq_spans must be contiguous, non-empty, and start at 0",
+            ));
+        }
+        seq_len = span_end;
+    }
     let hidden_dim = arch
         .embedding_length
         .ok_or(ComputeError::InvalidConfig(
             "ModelArchMeta missing embedding_length",
         ))? as usize;
+    let expected_hidden = seq_len.saturating_mul(hidden_dim);
+    if hidden_batch.len() != expected_hidden {
+        return Err(ComputeError::DimensionMismatch {
+            context: "forward_bidirectional_layer_packed hidden_batch",
+            expected: expected_hidden,
+            actual: hidden_batch.len(),
+        });
+    }
     let n_heads = arch
         .head_count
         .ok_or(ComputeError::InvalidConfig(
@@ -4070,7 +4214,7 @@ pub fn forward_bidirectional_layer(
         )?;
     }
 
-    // 2. Q/K/V projections (with optional `wv` fallback to raw `K` & KV-sharing in EmbeddingGemma 2).
+    // 2. Q/K/V projections grouped into a single matmul_group transaction.
     scratch.q.resize(seq_len * q_dim, 0.0);
     let wq = find_2d_tensor(index, layer, LayerTensorRole::AttnQ).ok_or(
         ComputeError::MissingTensor {
@@ -4078,15 +4222,66 @@ pub fn forward_bidirectional_layer(
             role: LayerTensorRole::AttnQ,
         },
     )?;
-    engine.matmul(
-        wq.bytes,
-        wq.ggml_type,
-        wq.n_rows,
-        wq.n_cols,
-        &scratch.normed,
-        seq_len,
-        &mut scratch.q,
-    )?;
+    if has_own_kv {
+        scratch.k.resize(seq_len * kv_dim, 0.0);
+        scratch.v.resize(seq_len * kv_dim, 0.0);
+        let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
+            ComputeError::MissingTensor {
+                layer_index: layer_idx,
+                role: LayerTensorRole::AttnK,
+            },
+        )?;
+        if let Some(wv) = find_2d_tensor(index, layer, LayerTensorRole::AttnV) {
+            let mut qkv_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: wq.bytes,
+                    weight_type: wq.ggml_type,
+                    n_rows: wq.n_rows,
+                    out_batch: &mut scratch.q,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wk.bytes,
+                    weight_type: wk.ggml_type,
+                    n_rows: wk.n_rows,
+                    out_batch: &mut scratch.k,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wv.bytes,
+                    weight_type: wv.ggml_type,
+                    n_rows: wv.n_rows,
+                    out_batch: &mut scratch.v,
+                },
+            ];
+            engine.matmul_group(wq.n_cols, &scratch.normed, seq_len, &mut qkv_tasks)?;
+        } else {
+            let mut qk_tasks = [
+                CudaMatmulTask {
+                    weight_bytes: wq.bytes,
+                    weight_type: wq.ggml_type,
+                    n_rows: wq.n_rows,
+                    out_batch: &mut scratch.q,
+                },
+                CudaMatmulTask {
+                    weight_bytes: wk.bytes,
+                    weight_type: wk.ggml_type,
+                    n_rows: wk.n_rows,
+                    out_batch: &mut scratch.k,
+                },
+            ];
+            engine.matmul_group(wq.n_cols, &scratch.normed, seq_len, &mut qk_tasks)?;
+            scratch.v.copy_from_slice(&scratch.k);
+        }
+    } else {
+        engine.matmul(
+            wq.bytes,
+            wq.ggml_type,
+            wq.n_rows,
+            wq.n_cols,
+            &scratch.normed,
+            seq_len,
+            &mut scratch.q,
+        )?;
+    }
 
     if let Some(qn) = find_1d_tensor(index, layer, LayerTensorRole::AttnQNorm, false) {
         dequantize_1d_into(qn, &mut scratch.tmp_1d)?;
@@ -4100,51 +4295,22 @@ pub fn forward_bidirectional_layer(
             )?;
         }
     }
-    for t in 0..seq_len {
-        apply_rope_yarn_inplace(
-            &mut scratch.q[t * q_dim..(t + 1) * q_dim],
-            n_heads,
-            head_dim,
-            rope_dim,
-            t,
-            freq_base,
-            rope_scaling,
-            rope_style,
-        )?;
+    for &(span_start, span_end) in seq_spans {
+        for t in span_start..span_end {
+            apply_rope_yarn_inplace(
+                &mut scratch.q[t * q_dim..(t + 1) * q_dim],
+                n_heads,
+                head_dim,
+                rope_dim,
+                t - span_start,
+                freq_base,
+                rope_scaling,
+                rope_style,
+            )?;
+        }
     }
 
     if has_own_kv {
-        scratch.k.resize(seq_len * kv_dim, 0.0);
-        scratch.v.resize(seq_len * kv_dim, 0.0);
-        let wk = find_2d_tensor(index, layer, LayerTensorRole::AttnK).ok_or(
-            ComputeError::MissingTensor {
-                layer_index: layer_idx,
-                role: LayerTensorRole::AttnK,
-            },
-        )?;
-        engine.matmul(
-            wk.bytes,
-            wk.ggml_type,
-            wk.n_rows,
-            wk.n_cols,
-            &scratch.normed,
-            seq_len,
-            &mut scratch.k,
-        )?;
-        if let Some(wv) = find_2d_tensor(index, layer, LayerTensorRole::AttnV) {
-            engine.matmul(
-                wv.bytes,
-                wv.ggml_type,
-                wv.n_rows,
-                wv.n_cols,
-                &scratch.normed,
-                seq_len,
-                &mut scratch.v,
-            )?;
-        } else {
-            scratch.v.copy_from_slice(&scratch.k);
-        }
-
         if let Some(kn) = find_1d_tensor(index, layer, LayerTensorRole::AttnKNorm, false) {
             dequantize_1d_into(kn, &mut scratch.tmp_1d)?;
             for t in 0..seq_len {
@@ -4167,17 +4333,21 @@ pub fn forward_bidirectional_layer(
                 )?;
             }
         }
+        for &(span_start, span_end) in seq_spans {
+            for t in span_start..span_end {
+                apply_rope_yarn_inplace(
+                    &mut scratch.k[t * kv_dim..(t + 1) * kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    rope_dim,
+                    t - span_start,
+                    freq_base,
+                    rope_scaling,
+                    rope_style,
+                )?;
+            }
+        }
         for t in 0..seq_len {
-            apply_rope_yarn_inplace(
-                &mut scratch.k[t * kv_dim..(t + 1) * kv_dim],
-                n_kv_heads,
-                head_dim,
-                rope_dim,
-                t,
-                freq_base,
-                rope_scaling,
-                rope_style,
-            )?;
             kv_cache.append_variable(
                 layer_idx as usize,
                 t,
@@ -4190,23 +4360,26 @@ pub fn forward_bidirectional_layer(
         }
     }
 
-    // 3. Full-sequence bidirectional GQA attention.
+    // 3. Full-sequence bidirectional GQA attention isolated per chunk span.
     scratch.attn_out.resize(seq_len * q_dim, 0.0);
     let swa = arch.layer_sliding_window(layer_idx);
     let attn_scale = Some(arch.effective_attn_scale(head_dim));
-    for t in 0..seq_len {
-        kv_cache.compute_bidirectional_attention_gqa(
-            kv_src_layer,
-            t,
-            seq_len,
-            &scratch.q[t * q_dim..(t + 1) * q_dim],
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            swa,
-            attn_scale,
-            &mut scratch.attn_out[t * q_dim..(t + 1) * q_dim],
-        )?;
+    for &(span_start, span_end) in seq_spans {
+        for t in span_start..span_end {
+            kv_cache.compute_bidirectional_attention_gqa_range(
+                kv_src_layer,
+                t,
+                span_start,
+                span_end,
+                &scratch.q[t * q_dim..(t + 1) * q_dim],
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                swa,
+                attn_scale,
+                &mut scratch.attn_out[t * q_dim..(t + 1) * q_dim],
+            )?;
+        }
     }
 
     let wo = find_2d_tensor(index, layer, LayerTensorRole::AttnOutput).ok_or(
@@ -4322,27 +4495,21 @@ pub fn forward_bidirectional_layer(
     }
     add_assign(hidden_batch, &scratch.ffn_out)?;
 
-    // 5. Per-Layer Embedding (PLE) + Layer output scale per token.
-    let ple_dim = arch.embedding_length_per_layer.unwrap_or(0) as usize;
-    if ple_batch.is_some() || find_any_vector_tensor(index, layer, LayerTensorRole::LayerOutScale, None).is_some() {
-        for t in 0..seq_len {
-            let ple_slice = ple_batch.and_then(|pb| {
-                if ple_dim > 0 && (t + 1) * ple_dim <= pb.len() {
-                    Some(&pb[t * ple_dim..(t + 1) * ple_dim])
-                } else {
-                    None
-                }
-            });
-            apply_gemma4_ple_and_scale(
-                engine,
-                index,
-                arch,
-                layer,
-                ple_slice,
-                &mut hidden_batch[t * hidden_dim..(t + 1) * hidden_dim],
-                scratch,
-            )?;
-        }
+    // 5. Batched Per-Layer Embedding (PLE) + Layer output scale across all tokens.
+    if ple_batch.is_some()
+        || find_any_vector_tensor(index, layer, LayerTensorRole::LayerOutScale, None).is_some()
+    {
+        apply_gemma4_ple_and_scale_batch(
+            engine,
+            index,
+            arch,
+            layer,
+            ple_batch,
+            hidden_batch,
+            seq_len,
+            hidden_dim,
+            scratch,
+        )?;
     }
     Ok(())
 }

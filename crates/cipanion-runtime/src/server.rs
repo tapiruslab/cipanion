@@ -4253,10 +4253,8 @@ fn handle_embeddings(
     type EmbeddingBatch = (String, Vec<(Vec<f32>, usize)>);
     let ran = shared.with_target_model_mut(req_model, |guard| -> Result<EmbeddingBatch> {
         let model_id = guard.model_id().to_owned();
-        let mut results = Vec::with_capacity(inputs.len());
-        for text in &inputs {
-            results.push(guard.embed(text)?);
-        }
+        let input_refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        let results = guard.embed_batch(&input_refs)?;
         let total_toks: usize = results.iter().map(|(_, t)| *t).sum();
         record_request_usage(&model_id, total_toks, 0);
         Ok((model_id, results))
@@ -9278,55 +9276,89 @@ fn embed_project_chunks_with_runtime(
         return Ok((status.dims, 0, skipped_cached, total_chunks));
     }
 
-    let mut vectors: Vec<NeuralChunkVector> = Vec::with_capacity(to_embed.len());
-    let mut dims = 0usize;
+    const EMBED_BATCH_SIZE: usize = 16;
+    let started = std::time::Instant::now();
+    let mut dims = shared.neural_rag.project_status(project_id, total_chunks).dims;
+    let mut embedded_new = 0usize;
     let total_new = to_embed.len();
-    for (idx, c) in to_embed.into_iter().enumerate() {
-        let embed_input = if c.section_title.is_empty() {
-            format!("{}\n{}", c.rel_path, c.content)
-        } else {
-            format!("{} — {}\n{}", c.rel_path, c.section_title, c.content)
-        };
-        let emb_res = {
+    let mut start = 0usize;
+    while start < total_new {
+        let end = (start + EMBED_BATCH_SIZE).min(total_new);
+        let batch_chunks = &to_embed[start..end];
+        let batch_inputs: Vec<String> = batch_chunks
+            .iter()
+            .map(|c| {
+                if c.section_title.is_empty() {
+                    format!("{}\n{}", c.rel_path, c.content)
+                } else {
+                    format!("{} — {}\n{}", c.rel_path, c.section_title, c.content)
+                }
+            })
+            .collect();
+
+        let batch_embs: Vec<Option<Vec<f32>>> = {
             let mut rt = ServerShared::lock_fixed_recover(emb_rt_arc);
-            rt.embed(&embed_input)
+            let refs: Vec<&str> = batch_inputs.iter().map(String::as_str).collect();
+            match rt.embed_batch(&refs) {
+                Ok(vs) if vs.len() == batch_inputs.len() => {
+                    vs.into_iter().map(|(v, _)| Some(v)).collect()
+                }
+                _ => batch_inputs
+                    .iter()
+                    .map(|inp| rt.embed(inp).ok().map(|(v, _)| v))
+                    .collect(),
+            }
         };
-        if let Ok((vec, _)) = emb_res {
-            if !vec.is_empty() {
+
+        let mut batch_vectors: Vec<NeuralChunkVector> = Vec::with_capacity(batch_chunks.len());
+        for (c, vec_opt) in batch_chunks.iter().zip(batch_embs) {
+            if let Some(vec) = vec_opt
+                && !vec.is_empty()
+            {
                 if dims == 0 {
                     dims = vec.len();
                 }
                 if vec.len() == dims {
-                    vectors.push(NeuralChunkVector {
-                        doc_id: c.doc_id,
+                    batch_vectors.push(NeuralChunkVector {
+                        doc_id: c.doc_id.clone(),
                         chunk_index: c.chunk_index,
-                        content_hash: c.content_hash,
+                        content_hash: c.content_hash.clone(),
                         vector: vec,
                     });
                 }
             }
         }
-        if idx % 4 == 0 || idx + 1 == total_new {
-            let pct = 15 + (((idx + 1) * 80) / total_new.max(1)).min(80) as u8;
-            shared.update_rag_job(
-                job_id,
-                "embedding",
-                &format!("Neural embedding ({}/{total_new}) with {emb_model_id}...", idx + 1),
-                idx + 1,
-                total_new,
-                pct,
-            );
+
+        if dims > 0 && !batch_vectors.is_empty() {
+            embedded_new += shared
+                .neural_rag
+                .upsert_vectors(project_id, emb_model_id, dims, batch_vectors)
+                .map_err(|e| e.to_string())?;
         }
+
+        let done = end;
+        let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+        let rate = (done as f64) / elapsed_s;
+        let remaining = total_new.saturating_sub(done);
+        let eta_s = if rate > 0.05 {
+            (remaining as f64 / rate).ceil() as u64
+        } else {
+            0
+        };
+        let pct = 15 + ((done * 80) / total_new.max(1)).min(80) as u8;
+        shared.update_rag_job(
+            job_id,
+            "embedding",
+            &format!(
+                "Smart Search indexing ({done}/{total_new} • {rate:.1} chunks/s • ~{eta_s}s left) with {emb_model_id}..."
+            ),
+            done,
+            total_new,
+            pct,
+        );
+        start = end;
     }
 
-    let embedded_new = if dims > 0 && !vectors.is_empty() {
-        shared
-            .neural_rag
-            .upsert_vectors(project_id, emb_model_id, dims, vectors)
-            .map_err(|e| e.to_string())?
-    } else {
-        0
-    };
     let final_status = shared.neural_rag.project_status(project_id, total_chunks);
     Ok((
         final_status.dims.max(dims),

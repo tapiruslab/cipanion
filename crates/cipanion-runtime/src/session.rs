@@ -13,7 +13,8 @@ use cipanion_compute::{
     KvShiftRopeParams, LoraAdapter, LoraAdapterStack, RadixCacheStats, RadixPrefixKvCache,
     RecurrentStateCache, RopeStyle, SparseIndexerCache, TransformerScratch,
     can_use_multi_slot_dense_batch, compute_ple_ngram_row_indices, dequantize_embedding_row,
-    dequantize_row, forward_bidirectional_layer, forward_layer_batch_ex, forward_layer_ex,
+    dequantize_row, forward_bidirectional_layer, forward_bidirectional_layer_packed,
+    forward_layer_batch_ex, forward_layer_ex,
     forward_layer_gpu_resident, forward_layer_gpu_resident_at_kv_base,
     forward_layer_gpu_resident_moe, forward_layer_gpu_resident_multi_slot,
     forward_layer_multi_slot_batch, forward_lm_head_with_softcap, hc_apply_head_low_rank,
@@ -2752,9 +2753,24 @@ impl CipanionRuntime {
             None
         };
 
+        let mut scaled_batch = vec![0.0f32; batch_size * hidden_dim];
+        for (d, &v) in scaled_batch.iter_mut().zip(hidden_batch.iter()) {
+            *d = v * inv_sqrt_embd;
+        }
+        let mut proj_batch = vec![0.0f32; batch_size * proj.n_rows];
+        if batch_size > 0 {
+            self.engine.matmul(
+                &proj.bytes,
+                proj.ggml_type,
+                proj.n_rows,
+                proj.n_cols,
+                &scaled_batch,
+                batch_size,
+                &mut proj_batch,
+            )?;
+        }
+
         let mut per_layer: Vec<Vec<f32>> = vec![vec![0.0f32; batch_size * ple_dim]; n_layers];
-        let mut scaled_in = vec![0.0f32; hidden_dim];
-        let mut proj_out = vec![0.0f32; proj.n_rows];
         let mut normed_slice = vec![0.0f32; ple_dim];
         let has_tok_ple = self.globals.per_layer_tok_embd.is_some();
         let mut tok_ple_row = if has_tok_ple {
@@ -2766,18 +2782,7 @@ impl CipanionRuntime {
 
         let mut tok_ple_raw = Vec::new();
         for b in 0..batch_size {
-            let h_row = &hidden_batch[b * hidden_dim..(b + 1) * hidden_dim];
-            for (d, &v) in scaled_in.iter_mut().zip(h_row.iter()) {
-                *d = v * inv_sqrt_embd;
-            }
-            self.engine.matvec(
-                &proj.bytes,
-                proj.ggml_type,
-                proj.n_rows,
-                proj.n_cols,
-                &scaled_in,
-                &mut proj_out,
-            )?;
+            let proj_out = &proj_batch[b * proj.n_rows..(b + 1) * proj.n_rows];
 
             let use_tok = if let (Some(tok_ple), Some(toks)) =
                 (self.globals.per_layer_tok_embd.as_ref(), tokens)
@@ -3460,10 +3465,7 @@ impl CipanionRuntime {
         )
     }
 
-    /// Computes an L2-normalized dense text embedding vector (`Vec<f32>`) and prompt token count
-    /// for `text` (supporting OpenAI `POST /v1/embeddings` on EmbeddingGemma 1 & 2, Qwen3-Embedding,
-    /// or any loaded GGUF model).
-    pub fn embed(&mut self, text: &str) -> Result<(Vec<f32>, usize)> {
+    fn tokenize_for_embed(&self, text: &str) -> Vec<u32> {
         let mut tokens = self.tokenizer.encode(text, None);
         let add_eos = self.index.get_bool("tokenizer.ggml.add_eos_token") == Some(true);
         let eos_opt = self.tokenizer.eos_token_id();
@@ -3485,6 +3487,14 @@ impl CipanionRuntime {
         if tokens.is_empty() {
             tokens.push(self.tokenizer.bos_token_id().unwrap_or(0));
         }
+        tokens
+    }
+
+    /// Computes an L2-normalized dense text embedding vector (`Vec<f32>`) and prompt token count
+    /// for `text` (supporting OpenAI `POST /v1/embeddings` on EmbeddingGemma 1 & 2, Qwen3-Embedding,
+    /// or any loaded GGUF model).
+    pub fn embed(&mut self, text: &str) -> Result<(Vec<f32>, usize)> {
+        let tokens = self.tokenize_for_embed(text);
         let prompt_len = tokens.len();
         let hidden_dim = self.globals.hidden_dim;
         let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
@@ -3640,6 +3650,205 @@ impl CipanionRuntime {
         }
         self.clear_kv_cache();
         Ok((out, prompt_len))
+    }
+
+    /// Computes L2-normalized dense text embeddings for multiple texts in packed batched passes
+    /// whenever a bidirectional embedding model (`gemma-embedding`, `gemma-embedding2`, etc.) is
+    /// loaded, reading layer weights once per macro-batch rather than once per chunk.
+    pub fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<(Vec<f32>, usize)>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 || !self.layout.arch.is_bidirectional_embedding() {
+            let mut out = Vec::with_capacity(texts.len());
+            for &text in texts {
+                out.push(self.embed(text)?);
+            }
+            return Ok(out);
+        }
+
+        let tokenized: Vec<Vec<u32>> = texts.iter().map(|t| self.tokenize_for_embed(t)).collect();
+        let hidden_dim = self.globals.hidden_dim;
+        let eps = self.layout.arch.rms_norm_eps.unwrap_or(1e-5);
+        let pooling = self.layout.arch.pooling_type.unwrap_or(1);
+        let kv_cap = self.kv_cache.config().max_seq_len;
+        let max_pack_tokens = kv_cap.min(self.max_seq_len).clamp(1, 2048);
+        const MAX_PACK_CHUNKS: usize = 32;
+
+        let mut results: Vec<(Vec<f32>, usize)> = Vec::with_capacity(texts.len());
+        let mut cursor = 0usize;
+        while cursor < tokenized.len() {
+            if tokenized[cursor].len() > max_pack_tokens {
+                results.push(self.embed(texts[cursor])?);
+                cursor += 1;
+                continue;
+            }
+            let mut batch_end = cursor;
+            let mut packed_tokens = Vec::new();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            while batch_end < tokenized.len() && spans.len() < MAX_PACK_CHUNKS {
+                let tlen = tokenized[batch_end].len();
+                if !spans.is_empty() && packed_tokens.len() + tlen > max_pack_tokens {
+                    break;
+                }
+                let start = packed_tokens.len();
+                packed_tokens.extend_from_slice(&tokenized[batch_end]);
+                spans.push((start, start + tlen));
+                batch_end += 1;
+            }
+
+            let total_tokens = packed_tokens.len();
+            let k = spans.len();
+            self.clear_kv_cache();
+
+            let mut hidden_batch = vec![0.0f32; total_tokens * hidden_dim];
+            self.embed_tokens_into(&packed_tokens, &mut hidden_batch)?;
+            let ple_per_layer =
+                self.compute_ple_inputs(&hidden_batch, Some(&packed_tokens), total_tokens)?;
+
+            if let Some(&first_layer) = self.layer_ids.first() {
+                let _ = self.prefetcher.prefetch_layer(first_layer)?;
+            }
+            let arch = &self.layout.arch;
+            for (step, &layer_id) in self.layer_ids.iter().enumerate() {
+                if self.is_cancelled() {
+                    self.clear_kv_cache();
+                    return Err(RuntimeError::Http("generation cancelled".to_owned()));
+                }
+                let loaded = self.prefetcher.take_layer(layer_id)?;
+                if let Some(&next_id) = self.layer_ids.get(step + 1) {
+                    let _ = self.prefetcher.prefetch_layer(next_id)?;
+                }
+                let ple_slice = ple_per_layer
+                    .as_ref()
+                    .and_then(|p| p.get(layer_id as usize))
+                    .map(Vec::as_slice);
+                let res = forward_bidirectional_layer_packed(
+                    &self.engine,
+                    &self.index,
+                    arch,
+                    &loaded,
+                    &spans,
+                    &mut hidden_batch,
+                    &mut self.kv_cache,
+                    ple_slice,
+                    &mut self.scratch,
+                );
+                let keep_this_warm = self.keep_layers_warm || step < self.pinned_resident_layers;
+                let release_res = self.prefetcher.release_layer(loaded, keep_this_warm);
+                res?;
+                release_res?;
+            }
+
+            self.scratch.tmp_1d.resize(hidden_dim, 0.0);
+            dequantize_row(
+                &self.globals.output_norm_bytes,
+                self.globals.output_norm_type,
+                &mut self.scratch.tmp_1d,
+            )?;
+
+            let mut pooled_batch = vec![0.0f32; k * hidden_dim];
+            let mut normed_row = vec![0.0f32; hidden_dim];
+            for (s_idx, &(span_start, span_end)) in spans.iter().enumerate() {
+                let dst = &mut pooled_batch[s_idx * hidden_dim..(s_idx + 1) * hidden_dim];
+                match pooling {
+                    2 => {
+                        rms_norm(
+                            dst,
+                            &hidden_batch[span_start * hidden_dim..(span_start + 1) * hidden_dim],
+                            &self.scratch.tmp_1d,
+                            eps,
+                        )?;
+                    }
+                    3 => {
+                        rms_norm(
+                            dst,
+                            &hidden_batch[(span_end - 1) * hidden_dim..span_end * hidden_dim],
+                            &self.scratch.tmp_1d,
+                            eps,
+                        )?;
+                    }
+                    _ => {
+                        for t in span_start..span_end {
+                            rms_norm(
+                                &mut normed_row,
+                                &hidden_batch[t * hidden_dim..(t + 1) * hidden_dim],
+                                &self.scratch.tmp_1d,
+                                eps,
+                            )?;
+                            for (acc, &v) in dst.iter_mut().zip(normed_row.iter()) {
+                                *acc += v;
+                            }
+                        }
+                        let inv = 1.0 / ((span_end - span_start) as f32);
+                        for v in dst.iter_mut() {
+                            *v *= inv;
+                        }
+                    }
+                }
+            }
+
+            let mut out_batch = pooled_batch;
+            let mut cur_dim = hidden_dim;
+            if let Some(ref d2) = self.globals.dense_2 {
+                let mut next = vec![0.0f32; k * d2.n_rows];
+                self.engine.matmul(
+                    &d2.bytes,
+                    d2.ggml_type,
+                    d2.n_rows,
+                    d2.n_cols,
+                    &out_batch,
+                    k,
+                    &mut next,
+                )?;
+                out_batch = next;
+                cur_dim = d2.n_rows;
+            }
+            if let Some(ref d3) = self.globals.dense_3 {
+                let mut next = vec![0.0f32; k * d3.n_rows];
+                self.engine.matmul(
+                    &d3.bytes,
+                    d3.ggml_type,
+                    d3.n_rows,
+                    d3.n_cols,
+                    &out_batch,
+                    k,
+                    &mut next,
+                )?;
+                out_batch = next;
+                cur_dim = d3.n_rows;
+            }
+            if let Some(ref embd_proj) = self.globals.output_embd_proj {
+                let mut next = vec![0.0f32; k * embd_proj.n_rows];
+                self.engine.matmul(
+                    &embd_proj.bytes,
+                    embd_proj.ggml_type,
+                    embd_proj.n_rows,
+                    embd_proj.n_cols,
+                    &out_batch,
+                    k,
+                    &mut next,
+                )?;
+                out_batch = next;
+                cur_dim = embd_proj.n_rows;
+            }
+
+            for (s_idx, &(span_start, span_end)) in spans.iter().enumerate() {
+                let mut vec = out_batch[s_idx * cur_dim..(s_idx + 1) * cur_dim].to_vec();
+                let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if norm > 1e-12 {
+                    let inv = 1.0 / norm;
+                    for v in &mut vec {
+                        *v *= inv;
+                    }
+                }
+                results.push((vec, span_end - span_start));
+            }
+
+            self.clear_kv_cache();
+            cursor = batch_end;
+        }
+        Ok(results)
     }
 
     /// Evaluates standard sliding-window language-modeling perplexity (`exp(mean_nll)`) over `tokens`.

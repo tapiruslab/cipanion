@@ -1152,9 +1152,47 @@ impl KvCache {
         attn_scale: Option<f32>,
         out: &mut [f32],
     ) -> Result<()> {
-        if layer_idx >= self.cfg.n_layers || total_len == 0 || total_len > self.cfg.max_seq_len {
+        self.compute_bidirectional_attention_gqa_range(
+            layer_idx,
+            pos,
+            0,
+            total_len,
+            q,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            sliding_window,
+            attn_scale,
+            out,
+        )
+    }
+
+    /// Computes bidirectional GQA attention for query `q` at sequence position `pos` attending
+    /// exclusively over `span_start..span_end` (preserving strict sequence isolation when multiple
+    /// chunks are packed into a single batched pass).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_bidirectional_attention_gqa_range(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        span_start: usize,
+        span_end: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        sliding_window: Option<usize>,
+        attn_scale: Option<f32>,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if layer_idx >= self.cfg.n_layers
+            || span_start >= span_end
+            || span_end > self.cfg.max_seq_len
+            || pos < span_start
+            || pos >= span_end
+        {
             return Err(ComputeError::InvalidConfig(
-                "invalid layer or total_len for bidirectional attention",
+                "invalid layer or span for bidirectional attention",
             ));
         }
         if n_kv_heads == 0
@@ -1171,7 +1209,7 @@ impl KvCache {
         let q_len = n_heads * head_dim;
         if q.len() != q_len || out.len() != q_len {
             return Err(ComputeError::DimensionMismatch {
-                context: "KvCache::compute_bidirectional_attention_gqa",
+                context: "KvCache::compute_bidirectional_attention_gqa_range",
                 expected: q_len,
                 actual: if q.len() != q_len { q.len() } else { out.len() },
             });
@@ -1180,9 +1218,12 @@ impl KvCache {
         let (start_t, end_t) = match sliding_window {
             Some(w) if w > 0 => {
                 let half = w / 2;
-                (pos.saturating_sub(half), (pos + half + 1).min(total_len))
+                (
+                    pos.saturating_sub(half).max(span_start),
+                    (pos + half + 1).min(span_end),
+                )
             }
-            _ => (0, total_len),
+            _ => (span_start, span_end),
         };
         let kv_group_size = n_heads / n_kv_heads;
         let scale = match attn_scale {

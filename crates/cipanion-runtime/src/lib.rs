@@ -2517,12 +2517,31 @@ mod tests {
         preflight_validate_gguf(&path_eg2).unwrap();
         let mut rt_eg2 = CipanionRuntime::open(&path_eg2, RuntimeConfig::default()).unwrap();
         let (emb_a, n_a) = rt_eg2.embed("a b").unwrap();
-        let (emb_b, _) = rt_eg2.embed("c d").unwrap();
+        let (emb_b, n_b) = rt_eg2.embed("c d").unwrap();
+        let (emb_c, n_c) = rt_eg2.embed("a c b d").unwrap();
         assert_eq!(emb_a.len(), out_dim);
         assert!(n_a >= 2);
         let norm_a: f32 = emb_a.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm_a - 1.0).abs() < 1e-4, "expected unit L2 norm, got {norm_a}");
         assert_ne!(emb_a, emb_b);
+
+        // Verify packed multi-chunk `embed_batch` parity with isolated single `embed` passes.
+        let batch_out = rt_eg2.embed_batch(&["a b", "c d", "a c b d"]).unwrap();
+        assert_eq!(batch_out.len(), 3);
+        let singles = [(&emb_a, n_a), (&emb_b, n_b), (&emb_c, n_c)];
+        for (idx, ((bvec, btoks), (svec, stoks))) in batch_out.iter().zip(singles.iter()).enumerate() {
+            assert_eq!(btoks, stoks, "token count mismatch at batch index {idx}");
+            assert_eq!(bvec.len(), svec.len());
+            let mut dot = 0.0f32;
+            let mut max_diff = 0.0f32;
+            for (&bv, &sv) in bvec.iter().zip(svec.iter()) {
+                assert!(bv.is_finite(), "non-finite batch embedding at index {idx}");
+                dot += bv * sv;
+                max_diff = max_diff.max((bv - sv).abs());
+            }
+            assert!(dot >= 0.9999, "cosine parity too low at index {idx}: {dot}");
+            assert!(max_diff < 1e-4, "max abs diff too high at index {idx}: {max_diff}");
+        }
         let _ = fs::remove_file(&path_eg2);
     }
 

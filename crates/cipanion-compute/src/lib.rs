@@ -56,7 +56,9 @@ pub use distributed::{
     slice_quantized_cols, slice_quantized_rows, tp_column_parallel_matmul_f32,
     tp_row_parallel_matmul_allreduce_f32, tp_swiglu_ffn_f32,
 };
-pub use engines::{forward_bidirectional_layer, rope_scaling_for_arch};
+pub use engines::{
+    forward_bidirectional_layer, forward_bidirectional_layer_packed, rope_scaling_for_arch,
+};
 pub use error::{ComputeError, Result};
 pub use executor::{
     ForwardLayerContext, LayerForwardReport, TransformerScratch, can_use_gpu_resident_layer,
