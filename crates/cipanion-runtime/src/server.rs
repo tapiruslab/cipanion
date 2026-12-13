@@ -6447,7 +6447,7 @@ fn handle_model_download(
         }
     };
 
-    let (model_id, filename, url, size_bytes, companion) = if let Some(id) = json
+    let (model_id, filename, url, size_bytes, expected_sha256, companion) = if let Some(id) = json
         .get("id")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
@@ -6462,10 +6462,10 @@ fn handle_model_download(
             return Ok(());
         };
         let comp = match (cat.mmproj_filename, cat.mmproj_url) {
-            (Some(mm_file), Some(mm_url)) => Some((mm_file, mm_url, cat.mmproj_size_bytes)),
+            (Some(mm_file), Some(mm_url)) => Some((mm_file, mm_url, cat.mmproj_size_bytes, None)),
             _ => None,
         };
-        (cat.id, cat.filename, cat.url, cat.size_bytes, comp)
+        (cat.id, cat.filename, cat.url, cat.size_bytes, None, comp)
     } else if let (Some(url), Some(filename)) = (
         json.get("url").and_then(JsonValue::as_str),
         json.get("filename").and_then(JsonValue::as_str),
@@ -6488,6 +6488,11 @@ fn handle_model_download(
             .get("size_bytes")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0);
+        let expected_sha256 = json
+            .get("sha256")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| crate::rag::is_valid_sha256_hex(s));
         let comp = match (
             json.get("mmproj_filename")
                 .and_then(JsonValue::as_str)
@@ -6510,11 +6515,16 @@ fn handle_model_download(
                     .get("mmproj_size_bytes")
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(0);
-                Some((mm_file, mm_url, mm_bytes))
+                let mm_sha = json
+                    .get("mmproj_sha256")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| crate::rag::is_valid_sha256_hex(s));
+                Some((mm_file, mm_url, mm_bytes, mm_sha))
             }
             _ => None,
         };
-        (custom_id, filename, url, size_bytes, comp)
+        (custom_id, filename, url, size_bytes, expected_sha256, comp)
     } else {
         write_json_response(
             stream,
@@ -6525,10 +6535,14 @@ fn handle_model_download(
         return Ok(());
     };
 
-    match shared
-        .downloader
-        .start_download_pair(model_id, filename, url, size_bytes, companion)
-    {
+    match shared.downloader.start_download_pair_verified(
+        model_id,
+        filename,
+        url,
+        size_bytes,
+        expected_sha256,
+        companion,
+    ) {
         Ok(dest) => {
             let resp = format!(
                 r#"{{"ok":true,"model_id":{},"filename":{},"dest_path":{}}}"#,

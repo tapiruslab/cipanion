@@ -1919,6 +1919,27 @@ impl DownloadManager {
         expected_bytes: u64,
         companion: Option<(&str, &str, u64)>,
     ) -> std::result::Result<PathBuf, String> {
+        self.start_download_pair_verified(
+            model_id,
+            filename,
+            url,
+            expected_bytes,
+            None,
+            companion.map(|(f, u, b)| (f, u, b, None)),
+        )
+    }
+
+    /// Starts downloading a model `.gguf` (or Whisper `.bin`) and an optional companion `mmproj.gguf`,
+    /// verifying each completed download against an optional expected SHA-256 hex digest before finalizing.
+    pub fn start_download_pair_verified(
+        &self,
+        model_id: &str,
+        filename: &str,
+        url: &str,
+        expected_bytes: u64,
+        expected_sha256: Option<&str>,
+        companion: Option<(&str, &str, u64, Option<&str>)>,
+    ) -> std::result::Result<PathBuf, String> {
         let safe_name = Path::new(filename)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1926,27 +1947,37 @@ impl DownloadManager {
             .ok_or_else(|| "filename must end with .gguf or be a Whisper .bin model".to_owned())?
             .to_owned();
 
+        let normalize_sha = |opt: Option<&str>| -> std::result::Result<Option<String>, String> {
+            match opt.map(str::trim).filter(|s| !s.is_empty()) {
+                None => Ok(None),
+                Some(s) if crate::rag::is_valid_sha256_hex(s) => Ok(Some(s.to_ascii_lowercase())),
+                Some(_) => Err("expected SHA-256 digest must be 64 hexadecimal characters".to_owned()),
+            }
+        };
+        let main_sha = normalize_sha(expected_sha256)?;
+
         let dir = models_dir();
         let dest = dir.join(&safe_name);
         let part = dir.join(format!("{safe_name}.part"));
 
-        let mut queue: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+        let mut queue: Vec<(String, String, PathBuf, PathBuf, Option<String>)> = Vec::new();
         if !dest.is_file() {
-            queue.push((safe_name.clone(), url.to_owned(), dest.clone(), part.clone()));
+            queue.push((safe_name.clone(), url.to_owned(), dest.clone(), part.clone(), main_sha));
         }
         let mut total_expected = if dest.is_file() { 0 } else { expected_bytes };
 
-        if let Some((mm_file, mm_url, mm_bytes)) = companion {
+        if let Some((mm_file, mm_url, mm_bytes, mm_sha_raw)) = companion {
             let safe_mm = Path::new(mm_file)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .filter(|s| s.ends_with(".gguf"))
                 .ok_or_else(|| "mmproj filename must end with .gguf".to_owned())?
                 .to_owned();
+            let mm_sha = normalize_sha(mm_sha_raw)?;
             let mm_dest = dir.join(&safe_mm);
             let mm_part = dir.join(format!("{safe_mm}.part"));
             if !mm_dest.is_file() {
-                queue.push((safe_mm, mm_url.to_owned(), mm_dest, mm_part));
+                queue.push((safe_mm, mm_url.to_owned(), mm_dest, mm_part, mm_sha));
                 total_expected = total_expected.saturating_add(mm_bytes);
             }
         }
@@ -1987,7 +2018,9 @@ impl DownloadManager {
             let total_steps = queue.len();
             let mut base_bytes = 0u64;
 
-            for (idx, (step_name, step_url, step_dest, step_part)) in queue.into_iter().enumerate() {
+            for (idx, (step_name, step_url, step_dest, step_part, step_sha256)) in
+                queue.into_iter().enumerate()
+            {
                 if cancel_cl.load(Ordering::SeqCst) {
                     let _ = fs::remove_file(&step_part);
                     let mut guard = state_cl
@@ -2090,6 +2123,27 @@ impl DownloadManager {
                     match exit_status {
                         Ok(s) if s.success() => {
                             let final_len = fs::metadata(&step_part).map(|m| m.len()).unwrap_or(0);
+                            if step_sha256.is_some() {
+                                let mut guard = state_cl
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.status = "verifying".to_owned();
+                            }
+                            if let Err(msg) = verify_downloaded_file_sha256(
+                                &step_part,
+                                step_sha256.as_deref(),
+                                &step_name,
+                            ) {
+                                let mut guard = state_cl
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.active = false;
+                                guard.downloaded_bytes = 0;
+                                guard.part_path.clear();
+                                guard.status = "error".to_owned();
+                                guard.error = Some(msg);
+                                return;
+                            }
                             if let Err(e) = fs::rename(&step_part, &step_dest) {
                                 let mut guard = state_cl
                                     .lock()
@@ -2407,6 +2461,27 @@ pub fn format_models_hub_json(hw: &HardwareProfile, downloader: &DownloadManager
     )
 }
 
+/// Verifies a completed temporary download against an optional expected SHA-256 hex digest,
+/// removing the `.part` file immediately if tampering or corruption is detected.
+pub(crate) fn verify_downloaded_file_sha256(
+    part_path: &Path,
+    expected_sha256: Option<&str>,
+    filename: &str,
+) -> std::result::Result<(), String> {
+    let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let actual = crate::rag::sha256_file_hex(part_path)
+        .map_err(|e| format!("failed to verify SHA-256 for {filename}: {e}"))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(part_path);
+        return Err(format!(
+            "SHA-256 checksum mismatch for {filename} (expected {expected}, got {actual}; downloaded file rejected for safety)"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod embedding_guard_tests {
     use super::is_embedding_only_model;
@@ -2467,5 +2542,36 @@ mod embedding_guard_tests {
         assert_eq!(unknown_hf.release_year, 2026);
         assert_eq!(unknown_hf.release_label, "Nov 2026");
         assert_eq!(unknown_hf.recency_tier, "latest");
+    }
+
+    #[test]
+    fn verify_downloaded_file_sha256_accepts_match_and_deletes_tampered_part() {
+        use super::verify_downloaded_file_sha256;
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "cip_dl_sha_{}",
+            crate::rag::generate_studio_id("dl")
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let part = dir.join("model.gguf.part");
+        fs::write(&part, b"clean-gguf-payload").unwrap();
+        let good_sha = crate::rag::sha256_hex(b"clean-gguf-payload");
+
+        // None skips verification cleanly; matching digest succeeds and preserves file.
+        assert!(verify_downloaded_file_sha256(&part, None, "model.gguf").is_ok());
+        assert!(
+            verify_downloaded_file_sha256(&part, Some(&good_sha.to_ascii_uppercase()), "model.gguf")
+                .is_ok()
+        );
+        assert!(part.exists());
+
+        // Mismatched digest deletes the staged .part file and rejects it.
+        let wrong_sha = "0".repeat(64);
+        let err = verify_downloaded_file_sha256(&part, Some(&wrong_sha), "model.gguf")
+            .unwrap_err();
+        assert!(err.contains("SHA-256 checksum mismatch"));
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

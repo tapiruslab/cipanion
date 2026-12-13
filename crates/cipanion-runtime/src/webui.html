@@ -5723,7 +5723,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
 
       function updateDownloadBar(dl) {
         const wrap = $("dlWrap");
-        if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "cancelling" && dl.status !== "error")) {
+        if (!dl || (!dl.active && dl.status !== "downloading" && dl.status !== "verifying" && dl.status !== "cancelling" && dl.status !== "error")) {
           wrap.classList.remove("active");
           if (typeof updateVoiceDownloadProgress === "function") updateVoiceDownloadProgress(dl);
           return;
@@ -5732,8 +5732,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         const pct = dl.total_bytes > 0 ? Math.min(100, Math.round(dl.downloaded_bytes / dl.total_bytes * 100)) : 0;
         $("dlTitle").textContent = dl.status === "error"
           ? `Download error: ${dl.error || dl.filename}`
-          : (dl.status === "cancelling" ? `Cancelling ${dl.filename}...` : `Downloading ${dl.filename}...`);
-        $("dlStats").textContent = `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)} (${pct}%)`;
+          : (dl.status === "verifying"
+            ? (state.lang === "bm" ? `Mengesahkan SHA-256 ${dl.filename}...` : `Verifying SHA-256 for ${dl.filename}...`)
+            : (dl.status === "cancelling" ? `Cancelling ${dl.filename}...` : `Downloading ${dl.filename}...`));
+        $("dlStats").textContent = dl.status === "verifying"
+          ? (state.lang === "bm" ? "Semakan integriti SHA-256..." : "Checking SHA-256 integrity...")
+          : `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)} (${pct}%)`;
         $("dlFill").style.width = pct + "%";
         const cancelBtn = $("btnCancelDownload");
         if (cancelBtn) {
@@ -7138,10 +7142,12 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           url: q.download_url,
           size_bytes: q.size_bytes
         };
+        if (q.sha256) payload.sha256 = q.sha256;
         if (rep.mmproj && rep.mmproj.download_url && rep.mmproj.filename) {
           payload.mmproj_filename = rep.mmproj.filename;
           payload.mmproj_url = rep.mmproj.download_url;
           payload.mmproj_size_bytes = rep.mmproj.size_bytes || 0;
+          if (rep.mmproj.sha256) payload.mmproj_sha256 = rep.mmproj.sha256;
         }
 
         try {

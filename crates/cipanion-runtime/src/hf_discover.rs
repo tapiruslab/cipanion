@@ -128,6 +128,7 @@ pub struct HfMmprojFile {
     pub rfilename: String,
     pub filename: String,
     pub size_bytes: u64,
+    pub sha256: Option<String>,
     pub download_url: String,
 }
 
@@ -138,6 +139,7 @@ pub struct HfQuantFile {
     pub filename: String,
     pub quant: String,
     pub size_bytes: u64,
+    pub sha256: Option<String>,
     pub download_url: String,
     pub is_split: bool,
     pub shard_count: usize,
@@ -800,8 +802,9 @@ pub fn parse_hf_repo_inspection_json(
 
     let mut mmproj_candidates: Vec<HfMmprojFile> = Vec::new();
     // Group split GGUFs by normalized prefix so multi-shard variants appear once with summed size.
-    let mut split_groups: BTreeMap<String, (String, String, u64, usize)> = BTreeMap::new();
-    let mut single_files: Vec<(String, String, u64)> = Vec::new();
+    let mut split_groups: BTreeMap<String, (String, String, u64, usize, Option<String>)> =
+        BTreeMap::new();
+    let mut single_files: Vec<(String, String, u64, Option<String>)> = Vec::new();
 
     if let Some(siblings) = obj.get("siblings").and_then(JsonValue::as_array) {
         for sib in siblings {
@@ -817,6 +820,13 @@ pub fn parse_hf_repo_inspection_json(
                 .and_then(JsonValue::as_u64)
                 .or_else(|| sib.get("size").and_then(JsonValue::as_u64))
                 .unwrap_or(0);
+            let file_sha256 = sib
+                .get("lfs")
+                .and_then(|l| l.get("sha256").or_else(|| l.get("oid")))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| crate::rag::is_valid_sha256_hex(s))
+                .map(|s| s.to_ascii_lowercase());
             let filename = Path::new(rfilename)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -840,6 +850,7 @@ pub fn parse_hf_repo_inspection_json(
                     rfilename: rfilename.to_owned(),
                     filename,
                     size_bytes,
+                    sha256: file_sha256,
                     download_url,
                 });
                 continue;
@@ -862,15 +873,19 @@ pub fn parse_hf_repo_inspection_json(
                         filename.clone(),
                         0,
                         total_shards as usize,
+                        file_sha256.clone(),
                     )
                 });
                 entry.2 = entry.2.saturating_add(size_bytes);
                 if shard_idx == 1 {
                     entry.0 = rfilename.to_owned();
                     entry.1 = filename;
+                    if file_sha256.is_some() {
+                        entry.4 = file_sha256;
+                    }
                 }
             } else {
-                single_files.push((rfilename.to_owned(), filename, size_bytes));
+                single_files.push((rfilename.to_owned(), filename, size_bytes, file_sha256));
             }
         }
     }
@@ -892,7 +907,7 @@ pub fn parse_hf_repo_inspection_json(
     let mmproj_bytes = mmproj.as_ref().map(|m| m.size_bytes).unwrap_or(0);
 
     let mut quants: Vec<HfQuantFile> = Vec::new();
-    for (rfilename, filename, size_bytes) in single_files {
+    for (rfilename, filename, size_bytes, sha256) in single_files {
         let quant = extract_quant_label(&filename);
         let (fit_badge, fit_level, recommended_profile, fit_warning) =
             evaluate_hardware_fit(size_bytes.saturating_add(mmproj_bytes), hw);
@@ -908,6 +923,7 @@ pub fn parse_hf_repo_inspection_json(
             filename,
             quant,
             size_bytes,
+            sha256,
             download_url,
             is_split: false,
             shard_count: 1,
@@ -920,7 +936,7 @@ pub fn parse_hf_repo_inspection_json(
         });
     }
 
-    for (_, (rfilename, filename, total_size, shard_count)) in split_groups {
+    for (_, (rfilename, filename, total_size, shard_count, sha256)) in split_groups {
         let quant = extract_quant_label(&filename);
         let (fit_badge, fit_level, recommended_profile, fit_warning) =
             evaluate_hardware_fit(total_size.saturating_add(mmproj_bytes), hw);
@@ -936,6 +952,7 @@ pub fn parse_hf_repo_inspection_json(
             filename,
             quant,
             size_bytes: total_size,
+            sha256,
             download_url,
             is_split: true,
             shard_count: shard_count.max(2),
@@ -1054,12 +1071,17 @@ fn format_discovered_model_json(m: &HfDiscoveredModel) -> String {
 
 /// Serializes an `HfRepoInspection` to JSON for `GET /api/models/hf-repo`.
 pub fn format_repo_inspection_json(rep: &HfRepoInspection) -> String {
+    let opt_json_str = |opt: Option<&str>| match opt {
+        Some(v) => json_string(v),
+        None => "null".to_owned(),
+    };
     let mmproj_json = match &rep.mmproj {
         Some(mm) => format!(
-            r#"{{"rfilename":{},"filename":{},"size_bytes":{},"download_url":{}}}"#,
+            r#"{{"rfilename":{},"filename":{},"size_bytes":{},"sha256":{},"download_url":{}}}"#,
             json_string(&mm.rfilename),
             json_string(&mm.filename),
             mm.size_bytes,
+            opt_json_str(mm.sha256.as_deref()),
             json_string(&mm.download_url),
         ),
         None => "null".to_owned(),
@@ -1069,11 +1091,12 @@ pub fn format_repo_inspection_json(rep: &HfRepoInspection) -> String {
         .iter()
         .map(|q| {
             format!(
-                r#"{{"rfilename":{},"filename":{},"quant":{},"size_bytes":{},"download_url":{},"is_split":{},"shard_count":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"recommended":{},"installed":{}}}"#,
+                r#"{{"rfilename":{},"filename":{},"quant":{},"size_bytes":{},"sha256":{},"download_url":{},"is_split":{},"shard_count":{},"fit_badge":{},"fit_level":{},"fit_warning":{},"recommended_profile":{},"recommended":{},"installed":{}}}"#,
                 json_string(&q.rfilename),
                 json_string(&q.filename),
                 json_string(&q.quant),
                 q.size_bytes,
+                opt_json_str(q.sha256.as_deref()),
                 json_string(&q.download_url),
                 q.is_split,
                 q.shard_count,
@@ -1524,11 +1547,11 @@ mod tests {
             "gguf": {"total": 4205751296, "architecture": "qwen35", "context_length": 262144},
             "siblings": [
                 {"rfilename": "imatrix_clean.gguf", "size": 123456},
-                {"rfilename": "mmproj-F16.gguf", "size": 450000000},
+                {"rfilename": "mmproj-F16.gguf", "lfs": {"size": 450000000, "oid": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
                 {"rfilename": "mmproj-BF16.gguf", "size": 450000000},
-                {"rfilename": "Qwen3.5-4B-UD-Q4_K_M.gguf", "lfs": {"size": 2740000000}},
+                {"rfilename": "Qwen3.5-4B-UD-Q4_K_M.gguf", "lfs": {"size": 2740000000, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
                 {"rfilename": "Qwen3.5-4B-Q8_0.gguf", "lfs": {"size": 4400000000}},
-                {"rfilename": "Qwen3.5-4B-F16-00001-of-00002.gguf", "lfs": {"size": 4200000000}},
+                {"rfilename": "Qwen3.5-4B-F16-00001-of-00002.gguf", "lfs": {"size": 4200000000, "oid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
                 {"rfilename": "Qwen3.5-4B-F16-00002-of-00002.gguf", "lfs": {"size": 4200000000}}
             ]
         }"#;
@@ -1542,16 +1565,33 @@ mod tests {
             rep.mmproj.as_ref().map(|m| m.filename.as_str()),
             Some("mmproj-F16.gguf")
         );
+        assert_eq!(
+            rep.mmproj.as_ref().and_then(|m| m.sha256.as_deref()),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
         // imatrix excluded; 2 single quants + 1 grouped split F16 = 3 quants.
         assert_eq!(rep.quants.len(), 3);
         let rec = rep.quants.iter().find(|q| q.recommended).unwrap();
         assert_eq!(rec.quant, "UD-Q4_K_M");
         assert_eq!(rec.fit_level, "optimal");
+        assert_eq!(
+            rec.sha256.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
         let q8 = rep.quants.iter().find(|q| q.quant == "Q8_0").unwrap();
         assert!(q8.installed);
+        assert_eq!(q8.sha256, None);
         let split = rep.quants.iter().find(|q| q.is_split).unwrap();
         assert_eq!(split.shard_count, 2);
         assert_eq!(split.size_bytes, 8_400_000_000);
+        assert_eq!(
+            split.sha256.as_deref(),
+            Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        );
+        let json = format_repo_inspection_json(&rep);
+        assert!(json.contains(
+            r#""sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#
+        ));
     }
 
     #[test]
