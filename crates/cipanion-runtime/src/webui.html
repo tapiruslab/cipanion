@@ -4032,17 +4032,39 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                 <span class="badge green" id="projChunkStats">0 chunks • 0 B</span>
               </div>
             </div>
-            <div id="projNeuralBar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--bg-subtle);margin-bottom:8px">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
-                <span style="font-size:12px;font-weight:600" data-i18n="neuralBarLabel">Semantic Engine</span>
-                <span class="badge" id="projNeuralBadge" style="font-size:11.5px">Hybrid BM25F + E-Means</span>
+            <div id="projNeuralBar" style="padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--bg-subtle);margin-bottom:8px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+                  <span style="font-size:12px;font-weight:600" data-i18n="neuralBarLabel">Smart Search</span>
+                  <button type="button" class="btn btn-sm" id="btnNeuralInfo" aria-expanded="false" aria-controls="projNeuralInfo" title="What is Smart Search?" style="padding:0 7px;min-width:22px;height:22px;border-radius:999px;font-size:11.5px;font-weight:700;line-height:1">i</button>
+                  <span class="badge" id="projNeuralBadge" style="font-size:11.5px">Keyword search only</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <select id="selNeuralModel" style="display:none;max-width:210px;padding:4px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px"></select>
+                  <button type="button" class="btn btn-sm" id="btnIndexNeural" data-i18n="buildNeuralBtn">Turn On Smart Search</button>
+                </div>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <select id="selNeuralModel" style="display:none;max-width:210px;padding:4px 8px;border-radius:var(--radius);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);font-size:11.5px"></select>
-                <button type="button" class="btn btn-sm" id="btnIndexNeural" data-i18n="buildNeuralBtn">Build Neural Vectors</button>
+              <div id="projNeuralInfo" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;line-height:1.55;color:var(--text-muted)">
+                <p style="margin:0 0 6px" data-i18n="neuralInfoP1">Smart Search lets Cipanion find answers by meaning, not just matching words. It turns each piece of your documents into a list of numbers (called neural vectors) that captures what the text is about.</p>
+                <p style="margin:0 0 6px" data-i18n="neuralInfoP2">Example: if you ask about "service fees" but your document says "payment charges", keyword search can miss it. Smart Search finds it.</p>
+                <p style="margin:0" data-i18n="neuralInfoP3">It runs fully on your computer and needs a small helper model (one-time download). Your documents never leave this device.</p>
               </div>
-            </div>
-            <div class="rag-dropzone" id="projDropZone">
+            </div>            <div id="projGraphBar" style="padding:8px 10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--bg-subtle);margin-bottom:8px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+                  <span style="font-size:12px;font-weight:600" data-i18n="graphBarLabel">Knowledge Graph</span>
+                  <button type="button" class="btn btn-sm" id="btnGraphInfo" aria-expanded="false" aria-controls="projGraphInfo" title="What is the Knowledge Graph?" style="padding:0 7px;min-width:22px;height:22px;border-radius:999px;font-size:11.5px;font-weight:700;line-height:1">i</button>
+                  <span class="badge" id="projGraphBadge" style="font-size:11.5px">Not built yet</span>
+                </div>
+                <button type="button" class="btn btn-sm" id="btnBuildGraph" data-i18n="graphBuildBtn">Build Knowledge Graph</button>
+              </div>
+              <div id="projGraphTop" style="display:none;margin-top:6px;font-size:11.5px;color:var(--text-muted)"></div>
+              <div id="projGraphInfo" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px;line-height:1.55;color:var(--text-muted)">
+                <p style="margin:0 0 6px" data-i18n="graphInfoP1">The Knowledge Graph finds the names, terms and topics in your documents and how they connect to each other.</p>
+                <p style="margin:0 0 6px" data-i18n="graphInfoP2">When you ask a question, Cipanion follows those connections to also bring in related passages from other parts of your documents, so answers that need several pieces of information are more complete.</p>
+                <p style="margin:0" data-i18n="graphInfoP3">It is built automatically on your computer, needs no extra model, and updates itself when you add or remove documents.</p>
+              </div>
+            </div>            <div class="rag-dropzone" id="projDropZone">
               <input type="file" id="projFileInput" multiple style="display:none"
                 accept=".docx,.pptx,.xlsx,.pdf,.md,.markdown,.txt,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.rs,.py,.js,.ts,.tsx,.jsx,.html,.css,.sql,.go,.java,.c,.cpp,.h,.sh,.ps1,.log">
               <svg class="ico ico-lg" style="color:var(--text-muted)" viewBox="0 0 24 24">
@@ -4662,8 +4684,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           addWebUrlToggle: "Add Grounding Web Page / Article URL",
           ingestUrlBtn: "+ Fetch & Index URL",
           resyncUrlsBtn: "↻ Re-sync Web URLs",
-          neuralBarLabel: "Semantic Engine",
-          buildNeuralBtn: "Build Neural Vectors",
+          neuralBarLabel: "Smart Search",
+          buildNeuralBtn: "Turn On Smart Search",
+          neuralInfoP1: "Smart Search lets Cipanion find answers by meaning, not just matching words. It turns each piece of your documents into a list of numbers (called neural vectors) that captures what the text is about.",
+          neuralInfoP2: "Example: if you ask about \"service fees\" but your document says \"payment charges\", keyword search can miss it. Smart Search finds it.",
+          neuralInfoP3: "It runs fully on your computer and needs a small helper model (one-time download). Your documents never leave this device.",
+          graphBarLabel: "Knowledge Graph",
+          graphBuildBtn: "Build Knowledge Graph",
+          graphInfoP1: "The Knowledge Graph finds the names, terms and topics in your documents and how they connect to each other.",
+          graphInfoP2: "When you ask a question, Cipanion follows those connections to also bring in related passages from other parts of your documents, so answers that need several pieces of information are more complete.",
+          graphInfoP3: "It is built automatically on your computer, needs no extra model, and updates itself when you add or remove documents.",
           webDepthLabel: "Crawl Depth",
           webMaxPagesLabel: "Max Pages",
           webPrefixLabel: "Path Prefix Filter",
@@ -4737,8 +4767,16 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           addWebUrlToggle: "Tambah URL / Pautan Laman Web Grounding",
           ingestUrlBtn: "+ Ambil & Indeks URL",
           resyncUrlsBtn: "↻ Segerak Semula URL Web",
-          neuralBarLabel: "Enjin Semantik",
-          buildNeuralBtn: "Bina Vektor Neural",
+          neuralBarLabel: "Carian Pintar",
+          buildNeuralBtn: "Aktifkan Carian Pintar",
+          neuralInfoP1: "Carian Pintar membolehkan Cipanion mencari jawapan mengikut maksud, bukan sekadar padanan perkataan. Setiap bahagian dokumen anda ditukar kepada senarai nombor (dipanggil vektor neural) yang mewakili isi kandungannya.",
+          neuralInfoP2: "Contoh: jika anda tanya tentang \"kos perkhidmatan\" tetapi dokumen menulis \"bayaran khidmat\", carian perkataan biasa mungkin terlepas. Carian Pintar akan menjumpainya.",
+          neuralInfoP3: "Ia berjalan sepenuhnya pada komputer anda dan memerlukan satu model pembantu kecil (muat turun sekali sahaja). Dokumen anda tidak keluar dari peranti ini.",
+          graphBarLabel: "Peta Pengetahuan",
+          graphBuildBtn: "Bina Peta Pengetahuan",
+          graphInfoP1: "Peta Pengetahuan mencari nama, istilah dan topik dalam dokumen anda serta bagaimana ia berkait antara satu sama lain.",
+          graphInfoP2: "Apabila anda bertanya, Cipanion mengikuti perkaitan itu untuk turut membawa petikan berkaitan dari bahagian lain dokumen anda, supaya jawapan yang memerlukan beberapa maklumat menjadi lebih lengkap.",
+          graphInfoP3: "Ia dibina secara automatik pada komputer anda, tidak memerlukan model tambahan, dan dikemas kini sendiri apabila anda menambah atau membuang dokumen.",
           webDepthLabel: "Kedalaman Crawl",
           webMaxPagesLabel: "Had Halaman",
           webPrefixLabel: "Penapis Laluan (Prefix)",
@@ -8267,7 +8305,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                     ctxLines +
                     `\n</grounding_context>`
                   );
-                  const ragMode = ragData.neural_active ? "Neural + BM25F • " : "";
+                  const ragMode = (ragData.neural_active ? "Smart Search • " : "") + (ragData.graph_active ? "Knowledge Graph • " : "");
                   ragSavedNote = rwQuery
                     ? `${ragMode}Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • ${freshHits.length} source${freshHits.length === 1 ? "" : "s"}`
                     : `${ragMode}Grounded with ${freshHits.length} passage${freshHits.length === 1 ? "" : "s"} from "${proj.name}"`;
@@ -8275,7 +8313,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
                   turnContextBlocks.push(
                     `<grounding_reminder project="${proj.name}">Answer this follow-up strictly from the earlier retrieved excerpts from "${proj.name}" above. If a specific fact (such as a person's name, author, founder, developer, or date) is not explicitly stated in those excerpts, clearly say the project sources do not mention it — never invent names or facts from memory.</grounding_reminder>`
                   );
-                  const ragMode = ragData.neural_active ? "Neural + BM25F • " : "";
+                  const ragMode = (ragData.neural_active ? "Smart Search • " : "") + (ragData.graph_active ? "Knowledge Graph • " : "");
                   ragSavedNote = rwQuery
                     ? `${ragMode}Understood "${rwQuery}" (${ragData.rewrite_ms || 0} ms) • Reused ${keptHits.length} KV source${keptHits.length === 1 ? "" : "s"}`
                     : `${ragMode}Reused ${keptHits.length} cached source${keptHits.length === 1 ? "" : "s"} from KV-cache`;
@@ -9749,6 +9787,133 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         return src.startsWith("http://") || src.startsWith("https://");
       }
 
+      let graphBuilding = false;
+
+      async function loadGraphStatus(projectId, allowAuto = true) {
+        const badge = $("projGraphBadge");
+        const btn = $("btnBuildGraph");
+        const top = $("projGraphTop");
+        if (!projectId || !badge || !btn) return;
+        const isBm = state.lang === "bm";
+        try {
+          const res = await fetch(`/api/studio/rag/graph/status?project_id=${encodeURIComponent(projectId)}`, { cache: "no-store" });
+          if (!res.ok) return;
+          const d = await res.json();
+          if (d.available === false) return;
+          if (d.total_chunks > 0 && (!d.built || d.stale) && allowAuto && !graphBuilding) {
+            await buildKnowledgeGraph(projectId);
+            return;
+          }
+          btn.disabled = graphBuilding || !(d.total_chunks > 0);
+          if (d.built && d.entities > 0) {
+            badge.className = "badge green";
+            badge.textContent = isBm ? `${d.entities} topik • ${d.relations} perkaitan` : `${d.entities} topics • ${d.relations} links`;
+            btn.textContent = isBm ? "Bina Semula" : "Rebuild";
+            const names = (d.top_entities || []).slice(0, 6).map(e => e.name).filter(Boolean);
+            if (top && names.length) {
+              top.style.display = "block";
+              top.textContent = (isBm ? "Topik utama: " : "Main topics: ") + names.join(", ");
+            }
+          } else if (d.built) {
+            badge.className = "badge";
+            badge.textContent = isBm ? "Tiada topik berkaitan ditemui" : "No linked topics found";
+            btn.textContent = isBm ? "Bina Semula" : "Rebuild";
+            if (top) top.style.display = "none";
+          } else {
+            badge.className = "badge";
+            badge.textContent = d.total_chunks > 0 ? (isBm ? "Belum dibina" : "Not built yet") : (isBm ? "Tambah dokumen dahulu" : "Add documents first");
+            btn.textContent = t("graphBuildBtn");
+            if (top) top.style.display = "none";
+          }
+        } catch (_) { }
+      }
+
+      async function buildKnowledgeGraph(projectId) {
+        const badge = $("projGraphBadge");
+        const btn = $("btnBuildGraph");
+        const isBm = state.lang === "bm";
+        if (!projectId || graphBuilding) return;
+        graphBuilding = true;
+        if (btn) btn.disabled = true;
+        if (badge) { badge.className = "badge"; badge.textContent = isBm ? "Membina peta..." : "Building graph..."; }
+        try {
+          const res = await fetch("/api/studio/rag/graph/build", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_id: projectId })
+          });
+          if (!res.ok) {
+            const d = await res.json().catch(() => ({}));
+            if (badge) { badge.className = "badge"; badge.textContent = d.error?.message || ("HTTP " + res.status); }
+          }
+        } catch (e) {
+          if (badge) { badge.className = "badge"; badge.textContent = String(e.message || e); }
+        }
+        graphBuilding = false;
+        await loadGraphStatus(projectId, false);
+      }
+      let neuralNeedsModel = false;
+
+      function neuralPickEmbeddingModel() {
+        const cat = (hubData && Array.isArray(hubData.catalog)) ? hubData.catalog.filter(c => c.category === "embedding") : [];
+        if (!cat.length) return { id: "embeddinggemma-300m", name: "EmbeddingGemma 300M", size_bytes: 0 };
+        const installedFirst = cat.slice().sort((a, b) => (b.installed ? 1 : 0) - (a.installed ? 1 : 0) || (a.size_bytes || 0) - (b.size_bytes || 0));
+        return installedFirst[0];
+      }
+
+      async function downloadNeuralEmbeddingModel() {
+        const isBm = state.lang === "bm";
+        const pick = neuralPickEmbeddingModel();
+        const btn = $("btnIndexNeural");
+        const msg = $("projStatusMsg");
+        const t0 = performance.now();
+        const label = isBm ? "Memuat turun model Carian Pintar..." : "Downloading Smart Search model...";
+        if (btn) btn.disabled = true;
+        if (msg) { msg.style.color = "var(--amber)"; msg.textContent = isBm ? "Memuat turun model pembantu Carian Pintar..." : "Downloading the Smart Search helper model..."; }
+        setRagProgress({ show: true, percent: 2, label, detail: pick.name || pick.id, elapsedMs: 0, tone: "active" });
+        try {
+          const res = await fetch("/api/models/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: pick.id })
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(d.error?.message || `HTTP ${res.status}`);
+          await new Promise((resolve, reject) => {
+            let seen = false;
+            let ticks = 0;
+            const timer = setInterval(async () => {
+              try {
+                ticks += 1;
+                await pollStatus();
+                const dl = statusData?.download;
+                const busy = !!(dl && (dl.active || dl.status === "downloading" || dl.status === "cancelling"));
+                if (busy) {
+                  seen = true;
+                  const pct = dl.total_bytes > 0 ? Math.min(99, Math.round(dl.downloaded_bytes / dl.total_bytes * 100)) : 3;
+                  setRagProgress({ show: true, percent: pct, label, detail: `${fmtBytes(dl.downloaded_bytes)} / ${fmtBytes(dl.total_bytes)}`, elapsedMs: performance.now() - t0, tone: "active" });
+                } else if (!seen && ticks < 6) {
+                  return;
+                } else {
+                  clearInterval(timer);
+                  if (dl && dl.status === "error") reject(new Error(dl.error || "download failed"));
+                  else resolve();
+                }
+              } catch (e) { clearInterval(timer); reject(e); }
+            }, 900);
+          });
+          await loadNeuralStatus(editingProjectId);
+          if (neuralNeedsModel) throw new Error(isBm ? "Model belum ditemui selepas muat turun. Cuba lagi." : "Model not found after download. Please try again.");
+          setRagProgress({ show: true, percent: 100, label: isBm ? "Model Carian Pintar sedia" : "Smart Search model ready", detail: pick.name || pick.id, elapsedMs: performance.now() - t0, tone: "done", autoHideMs: 1800 });
+          if (btn) btn.disabled = false;
+          btn?.click();
+          return;
+        } catch (e) {
+          setRagProgress({ show: false });
+          if (msg) { msg.style.color = "var(--rose)"; msg.textContent = (isBm ? "Muat turun gagal: " : "Download failed: ") + (e.message || e); }
+        }
+        if (btn) btn.disabled = false;
+      }
       async function loadNeuralStatus(projectId) {
         const badge = $("projNeuralBadge");
         const sel = $("selNeuralModel");
@@ -9770,22 +9935,31 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
               sel.style.display = "none";
             }
           }
+          const isBm = state.lang === "bm";
+          const hasModel = !!(d.loaded_embedding_model || localModels.length > 0);
+          neuralNeedsModel = !hasModel && !(d.embedded_chunks > 0);
           if (d.ready && d.embedded_chunks > 0) {
             badge.className = "badge green";
-            badge.textContent = `Neural Active • ${d.embedded_chunks}/${d.total_chunks} chunks${d.dims ? ` • ${d.dims}d` : ""}`;
-            btn.textContent = state.lang === "bm" ? "Kemas Kini Vektor" : "Refresh Vectors";
+            badge.textContent = isBm
+              ? `Carian Pintar aktif • ${d.embedded_chunks}/${d.total_chunks} petikan`
+              : `Smart Search on • ${d.embedded_chunks}/${d.total_chunks} passages`;
+            btn.textContent = isBm ? "Kemas Kini Carian Pintar" : "Refresh Smart Search";
           } else if (d.embedded_chunks > 0) {
             badge.className = "badge";
-            badge.textContent = `Neural Partial • ${d.embedded_chunks}/${d.total_chunks} chunks`;
-            btn.textContent = state.lang === "bm" ? "Lengkapkan Vektor" : "Finish Neural Vectors";
-          } else if (d.loaded_embedding_model || localModels.length > 0) {
+            badge.textContent = isBm
+              ? `Carian Pintar separa • ${d.embedded_chunks}/${d.total_chunks} petikan`
+              : `Smart Search partial • ${d.embedded_chunks}/${d.total_chunks} passages`;
+            btn.textContent = isBm ? "Lengkapkan Carian Pintar" : "Finish Smart Search";
+          } else if (hasModel) {
             badge.className = "badge";
-            badge.textContent = `BM25F + E-Means (Neural model ready)`;
+            badge.textContent = isBm ? "Sedia untuk diaktifkan" : "Ready to turn on";
             btn.textContent = t("buildNeuralBtn");
           } else {
+            const pick = neuralPickEmbeddingModel();
+            const sz = pick.size_bytes ? ` (${fmtBytes(pick.size_bytes)})` : "";
             badge.className = "badge";
-            badge.textContent = `Hybrid BM25F + E-Means`;
-            btn.textContent = t("buildNeuralBtn");
+            badge.textContent = isBm ? "Carian perkataan sahaja" : "Keyword search only";
+            btn.textContent = isBm ? `Muat turun model Carian Pintar${sz}` : `Get Smart Search model${sz}`;
           }
         } catch (_) { }
       }
@@ -9798,6 +9972,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           editingProjectDocs = d.documents || [];
           renderProjectDocs();
           loadNeuralStatus(projectId);
+          loadGraphStatus(projectId);
         } catch (_) { }
       }
 
@@ -10504,19 +10679,39 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
         }
       });
 
+      $("btnGraphInfo")?.addEventListener("click", () => {
+        const panel = $("projGraphInfo");
+        const b = $("btnGraphInfo");
+        if (!panel || !b) return;
+        const open = panel.style.display === "none";
+        panel.style.display = open ? "block" : "none";
+        b.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+      $("btnBuildGraph")?.addEventListener("click", () => { if (editingProjectId) buildKnowledgeGraph(editingProjectId); });
+
+      $("btnNeuralInfo")?.addEventListener("click", () => {
+        const panel = $("projNeuralInfo");
+        const b = $("btnNeuralInfo");
+        if (!panel || !b) return;
+        const open = panel.style.display === "none";
+        panel.style.display = open ? "block" : "none";
+        b.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+
       $("btnIndexNeural")?.addEventListener("click", async () => {
         if (!editingProjectId) return;
+        if (neuralNeedsModel) { await downloadNeuralEmbeddingModel(); return; }
         const jobId = makeRagJobId("neural");
         const model = ($("selNeuralModel")?.value || "").trim() || null;
         const msg = $("projStatusMsg");
         const t0 = performance.now();
         msg.style.color = "var(--amber)";
-        msg.textContent = state.lang === "bm" ? "Membina vektor semantik neural..." : "Building neural semantic vectors...";
+        msg.textContent = state.lang === "bm" ? "Mengaktifkan Carian Pintar..." : "Turning on Smart Search...";
         setRagProgress({
           show: true,
           percent: 8,
-          label: state.lang === "bm" ? "Menjana vektor semantik neural..." : "Generating neural semantic vectors...",
-          detail: model || "Detecting local embedding model...",
+          label: state.lang === "bm" ? "Mengaktifkan Carian Pintar..." : "Turning on Smart Search...",
+          detail: model || (state.lang === "bm" ? "Mengesan model carian pintar..." : "Detecting Smart Search model..."),
           elapsedMs: 0,
           tone: "active"
         });
@@ -10524,7 +10719,7 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           setRagProgress({
             show: true,
             percent: snap.percent || 15,
-            label: state.lang === "bm" ? "Menjana vektor semantik neural..." : "Generating neural semantic vectors...",
+            label: state.lang === "bm" ? "Mengaktifkan Carian Pintar..." : "Turning on Smart Search...",
             detail: snap.detail || snap.phase,
             elapsedMs: performance.now() - t0,
             tone: "active"
@@ -10541,11 +10736,13 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
           const elapsedMs = performance.now() - t0;
           if (res.ok) {
             msg.style.color = "var(--emerald)";
-            msg.textContent = `✓ Neural vectors ready (${d.total_chunks || 0} chunks • ${d.dims || 0}d • ${d.model_id || ""} · ${(elapsedMs / 1000).toFixed(1)}s).`;
+            msg.textContent = state.lang === "bm"
+              ? `✓ Carian Pintar aktif (${d.total_chunks || 0} petikan • ${(elapsedMs / 1000).toFixed(1)}s).`
+              : `✓ Smart Search is on (${d.total_chunks || 0} passages • ${(elapsedMs / 1000).toFixed(1)}s).`;
             setRagProgress({
               show: true,
               percent: 100,
-              label: state.lang === "bm" ? "Vektor neural sedia" : "Neural vectors ready",
+              label: state.lang === "bm" ? "Carian Pintar aktif" : "Smart Search is on",
               detail: `${d.embedded_new || 0} new, ${d.skipped_cached || 0} cached`,
               elapsedMs,
               tone: "done",
@@ -10554,9 +10751,19 @@ cipanion serve --host 0.0.0.0 --port 11434 --api-key &lt;YOUR_SECRET&gt;</pre>
             await loadNeuralStatus(editingProjectId);
           } else {
             msg.style.color = "var(--rose)";
-            const errTxt = d.error?.message || ("HTTP " + res.status);
-            setRagProgress({ show: true, percent: 100, label: "Neural indexing unavailable", detail: errTxt, elapsedMs, tone: "err" });
-            msg.textContent = errTxt;
+            const rawErr = d.error?.message || ("HTTP " + res.status);
+            if (/no local embedding/i.test(rawErr)) {
+              setRagProgress({ show: false });
+              neuralNeedsModel = true;
+              await loadNeuralStatus(editingProjectId);
+              msg.style.color = "var(--amber)";
+              msg.textContent = state.lang === "bm"
+                ? "Carian Pintar perlukan model pembantu kecil. Tekan butang muat turun di atas."
+                : "Smart Search needs a small helper model. Use the download button above.";
+            } else {
+              setRagProgress({ show: true, percent: 100, label: state.lang === "bm" ? "Carian Pintar gagal diaktifkan" : "Smart Search could not be turned on", detail: rawErr, elapsedMs, tone: "err" });
+              msg.textContent = rawErr;
+            }
           }
         } catch (e) {
           stopPoll();

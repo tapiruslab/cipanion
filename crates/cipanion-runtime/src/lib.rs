@@ -12,6 +12,7 @@ pub mod governance;
 pub mod grammar;
 pub mod hf_discover;
 pub mod json;
+pub mod knowledge_graph;
 pub mod mcp;
 pub mod memory_bank;
 pub mod model_hub;
@@ -63,6 +64,7 @@ pub use audio::{
     is_whisper_model_filename, split_pcm16k_chunks,
 };
 pub use qwen3_asr::Qwen3AsrModel;
+pub use knowledge_graph::{GraphExpansion, KnowledgeGraph, KnowledgeGraphStatus, KnowledgeGraphStore};
 pub use cluster::{
     ClusterRouter, ClusterRouterConfig, ClusterSupervisor, ClusterTelemetry, ReplicaBackend,
     StressConfig, StressReport, run_http_stress_test, serve_cluster_on_listener,

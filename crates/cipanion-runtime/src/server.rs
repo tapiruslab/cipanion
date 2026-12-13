@@ -42,6 +42,7 @@ use crate::hf_discover::{
     DiscoveryCache, discover_live_models_json, inspect_live_repo_json, is_safe_model_download_url,
 };
 use crate::json::{JsonValue, json_string, parse_json};
+use crate::knowledge_graph::KnowledgeGraphStore;
 use crate::mcp::{McpClientRegistry, McpHostBridge, McpServerEntry, handle_mcp_jsonrpc};
 use crate::pool::MultiModelPool;
 use crate::memory_bank::{
@@ -589,6 +590,7 @@ pub fn serve_on_listener(
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag: None,
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
+            knowledge_graph: Arc::new(KnowledgeGraphStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
         active_generations: AtomicUsize::new(0),
@@ -714,6 +716,7 @@ pub fn serve_on_listener_optional_with_backends(
         memory_worker: AsyncMemoryBankWorker::spawn(),
         rag,
         neural_rag: Arc::new(NeuralRagVectorStore::open_default()),
+            knowledge_graph: Arc::new(KnowledgeGraphStore::open_default()),
         rag_jobs: Mutex::new(HashMap::new()),
         generating: AtomicBool::new(false),
         active_generations: AtomicUsize::new(0),
@@ -1074,6 +1077,7 @@ struct ServerShared {
     memory_worker: AsyncMemoryBankWorker,
     rag: Option<Arc<dyn StudioProjectRagBackend>>,
     neural_rag: Arc<NeuralRagVectorStore>,
+    knowledge_graph: Arc<KnowledgeGraphStore>,
     rag_jobs: Mutex<HashMap<String, RagProgressSnapshot>>,
     generating: AtomicBool,
     active_generations: AtomicUsize,
@@ -2735,6 +2739,12 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<ServerShared>) -> Resu
         }
         ("POST", "/api/studio/rag/neural/index") => {
             handle_studio_rag_neural_index(stream, shared, &req.body)?;
+        }
+        ("GET", "/api/studio/rag/graph/status") => {
+            handle_studio_rag_graph_status(stream, shared, &req.path)?;
+        }
+        ("POST", "/api/studio/rag/graph/build") => {
+            handle_studio_rag_graph_build(stream, shared, &req.body)?;
         }
         ("POST", "/api/studio/rag/delete") => {
             handle_studio_rag_delete(stream, shared, &req.body)?;
@@ -7869,6 +7879,7 @@ fn handle_studio_projects_delete(
         Ok(deleted) => {
             if deleted {
                 shared.neural_rag.delete_project(id);
+                shared.knowledge_graph.delete_project(id);
             }
             write_json_response(
                 stream,
@@ -9787,6 +9798,153 @@ fn handle_studio_rag_resync_urls(
     Ok(())
 }
 
+fn knowledge_graph_status_json(
+    shared: &Arc<ServerShared>,
+    project_id: &str,
+    total_chunks: usize,
+) -> String {
+    match shared.knowledge_graph.get(project_id) {
+        Some(g) => {
+            let st = g.status(total_chunks);
+            let top = st
+                .top_entities
+                .iter()
+                .map(|(n, w)| format!(r#"{{"name":{},"weight":{w}}}"#, json_string(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"available":true,"project_id":{},"built":true,"entities":{},"relations":{},"chunks":{},"total_chunks":{total_chunks},"stale":{},"built_at":{},"top_entities":[{top}]}}"#,
+                json_string(project_id),
+                st.entities,
+                st.relations,
+                st.chunks,
+                st.stale,
+                st.built_at
+            )
+        }
+        None => format!(
+            r#"{{"available":true,"project_id":{},"built":false,"entities":0,"relations":0,"chunks":0,"total_chunks":{total_chunks},"stale":{},"built_at":0,"top_entities":[]}}"#,
+            json_string(project_id),
+            total_chunks > 0
+        ),
+    }
+}
+
+fn handle_studio_rag_graph_status(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    raw_path: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            200,
+            "OK",
+            r#"{"available":false,"built":false,"entities":0,"relations":0,"chunks":0,"total_chunks":0,"stale":false,"built_at":0,"top_entities":[]}"#,
+        )?;
+        return Ok(());
+    };
+    let Some(project_id) = query_param_from_path(raw_path, "project_id").filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing query param `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let total_chunks = rag
+        .list_project_chunks(&project_id)
+        .map(|c| c.len())
+        .unwrap_or(0);
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &knowledge_graph_status_json(shared, &project_id, total_chunks),
+    )?;
+    Ok(())
+}
+
+fn handle_studio_rag_graph_build(
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    body_str: &str,
+) -> Result<()> {
+    let Some(ref rag) = shared.rag else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Studio Project RAG backend unavailable","type":"rag_unavailable"}}"#,
+        )?;
+        return Ok(());
+    };
+    let project_id = match parse_json(body_str) {
+        Ok(v) => v
+            .get("project_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        Err(_) => None,
+    };
+    let Some(project_id) = project_id else {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"missing string field `project_id`","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    };
+    let chunks = match rag.list_project_chunks(&project_id) {
+        Ok(c) => c,
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+            return Ok(());
+        }
+    };
+    if chunks.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Add at least one grounding document before building the knowledge graph.","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    }
+    match shared.knowledge_graph.rebuild(&project_id, &chunks) {
+        Ok(_) => {
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &knowledge_graph_status_json(shared, &project_id, chunks.len()),
+            )?;
+        }
+        Err(e) => {
+            write_json_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &format!(
+                    r#"{{"error":{{"message":{},"type":"rag_error"}}}}"#,
+                    json_string(&e.to_string())
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
 fn handle_studio_rag_neural_status(
     stream: &mut TcpStream,
     shared: &Arc<ServerShared>,
@@ -10075,6 +10233,7 @@ fn handle_studio_rag_delete(
         Ok(deleted) => {
             if deleted {
                 shared.neural_rag.delete_document(project_id, doc_id);
+                shared.knowledge_graph.delete_project(project_id);
             }
             write_json_response(
                 stream,
@@ -10757,6 +10916,60 @@ fn handle_studio_rag_query(
                 out_of_scope = false;
             }
 
+            // Knowledge Graph overlay: follow entity links to supporting passages the first pass missed.
+            let mut graph_active = false;
+            let mut graph_entities: Vec<String> = Vec::new();
+            if !skipped_chitchat
+                && !out_of_scope
+                && !hits.is_empty()
+                && let Some(graph) = shared.knowledge_graph.get(project_id)
+            {
+                let seeds: Vec<(String, usize, f32)> = hits
+                    .iter()
+                    .map(|h| (h.doc_id.clone(), h.chunk_index, h.score))
+                    .collect();
+                let room = 20usize.saturating_sub(hits.len()).min(3);
+                let ex = graph.expand(query, &seeds, room);
+                graph_entities = ex.linked_entities.clone();
+                if !ex.chunks.is_empty()
+                    && let Ok(all_chunks) = rag.list_project_chunks(project_id)
+                {
+                    let chunk_map: HashMap<(String, usize), RagChunkRecord> = all_chunks
+                        .into_iter()
+                        .map(|c| ((c.doc_id.clone(), c.chunk_index), c))
+                        .collect();
+                    let allowed: Option<HashSet<&str>> = doc_ids
+                        .as_deref()
+                        .map(|ids| ids.iter().map(String::as_str).collect());
+                    let floor = hits.iter().map(|h| h.score).fold(f32::INFINITY, f32::min);
+                    let floor = if floor.is_finite() { floor } else { 0.0 };
+                    for (doc_id, chunk_index, rel) in ex.chunks {
+                        if allowed.as_ref().is_some_and(|a| !a.contains(doc_id.as_str())) {
+                            continue;
+                        }
+                        if let Some(ch) = chunk_map.get(&(doc_id, chunk_index)) {
+                            hits.push(RagHit {
+                                doc_id: ch.doc_id.clone(),
+                                project_id: project_id.to_owned(),
+                                filename: ch.filename.clone(),
+                                rel_path: ch.rel_path.clone(),
+                                section_title: ch.section_title.clone(),
+                                chunk_index: ch.chunk_index,
+                                content: ch.content.clone(),
+                                score: floor * (0.6 + 0.3 * rel),
+                                lexical_score: 0.0,
+                                semantic_score: 0.0,
+                            });
+                            graph_active = true;
+                        }
+                    }
+                }
+            }
+            let graph_json = graph_entities
+                .iter()
+                .map(|n| json_string(n))
+                .collect::<Vec<_>>()
+                .join(",");
             let rw_json = match rewritten_query.as_deref() {
                 Some(rq) => json_string(rq),
                 None => "null".to_owned(),
@@ -10771,7 +10984,7 @@ fn handle_studio_rag_query(
                 .collect::<Vec<_>>()
                 .join(",");
             let body = format!(
-                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"expanded_queries":[{exp_json}],"neural_active":{neural_active},"embedding_model":{emb_json},"skipped_chitchat":{skipped_chitchat},"out_of_scope":{out_of_scope},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
+                r#"{{"available":true,"project_id":{},"rewritten_query":{rw_json},"expanded_queries":[{exp_json}],"neural_active":{neural_active},"graph_active":{graph_active},"graph_entities":[{graph_json}],"embedding_model":{emb_json},"skipped_chitchat":{skipped_chitchat},"out_of_scope":{out_of_scope},"rewrite_ms":{rewrite_ms},"count":{},"hits":[{}]}}"#,
                 json_string(project_id),
                 hits.len(),
                 format_rag_hits_json(&hits),
